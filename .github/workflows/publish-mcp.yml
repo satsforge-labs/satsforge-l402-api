@@ -1,0 +1,73 @@
+# Publishes server.json to the official MCP Registry (registry.modelcontextprotocol.io).
+# Safe to re-run: if server.json name + version already exist in the registry, the job skips.
+# To publish an update, bump "version" in server.json and push to main.
+name: Publish to MCP Registry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - server.json
+      - .github/workflows/publish-mcp.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Check if this version is already published
+        id: check
+        run: |
+          set -euo pipefail
+          if [ ! -f server.json ]; then
+            echo "server.json not found; nothing to publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          name="$(jq -r .name server.json)"
+          version="$(jq -r .version server.json)"
+          count="$(curl -fsS --get --data-urlencode "search=${name}" "https://registry.modelcontextprotocol.io/v0/servers" \
+            | jq -r --arg n "$name" --arg v "$version" '[.servers[]? | select(.server.name == $n and .server.version == $v)] | length')"
+          if [ "$count" != "0" ]; then
+            echo "${name} ${version} is already in the registry; skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install cosign
+        if: steps.check.outputs.skip != 'true'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Authenticate to MCP Registry (GitHub OIDC)
+        if: steps.check.outputs.skip != 'true'
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json
+        if: steps.check.outputs.skip != 'true'
+        run: ./mcp-publisher publish server.json
