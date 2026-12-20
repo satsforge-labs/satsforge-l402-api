@@ -1,5 +1,5 @@
 {
-  "comment": "Minimal hardening profile for the L402 Web Tools API container (x86_64 and aarch64 hosts). Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls (ptrace, bpf, mount, module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, perf events, ...). Use together with cap_drop: ALL and no-new-privileges. Verify it with 'docker compose up' on the target host before deploying.",
+  "comment": "Minimal hardening profile for the L402 Web Tools API container (x86_64 and aarch64 hosts). Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls (ptrace, bpf, kernel module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, perf events, ...). chroot, mount and pivot_root stay allowed because Chromium's namespace sandbox needs them inside its user namespace; cap_drop: ALL and no-new-privileges still deny them to the container itself. Verify it with a render-extract call on the target host before deploying.",
   "defaultAction": "SCMP_ACT_ALLOW",
   "archMap": [
     {
@@ -17,7 +17,6 @@
         "add_key",
         "adjtimex",
         "bpf",
-        "chroot",
         "clock_adjtime",
         "clock_settime",
         "delete_module",
@@ -29,10 +28,8 @@
         "kexec_file_load",
         "kexec_load",
         "keyctl",
-        "mount",
         "open_by_handle_at",
         "perf_event_open",
-        "pivot_root",
         "ptrace",
         "quotactl",
         "reboot",

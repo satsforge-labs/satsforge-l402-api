@@ -1,6 +1,6 @@
 """Pytest suite for the L402 Web Tools API.
 
-Run from the project root:  .venv/Scripts/python.exe -m pytest -q
+Run from the project root:  python -m pytest -q
 """
 
 from __future__ import annotations
@@ -3494,6 +3494,15 @@ def test_dockerfile_prepares_playwright_before_installing_chromium() -> None:
     libatomic = dockerfile.index("apt-get install -y --no-install-recommends libatomic1")
     chromium = dockerfile.index("playwright install --with-deps chromium")
     assert copy_venv < libatomic < chromium
+
+
+def test_seccomp_profile_keeps_chromium_sandbox_syscalls_allowed() -> None:
+    profile = json.loads((PROJECT_ROOT / "seccomp-chrome.json").read_text(encoding="utf-8"))
+    denied = {name for rule in profile["syscalls"] for name in rule["names"]}
+    # Chromium's namespace sandbox needs these inside its own user namespace. Capabilities
+    # are still dropped for the container, so they stay out of the seccomp deny list.
+    assert not denied & {"chroot", "mount", "pivot_root", "unshare", "setns"}
+    assert {"ptrace", "bpf", "init_module", "swapoff", "reboot"} <= denied
 
 
 def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:
