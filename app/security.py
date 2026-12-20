@@ -1,0 +1,561 @@
+"""SSRF-safe URL validation, DNS pinning, and bounded outbound HTTP fetching.
+
+Every outbound connection:
+1. Accepts only http/https URLs on the standard port (80 or 443) without credentials.
+2. Rejects localhost names, single-label hosts and internal suffixes.
+3. Resolves DNS and rejects the target if ANY returned address is not globally routable.
+4. Connects to the validated IP through a pinned httpcore network backend, so the hostname
+   cannot be re-resolved to an internal address between validation and connection (DNS rebinding).
+5. Validates every redirect target again and limits redirects, response size and time.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import ipaddress
+import re
+import socket
+import ssl
+import zlib
+from dataclasses import dataclass
+from typing import Any, Callable
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+
+import certifi
+import httpcore
+
+from .errors import (
+    AppError,
+    FetchError,
+    HostResolutionError,
+    InvalidURLError,
+    SSRFBlockedError,
+    TooManyRedirectsError,
+    UnsupportedContentTypeError,
+    UpstreamTimeoutError,
+    UpstreamTooLargeError,
+)
+
+ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+    }
+)
+BLOCKED_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+    ".home",
+    ".intranet",
+    ".corp",
+)
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True unless the address is a normal, globally routable unicast address."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return _is_blocked_ip(mapped)
+        # 6to4 and Teredo can tunnel private IPv4 addresses inside a global-looking IPv6 address.
+        if ip.sixtofour is not None or ip.teredo is not None:
+            return True
+        if getattr(ip, "is_site_local", False):
+            return True
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_private
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    return not ip.is_global
+
+
+def is_ip_blocked(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Public helper: return True if value is not a public unicast IP address."""
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    return _is_blocked_ip(ip)
+
+
+def _to_ascii_hostname(hostname: str) -> str:
+    """Normalize a hostname or IP literal to lower-case ASCII, enforcing hostname policy."""
+    host = hostname.strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    host = host.rstrip(".")
+    if not host:
+        raise InvalidURLError("The URL hostname is empty.")
+    if "%" in host or "\\" in host:
+        raise SSRFBlockedError("Hostnames with zone identifiers or backslashes are not allowed.")
+
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if _is_blocked_ip(literal):
+            raise SSRFBlockedError("The target is a private, loopback, link-local or reserved IP address.")
+        return str(literal).lower()
+
+    if host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
+
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise InvalidURLError("The hostname is not valid.") from exc
+
+    if not ascii_host or len(ascii_host) > 253:
+        raise InvalidURLError("The hostname is empty or too long.")
+    if ascii_host in BLOCKED_HOSTNAMES or ascii_host.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
+    if "." not in ascii_host:
+        raise SSRFBlockedError("Single-label and local hostnames are not allowed.")
+    labels = ascii_host.split(".")
+    for label in labels:
+        if not _LABEL_RE.fullmatch(label):
+            raise InvalidURLError("The hostname contains an invalid label.")
+    # Block shorthand numeric hosts such as 127.1 or 0177.0.0.1 before any resolver sees them.
+    if labels[-1].isdigit():
+        raise SSRFBlockedError("Hostnames with a numeric top-level label are not allowed.")
+    return ascii_host
+
+
+@dataclass(frozen=True)
+class UrlTarget:
+    original: str
+    normalized: str
+    scheme: str
+    host: str
+    port: int
+
+
+def parse_and_validate_url(url: str) -> UrlTarget:
+    """Validate URL syntax, scheme, port, credentials and hostname without doing DNS."""
+    if not isinstance(url, str):
+        raise InvalidURLError("The URL must be a string.")
+    raw = url.strip()
+    if not raw:
+        raise InvalidURLError("The URL must not be empty.")
+    if len(raw) > 2048:
+        raise InvalidURLError("The URL is too long (maximum 2048 characters).")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise InvalidURLError("The URL must not contain whitespace or control characters.")
+    if "\\" in raw:
+        raise InvalidURLError("Backslashes are not allowed in URLs.")
+
+    try:
+        parts = urlsplit(raw)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidURLError("The URL is not valid.") from exc
+
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES_PORTS:
+        raise InvalidURLError("Only http:// and https:// URLs are allowed.")
+    if not hostname or not parts.netloc:
+        raise InvalidURLError("The URL must include a hostname.")
+    if parts.username is not None or parts.password is not None:
+        raise InvalidURLError("URLs with embedded credentials are not allowed.")
+
+    expected_port = ALLOWED_SCHEMES_PORTS[scheme]
+    if port is None:
+        port = expected_port
+    if port != expected_port:
+        raise SSRFBlockedError(
+            "Only the standard port is allowed for this scheme (80 for http, 443 for https)."
+        )
+
+    ascii_host = _to_ascii_hostname(hostname)
+    host_for_netloc = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
+    path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="=&?/:;+,%@!$'()*-._~[]")
+    normalized = urlunsplit((scheme, host_for_netloc, path, query, ""))
+    return UrlTarget(original=raw, normalized=normalized, scheme=scheme, host=ascii_host, port=port)
+
+
+class SafeResolver:
+    """Resolve hostnames and reject any result that is not a public unicast address."""
+
+    def __init__(
+        self,
+        timeout: float = 5.0,
+        resolve_fn: Callable[[str, int], Any] | None = None,
+    ) -> None:
+        self._timeout = timeout
+        self._resolve_fn = resolve_fn
+
+    async def _lookup(self, host: str, port: int) -> list[str]:
+        if self._resolve_fn is not None:
+            try:
+                result = self._resolve_fn(host, port)
+                if inspect.isawaitable(result):
+                    result = await result
+            except (socket.gaierror, OSError) as exc:
+                raise HostResolutionError(str(exc)) from exc
+            ips: list[str] = []
+            for item in result or []:
+                if isinstance(item, str):
+                    ips.append(item)
+                else:
+                    try:
+                        ips.append(str(item[4][0]))
+                    except (IndexError, TypeError):
+                        continue
+            return ips
+
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM),
+                timeout=self._timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise HostResolutionError("DNS lookup timed out.") from exc
+        except (socket.gaierror, OSError) as exc:
+            raise HostResolutionError(str(exc)) from exc
+        # Prefer IPv4 addresses so a broken IPv6 route does not break every fetch.
+        infos = sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+        return [str(info[4][0]) for info in infos]
+
+    async def resolve_public_ips(self, host: str, port: int) -> list[str]:
+        """Return validated public IP addresses for host, or raise SSRFBlockedError."""
+        raw_host = host.strip().lower()
+        if raw_host.startswith("[") and raw_host.endswith("]"):
+            raw_host = raw_host[1:-1]
+        if not raw_host:
+            raise SSRFBlockedError("The hostname is empty.")
+        if "%" in raw_host:
+            raise SSRFBlockedError("IPv6 zone identifiers are not allowed.")
+
+        try:
+            literal = ipaddress.ip_address(raw_host.rstrip("."))
+        except ValueError:
+            literal = None
+        if literal is not None:
+            if _is_blocked_ip(literal):
+                raise SSRFBlockedError("The target is a private, loopback, link-local or reserved IP address.")
+            return [str(literal)]
+
+        ascii_host = _to_ascii_hostname(raw_host)
+        raw_ips = await self._lookup(ascii_host, port)
+        if not raw_ips:
+            raise HostResolutionError("No IP addresses were returned for the hostname.")
+
+        validated: list[str] = []
+        for raw_ip in raw_ips:
+            text = str(raw_ip).strip()
+            if "%" in text:
+                text = text.split("%", 1)[0]
+            try:
+                ip = ipaddress.ip_address(text)
+            except ValueError as exc:
+                raise SSRFBlockedError("The DNS resolver returned an invalid IP address.") from exc
+            if _is_blocked_ip(ip):
+                raise SSRFBlockedError(
+                    "The target resolves to a private, loopback, link-local or reserved IP address."
+                )
+            ip_text = str(ip)
+            if ip_text not in validated:
+                validated.append(ip_text)
+        if not validated:
+            raise HostResolutionError("No usable IP addresses were returned for the hostname.")
+        return validated
+
+    async def resolve_public_ip(self, host: str, port: int) -> str:
+        return (await self.resolve_public_ips(host, port))[0]
+
+
+class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore backend that validates DNS and connects only to the validated IP.
+
+    The URL hostname is still used by httpcore for the Host header and TLS SNI, so
+    certificate validation is unchanged while DNS rebinding is prevented.
+    """
+
+    def __init__(self, resolver: SafeResolver, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._resolver = resolver
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        host_text = host.decode("ascii") if isinstance(host, bytes) else str(host)
+        resolved_ips = await self._resolver.resolve_public_ips(host_text, port)
+        return await self._inner.connect_tcp(
+            host=resolved_ips[0],
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise SSRFBlockedError("Unix domain sockets are not allowed for outbound requests.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+@dataclass
+class RawResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+@dataclass
+class FetchedPage:
+    requested_url: str
+    url: str
+    status_code: int
+    content_type: str
+    text: str
+    size_bytes: int
+
+
+class _ZlibDecodeError(Exception):
+    pass
+
+
+def _inflate_limited(raw: bytes, wbits: int, max_bytes: int) -> bytes:
+    try:
+        decompressor = zlib.decompressobj(wbits)
+        output = decompressor.decompress(raw, max_bytes + 1)
+        if len(output) <= max_bytes:
+            output += decompressor.flush(max_bytes + 1 - len(output))
+    except zlib.error as exc:
+        raise _ZlibDecodeError(str(exc)) from exc
+    if len(output) > max_bytes:
+        raise UpstreamTooLargeError(
+            f"The upstream response exceeds the {max_bytes} byte limit after decompression."
+        )
+    if not decompressor.eof:
+        raise _ZlibDecodeError("Compressed stream is incomplete.")
+    return output
+
+
+def _decompress_body(raw: bytes, encoding: str, max_bytes: int) -> bytes:
+    encoding = encoding.strip().lower()
+    if not encoding or encoding == "identity":
+        return raw
+    if encoding in ("gzip", "x-gzip"):
+        try:
+            return _inflate_limited(raw, 16 + zlib.MAX_WBITS, max_bytes)
+        except _ZlibDecodeError as exc:
+            raise FetchError("The upstream response could not be decompressed.") from exc
+    if encoding == "deflate":
+        try:
+            return _inflate_limited(raw, zlib.MAX_WBITS, max_bytes)
+        except _ZlibDecodeError:
+            try:
+                return _inflate_limited(raw, -zlib.MAX_WBITS, max_bytes)
+            except _ZlibDecodeError as exc:
+                raise FetchError("The upstream response could not be decompressed.") from exc
+    raise FetchError(f"Unsupported upstream Content-Encoding: {encoding}.")
+
+
+def _decode_html(body: bytes, content_type: str) -> str:
+    """Decode HTML bytes using the HTTP charset, a meta charset, or UTF-8."""
+    if body.startswith(b"\xef\xbb\xbf"):
+        return body.decode("utf-8-sig", errors="replace")
+    charset: str | None = None
+    match = re.search(r"charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", content_type or "", re.IGNORECASE)
+    if match:
+        charset = match.group(1)
+    if not charset:
+        head = body[:8192].decode("ascii", errors="ignore")
+        match = re.search(r"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", head, re.IGNORECASE)
+        if not match:
+            match = re.search(
+                r"<meta[^>]+content\s*=\s*['\"][^'\"]*charset\s*=\s*([A-Za-z0-9_.:-]+)",
+                head,
+                re.IGNORECASE,
+            )
+        if match:
+            charset = match.group(1)
+    if charset:
+        try:
+            return body.decode(charset, errors="replace")
+        except (LookupError, UnicodeError):
+            pass
+    return body.decode("utf-8", errors="replace")
+
+
+class SafeFetcher:
+    """Bounded HTTP fetcher with DNS pinning and redirect-by-redirect SSRF validation."""
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = 2_000_000,
+        max_redirects: int = 5,
+        timeout_seconds: float = 15.0,
+        connect_timeout_seconds: float = 5.0,
+        user_agent: str = "L402 Web Tools API/1.0",
+        resolver: SafeResolver | None = None,
+    ) -> None:
+        self._max_bytes = int(max_bytes)
+        self._max_redirects = int(max_redirects)
+        self._timeout = float(timeout_seconds)
+        self._connect_timeout = float(connect_timeout_seconds)
+        self._user_agent = user_agent
+        self._resolver = resolver or SafeResolver(timeout=self._connect_timeout)
+        self._ssl_context = ssl.create_default_context(cafile=certifi.where())
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=self._ssl_context,
+            max_connections=10,
+            max_keepalive_connections=5,
+            keepalive_expiry=30.0,
+            http1=True,
+            http2=False,
+            network_backend=PinnedNetworkBackend(self._resolver),
+        )
+
+    async def _fetch_once(self, target: UrlTarget) -> RawResponse:
+        headers = {
+            "User-Agent": self._user_agent,
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "Accept-Encoding": "identity",
+            "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
+        }
+        extensions = {
+            "timeout": {
+                "connect": self._connect_timeout,
+                "read": self._timeout,
+                "write": self._timeout,
+                "pool": self._timeout,
+            }
+        }
+        try:
+            async with self._pool.stream(
+                "GET", target.normalized, headers=headers, extensions=extensions
+            ) as response:
+                status = int(response.status)
+                response_headers: dict[str, str] = {}
+                for raw_name, raw_value in response.headers:
+                    name = raw_name.decode("latin-1").lower() if isinstance(raw_name, bytes) else str(raw_name).lower()
+                    value = raw_value.decode("latin-1") if isinstance(raw_value, bytes) else str(raw_value)
+                    if name in response_headers:
+                        response_headers[name] = f"{response_headers[name]}, {value}"
+                    else:
+                        response_headers[name] = value
+
+                if status in REDIRECT_STATUSES or not (200 <= status < 300):
+                    return RawResponse(status=status, headers=response_headers, body=b"")
+
+                encoding = response_headers.get("content-encoding", "").strip().lower()
+                content_length = response_headers.get("content-length", "").strip()
+                if (
+                    encoding in ("", "identity")
+                    and content_length.isdigit()
+                    and int(content_length) > self._max_bytes
+                ):
+                    raise UpstreamTooLargeError(
+                        f"The upstream response exceeds the {self._max_bytes} byte limit."
+                    )
+
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_stream():
+                    total += len(chunk)
+                    if total > self._max_bytes:
+                        raise UpstreamTooLargeError(
+                            f"The upstream response exceeds the {self._max_bytes} byte limit."
+                        )
+                    chunks.append(chunk)
+                body = _decompress_body(b"".join(chunks), encoding, self._max_bytes)
+                return RawResponse(status=status, headers=response_headers, body=body)
+        except AppError:
+            raise
+        except HostResolutionError as exc:
+            raise FetchError("Could not resolve the upstream hostname.") from exc
+        except httpcore.TimeoutException as exc:
+            raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
+        except httpcore.NetworkError as exc:
+            raise FetchError("Could not connect to the upstream server.") from exc
+        except httpcore.ProtocolError as exc:
+            raise FetchError("The upstream server sent an invalid HTTP response.") from exc
+        except httpcore.HTTPError as exc:
+            raise FetchError("The upstream request failed.") from exc
+        except OSError as exc:
+            raise FetchError("The upstream request failed.") from exc
+
+    async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+        target = parse_and_validate_url(url)
+        redirects = 0
+        while True:
+            try:
+                # Validate and resolve before the request; the pinned backend resolves again at connect time.
+                await self._resolver.resolve_public_ips(target.host, target.port)
+            except HostResolutionError as exc:
+                raise FetchError("Could not resolve the upstream hostname.") from exc
+
+            raw = await self._fetch_once(target)
+
+            if raw.status in REDIRECT_STATUSES:
+                if redirects >= self._max_redirects:
+                    raise TooManyRedirectsError(f"Too many redirects (maximum {self._max_redirects}).")
+                location = raw.headers.get("location", "").strip()
+                if not location:
+                    raise FetchError("The upstream server sent a redirect without a Location header.")
+                next_url = urljoin(target.normalized, location)
+                target = parse_and_validate_url(next_url)
+                redirects += 1
+                continue
+
+            if not (200 <= raw.status < 300):
+                raise FetchError(
+                    f"The upstream server returned HTTP {raw.status}.",
+                    details={"upstream_status": raw.status},
+                )
+
+            content_type_header = raw.headers.get("content-type", "")
+            media_type = content_type_header.split(";", 1)[0].strip().lower()
+            if require_html and media_type and media_type not in HTML_CONTENT_TYPES:
+                raise UnsupportedContentTypeError(
+                    f"The upstream resource is not HTML (Content-Type: {media_type})."
+                )
+
+            text = _decode_html(raw.body, content_type_header)
+            return FetchedPage(
+                requested_url=url.strip(),
+                url=target.normalized,
+                status_code=raw.status,
+                content_type=media_type,
+                text=text,
+                size_bytes=len(raw.body),
+            )
+
+    async def close(self) -> None:
+        await self._pool.aclose()
