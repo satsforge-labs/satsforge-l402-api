@@ -1,10 +1,15 @@
-"""L402 (LSAT) challenge creation and verification using real macaroons.
+"""L402 (LSAT) challenges and token verification using real macaroons.
 
-Token format: `Authorization: L402 <macaroon>:<preimage>`
+Two token kinds share the same wire format ``Authorization: L402 <macaroon>:<preimage>``:
 
-A macaroon is signed with L402_SECRET_KEY and carries first-party caveats for the
-payment id, payment hash, price, resource path and expiry. Tokens are single-use:
-one settled Lightning payment unlocks exactly one request.
+- Single-use token: bound to one endpoint and its price. It unlocks exactly one
+  successful request.
+- Prepaid token: created by ``POST /v1/topup`` for 100, 500 or 5,000 sats. After
+  the invoice is paid and the token is activated, it can be reused on any paid
+  endpoint. Each successful call deducts that endpoint's price from the balance.
+
+A macaroon is signed with ``L402_SECRET_KEY`` and carries first-party caveats
+only. This module never logs, stores or returns a preimage.
 """
 
 from __future__ import annotations
@@ -18,14 +23,18 @@ from typing import Callable
 
 from pymacaroons import Macaroon, Verifier
 
-from .catalog import EndpointSpec
+from .catalog import TOPUP_AMOUNTS, TOPUP_PATH, EndpointSpec
 from .config import Settings
-from .errors import LightningError, RevenueStoreError
+from .errors import LightningError
 from .lightning import LightningBackend
-from .revenue import RevenueTracker
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_ALLOWED_CAVEAT_KEYS = frozenset({"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"})
+_SINGLE_CAVEAT_KEYS = frozenset({"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"})
+_PREPAID_CAVEAT_KEYS = frozenset(
+    {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"}
+)
+_ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS
+PREPAID_RESOURCE = "prepaid"
 
 
 @dataclass(frozen=True)
@@ -37,17 +46,29 @@ class PaymentChallenge:
     resource: str
     expires_at: int
     expires_in_seconds: int
+    kind: str = "single"
+    invoice_expires_at: int | None = None
+    invoice_expires_in_seconds: int | None = None
 
 
 @dataclass(frozen=True)
-class PaymentVerification:
+class ParsedToken:
     valid: bool
     reason: str | None = None
+    kind: str = "single"
     payment_id: str | None = None
-    total_sats: int | None = None
-    milestone_reached_now: bool = False
     payment_hash: str | None = None
+    amount_sats: int | None = None
+    resource: str | None = None
+    expires_at: int | None = None
+    invoice_expires_at: int | None = None
     preimage: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class BackendCheck:
+    ok: bool
+    reason: str | None = None
 
 
 def _normalize_hash(value: str, source: str) -> str:
@@ -77,16 +98,16 @@ def build_www_authenticate(challenge: PaymentChallenge) -> str:
 
 
 class L402Service:
+    """Creates L402 challenges and verifies macaroons and Lightning settlements."""
+
     def __init__(
         self,
         settings: Settings,
         backend: LightningBackend,
-        revenue: RevenueTracker,
         now_fn: Callable[[], float] | None = None,
     ) -> None:
         self._settings = settings
         self._backend = backend
-        self._revenue = revenue
         self._now = now_fn or time.time
         self._secret = settings.l402_secret_key.get_secret_value()
 
@@ -98,16 +119,21 @@ class L402Service:
     def backend(self) -> LightningBackend:
         return self._backend
 
-    @property
-    def revenue(self) -> RevenueTracker:
-        return self._revenue
+    def _create_macaroon(self, payment_id: str, caveats: dict[str, str]) -> str:
+        macaroon = Macaroon(
+            location=self._settings.public_base_url,
+            identifier=f"l402:{payment_id}",
+            key=self._secret,
+        )
+        for key, value in caveats.items():
+            macaroon.add_first_party_caveat(f"{key}={value}")
+        return macaroon.serialize()
 
-    async def create_challenge(self, spec: EndpointSpec) -> PaymentChallenge:
+    async def _create_invoice(self, amount_sats: int, memo: str) -> tuple[str, str, int]:
         now = int(self._now())
         requested_expiry = now + int(self._settings.invoice_expiry_seconds)
-        memo = f"{self._settings.app_name}: {spec.name} ({spec.price_sats} sats)"
         invoice = await self._backend.create_invoice(
-            amount_sats=spec.price_sats,
+            amount_sats=amount_sats,
             memo=memo,
             expiry_seconds=int(self._settings.invoice_expiry_seconds),
         )
@@ -119,26 +145,27 @@ class L402Service:
             expires_at = min(expires_at, int(invoice.expires_at))
         if expires_at <= now:
             raise LightningError("Lightning backend returned an already expired invoice.")
+        return invoice.invoice.strip(), payment_hash, expires_at
 
+    async def create_challenge(self, spec: EndpointSpec) -> PaymentChallenge:
+        """Create a single-use L402 challenge for one paid endpoint."""
+        now = int(self._now())
+        memo = f"{self._settings.app_name}: {spec.name} ({spec.price_sats} sats)"
+        invoice_text, payment_hash, expires_at = await self._create_invoice(spec.price_sats, memo)
         payment_id = uuid.uuid4().hex
-        macaroon = Macaroon(
-            location=self._settings.public_base_url,
-            identifier=f"l402:{payment_id}",
-            key=self._secret,
+        macaroon = self._create_macaroon(
+            payment_id,
+            {
+                "payment_id": payment_id,
+                "payment_hash": payment_hash,
+                "amount_sats": str(spec.price_sats),
+                "resource": spec.path,
+                "expires_at": str(expires_at),
+            },
         )
-        caveats = {
-            "payment_id": payment_id,
-            "payment_hash": payment_hash,
-            "amount_sats": str(spec.price_sats),
-            "resource": spec.path,
-            "expires_at": str(expires_at),
-        }
-        for key, value in caveats.items():
-            macaroon.add_first_party_caveat(f"{key}={value}")
-
         return PaymentChallenge(
-            macaroon=macaroon.serialize(),
-            invoice=invoice.invoice.strip(),
+            macaroon=macaroon,
+            invoice=invoice_text,
             payment_hash=payment_hash,
             price_sats=spec.price_sats,
             resource=spec.path,
@@ -146,48 +173,68 @@ class L402Service:
             expires_in_seconds=max(1, expires_at - now),
         )
 
-    @staticmethod
-    def _invalid(reason: str) -> PaymentVerification:
-        return PaymentVerification(valid=False, reason=reason)
+    async def create_topup_challenge(self, amount_sats: int) -> PaymentChallenge:
+        """Create a prepaid top-up challenge: one invoice bound to one multi-use macaroon."""
+        if amount_sats not in TOPUP_AMOUNTS:
+            raise ValueError("Unsupported top-up amount.")
+        now = int(self._now())
+        memo = f"{self._settings.app_name}: prepaid top-up ({amount_sats} sats)"
+        invoice_text, payment_hash, invoice_expires_at = await self._create_invoice(amount_sats, memo)
+        token_expires_at = now + int(self._settings.prepaid_macaroon_expiry_seconds)
+        payment_id = uuid.uuid4().hex
+        macaroon = self._create_macaroon(
+            payment_id,
+            {
+                "kind": "prepaid",
+                "payment_id": payment_id,
+                "payment_hash": payment_hash,
+                "amount_sats": str(amount_sats),
+                "resource": PREPAID_RESOURCE,
+                "expires_at": str(token_expires_at),
+                "invoice_expires_at": str(invoice_expires_at),
+            },
+        )
+        return PaymentChallenge(
+            macaroon=macaroon,
+            invoice=invoice_text,
+            payment_hash=payment_hash,
+            price_sats=amount_sats,
+            resource=TOPUP_PATH,
+            expires_at=token_expires_at,
+            expires_in_seconds=max(1, token_expires_at - now),
+            kind="prepaid",
+            invoice_expires_at=invoice_expires_at,
+            invoice_expires_in_seconds=max(1, invoice_expires_at - now),
+        )
 
-    async def verify_authorization(
-        self,
-        authorization: str | None,
-        spec: EndpointSpec,
-        *,
-        redeem: bool = True,
-    ) -> PaymentVerification:
-        """Validate an L402 Authorization header for one endpoint.
+    def parse_authorization(self, authorization: str | None, *, for_activation: bool = False) -> ParsedToken:
+        """Verify the macaroon signature, caveats, expiry and preimage hash locally.
 
-        With redeem=False only the macaroon, caveats, preimage hash, expiry and local
-        replay state are checked; the payment is not settled against the backend and
-        not recorded. The caller can then validate the request input and call
-        redeem_authorization() to consume the token and book the revenue.
-
-        Raises LightningError when the backend is unavailable or returns malformed data,
-        and RevenueStoreError when a verified payment cannot be persisted.
+        This method does not touch the database or the Lightning backend. Set
+        ``for_activation=True`` for ``POST /v1/topup`` so a top-up challenge cannot be
+        activated after its Lightning invoice expired.
         """
         if not authorization or not authorization.strip():
-            return self._invalid("missing_authorization")
+            return ParsedToken(valid=False, reason="missing_authorization")
         scheme, separator, credentials = authorization.strip().partition(" ")
         if not separator or scheme.upper() not in ("L402", "LSAT"):
-            return self._invalid("malformed_authorization")
+            return ParsedToken(valid=False, reason="malformed_authorization")
         credentials = credentials.strip()
         if ":" not in credentials:
-            return self._invalid("malformed_authorization")
+            return ParsedToken(valid=False, reason="malformed_authorization")
         macaroon_token, preimage_raw = credentials.rsplit(":", 1)
         if not macaroon_token or not preimage_raw:
-            return self._invalid("malformed_authorization")
+            return ParsedToken(valid=False, reason="malformed_authorization")
 
         try:
             preimage = _normalize_preimage(preimage_raw)
         except ValueError:
-            return self._invalid("invalid_preimage")
+            return ParsedToken(valid=False, reason="invalid_preimage")
 
         try:
             macaroon = Macaroon.deserialize(macaroon_token)
         except Exception:
-            return self._invalid("invalid_macaroon")
+            return ParsedToken(valid=False, reason="invalid_macaroon")
 
         def allow_known_caveat(predicate: str) -> bool:
             if "=" not in predicate:
@@ -199,108 +246,95 @@ class L402Service:
             verifier = Verifier()
             verifier.satisfy_general(allow_known_caveat)
             if not verifier.verify(macaroon, self._secret):
-                return self._invalid("invalid_macaroon")
+                return ParsedToken(valid=False, reason="invalid_macaroon")
         except Exception:
-            return self._invalid("invalid_macaroon")
+            return ParsedToken(valid=False, reason="invalid_macaroon")
 
         caveats: dict[str, str] = {}
         for caveat in macaroon.caveats:
             caveat_id = getattr(caveat, "caveat_id", None)
             if not isinstance(caveat_id, str) or "=" not in caveat_id:
-                return self._invalid("invalid_macaroon")
+                return ParsedToken(valid=False, reason="invalid_macaroon")
             # Third-party caveats carry a location or verification id and are never issued by this API.
             if getattr(caveat, "location", None) is not None or getattr(caveat, "vid", None) is not None:
-                return self._invalid("invalid_macaroon")
+                return ParsedToken(valid=False, reason="invalid_macaroon")
             key, value = caveat_id.split("=", 1)
             if key not in _ALLOWED_CAVEAT_KEYS or key in caveats:
-                return self._invalid("invalid_macaroon")
+                return ParsedToken(valid=False, reason="invalid_macaroon")
             caveats[key] = value
-        if set(caveats) != _ALLOWED_CAVEAT_KEYS:
-            return self._invalid("invalid_macaroon")
+
+        kind = caveats.get("kind", "single")
+        if kind == "single":
+            if set(caveats) != _SINGLE_CAVEAT_KEYS:
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+        elif kind == "prepaid":
+            if set(caveats) != _PREPAID_CAVEAT_KEYS:
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+        else:
+            return ParsedToken(valid=False, reason="invalid_macaroon")
 
         identifier = macaroon.identifier
         if isinstance(identifier, bytes):
             identifier = identifier.decode("utf-8", errors="replace")
         payment_id = caveats["payment_id"]
         if identifier != f"l402:{payment_id}":
-            return self._invalid("invalid_macaroon")
+            return ParsedToken(valid=False, reason="invalid_macaroon")
 
-        if caveats["resource"] != spec.path:
-            return self._invalid("token_wrong_resource")
         try:
-            token_amount = int(caveats["amount_sats"])
+            amount_sats = int(caveats["amount_sats"])
             expires_at = int(caveats["expires_at"])
+            invoice_expires_at = int(caveats["invoice_expires_at"]) if kind == "prepaid" else expires_at
         except ValueError:
-            return self._invalid("invalid_macaroon")
-        if token_amount != spec.price_sats:
-            return self._invalid("token_wrong_price")
-        if int(self._now()) > expires_at:
-            return self._invalid("token_expired")
+            return ParsedToken(valid=False, reason="invalid_macaroon")
+
+        if kind == "prepaid":
+            if caveats["resource"] != PREPAID_RESOURCE or amount_sats not in TOPUP_AMOUNTS:
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+
+        now = int(self._now())
+        if now > expires_at:
+            return ParsedToken(valid=False, reason="token_expired")
+        if for_activation and kind == "prepaid" and now > invoice_expires_at:
+            # A top-up invoice that expired before activation cannot be activated any more.
+            return ParsedToken(valid=False, reason="token_expired")
 
         payment_hash = caveats["payment_hash"]
         if not _HEX64_RE.fullmatch(payment_hash):
-            return self._invalid("invalid_macaroon")
+            return ParsedToken(valid=False, reason="invalid_macaroon")
         try:
             calculated_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
         except ValueError:
-            return self._invalid("invalid_preimage")
+            return ParsedToken(valid=False, reason="invalid_preimage")
         if calculated_hash != payment_hash:
-            return self._invalid("invalid_preimage")
+            return ParsedToken(valid=False, reason="invalid_preimage")
 
-        # Fast replay check before contacting the Lightning backend.
-        if self._revenue.is_consumed(payment_id):
-            return self._invalid("token_already_used")
-
-        pending = PaymentVerification(
+        return ParsedToken(
             valid=True,
+            kind=kind,
             payment_id=payment_id,
             payment_hash=payment_hash,
+            amount_sats=amount_sats,
+            resource=caveats["resource"],
+            expires_at=expires_at,
+            invoice_expires_at=invoice_expires_at,
             preimage=preimage,
         )
-        if not redeem:
-            return pending
-        return await self.redeem_authorization(pending, spec)
 
-    async def redeem_authorization(self, verification: PaymentVerification, spec: EndpointSpec) -> PaymentVerification:
-        """Settle a pre-validated payment with the backend and consume the token once.
+    async def check_settlement(self, token: ParsedToken) -> BackendCheck:
+        """Ask the Lightning backend whether the token's invoice is settled.
 
-        Raises LightningError when the backend is unavailable or returns malformed data,
-        and RevenueStoreError when a verified payment cannot be persisted.
+        Raises LightningError when the backend is unavailable or returns malformed data.
         """
-        payment_id = verification.payment_id
-        payment_hash = verification.payment_hash
-        preimage = verification.preimage
-        if not verification.valid or not payment_id or not payment_hash or not preimage:
-            return self._invalid("invalid_macaroon")
-        if self._revenue.is_consumed(payment_id):
-            return self._invalid("token_already_used")
-
-        status = await self._backend.get_payment_status(payment_hash)
+        if not token.valid or not token.payment_hash or not token.preimage:
+            return BackendCheck(ok=False, reason="invalid_macaroon")
+        status = await self._backend.get_payment_status(token.payment_hash)
         if not status.paid:
-            return self._invalid("payment_not_settled")
+            return BackendCheck(ok=False, reason="payment_not_settled")
         if status.preimage:
             try:
                 backend_preimage = _normalize_preimage(status.preimage)
             except ValueError as exc:
                 raise LightningError("Lightning backend returned an invalid preimage.") from exc
-            if backend_preimage != preimage:
-                return self._invalid("invalid_preimage")
-
-        # Atomic replay protection and durable revenue logging.
-        result = await self._revenue.record_payment(
-            payment_id=payment_id,
-            payment_hash=payment_hash,
-            endpoint=spec.path,
-            amount_sats=spec.price_sats,
-            provider=self._backend.provider_name,
-        )
-        if not result.recorded:
-            return self._invalid("token_already_used")
-
-        return PaymentVerification(
-            valid=True,
-            payment_id=payment_id,
-            payment_hash=payment_hash,
-            total_sats=result.total_sats,
-            milestone_reached_now=result.milestone_reached_now,
-        )
+            if backend_preimage != token.preimage:
+                return BackendCheck(ok=False, reason="invalid_preimage")
+        return BackendCheck(ok=True)

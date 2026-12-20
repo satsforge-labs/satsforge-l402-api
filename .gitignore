@@ -16,9 +16,11 @@ htmlcov/
 build/
 dist/
 
-# Runtime data (revenue ledger)
+# Runtime data (SQLite state database and WAL files)
 data/
-*.jsonl
+*.db
+*.db-wal
+*.db-shm
 
 # Editors / OS
 .vscode/

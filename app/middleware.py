@@ -1,14 +1,12 @@
-"""ASGI middlewares: security headers, per-IP rate limiting, body limit and L402 paywall."""
+"""L402 paywall middleware (free tier, single-use tokens, prepaid credit) and 402 challenge bodies.
+
+Rate limiting, security headers and body size limits live in ``app.http_guards``.
+Billing finalization (settle on HTTP 200, release otherwise) lives in ``app.billing``.
+"""
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 import logging
-import math
-import time
-from collections import deque
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -16,284 +14,39 @@ from pydantic import ValidationError
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
-from .catalog import ENDPOINTS_BY_PATH, EndpointSpec
+from .billing import BillingState, build_billing_send_wrapper
+from .catalog import ENDPOINTS_BY_PATH, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC, EndpointSpec
 from .config import Settings
-from .errors import AppError, LightningError, RevenueStoreError
-from .l402 import L402Service, PaymentChallenge, PaymentVerification, build_www_authenticate
+from .errors import AppError, LightningError, StateStoreError
+from .eur import SatsEurConverter
+from .http_guards import (
+    SECURITY_HEADERS,
+    BodySizeLimitMiddleware,
+    RateLimitMiddleware,
+    RateLimitResult,
+    SecurityHeadersMiddleware,
+    SlidingWindowRateLimiter,
+    _send_json,
+    get_client_ip,
+)
+from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
+from .models import TopupRequest
 from .request_validation import prevalidate_paid_request, validation_error_payload
+from .state_store import StateStore
 
 logger = logging.getLogger("app.api")
 
-SECURITY_HEADERS = {
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-}
-
-
-async def _send_json(
-    scope: dict[str, Any],
-    receive: Callable[..., Any],
-    send: Callable[..., Any],
-    status_code: int,
-    payload: dict[str, Any],
-    headers: dict[str, str] | None = None,
-) -> None:
-    response = JSONResponse(status_code=status_code, content=payload, headers=headers)
-    await response(scope, receive, send)
-
-
-def _canonical_ip(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        return str(ipaddress.ip_address(value.strip()))
-    except ValueError:
-        return None
-
-
-def get_client_ip(scope: dict[str, Any], trust_proxy_headers: bool) -> str:
-    """Return the client IP. Proxy headers are used only when explicitly trusted."""
-    if trust_proxy_headers:
-        headers = Headers(scope=scope)
-        forwarded = _canonical_ip(headers.get("cf-connecting-ip"))
-        if forwarded:
-            return forwarded
-        x_forwarded_for = headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            first = _canonical_ip(x_forwarded_for.split(",", 1)[0])
-            if first:
-                return first
-        real_ip = _canonical_ip(headers.get("x-real-ip"))
-        if real_ip:
-            return real_ip
-    client = scope.get("client")
-    if client and client[0]:
-        return _canonical_ip(str(client[0])) or str(client[0])
-    return "unknown"
-
-
-@dataclass(frozen=True)
-class RateLimitResult:
-    allowed: bool
-    limit: int
-    remaining: int
-    retry_after_seconds: float
-    reset_after_seconds: float
-
-
-class SlidingWindowRateLimiter:
-    """In-memory sliding-window rate limiter keyed by client IP."""
-
-    def __init__(
-        self,
-        limit: int,
-        window_seconds: int,
-        *,
-        clock: Callable[[], float] | None = None,
-        max_tracked_ips: int = 100_000,
-    ) -> None:
-        self._limit = int(limit)
-        self._window = float(window_seconds)
-        self._clock = clock or time.monotonic
-        self._max_tracked_ips = int(max_tracked_ips)
-        self._hits: dict[str, deque[float]] = {}
-        self._lock = asyncio.Lock()
-
-    def _cleanup(self, cutoff: float, *, force: bool = False) -> None:
-        if not force and len(self._hits) < self._max_tracked_ips:
-            return
-        stale = [key for key, hits in self._hits.items() if not hits or hits[-1] <= cutoff]
-        for key in stale:
-            self._hits.pop(key, None)
-        while len(self._hits) >= self._max_tracked_ips:
-            oldest = next(iter(self._hits), None)
-            if oldest is None:
-                break
-            self._hits.pop(oldest, None)
-
-    async def check(self, key: str) -> RateLimitResult:
-        async with self._lock:
-            now = self._clock()
-            cutoff = now - self._window
-            hits = self._hits.get(key)
-            if hits is None:
-                self._cleanup(cutoff, force=len(self._hits) >= self._max_tracked_ips)
-                hits = deque()
-                self._hits[key] = hits
-            while hits and hits[0] <= cutoff:
-                hits.popleft()
-            if len(hits) >= self._limit:
-                retry_after = max(0.001, hits[0] + self._window - now)
-                return RateLimitResult(False, self._limit, 0, retry_after, retry_after)
-            hits.append(now)
-            remaining = self._limit - len(hits)
-            reset_after = max(0.0, hits[0] + self._window - now)
-            return RateLimitResult(True, self._limit, remaining, 0.0, reset_after)
-
-
-class SecurityHeadersMiddleware:
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        async def send_wrapper(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                for name, value in SECURITY_HEADERS.items():
-                    if name not in headers:
-                        headers[name] = value
-            await send(message)
-
-        await self.app(scope, receive, send_wrapper)
-
-
-class RateLimitMiddleware:
-    def __init__(
-        self,
-        app: Any,
-        *,
-        limiter: SlidingWindowRateLimiter,
-        trust_proxy_headers: bool = False,
-    ) -> None:
-        self.app = app
-        self._limiter = limiter
-        self._trust_proxy_headers = trust_proxy_headers
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        client_ip = get_client_ip(scope, self._trust_proxy_headers)
-        result = await self._limiter.check(client_ip)
-        rate_headers = {
-            "X-RateLimit-Limit": str(result.limit),
-            "X-RateLimit-Remaining": str(result.remaining),
-            "X-RateLimit-Reset": str(max(1, math.ceil(result.reset_after_seconds))),
-        }
-        if not result.allowed:
-            retry_after = max(1, math.ceil(result.retry_after_seconds))
-            await _send_json(
-                scope,
-                receive,
-                send,
-                429,
-                {
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many requests from this IP address. Retry later.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={**rate_headers, "Retry-After": str(retry_after)},
-            )
-            return
-
-        async def send_wrapper(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.start":
-                headers = MutableHeaders(scope=message)
-                for name, value in rate_headers.items():
-                    headers[name] = value
-            await send(message)
-
-        await self.app(scope, receive, send_wrapper)
-
-
-class BodySizeLimitMiddleware:
-    """Reject request bodies larger than max_bytes (checked by header and by actual bytes)."""
-
-    def __init__(self, app: Any, *, max_bytes: int) -> None:
-        self.app = app
-        self._max_bytes = int(max_bytes)
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        method = str(scope.get("method", "GET")).upper()
-        headers = Headers(scope=scope)
-        raw_length = headers.get("content-length")
-        if raw_length is not None:
-            try:
-                declared = int(raw_length.strip())
-            except ValueError:
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    400,
-                    {"error": "invalid_content_length", "message": "The Content-Length header is not valid."},
-                )
-                return
-            if declared < 0:
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    400,
-                    {"error": "invalid_content_length", "message": "The Content-Length header is not valid."},
-                )
-                return
-            if declared > self._max_bytes:
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    413,
-                    {
-                        "error": "payload_too_large",
-                        "message": f"Request body exceeds the maximum size of {self._max_bytes} bytes.",
-                        "max_bytes": self._max_bytes,
-                    },
-                )
-                return
-
-        if method not in ("POST", "PUT", "PATCH", "DELETE"):
-            await self.app(scope, receive, send)
-            return
-
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            message = await receive()
-            message_type = message.get("type")
-            if message_type == "http.disconnect":
-                return
-            if message_type != "http.request":
-                continue
-            chunk = message.get("body", b"") or b""
-            total += len(chunk)
-            if total > self._max_bytes:
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    413,
-                    {
-                        "error": "payload_too_large",
-                        "message": f"Request body exceeds the maximum size of {self._max_bytes} bytes.",
-                        "max_bytes": self._max_bytes,
-                    },
-                )
-                return
-            chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
-
-        body = b"".join(chunks)
-        delivered = False
-
-        async def replay_receive() -> dict[str, Any]:
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            return {"type": "http.disconnect"}
-
-        await self.app(scope, replay_receive, send)
+__all__ = [
+    "SECURITY_HEADERS",
+    "BodySizeLimitMiddleware",
+    "L402Middleware",
+    "RateLimitMiddleware",
+    "RateLimitResult",
+    "SecurityHeadersMiddleware",
+    "SlidingWindowRateLimiter",
+    "build_payment_required_body",
+    "get_client_ip",
+]
 
 
 def _iso_epoch(epoch_seconds: int) -> str:
@@ -305,6 +58,8 @@ def build_payment_required_body(
     spec: EndpointSpec,
     settings: Settings,
     reason: str,
+    *,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = settings.public_base_url
     body: dict[str, Any] = {
@@ -312,7 +67,7 @@ def build_payment_required_body(
         "reason": reason,
         "endpoint": spec.path,
         "method": spec.method,
-        "price_sats": spec.price_sats,
+        "price_sats": challenge.price_sats,
         "currency": "sat",
         "payment_hash": challenge.payment_hash,
         "invoice": challenge.invoice,
@@ -325,7 +80,59 @@ def build_payment_required_body(
             "openapi": f"{base}/openapi.json",
             "mcp_manifest": f"{base}/.well-known/mcp.json",
         },
+        "topup": {
+            "endpoint": f"{base}{TOPUP_PATH}",
+            "amounts_sats": list(TOPUP_AMOUNTS),
+            "balance_header": "X-L402-Balance-Remaining",
+        },
     }
+    if challenge.kind == "prepaid":
+        body["token_kind"] = "prepaid"
+        body["invoice_expires_at"] = _iso_epoch(challenge.invoice_expires_at or challenge.expires_at)
+        body["invoice_expires_in_seconds"] = challenge.invoice_expires_in_seconds or challenge.expires_in_seconds
+    if extra:
+        body.update(extra)
+
+    if challenge.kind == "prepaid":
+        if settings.demo_mode:
+            demo_preimage = settings.demo_preimage.get_secret_value()
+            body["message"] = (
+                "Payment required (DEMO MODE). Pay the top-up invoice with demo_preimage and retry with "
+                "'Authorization: L402 <macaroon>:<preimage>' to activate the prepaid balance."
+            )
+            body["demo_preimage"] = demo_preimage
+            body["instructions"] = [
+                (
+                    f"1. DEMO MODE is enabled: the invoice is a test invoice for {challenge.price_sats} sats and cannot be paid. "
+                    "Use demo_preimage from this response as <preimage>."
+                ),
+                (
+                    f"2. Retry {spec.method} {base}{spec.path} with this header to activate the balance: "
+                    f"Authorization: L402 {challenge.macaroon}:{demo_preimage}"
+                ),
+                (
+                    "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
+                    "that endpoint's price and returns X-L402-Balance-Remaining."
+                ),
+            ]
+        else:
+            body["message"] = (
+                "Payment required. Pay the Lightning invoice, then retry with "
+                "'Authorization: L402 <macaroon>:<preimage>' to activate the prepaid balance."
+            )
+            body["instructions"] = [
+                f"1. Pay the BOLT-11 invoice in the 'invoice' field for {challenge.price_sats} sats and keep the preimage returned by your wallet.",
+                (
+                    f"2. Retry {spec.method} {base}{spec.path} with this header to activate the balance: "
+                    f"Authorization: L402 {challenge.macaroon}:<preimage>"
+                ),
+                (
+                    "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
+                    "that endpoint's price and returns X-L402-Balance-Remaining."
+                ),
+            ]
+        return body
+
     if settings.demo_mode:
         demo_preimage = settings.demo_preimage.get_secret_value()
         body["message"] = (
@@ -335,7 +142,7 @@ def build_payment_required_body(
         body["demo_preimage"] = demo_preimage
         body["instructions"] = [
             (
-                f"1. DEMO MODE is enabled: the invoice is a test invoice for {spec.price_sats} sats and cannot be paid. "
+                f"1. DEMO MODE is enabled: the invoice is a test invoice for {challenge.price_sats} sats and cannot be paid. "
                 "Use demo_preimage from this response as <preimage>."
             ),
             f"2. Retry {spec.method} {base}{spec.path} with this header: Authorization: L402 {challenge.macaroon}:{demo_preimage}",
@@ -350,7 +157,7 @@ def build_payment_required_body(
             "'Authorization: L402 <macaroon>:<preimage>'."
         )
         body["instructions"] = [
-            f"1. Pay the BOLT-11 invoice in the 'invoice' field for {spec.price_sats} sats and keep the preimage returned by your wallet.",
+            f"1. Pay the BOLT-11 invoice in the 'invoice' field for {challenge.price_sats} sats and keep the preimage returned by your wallet.",
             f"2. Retry {spec.method} {base}{spec.path} with this header: Authorization: L402 {challenge.macaroon}:<preimage>",
             (
                 "3. Each L402 token is single-use and valid until expires_at. When a token is missing, "
@@ -407,18 +214,30 @@ def _service_unavailable(error: str, message: str) -> dict[str, Any]:
 
 
 class L402Middleware:
-    """HTTP 402 / L402 paywall for all endpoints listed in the catalog.
+    """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
-    A token is only redeemed (and revenue only booked) after the request input has
-    passed schema, URL and domain validation. A valid token sent with invalid input
-    therefore stays unused and can be retried with corrected input until it expires.
+    Billing rules:
+    - Free tier: the first ``FREE_CALLS_PER_WINDOW`` successful calls per client IP in the
+      rolling window are free. Invalid input and failed upstream calls do not use a slot.
+    - Single-use token: reserved while the request runs and marked spent only when the
+      response is HTTP 200. A failed upstream fetch leaves the token unused.
+    - Prepaid macaroon: the endpoint price is held during the request and deducted only
+      when the response is HTTP 200. A failed upstream fetch leaves the balance untouched.
     """
 
-    def __init__(self, app: Any, *, service: L402Service) -> None:
+    def __init__(self, app: Any, *, service: L402Service, store: StateStore, converter: SatsEurConverter) -> None:
         self.app = app
         self._service = service
+        self._store = store
+        self._converter = converter
 
-    async def _send_unavailable(self, scope: dict[str, Any], receive: Any, send: Any, error: str, message: str) -> None:
+    # ------------------------------------------------------------------
+    # Small helpers
+    # ------------------------------------------------------------------
+
+    async def _send_unavailable(
+        self, scope: dict[str, Any], receive: Any, send: Any, error: str, message: str
+    ) -> None:
         await _send_json(
             scope,
             receive,
@@ -428,139 +247,681 @@ class L402Middleware:
             headers={"Retry-After": "5", "Cache-Control": "no-store"},
         )
 
+    def _release_token_safely(self, payment_id: str) -> None:
+        try:
+            self._store.release_token(payment_id)
+        except StateStoreError as exc:
+            logger.warning("Could not release the token reservation: %s", exc)
+
+    def _release_free_safely(self, reservation_id: int) -> None:
+        try:
+            self._store.release_free_call(reservation_id)
+        except StateStoreError as exc:
+            logger.warning("Could not release the free-call reservation: %s", exc)
+
+    def _release_prepaid_lock_safely(self, payment_id: str) -> None:
+        try:
+            self._store.release_prepaid_lock(payment_id)
+        except StateStoreError as exc:
+            logger.warning("Could not release the prepaid activation lock: %s", exc)
+
+    def _release_prepaid_hold_safely(self, hold_id: str) -> None:
+        try:
+            self._store.release_prepaid_hold(hold_id)
+        except StateStoreError as exc:
+            logger.warning("Could not release the prepaid hold: %s", exc)
+
+    async def _issue_challenge(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        *,
+        spec: EndpointSpec,
+        reason: str,
+        amount_sats: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> None:
+        settings = self._service.settings
+        try:
+            if spec.kind == "prepaid":
+                challenge = await self._service.create_topup_challenge(int(amount_sats or 0))
+            else:
+                challenge = await self._service.create_challenge(spec)
+        except LightningError as exc:
+            logger.error("Lightning invoice creation failed on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "lightning_unavailable",
+                "Could not create a Lightning invoice. Try again shortly.",
+            )
+            return
+        body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
+        client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+        logger.info(
+            "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s ip=%s",
+            spec.path,
+            challenge.price_sats,
+            reason,
+            client_ip,
+        )
+        headers = {
+            "WWW-Authenticate": build_www_authenticate(challenge),
+            "Cache-Control": "no-store",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        await _send_json(scope, receive, send, 402, body, headers=headers)
+
+    # ------------------------------------------------------------------
+    # Entry point
+    # ------------------------------------------------------------------
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
+        if method == TOPUP_SPEC.method and path == TOPUP_SPEC.path:
+            await self._handle_topup(scope, receive, send)
+            return
         spec = ENDPOINTS_BY_PATH.get(path)
         if spec is None or method != spec.method:
             await self.app(scope, receive, send)
             return
+        await self._handle_paid(scope, receive, send, spec)
 
-        settings = self._service.settings
+    # ------------------------------------------------------------------
+    # Prepaid top-up: POST /v1/topup
+    # ------------------------------------------------------------------
+
+    async def _handle_topup(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         headers = Headers(scope=scope)
         authorization = headers.get("authorization")
-        verification: PaymentVerification | None = None
-        downstream_receive = receive
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(TOPUP_SPEC, body)
+        if rejection is not None:
+            status_code, payload, extra_headers = rejection
+            await _send_json(
+                scope,
+                receive,
+                send,
+                status_code,
+                payload,
+                headers={**extra_headers, "Cache-Control": "no-store"},
+            )
+            return
+        try:
+            request_model = TopupRequest.model_validate_json(body)
+        except ValidationError:  # pragma: no cover - already handled by _prevalidation_error
+            return
+        amount_sats = int(request_model.amount_sats)
 
+        if not authorization:
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="missing_authorization", amount_sats=amount_sats
+            )
+            return
+
+        token = self._service.parse_authorization(authorization, for_activation=True)
+        if not token.valid:
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=TOPUP_SPEC,
+                reason=token.reason or "invalid_macaroon",
+                amount_sats=amount_sats,
+            )
+            return
+        if token.kind != "prepaid":
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="token_wrong_resource", amount_sats=amount_sats
+            )
+            return
+        if token.amount_sats != amount_sats:
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="token_wrong_amount", amount_sats=amount_sats
+            )
+            return
+
+        payment_id = token.payment_id or ""
+        try:
+            lock_state = self._store.lock_prepaid_activation(payment_id)
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be updated. Try again shortly.",
+            )
+            return
+        if lock_state == "already_active":
+            try:
+                balance = self._store.prepaid_balance(payment_id) or 0
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "state_store_unavailable",
+                    "The payment state could not be read. Try again shortly.",
+                )
+                return
+            await self._send_topup_active(
+                scope, receive, send, token=token, balance_sats=balance, activated_now=False
+            )
+            return
+        if lock_state == "in_flight":
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="token_in_use", amount_sats=amount_sats
+            )
+            return
+
+        # This worker holds the activation lock. Verify the payment with the Lightning backend.
+        try:
+            check = await self._service.check_settlement(token)
+        except LightningError as exc:
+            logger.error("Lightning verification error on %s: %s", TOPUP_SPEC.path, exc)
+            self._release_prepaid_lock_safely(payment_id)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "lightning_unavailable",
+                "Payment verification is temporarily unavailable. Try again shortly.",
+            )
+            return
+        if not check.ok:
+            self._release_prepaid_lock_safely(payment_id)
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=TOPUP_SPEC,
+                reason=check.reason or "payment_not_settled",
+                amount_sats=amount_sats,
+            )
+            return
+
+        btc_eur_rate = await self._converter.get_rate()
+        try:
+            activation = self._store.activate_prepaid(
+                payment_id=payment_id,
+                payment_hash=token.payment_hash or "",
+                amount_sats=amount_sats,
+                provider=self._service.backend.provider_name,
+                btc_eur_rate=btc_eur_rate,
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
+            self._release_prepaid_lock_safely(payment_id)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment was verified but could not be recorded. Try again shortly.",
+            )
+            return
+
+        await self._send_topup_active(
+            scope,
+            receive,
+            send,
+            token=token,
+            balance_sats=activation.balance_sats,
+            activated_now=activation.activated_now,
+            milestone=activation.milestone_reached_now,
+        )
+
+    async def _send_topup_active(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        *,
+        token: ParsedToken,
+        balance_sats: int,
+        activated_now: bool,
+        milestone: bool = False,
+    ) -> None:
+        settings = self._service.settings
+        payload = {
+            "status": "active",
+            "amount_sats": token.amount_sats,
+            "balance_sats": balance_sats,
+            "payment_id": token.payment_id,
+            "expires_at": _iso_epoch(token.expires_at or 0),
+            "message": (
+                "Prepaid balance is active. Send this macaroon and preimage as "
+                "'Authorization: L402 <macaroon>:<preimage>' to any paid endpoint. "
+                "Each successful call deducts that endpoint's price."
+            ),
+        }
+        response_headers = {
+            "X-L402-Balance-Remaining": str(balance_sats),
+            "Cache-Control": "no-store",
+        }
+        if activated_now:
+            response_headers["X-L402-Paid-Sats"] = str(token.amount_sats)
+        if milestone:
+            response_headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
+        await _send_json(scope, receive, send, 200, payload, headers=response_headers)
+
+    # ------------------------------------------------------------------
+    # Paid endpoints
+    # ------------------------------------------------------------------
+
+    async def _handle_paid(self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec) -> None:
+        headers = Headers(scope=scope)
+        authorization = headers.get("authorization")
         if authorization:
-            # Phase 1: local token checks only (signature, caveats, expiry, preimage hash, replay).
-            try:
-                verification = await self._service.verify_authorization(authorization, spec, redeem=False)
-            except LightningError as exc:
-                logger.error("Lightning verification error on %s: %s", spec.path, exc)
-                await self._send_unavailable(
-                    scope, receive, send, "lightning_unavailable",
-                    "Payment verification is temporarily unavailable. Try again shortly.",
-                )
-                return
-            except RevenueStoreError as exc:
-                logger.error("Revenue ledger error on %s: %s", spec.path, exc)
-                await self._send_unavailable(
-                    scope, receive, send, "revenue_store_unavailable",
-                    "The payment was verified but could not be logged. Try again shortly.",
-                )
-                return
+            await self._handle_authorized_paid(scope, receive, send, spec, authorization)
+            return
+        await self._handle_free_or_challenge(scope, receive, send, spec)
 
-            if verification.valid:
-                # Phase 2: validate the request before consuming the paid token.
-                body = await _read_request_body(receive)
-                if body is None:
-                    return
-                rejection = _prevalidation_error(spec, body)
-                if rejection is not None:
-                    status_code, payload, extra_headers = rejection
-                    client_ip = get_client_ip(scope, settings.trust_proxy_headers)
-                    logger.info(
-                        "Paid request rejected before redemption: endpoint=%s status=%d ip=%s",
-                        spec.path,
-                        status_code,
-                        client_ip,
-                    )
-                    await _send_json(
-                        scope,
-                        receive,
-                        send,
-                        status_code,
-                        payload,
-                        headers={**extra_headers, "Cache-Control": "no-store"},
-                    )
-                    return
-                # Phase 3: settle with the Lightning backend and redeem exactly once.
-                try:
-                    verification = await self._service.redeem_authorization(verification, spec)
-                except LightningError as exc:
-                    logger.error("Lightning verification error on %s: %s", spec.path, exc)
-                    await self._send_unavailable(
-                        scope, receive, send, "lightning_unavailable",
-                        "Payment verification is temporarily unavailable. Try again shortly.",
-                    )
-                    return
-                except RevenueStoreError as exc:
-                    logger.error("Revenue ledger error on %s: %s", spec.path, exc)
-                    await self._send_unavailable(
-                        scope, receive, send, "revenue_store_unavailable",
-                        "The payment was verified but could not be logged. Try again shortly.",
-                    )
-                    return
-                downstream_receive = _replay_body(body)
+    async def _handle_free_or_challenge(
+        self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec
+    ) -> None:
+        settings = self._service.settings
+        if settings.free_calls_per_window <= 0:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
+            return
 
-        if verification is None or not verification.valid:
-            reason = verification.reason if verification is not None and verification.reason else "missing_authorization"
-            try:
-                challenge = await self._service.create_challenge(spec)
-            except LightningError as exc:
-                logger.error("Lightning invoice creation failed on %s: %s", spec.path, exc)
-                await self._send_unavailable(
-                    scope, receive, send, "lightning_unavailable",
-                    "Could not create a Lightning invoice. Try again shortly.",
-                )
-                return
-            body = build_payment_required_body(challenge, spec, settings, reason)
-            client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+        client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+        try:
+            quota = self._store.free_quota(client_ip)
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The free-tier state could not be read. Try again shortly.",
+            )
+            return
+        if not quota.allowed:
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=spec,
+                reason="free_tier_exhausted",
+                extra_headers={
+                    "X-Free-Calls-Remaining": "0",
+                    "X-Free-Calls-Reset": str(max(1, quota.reset_after_seconds)),
+                },
+            )
+            return
+
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(spec, body)
+        if rejection is not None:
+            status_code, payload, extra_headers = rejection
             logger.info(
-                "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s ip=%s",
+                "Free request rejected before execution: endpoint=%s status=%d ip=%s",
                 spec.path,
-                spec.price_sats,
-                reason,
+                status_code,
                 client_ip,
             )
             await _send_json(
                 scope,
                 receive,
                 send,
-                402,
-                body,
-                headers={
-                    "WWW-Authenticate": build_www_authenticate(challenge),
-                    "Cache-Control": "no-store",
+                status_code,
+                payload,
+                headers={**extra_headers, "Cache-Control": "no-store"},
+            )
+            return
+
+        try:
+            reservation = self._store.reserve_free_call(client_ip)
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The free-tier state could not be updated. Try again shortly.",
+            )
+            return
+        if reservation is None:
+            try:
+                quota = self._store.free_quota(client_ip)
+                reset_seconds = max(1, quota.reset_after_seconds)
+            except StateStoreError:
+                reset_seconds = 1
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=spec,
+                reason="free_tier_exhausted",
+                extra_headers={
+                    "X-Free-Calls-Remaining": "0",
+                    "X-Free-Calls-Reset": str(reset_seconds),
                 },
             )
             return
 
-        logger.info(
-            "L402 payment accepted: endpoint=%s amount_sats=%d provider=%s total_sats=%s",
-            spec.path,
-            spec.price_sats,
-            self._service.backend.provider_name,
-            verification.total_sats,
+        state = BillingState()
+
+        async def settle() -> dict[str, str] | None:
+            try:
+                result = self._store.commit_free_call(reservation.reservation_id)
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                return None
+            return {
+                "X-Free-Calls-Remaining": str(result.remaining),
+                "X-Free-Calls-Limit": str(result.limit),
+                "X-Free-Calls-Reset": str(result.reset_after_seconds),
+            }
+
+        async def send_state_error() -> None:
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The free call could not be recorded. Try again shortly.",
+            )
+
+        send_wrapper = build_billing_send_wrapper(
+            scope=scope,
+            send=send,
+            state=state,
+            settle=settle,
+            release=lambda: self._release_free_safely(reservation.reservation_id),
+            send_state_error=send_state_error,
+            on_failed=lambda status: logger.info(
+                "Free request failed with HTTP %d; free call not used: endpoint=%s", status, spec.path
+            ),
         )
+        try:
+            await self.app(scope, _replay_body(body), send_wrapper)
+        finally:
+            if not state.finalized:
+                self._release_free_safely(reservation.reservation_id)
 
-        paid_headers = {
-            "X-L402-Paid-Sats": str(spec.price_sats),
-            "Cache-Control": "no-store",
-        }
-        if verification.milestone_reached_now:
-            paid_headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_sats}-sats"
+    async def _handle_authorized_paid(
+        self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, authorization: str
+    ) -> None:
+        token = self._service.parse_authorization(authorization)
+        if not token.valid:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason=token.reason or "invalid_macaroon")
+            return
+        if token.kind == "prepaid":
+            await self._handle_prepaid_paid(scope, receive, send, spec, token)
+            return
+        await self._handle_single_use_paid(scope, receive, send, spec, token)
 
-        async def send_wrapper(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.start":
-                response_headers = MutableHeaders(scope=message)
-                for name, value in paid_headers.items():
-                    response_headers[name] = value
-            await send(message)
+    async def _handle_single_use_paid(
+        self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
+    ) -> None:
+        settings = self._service.settings
+        if token.resource != spec.path:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_wrong_resource")
+            return
+        if token.amount_sats != spec.price_sats:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_wrong_price")
+            return
 
-        await self.app(scope, downstream_receive, send_wrapper)
+        payment_id = token.payment_id or ""
+        try:
+            if self._store.is_consumed(payment_id):
+                await self._issue_challenge(scope, receive, send, spec=spec, reason="token_already_used")
+                return
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be read. Try again shortly.",
+            )
+            return
+
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(spec, body)
+        if rejection is not None:
+            status_code, payload, extra_headers = rejection
+            client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+            logger.info(
+                "Paid request rejected before redemption: endpoint=%s status=%d ip=%s",
+                spec.path,
+                status_code,
+                client_ip,
+            )
+            await _send_json(
+                scope,
+                receive,
+                send,
+                status_code,
+                payload,
+                headers={**extra_headers, "Cache-Control": "no-store"},
+            )
+            return
+
+        try:
+            reservation = self._store.reserve_token(
+                payment_id=payment_id,
+                payment_hash=token.payment_hash or "",
+                endpoint=spec.path,
+                amount_sats=spec.price_sats,
+                provider=self._service.backend.provider_name,
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be updated. Try again shortly.",
+            )
+            return
+        if reservation == "already_used":
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_already_used")
+            return
+        if reservation == "in_flight":
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_in_use")
+            return
+
+        # The token is locked for this request. Verify the payment with the Lightning backend.
+        try:
+            check = await self._service.check_settlement(token)
+        except LightningError as exc:
+            logger.error("Lightning verification error on %s: %s", spec.path, exc)
+            self._release_token_safely(payment_id)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "lightning_unavailable",
+                "Payment verification is temporarily unavailable. Try again shortly.",
+            )
+            return
+        if not check.ok:
+            self._release_token_safely(payment_id)
+            await self._issue_challenge(scope, receive, send, spec=spec, reason=check.reason or "payment_not_settled")
+            return
+
+        state = BillingState()
+
+        async def settle() -> dict[str, str] | None:
+            btc_eur_rate = await self._converter.get_rate()
+            try:
+                settled = self._store.settle_token(payment_id, btc_eur_rate=btc_eur_rate)
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                settled = None
+            if settled is None:
+                return None
+            headers = {"X-L402-Paid-Sats": str(spec.price_sats)}
+            if settled.milestone_reached_now:
+                headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
+            logger.info(
+                "L402 payment accepted: endpoint=%s amount_sats=%d provider=%s total_sats=%d",
+                spec.path,
+                spec.price_sats,
+                self._service.backend.provider_name,
+                settled.total_sats,
+            )
+            return headers
+
+        async def send_state_error() -> None:
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment was verified but could not be recorded. Try again shortly.",
+            )
+
+        send_wrapper = build_billing_send_wrapper(
+            scope=scope,
+            send=send,
+            state=state,
+            settle=settle,
+            release=lambda: self._release_token_safely(payment_id),
+            send_state_error=send_state_error,
+            on_failed=lambda status: logger.info(
+                "Paid request failed with HTTP %d; token left unused: endpoint=%s", status, spec.path
+            ),
+        )
+        try:
+            await self.app(scope, _replay_body(body), send_wrapper)
+        finally:
+            if not state.finalized:
+                self._release_token_safely(payment_id)
+
+    async def _handle_prepaid_paid(
+        self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
+    ) -> None:
+        payment_id = token.payment_id or ""
+        try:
+            status = self._store.prepaid_status(payment_id)
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The prepaid state could not be read. Try again shortly.",
+            )
+            return
+        if status is None:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="prepaid_not_activated")
+            return
+        if status != "active":
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="prepaid_not_activated")
+            return
+
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(spec, body)
+        if rejection is not None:
+            status_code, payload, extra_headers = rejection
+            await _send_json(
+                scope,
+                receive,
+                send,
+                status_code,
+                payload,
+                headers={**extra_headers, "Cache-Control": "no-store"},
+            )
+            return
+
+        try:
+            reservation = self._store.reserve_prepaid_hold(
+                payment_id=payment_id, endpoint=spec.path, amount_sats=spec.price_sats
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The prepaid balance could not be reserved. Try again shortly.",
+            )
+            return
+        if not reservation.allowed:
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=spec,
+                reason="prepaid_insufficient_balance",
+                extra_headers={"X-L402-Balance-Remaining": str(reservation.balance_sats)},
+                extra_body={"prepaid_balance_sats": reservation.balance_sats},
+            )
+            return
+
+        hold_id = reservation.hold_id or ""
+        state = BillingState()
+
+        async def settle() -> dict[str, str] | None:
+            try:
+                charge = self._store.settle_prepaid_hold(hold_id)
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                charge = None
+            if charge is None:
+                return None
+            logger.info(
+                "Prepaid L402 charge accepted: endpoint=%s amount_sats=%d balance_sats=%d",
+                spec.path,
+                spec.price_sats,
+                charge.balance_sats,
+            )
+            return {
+                "X-L402-Paid-Sats": str(spec.price_sats),
+                "X-L402-Balance-Remaining": str(charge.balance_sats),
+            }
+
+        async def send_state_error() -> None:
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The prepaid charge could not be recorded. Try again shortly.",
+            )
+
+        send_wrapper = build_billing_send_wrapper(
+            scope=scope,
+            send=send,
+            state=state,
+            settle=settle,
+            release=lambda: self._release_prepaid_hold_safely(hold_id),
+            send_state_error=send_state_error,
+            on_failed=lambda status: logger.info(
+                "Prepaid request failed with HTTP %d; balance left untouched: endpoint=%s", status, spec.path
+            ),
+        )
+        try:
+            await self.app(scope, _replay_body(body), send_wrapper)
+        finally:
+            if not state.finalized:
+                self._release_prepaid_hold_safely(hold_id)

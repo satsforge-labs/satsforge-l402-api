@@ -14,9 +14,11 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Runtime data (ledger is stored in a Docker volume)
+# Runtime data (the SQLite state database lives in a Docker volume)
 data/
-*.jsonl
+*.db
+*.db-wal
+*.db-shm
 
 # Not needed in the runtime image
 .git/

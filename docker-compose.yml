@@ -8,6 +8,12 @@
 #   Cloudflare tunnel tokens, MCP wallet/NWC secrets and other host-side values are
 #   never injected into it.
 # - Cloudflare routes your public hostname to http://api:8000.
+# - Chromium runs with its own sandbox enabled (chromium_sandbox=True). The bundled
+#   seccomp-chrome.json profile permits clone(CLONE_NEWUSER) / unshare for Chromium's
+#   user-namespace sandbox, which Docker's default seccomp profile blocks, while
+#   denying high-risk syscalls (ptrace, bpf, kernel modules, ...). The host kernel
+#   must allow unprivileged user namespaces (kernel.unprivileged_userns_clone=1 on
+#   Debian/Ubuntu, usually the default).
 
 name: l402-web-tools
 
@@ -32,9 +38,15 @@ services:
       LNBITS_URL: ${LNBITS_URL:-}
       LNBITS_INVOICE_KEY: ${LNBITS_INVOICE_KEY:-}
       ALBY_NWC_URL: ${ALBY_NWC_URL:-}
-      REVENUE_GOAL_SATS: ${REVENUE_GOAL_SATS:-20000}
-      # Persist the revenue ledger in the named volume.
-      REVENUE_LEDGER_PATH: /app/data/revenue.jsonl
+      REVENUE_GOAL_EUR: ${REVENUE_GOAL_EUR:-15.00}
+      FALLBACK_BTC_EUR_RATE: ${FALLBACK_BTC_EUR_RATE:-75000}
+      BTC_EUR_CACHE_SECONDS: ${BTC_EUR_CACHE_SECONDS:-900}
+      BTC_EUR_TICKER_TIMEOUT_SECONDS: ${BTC_EUR_TICKER_TIMEOUT_SECONDS:-5}
+      # Persist the SQLite state database (tokens, prepaid balances, free tier, revenue) in the named volume.
+      STATE_DB_PATH: /app/data/api_state.db
+      FREE_CALLS_PER_WINDOW: ${FREE_CALLS_PER_WINDOW:-5}
+      FREE_TIER_WINDOW_SECONDS: ${FREE_TIER_WINDOW_SECONDS:-86400}
+      PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-2592000}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
       # The API is only reachable through cloudflared, so proxy headers from the
@@ -47,27 +59,31 @@ services:
       DNS_TIMEOUT_SECONDS: ${DNS_TIMEOUT_SECONDS:-5}
       TLS_TIMEOUT_SECONDS: ${TLS_TIMEOUT_SECONDS:-8}
       USER_AGENT: ${USER_AGENT:-}
+      RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-20}
+      RENDER_WAIT_UNTIL: ${RENDER_WAIT_UNTIL:-networkidle}
+      RENDER_MAX_HTML_BYTES: ${RENDER_MAX_HTML_BYTES:-2000000}
+      SEARCH_BACKEND: ${SEARCH_BACKEND:-duckduckgo_lite}
     volumes:
       - api_data:/app/data
     expose:
       - "8000"
+    # Each render-extract call starts a fresh headless Chromium process with its own
+    # memory cap (--js-flags=--max-old-space-size=256) and a 20 s timeout. These limits
+    # bound the whole container as a second layer.
+    mem_limit: 768m
+    pids_limit: 256
     read_only: true
     tmpfs:
-      - /tmp:size=16m,mode=1777
+      # Chromium needs writable scratch space. --disable-dev-shm-usage keeps it off /dev/shm.
+      - /tmp:size=64m,mode=1777
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
+      # Minimal deny-list seccomp profile: allows clone(CLONE_NEWUSER) for Chromium's
+      # sandbox and blocks high-risk syscalls (ptrace, bpf, kernel modules, ...).
+      - seccomp=./seccomp-chrome.json
+    # The container health check is inherited from the image HEALTHCHECK in the Dockerfile.
     networks:
       - l402_net
     logging:

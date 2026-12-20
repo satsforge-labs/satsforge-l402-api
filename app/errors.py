@@ -69,6 +69,21 @@ class ContentExtractionError(AppError):
     error_code = "no_extractable_content"
 
 
+class RenderError(AppError):
+    status_code = 502
+    error_code = "render_failed"
+
+
+class RenderUnavailableError(AppError):
+    status_code = 503
+    error_code = "render_unavailable"
+
+
+class SearchError(AppError):
+    status_code = 502
+    error_code = "search_upstream_failed"
+
+
 class HostResolutionError(Exception):
     """Internal signal that DNS resolution failed."""
 
@@ -77,5 +92,5 @@ class LightningError(Exception):
     """The configured Lightning backend could not create or verify an invoice."""
 
 
-class RevenueStoreError(Exception):
-    """The revenue ledger could not be read or written."""
+class StateStoreError(Exception):
+    """The SQLite state database could not be read or written."""

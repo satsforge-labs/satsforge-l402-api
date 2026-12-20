@@ -12,7 +12,7 @@ from typing import Any
 
 from .catalog import EndpointSpec
 from .dns_ssl_service import validate_domain
-from .models import DomainRequest, UrlRequest
+from .models import DomainRequest, RenderExtractRequest, TopupRequest, UrlRequest, WebSearchRequest
 from .security import parse_and_validate_url
 
 
@@ -44,12 +44,22 @@ def validation_error_payload(exc: Any, *, prefix_body: bool = False) -> dict[str
     }
 
 
-def _check_semantics(spec: EndpointSpec, parsed: UrlRequest | DomainRequest) -> None:
+def _check_semantics(
+    spec: EndpointSpec,
+    parsed: UrlRequest | DomainRequest | RenderExtractRequest | WebSearchRequest | TopupRequest,
+) -> None:
     if spec.input_field == "url" and isinstance(parsed, UrlRequest):
         parse_and_validate_url(parsed.url)
         return
     if spec.input_field == "domain" and isinstance(parsed, DomainRequest):
         validate_domain(parsed.domain)
+        return
+    if spec.input_field == "render" and isinstance(parsed, RenderExtractRequest):
+        parse_and_validate_url(parsed.url)
+        return
+    if spec.input_field == "search" and isinstance(parsed, WebSearchRequest):
+        return
+    if spec.input_field == "amount_sats" and isinstance(parsed, TopupRequest):
         return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
 
@@ -67,6 +77,15 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
     if spec.input_field == "domain":
         _check_semantics(spec, DomainRequest.model_validate_json(body))
         return
+    if spec.input_field == "render":
+        _check_semantics(spec, RenderExtractRequest.model_validate_json(body))
+        return
+    if spec.input_field == "search":
+        _check_semantics(spec, WebSearchRequest.model_validate_json(body))
+        return
+    if spec.input_field == "amount_sats":
+        _check_semantics(spec, TopupRequest.model_validate_json(body))
+        return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
 
 
@@ -77,5 +96,14 @@ def prevalidate_paid_payload(spec: EndpointSpec, payload: Any) -> None:
         return
     if spec.input_field == "domain":
         _check_semantics(spec, DomainRequest.model_validate(payload))
+        return
+    if spec.input_field == "render":
+        _check_semantics(spec, RenderExtractRequest.model_validate(payload))
+        return
+    if spec.input_field == "search":
+        _check_semantics(spec, WebSearchRequest.model_validate(payload))
+        return
+    if spec.input_field == "amount_sats":
+        _check_semantics(spec, TopupRequest.model_validate(payload))
         return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
