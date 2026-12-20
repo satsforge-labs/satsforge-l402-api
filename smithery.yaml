@@ -1,0 +1,36 @@
+# Smithery configuration file: https://smithery.ai/docs/build/project-config
+# Classic stdio startCommand format. Smithery and MCP directories read this file
+# from the repository root to index and start mcp_server.py.
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      apiBaseUrl:
+        type: string
+        description: Base URL of the L402 Web Tools API. Defaults to the live public endpoint.
+        default: https://dakota-uncertainty-reliance-fraction.trycloudflare.com
+      maxPriceSats:
+        type: integer
+        description: Maximum price in sats per tool call that the client will pay automatically.
+        default: 100
+        minimum: 0
+      nwcUrl:
+        type: string
+        description: Optional Nostr Wallet Connect (NIP-47) connection string for automatic Lightning payments. Leave empty for demo mode or manual payment.
+    required: []
+  commandFunction: |-
+    (config) => ({
+      command: 'python',
+      args: ['mcp_server.py'],
+      env: {
+        L402_API_BASE_URL: config.apiBaseUrl || 'https://dakota-uncertainty-reliance-fraction.trycloudflare.com',
+        L402_MCP_MAX_PRICE_SATS: String(config.maxPriceSats ?? 100),
+        L402_MCP_NWC_URL: config.nwcUrl || ''
+      }
+    })
+  exampleConfig:
+    apiBaseUrl: https://dakota-uncertainty-reliance-fraction.trycloudflare.com
+    maxPriceSats: 100
+    nwcUrl: ""

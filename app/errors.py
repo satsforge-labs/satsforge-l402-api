@@ -1,0 +1,81 @@
+"""Application error types with stable HTTP mappings."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+class AppError(Exception):
+    """An expected error that is safe to return to an API client."""
+
+    status_code: int = 400
+    error_code: str = "bad_request"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
+        self.headers = headers or {}
+
+
+class InvalidURLError(AppError):
+    status_code = 400
+    error_code = "invalid_url"
+
+
+class InvalidDomainError(AppError):
+    status_code = 400
+    error_code = "invalid_domain"
+
+
+class SSRFBlockedError(AppError):
+    status_code = 403
+    error_code = "ssrf_blocked"
+
+
+class FetchError(AppError):
+    status_code = 502
+    error_code = "upstream_fetch_failed"
+
+
+class UpstreamTimeoutError(FetchError):
+    status_code = 504
+    error_code = "upstream_timeout"
+
+
+class UpstreamTooLargeError(FetchError):
+    status_code = 502
+    error_code = "upstream_too_large"
+
+
+class TooManyRedirectsError(FetchError):
+    status_code = 502
+    error_code = "too_many_redirects"
+
+
+class UnsupportedContentTypeError(AppError):
+    status_code = 422
+    error_code = "unsupported_content_type"
+
+
+class ContentExtractionError(AppError):
+    status_code = 422
+    error_code = "no_extractable_content"
+
+
+class HostResolutionError(Exception):
+    """Internal signal that DNS resolution failed."""
+
+
+class LightningError(Exception):
+    """The configured Lightning backend could not create or verify an invoice."""
+
+
+class RevenueStoreError(Exception):
+    """The revenue ledger could not be read or written."""

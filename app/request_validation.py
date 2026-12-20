@@ -1,0 +1,81 @@
+"""Shared request validation helpers for the paywall and the API layer.
+
+The L402 middleware validates paid request bodies before a token is redeemed, so a
+client that sends invalid input does not lose its token. The FastAPI validation
+handler reuses the same error payload builder for responses produced after the
+paywall.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .catalog import EndpointSpec
+from .dns_ssl_service import validate_domain
+from .models import DomainRequest, UrlRequest
+from .security import parse_and_validate_url
+
+
+def validation_error_payload(exc: Any, *, prefix_body: bool = False) -> dict[str, Any]:
+    """Build the machine-readable 422 payload from a Pydantic/FastAPI validation error.
+
+    Set prefix_body=True when validating a raw request body outside FastAPI so the
+    error locations match FastAPI's (``["body", ...]``).
+    """
+    details: list[dict[str, Any]] = []
+    for error in exc.errors():
+        location = list(error.get("loc", []))
+        if prefix_body:
+            location = ["body", *location]
+        item: dict[str, Any] = {
+            "type": error.get("type", "value_error"),
+            "loc": location,
+            "msg": error.get("msg", "Invalid value."),
+        }
+        input_value = error.get("input")
+        if input_value is None or isinstance(input_value, (str, int, float, bool)):
+            if len(str(input_value)) <= 200:
+                item["input"] = input_value
+        details.append(item)
+    return {
+        "error": "validation_error",
+        "message": "Request validation failed.",
+        "details": details,
+    }
+
+
+def _check_semantics(spec: EndpointSpec, parsed: UrlRequest | DomainRequest) -> None:
+    if spec.input_field == "url" and isinstance(parsed, UrlRequest):
+        parse_and_validate_url(parsed.url)
+        return
+    if spec.input_field == "domain" and isinstance(parsed, DomainRequest):
+        validate_domain(parsed.domain)
+        return
+    raise ValueError(f"Endpoint {spec.path} has no request validator.")
+
+
+def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
+    """Validate a raw JSON request body for a paid endpoint before token redemption.
+
+    Raises pydantic.ValidationError for malformed JSON or schema violations and
+    AppError subclasses (InvalidURLError, SSRFBlockedError, InvalidDomainError) for
+    invalid or blocked targets. No network access is performed here.
+    """
+    if spec.input_field == "url":
+        _check_semantics(spec, UrlRequest.model_validate_json(body))
+        return
+    if spec.input_field == "domain":
+        _check_semantics(spec, DomainRequest.model_validate_json(body))
+        return
+    raise ValueError(f"Endpoint {spec.path} has no request validator.")
+
+
+def prevalidate_paid_payload(spec: EndpointSpec, payload: Any) -> None:
+    """Validate an already-parsed JSON payload (used by the MCP client before paying)."""
+    if spec.input_field == "url":
+        _check_semantics(spec, UrlRequest.model_validate(payload))
+        return
+    if spec.input_field == "domain":
+        _check_semantics(spec, DomainRequest.model_validate(payload))
+        return
+    raise ValueError(f"Endpoint {spec.path} has no request validator.")

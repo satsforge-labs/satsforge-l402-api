@@ -1,0 +1,15 @@
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+pydantic-settings==2.16.4
+httpx==0.29.0
+httpcore==1.0.9
+trafilatura==2.4.0
+beautifulsoup4==4.15.0
+markdownify==1.2.4
+dnspython==2.9.2
+cryptography==51.0.1
+pymacaroons==0.13.0
+nostr-sdk==0.45.2
+mcp==2.4.0
+python-dotenv==1.2.4
+certifi==2026.11.20

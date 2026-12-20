@@ -1,0 +1,115 @@
+# L402 Web Tools API behind a remotely managed Cloudflare Tunnel.
+#
+# Security properties:
+# - No service publishes a port on the host (there is no "ports:" section).
+# - The API is only reachable by cloudflared on the private Compose network.
+# - Both containers run read-only, without Linux capabilities and as non-root.
+# - The API container receives ONLY its own settings (explicit allowlist below).
+#   Cloudflare tunnel tokens, MCP wallet/NWC secrets and other host-side values are
+#   never injected into it.
+# - Cloudflare routes your public hostname to http://api:8000.
+
+name: l402-web-tools
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: l402-web-tools-api:local
+    restart: unless-stopped
+    init: true
+    environment:
+      # Only the API's own settings are passed in, interpolated from .env (or the
+      # process environment). Defaults mirror app/config.py so the stack also starts
+      # in demo mode without a .env file.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8000}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_PREIMAGE: ${DEMO_PREIMAGE:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      L402_SECRET_KEY: ${L402_SECRET_KEY:-demo-only-insecure-secret-change-me-0000000000000000000000000000}
+      INVOICE_EXPIRY_SECONDS: ${INVOICE_EXPIRY_SECONDS:-600}
+      LIGHTNING_PROVIDER: ${LIGHTNING_PROVIDER:-lnbits}
+      LNBITS_URL: ${LNBITS_URL:-}
+      LNBITS_INVOICE_KEY: ${LNBITS_INVOICE_KEY:-}
+      ALBY_NWC_URL: ${ALBY_NWC_URL:-}
+      REVENUE_GOAL_SATS: ${REVENUE_GOAL_SATS:-20000}
+      # Persist the revenue ledger in the named volume.
+      REVENUE_LEDGER_PATH: /app/data/revenue.jsonl
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
+      RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+      # The API is only reachable through cloudflared, so proxy headers from the
+      # tunnel may be trusted to determine the real client IP for rate limiting.
+      TRUST_PROXY_HEADERS: "true"
+      FETCH_TIMEOUT_SECONDS: ${FETCH_TIMEOUT_SECONDS:-15}
+      FETCH_CONNECT_TIMEOUT_SECONDS: ${FETCH_CONNECT_TIMEOUT_SECONDS:-5}
+      FETCH_MAX_BYTES: ${FETCH_MAX_BYTES:-2000000}
+      FETCH_MAX_REDIRECTS: ${FETCH_MAX_REDIRECTS:-5}
+      DNS_TIMEOUT_SECONDS: ${DNS_TIMEOUT_SECONDS:-5}
+      TLS_TIMEOUT_SECONDS: ${TLS_TIMEOUT_SECONDS:-8}
+      USER_AGENT: ${USER_AGENT:-}
+    volumes:
+      - api_data:/app/data
+    expose:
+      - "8000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    networks:
+      - l402_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    restart: unless-stopped
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    # The tunnel token is passed as an environment variable, not as a command
+    # line argument, so it does not show up in process listings. It is only
+    # available to this container, never to the API container.
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN in .env (Cloudflare Zero Trust tunnel token)}
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - l402_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  l402_net:
+    driver: bridge
+
+volumes:
+  api_data:
