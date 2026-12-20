@@ -3486,6 +3486,16 @@ def test_default_search_backend_is_lite_and_server_metadata_lists_tools() -> Non
     assert "# Windows:" not in (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
 
+def test_dockerfile_prepares_playwright_before_installing_chromium() -> None:
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    # The runtime stage needs the virtualenv (which holds the playwright package) and
+    # libatomic1 (needed by Playwright's bundled Node.js) before installing Chromium.
+    copy_venv = dockerfile.index("COPY --from=builder --chown=root:root /opt/venv /opt/venv")
+    libatomic = dockerfile.index("apt-get install -y --no-install-recommends libatomic1")
+    chromium = dockerfile.index("playwright install --with-deps chromium")
+    assert copy_venv < libatomic < chromium
+
+
 def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:
     hits, recognized = parse_html_results(DDG_HTML, 10)
     assert recognized is True
