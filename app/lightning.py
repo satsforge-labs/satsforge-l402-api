@@ -1,0 +1,253 @@
+"""Lightning backends for L402 invoice creation and settlement checks.
+
+Supported modes:
+- demo: fixed test preimage, no real sats (DEMO_MODE=true)
+- lnbits: LNbits REST API with an invoice/read-only API key
+- alby_nwc: Nostr Wallet Connect (NIP-47) via the official nostr-sdk bindings
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import logging
+import re
+import uuid
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+import httpx
+
+from .config import Settings
+from .errors import LightningError
+
+logger = logging.getLogger(__name__)
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class Invoice:
+    payment_hash: str
+    invoice: str
+    expires_at: int | None = None
+
+
+@dataclass(frozen=True)
+class PaymentStatus:
+    paid: bool
+    preimage: str | None = None
+
+
+@runtime_checkable
+class LightningBackend(Protocol):
+    provider_name: str
+
+    async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
+        ...
+
+    async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+        ...
+
+    async def close(self) -> None:
+        ...
+
+
+def _require_hash(value: Any, source: str) -> str:
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value.strip().lower()):
+        raise LightningError(f"{source} did not return a valid 64-character hex payment hash.")
+    return value.strip().lower()
+
+
+def _optional_preimage(value: Any, source: str) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value.strip().lower()):
+        raise LightningError(f"{source} returned an invalid payment preimage.")
+    return value.strip().lower()
+
+
+class DemoBackend:
+    """Deterministic demo backend. Every challenge can be paid with the fixed demo preimage."""
+
+    provider_name = "demo"
+
+    def __init__(self, preimage_hex: str) -> None:
+        preimage = preimage_hex.strip().lower()
+        if not _HEX64_RE.fullmatch(preimage):
+            raise ValueError("DEMO_PREIMAGE must be 64 hex characters.")
+        self._preimage = preimage
+        self._payment_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
+
+    async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
+        # The invoice is intentionally not a payable BOLT-11 string: demo sats have no value.
+        return Invoice(
+            payment_hash=self._payment_hash,
+            invoice=f"demo-invoice-{amount_sats}sats-{uuid.uuid4().hex[:16]}",
+            expires_at=None,
+        )
+
+    async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+        if payment_hash == self._payment_hash:
+            return PaymentStatus(paid=True, preimage=self._preimage)
+        return PaymentStatus(paid=False, preimage=None)
+
+    async def close(self) -> None:
+        return None
+
+
+class LnbitsBackend:
+    """LNbits REST API backend (invoice key only; never needs an admin key)."""
+
+    provider_name = "lnbits"
+
+    def __init__(
+        self,
+        base_url: str,
+        invoice_key: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._invoice_key = invoice_key
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds, connect=5.0),
+            follow_redirects=False,
+            trust_env=False,
+        )
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "X-Api-Key": self._invoice_key,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
+        url = f"{self._base_url}/api/v1/payments"
+        payload = {"out": False, "amount": int(amount_sats), "memo": memo, "expiry": int(expiry_seconds)}
+        try:
+            response = await self._client.post(url, json=payload, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise LightningError("LNbits invoice request failed: network error.") from exc
+        if response.status_code not in (200, 201):
+            raise LightningError(f"LNbits invoice creation failed with HTTP {response.status_code}.")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LightningError("LNbits returned a non-JSON invoice response.") from exc
+        if not isinstance(data, dict):
+            raise LightningError("LNbits returned an unexpected invoice response.")
+        payment_hash = _require_hash(data.get("payment_hash") or data.get("checking_id"), "LNbits")
+        invoice = data.get("payment_request") or data.get("bolt11")
+        if not isinstance(invoice, str) or not invoice.strip():
+            raise LightningError("LNbits did not return a BOLT-11 payment request.")
+        expires_at: int | None = None
+        raw_expiry = data.get("expires_at")
+        if isinstance(raw_expiry, (int, float)) and not isinstance(raw_expiry, bool) and raw_expiry > 0:
+            expires_at = int(raw_expiry)
+        return Invoice(payment_hash=payment_hash, invoice=invoice.strip(), expires_at=expires_at)
+
+    async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+        normalized = _require_hash(payment_hash, "LNbits")
+        url = f"{self._base_url}/api/v1/payments/{normalized}"
+        try:
+            response = await self._client.get(url, headers=self._headers())
+        except httpx.HTTPError as exc:
+            raise LightningError("LNbits payment lookup failed: network error.") from exc
+        if response.status_code != 200:
+            raise LightningError(f"LNbits payment lookup failed with HTTP {response.status_code}.")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LightningError("LNbits returned a non-JSON payment response.") from exc
+        if not isinstance(data, dict):
+            raise LightningError("LNbits returned an unexpected payment response.")
+        paid = data.get("paid") is True
+        raw_preimage = data.get("preimage")
+        if not raw_preimage and isinstance(data.get("details"), dict):
+            raw_preimage = data["details"].get("preimage")
+        preimage = _optional_preimage(raw_preimage, "LNbits") if raw_preimage else None
+        return PaymentStatus(paid=paid, preimage=preimage)
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+
+class AlbyNwcBackend:
+    """Nostr Wallet Connect (NIP-47) backend compatible with Alby Hub, Alby and other NWC wallets."""
+
+    provider_name = "alby_nwc"
+
+    def __init__(self, nwc_url: str, *, sdk: Any | None = None) -> None:
+        if sdk is None:
+            try:
+                sdk = importlib.import_module("nostr_sdk")
+            except ImportError as exc:  # pragma: no cover - dependency is pinned in requirements.txt
+                raise LightningError("The nostr-sdk package is required for LIGHTNING_PROVIDER=alby_nwc.") from exc
+        self._sdk = sdk
+        try:
+            uri = sdk.NostrWalletConnectUri.parse(nwc_url)
+            self._nwc = sdk.NostrWalletConnectBuilder(uri).build()
+        except Exception as exc:
+            raise ValueError("ALBY_NWC_URL is not a valid Nostr Wallet Connect connection string.") from exc
+
+    async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
+        request = self._sdk.MakeInvoiceRequest(
+            amount=int(amount_sats) * 1000,  # NIP-47 uses millisatoshis
+            description=memo,
+            description_hash=None,
+            expiry=int(expiry_seconds),
+        )
+        try:
+            result = await self._nwc.make_invoice(request)
+        except Exception as exc:
+            raise LightningError(f"NWC make_invoice failed: {type(exc).__name__}.") from exc
+        payment_hash = _require_hash(getattr(result, "payment_hash", None), "NWC wallet")
+        invoice = getattr(result, "invoice", None)
+        if not isinstance(invoice, str) or not invoice.strip():
+            raise LightningError("NWC wallet did not return a BOLT-11 invoice.")
+        expires_at: int | None = None
+        raw_expiry = getattr(result, "expires_at", None)
+        if raw_expiry is not None:
+            try:
+                expires_at = int(raw_expiry.as_secs()) if hasattr(raw_expiry, "as_secs") else int(raw_expiry)
+            except (TypeError, ValueError):
+                expires_at = None
+        return Invoice(payment_hash=payment_hash, invoice=invoice.strip(), expires_at=expires_at)
+
+    async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+        normalized = _require_hash(payment_hash, "NWC wallet")
+        request = self._sdk.LookupInvoiceRequest(payment_hash=normalized, invoice=None)
+        try:
+            result = await self._nwc.lookup_invoice(request)
+        except Exception as exc:
+            raise LightningError(f"NWC lookup_invoice failed: {type(exc).__name__}.") from exc
+        state = getattr(result, "state", None)
+        state_name = getattr(state, "name", None) or str(state)
+        paid = str(state_name).split(".")[-1].upper() == "SETTLED"
+        preimage = _optional_preimage(getattr(result, "preimage", None), "NWC wallet") if getattr(result, "preimage", None) else None
+        return PaymentStatus(paid=paid, preimage=preimage)
+
+    async def close(self) -> None:
+        try:
+            await self._nwc.client().shutdown()
+        except Exception:  # pragma: no cover - best-effort shutdown of relay connections
+            logger.debug("NWC client shutdown raised an exception.", exc_info=True)
+
+
+def create_lightning_backend(settings: Settings) -> LightningBackend:
+    """Create the backend selected by the settings."""
+    if settings.demo_mode:
+        return DemoBackend(settings.demo_preimage.get_secret_value())
+    if settings.lightning_provider == "lnbits":
+        return LnbitsBackend(
+            settings.lnbits_url,
+            settings.lnbits_invoice_key.get_secret_value().strip(),
+        )
+    if settings.lightning_provider == "alby_nwc":
+        return AlbyNwcBackend(settings.alby_nwc_url.get_secret_value().strip())
+    raise ValueError(f"Unsupported LIGHTNING_PROVIDER: {settings.lightning_provider!r}")
