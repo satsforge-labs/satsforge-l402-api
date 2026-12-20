@@ -32,6 +32,17 @@ RUN groupadd --system --gid 10001 app \
     && chown -R app:app /app \
     && chmod 0750 /app/data
 
+WORKDIR /app
+
+# Copy the virtualenv first: it holds the playwright package that installs Chromium below.
+COPY --from=builder --chown=root:root /opt/venv /opt/venv
+
+# The Playwright driver bundles its own Node.js, which needs libatomic1 before
+# 'playwright install --with-deps' can run. That command then adds the browser libraries.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Headless Chromium for POST /v1/render-extract, plus its system libraries.
 # The browser binaries live outside the virtualenv and are readable by the app user.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
@@ -39,9 +50,6 @@ RUN python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
-
-COPY --from=builder --chown=root:root /opt/venv /opt/venv
 COPY --chown=root:root app /app/app
 COPY --chown=root:root mcp_server.py /app/mcp_server.py
 COPY --chown=root:root requirements.txt /app/requirements.txt
