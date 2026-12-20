@@ -1,0 +1,330 @@
+
+    with pytest.raises(SSRFBlockedError):
+        await SafeResolver(resolve_fn=should_not_be_called).resolve_public_ips("service.local", 443)
+    assert never_called == []
+
+    literal_resolver = SafeResolver(resolve_fn=should_not_be_called)
+    assert await literal_resolver.resolve_public_ips("93.184.216.34", 443) == ["93.184.216.34"]
+    with pytest.raises(SSRFBlockedError):
+        await literal_resolver.resolve_public_ips("127.0.0.1", 80)
+    assert never_called == []
+
+
+async def test_pinned_backend_connects_to_validated_ip_not_hostname() -> None:
+    class FakeInnerBackend:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def connect_tcp(self, host: str, port: int, timeout: float | None = None, local_address: str | None = None, socket_options: Any = None) -> str:
+            self.calls.append({"host": host, "port": port, "timeout": timeout})
+            return "stream"
+
+        async def connect_unix_socket(self, path: str, timeout: float | None = None, socket_options: Any = None) -> str:
+            return "unix"
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    inner = FakeInnerBackend()
+    resolver = SafeResolver(resolve_fn=lambda host, port: ["93.184.216.34"])
+    backend = PinnedNetworkBackend(resolver, inner=inner)  # type: ignore[arg-type]
+    stream = await backend.connect_tcp("example.com", 443, timeout=5.0)
+    assert stream == "stream"
+    assert inner.calls == [{"host": "93.184.216.34", "port": 443, "timeout": 5.0}]
+
+    evil_inner = FakeInnerBackend()
+    evil_backend = PinnedNetworkBackend(SafeResolver(resolve_fn=lambda host, port: ["127.0.0.1"]), inner=evil_inner)  # type: ignore[arg-type]
+    with pytest.raises(SSRFBlockedError):
+        await evil_backend.connect_tcp("evil.example", 443)
+    assert evil_inner.calls == []
+
+    with pytest.raises(SSRFBlockedError):
+        await backend.connect_unix_socket("/var/run/docker.sock")
+
+
+async def test_safe_fetcher_validates_every_redirect_and_follows_public_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolver_fn(host: str, port: int) -> list[str]:
+        return {
+            "public.example": ["93.184.216.34"],
+            "other.example": ["93.184.216.35"],
+            "internal.example": ["10.0.0.7"],
+        }[host]
+
+    resolver = SafeResolver(resolve_fn=resolver_fn)
+    fetcher = SafeFetcher(resolver=resolver, max_redirects=2)
+    calls: list[str] = []
+
+    async def fake_fetch_once(target: Any) -> RawResponse:
+        calls.append(target.normalized)
+        if len(calls) == 1:
+            return RawResponse(302, {"location": "http://internal.example/secret"}, b"")
+        return RawResponse(200, {"content-type": "text/html; charset=utf-8"}, b"<html><body>ok</body></html>")
+
+    monkeypatch.setattr(fetcher, "_fetch_once", fake_fetch_once)
+    try:
+        with pytest.raises(SSRFBlockedError):
+            await fetcher.fetch("https://public.example/start")
+        assert calls == ["https://public.example/start"]
+
+        calls.clear()
+
+        async def public_redirect(target: Any) -> RawResponse:
+            calls.append(target.normalized)
+            if len(calls) == 1:
+                return RawResponse(301, {"location": "https://other.example/final"}, b"")
+            return RawResponse(200, {"content-type": "text/html"}, "<html><body>caf\u00e9</body></html>".encode("utf-8"))
+
+        monkeypatch.setattr(fetcher, "_fetch_once", public_redirect)
+        page = await fetcher.fetch("https://public.example/start")
+        assert page.requested_url == "https://public.example/start"
+        assert page.url == "https://other.example/final"
+        assert page.status_code == 200
+        assert "caf\u00e9" in page.text
+        assert calls == ["https://public.example/start", "https://other.example/final"]
+
+        calls.clear()
+
+        async def loop_redirect(target: Any) -> RawResponse:
+            calls.append(target.normalized)
+            return RawResponse(302, {"location": "https://other.example/again"}, b"")
+
+        monkeypatch.setattr(fetcher, "_fetch_once", loop_redirect)
+        with pytest.raises(TooManyRedirectsError):
+            await fetcher.fetch("https://public.example/start")
+        assert len(calls) == 3  # max_redirects=2 -> three responses
+
+        async def pdf_response(target: Any) -> RawResponse:
+            return RawResponse(200, {"content-type": "application/pdf"}, b"%PDF-1.4")
+
+        monkeypatch.setattr(fetcher, "_fetch_once", pdf_response)
+        with pytest.raises(UnsupportedContentTypeError):
+            await fetcher.fetch("https://public.example/file.pdf")
+
+        async def not_found(target: Any) -> RawResponse:
+            return RawResponse(404, {"content-type": "text/html"}, b"missing")
+
+        monkeypatch.setattr(fetcher, "_fetch_once", not_found)
+        with pytest.raises(FetchError) as exc_info:
+            await fetcher.fetch("https://public.example/missing")
+        assert exc_info.value.details.get("upstream_status") == 404
+
+        async def redirect_to_file(target: Any) -> RawResponse:
+            return RawResponse(302, {"location": "file:///etc/passwd"}, b"")
+
+        monkeypatch.setattr(fetcher, "_fetch_once", redirect_to_file)
+        with pytest.raises(InvalidURLError):
+            await fetcher.fetch("https://public.example/start")
+    finally:
+        await fetcher.close()
+
+
+def test_decompression_and_html_decoding_are_bounded() -> None:
+    payload = b"<html>hello gzip</html>"
+    assert _decompress_body(gzip.compress(payload), "gzip", 1000) == payload
+    assert _decompress_body(zlib.compress(payload), "deflate", 1000) == payload
+    raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    deflated = raw_deflate.compress(payload) + raw_deflate.flush()
+    assert _decompress_body(deflated, "deflate", 1000) == payload
+    with pytest.raises(UpstreamTooLargeError):
+        _decompress_body(gzip.compress(b"x" * 5000), "gzip", 1000)
+    with pytest.raises(FetchError):
+        _decompress_body(payload, "br", 1000)
+    with pytest.raises(FetchError):
+        _decompress_body(b"not-gzip", "gzip", 1000)
+
+    assert _decode_html(b"<p>caf\xe9</p>", "text/html; charset=iso-8859-1") == "<p>caf\u00e9</p>"
+    assert _decode_html(b'<meta charset="windows-1252"><p>caf\xe9</p>', "text/html") == '<meta charset="windows-1252"><p>caf\u00e9</p>'
+    assert _decode_html(b"\xef\xbb\xbf<p>ok</p>", "text/html") == "<p>ok</p>"
+    assert _decode_html(b"<p>caf\xc3\xa9</p>", "text/html") == "<p>caf\u00e9</p>"
+
+
+# ---------------------------------------------------------------------------
+# Markdown and metadata extraction
+# ---------------------------------------------------------------------------
+
+
+def test_extract_clean_markdown_strips_ads_menus_scripts_and_boilerplate() -> None:
+    result = extract_clean_markdown(SAMPLE_ARTICLE_HTML, "https://example.com/article")
+    markdown = result["markdown"]
+    assert isinstance(markdown, str)
+    assert result["title"] == "Paginatitel - Voorbeeldsite"
+    assert "# Grote kop" in markdown
+    assert "## Subkop" in markdown
+    assert "**belangrijke**" in markdown
+    assert "[link naar meer](https://example.org/meer)" in markdown
+    assert "- Eerste punt" in markdown and "- Tweede punt" in markdown
+    for unwanted in ("Home", "Over ons", "cookies", "Accepteer alles", "KOOP NU", "advertentie", "Copyright", "console.log", "tracker", "Gerelateerde artikelen"):
+        assert unwanted not in markdown
+    assert result["word_count"] == count_words(markdown)
+    assert result["word_count"] > 30
+
+
+def test_clean_markdown_falls_back_to_markdownify_when_trafilatura_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(markdown_module.trafilatura, "extract", lambda *args, **kwargs: None)
+    result = extract_clean_markdown(SAMPLE_ARTICLE_HTML, "https://example.com/article")
+    markdown = result["markdown"]
+    assert "# Grote kop" in markdown
+    assert "**belangrijke**" in markdown
+    assert "[link naar meer](https://example.org/meer)" in markdown
+    for unwanted in ("Home", "cookies", "KOOP NU", "Copyright", "console.log", "Gerelateerde artikelen"):
+        assert unwanted not in markdown
+    assert result["title"] == "Paginatitel - Voorbeeldsite"
+
+
+def test_extract_clean_markdown_rejects_empty_pages() -> None:
+    with pytest.raises(ContentExtractionError):
+        extract_clean_markdown("", "https://example.com/empty")
+    with pytest.raises(ContentExtractionError):
+        extract_clean_markdown("<html><head><title>Leeg</title></head><body><script>var x=1;</script></body></html>", "https://example.com/empty")
+
+
+def test_count_words_ignores_link_targets_and_urls() -> None:
+    assert count_words("Hello [world](https://example.com/long/path) **again**") == 3
+    assert count_words("https://example.com/a/b/c") == 0
+    assert count_words("Een state-of-the-art systeem.") == 3
+
+
+def test_extract_metadata_returns_open_graph_jsonld_canonical_language_and_external_links() -> None:
+    result = extract_metadata(METADATA_HTML, "https://example.com/articles/1")
+    assert result["title"] == "Meta Titel"
+    assert result["language"] == "nl-BE"
+    assert result["canonical_url"] == "https://example.com/canonical-page"
+    assert result["open_graph"] == {
+        "og:title": "OG Titel",
+        "og:image": ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+        "og:description": "Een beschrijving",
+        "article:published_time": "2026-01-02T03:04:05Z",
+    }
+    assert len(result["json_ld"]) == 3
+    assert result["json_ld"][0]["@type"] == "Article"
+    assert [item["@type"] for item in result["json_ld"][1:]] == ["Organization", "WebSite"]
+    urls = [link["url"] for link in result["external_links"]]
+    assert urls == [
+        "https://other.org/path?x=1#frag",
+        "https://cdn.other.net/lib.js",
+        "https://other.org/path?x=1#frag",
+    ]
+    assert result["external_links"][0]["text"] == "Externe link"
+    assert result["external_links"][1]["rel"] == "nofollow noopener"
+
+
+def test_extract_metadata_fallbacks() -> None:
+    html = """<html><head>
+      <meta http-equiv="content-language" content="nl">
+      <script type="application/ld+json">{ongeldig</script>
+    </head><body><h1>Alleen Kop</h1><a href="/binnen">Binnen</a><a href="mailto:x@y.z">Mail</a></body></html>"""
+    result = extract_metadata(html, "https://example.com/page")
+    assert result["title"] == "Alleen Kop"
+    assert result["language"] == "nl"
+    assert result["canonical_url"] is None
+    assert result["json_ld"] == []
+    assert result["open_graph"] == {}
+    assert result["external_links"] == []
+
+    locale_html = '<html><head><meta property="og:locale" content="nl_NL"><meta property="og:title" content="OG Only"></head><body></body></html>'
+    locale_result = extract_metadata(locale_html, "https://example.com/")
+    assert locale_result["language"] == "nl_NL"
+    assert locale_result["title"] == "OG Only"
+
+
+# ---------------------------------------------------------------------------
+# DNS and TLS/SSL auditing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_display", "expected_ascii"),
+    [
+        ("example.com", "example.com", "example.com"),
+        ("  Example.COM. ", "example.com", "example.com"),
+        ("b\u00fccher.example", "b\u00fccher.example", "xn--bcher-kva.example"),
+    ],
+)
+def test_validate_domain_accepts_public_domains(raw: str, expected_display: str, expected_ascii: str) -> None:
+    assert validate_domain(raw) == (expected_display, expected_ascii)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "example",
+        "https://example.com",
+        "example.com/path",
+        "user@example.com",
+        "example.com:443",
+        "127.0.0.1",
+        "1.1.1.1",
+        "::1",
+        "a..b.com",
+        "-bad.example.com",
+        "bad-.example.com",
+        "bad_label.example.com",
+        "exa mple.com",
+    ],
+)
+def test_validate_domain_rejects_invalid_input(raw: str) -> None:
+    with pytest.raises(InvalidDomainError):
+        validate_domain(raw)
+
+
+@pytest.mark.parametrize("raw", ["localhost", "foo.local", "db.internal", "printer.lan", "x.home.arpa"])
+def test_validate_domain_blocks_internal_domains(raw: str) -> None:
+    with pytest.raises(SSRFBlockedError):
+        validate_domain(raw)
+
+
+def test_analyze_spf_handles_valid_missing_multiple_permissive_and_lookup_limits() -> None:
+    valid = analyze_spf(["google-site-verification=abc", "v=spf1 include:_spf.example.com ip4:192.0.2.1 -all"])
+    assert valid["found"] is True and valid["valid"] is True
+    assert valid["all"] == "-all"
+    assert valid["dns_lookups_estimated"] == 1
+    assert valid["issues"] == []
+
+    missing = analyze_spf(["v=other"])
+    assert missing["found"] is False and missing["valid"] is False
+    assert missing["issues"] == ["missing_spf_record"]
+
+    multiple = analyze_spf(["v=spf1 -all", "v=spf1 ~all"])
+    assert multiple["valid"] is False and "multiple_spf_records" in multiple["issues"]
+
+    permissive = analyze_spf(["v=spf1 +all"])
+    assert permissive["valid"] is False and "permissive_all_mechanism" in permissive["issues"]
+
+    neutral = analyze_spf(["v=spf1 ?all"])
+    assert neutral["valid"] is True and "neutral_all_mechanism" in neutral["issues"]
+
+    no_all = analyze_spf(["v=spf1 ip4:192.0.2.1"])
+    assert "missing_all_mechanism" in no_all["issues"]
+
+    too_many = analyze_spf(["v=spf1 " + " ".join(f"include:spf{i}.example.com" for i in range(11)) + " -all"])
+    assert too_many["valid"] is False and "too_many_dns_lookups" in too_many["issues"]
+    assert too_many["dns_lookups_estimated"] == 11
+
+
+def test_analyze_dmarc_handles_valid_missing_multiple_and_invalid_tags() -> None:
+    valid = analyze_dmarc(["v=DMARC1; p=reject; sp=quarantine; pct=50; rua=mailto:a@example.com,mailto:b@example.com; ruf=mailto:f@example.com; adkim=s; aspf=s"])
+    assert valid["found"] is True and valid["valid"] is True
+    assert valid["policy"] == "reject"
+    assert valid["subdomain_policy"] == "quarantine"
+    assert valid["percentage"] == 50
+    assert valid["rua"] == ["mailto:a@example.com", "mailto:b@example.com"]
+    assert valid["ruf"] == ["mailto:f@example.com"]
+    assert valid["alignment"] == {"dkim": "s", "spf": "s"}
+
+    defaults = analyze_dmarc(["v=DMARC1; p=none"])
+    assert defaults["valid"] is True and defaults["percentage"] == 100
+    assert defaults["alignment"] == {"dkim": "r", "spf": "r"}
+    assert defaults["issues"] == []
+
+    missing = analyze_dmarc(["v=spf1 -all"])
+    assert missing["found"] is False and missing["issues"] == ["missing_dmarc_record"]
+
+    multiple = analyze_dmarc(["v=DMARC1; p=reject", "v=DMARC1; p=none"])
+    assert multiple["valid"] is False and "multiple_dmarc_records" in multiple["issues"]
+
+    invalid = analyze_dmarc(["v=DMARC1; p=alles; pct=150; adkim=x; kapot"])
+    assert invalid["valid"] is False
+    assert invalid["percentage"] is None
+    assert {"missing_or_invalid_policy", "invalid_pct", "invalid_alignment", "malformed_tag"}.issubset(set(invalid["issues"]))
