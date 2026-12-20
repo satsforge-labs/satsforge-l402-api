@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.satsforge-labs/satsforge-l402-api",
+  "title": "L402 Web Tools (Bitcoin Lightning)",
+  "description": "Pay-per-call Markdown, metadata and DNS/TLS audits for AI agents via Bitcoin Lightning (L402).",
+  "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/satsforge-labs/satsforge-l402-api",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/satsforge-labs/satsforge-l402-api#readme"
+}
