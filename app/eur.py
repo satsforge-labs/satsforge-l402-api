@@ -25,7 +25,7 @@ DEFAULT_BTC_EUR_TICKERS: tuple[tuple[str, str], ...] = (
 )
 _MIN_PLAUSIBLE_BTC_EUR = 100.0
 _MAX_PLAUSIBLE_BTC_EUR = 100_000_000.0
-_SATS_PER_BTC = 100_000_000.0
+SATS_PER_BTC = 100_000_000.0
 
 
 @dataclass(frozen=True)
@@ -75,7 +75,7 @@ _TICKER_PARSERS: dict[str, Callable[[Any], float | None]] = {
 
 def sats_to_eur(sats: int, btc_eur_rate: float) -> float:
     """Convert satoshis to euro using a BTC/EUR spot rate."""
-    return (int(sats) * float(btc_eur_rate)) / _SATS_PER_BTC
+    return (int(sats) * float(btc_eur_rate)) / SATS_PER_BTC
 
 
 class SatsEurConverter:

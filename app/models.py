@@ -8,6 +8,8 @@ from typing import Any, Literal
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .catalog import TOPUP_AMOUNTS, format_topup_amounts
+
 _SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_SELECTORS = 20
 _MAX_SELECTOR_LENGTH = 200
@@ -72,9 +74,9 @@ class TopupRequest(BaseModel):
         json_schema_extra={"examples": [{"amount_sats": 100}]},
     )
 
-    amount_sats: Literal[100, 500, 5000] = Field(
+    amount_sats: Literal[*TOPUP_AMOUNTS] = Field(
         ...,
-        description="Top-up amount in satoshis: 100, 500 or 5000.",
+        description=f"Top-up amount in satoshis: {format_topup_amounts()}.",
     )
 
 

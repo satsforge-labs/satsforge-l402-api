@@ -36,7 +36,6 @@ def build_billing_send_wrapper(
     settle: Callable[[], Awaitable[dict[str, str] | None]],
     release: Callable[[], None],
     send_state_error: Callable[[], Awaitable[None]],
-    on_settled: Callable[[], None] | None = None,
     on_failed: Callable[[int], None] | None = None,
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
     """Build a ``send`` wrapper that settles on HTTP 200 and releases on any other status.
@@ -66,8 +65,6 @@ def build_billing_send_wrapper(
                 for name, value in extra_headers.items():
                     response_headers[name] = value
                 response_headers["Cache-Control"] = "no-store"
-                if on_settled is not None:
-                    on_settled()
             else:
                 release()
                 state.finalized = True

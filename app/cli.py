@@ -13,8 +13,6 @@ from .state_store import build_revenue_report
 
 
 def _print_report() -> None:
-    from .config import Settings
-
     settings = Settings()
     converter = SatsEurConverter(
         settings.fallback_btc_eur_rate,

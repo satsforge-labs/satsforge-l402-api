@@ -40,10 +40,8 @@ class BrowserRequestGuard:
 
     async def check_http_url(self, url: str) -> tuple[bool, str]:
         """Return (allowed, reason) for a document, sub-resource, XHR or redirect URL."""
-        from urllib.parse import urlsplit as _urlsplit
-
         try:
-            parts = _urlsplit(url)
+            parts = urlsplit(url)
         except ValueError:
             return False, "invalid_url"
         if parts.scheme.lower() not in ("http", "https"):

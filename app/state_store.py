@@ -38,7 +38,7 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from .catalog import TOPUP_PATH
 from .errors import StateStoreError
-from .eur import _SATS_PER_BTC, DEFAULT_FALLBACK_BTC_EUR_RATE, sats_to_eur
+from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
 
 logger = logging.getLogger("app.revenue")
 
@@ -796,7 +796,7 @@ class StateStore:
                 "eur_rate": rate,
                 "eur_rate_source": rate_source,
                 "goal_eur": self._goal_eur,
-                "goal_sats_equivalent": round((self._goal_eur * _SATS_PER_BTC) / rate, 2),
+                "goal_sats_equivalent": round((self._goal_eur * SATS_PER_BTC) / rate, 2),
                 "goal_exceeded": goal_exceeded,
                 "eur_remaining_to_goal": 0.0 if goal_exceeded else round(self._goal_eur - total_eur, 4),
                 "per_endpoint": per_endpoint,

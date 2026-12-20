@@ -1413,6 +1413,15 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         topup_operation = schema["paths"]["/v1/topup"]["post"]
         assert topup_operation["x-topup-amounts-sats"] == [100, 500, 5000]
         assert "402" in topup_operation["responses"]
+        # The generated selectors schema must equal the catalog schema served to agents.
+        render_request_schema = schema["components"]["schemas"]["RenderExtractRequest"]
+        catalog_selectors = ENDPOINTS_BY_PATH["/v1/render-extract"].input_schema["properties"]["selectors"]
+        assert render_request_schema["properties"]["selectors"] == catalog_selectors
+        assert catalog_selectors["maxProperties"] == 20
+        assert catalog_selectors["additionalProperties"]["oneOf"][1]["maxItems"] == 20
+        topup_request_schema = schema["components"]["schemas"]["TopupRequest"]
+        assert topup_request_schema["properties"]["amount_sats"]["enum"] == [100, 500, 5000]
+        assert "100, 500 or 5000 sats" in plugin_data["description_for_model"]
         assert "L402" in schema["info"]["description"]
         assert "DEMO_MODE=true" in schema["info"]["description"]
         assert "EUR 15.00" in schema["info"]["description"]
@@ -4183,6 +4192,32 @@ def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
         assert paid.status_code == 200, paid.text
         assert paid.headers["x-l402-balance-remaining"] == "90"
         assert app.state.store.prepaid_balance(payment_id) == 90
+
+        # Retrying the top-up call with the activated macaroon after the invoice expiry is
+        # idempotent: it returns the active balance again with no new invoice or credit.
+        retried = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(fresh))
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["status"] == "active" and retried.json()["balance_sats"] == 90
+        assert retried.headers["x-l402-balance-remaining"] == "90"
+        assert "x-l402-paid-sats" not in retried.headers
+        assert app.state.store.total_sats == 100
+
+
+def test_discovery_topup_amounts_follow_catalog_constant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.catalog as catalog_module
+    import app.discovery as discovery_module
+
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        monkeypatch.setattr(discovery_module, "TOPUP_AMOUNTS", (250, 1000))
+        monkeypatch.setattr(catalog_module, "TOPUP_AMOUNTS", (250, 1000))
+        plugin = client.get("/.well-known/ai-plugin.json").json()
+        llms = client.get("/llms.txt").text
+    assert "250 or 1000 sats" in plugin["description_for_model"]
+    assert "100, 500 or 5000" not in plugin["description_for_model"]
+    assert plugin["x-l402"]["prepaid"]["amounts_sats"] == [250, 1000]
+    assert "250 or 1000 sats" in llms
 
 
 async def test_playwright_missing_dependency_maps_to_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
