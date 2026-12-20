@@ -149,8 +149,11 @@ class UrlTarget:
     port: int
 
 
-def parse_and_validate_url(url: str) -> UrlTarget:
-    """Validate URL syntax, scheme, port, credentials and hostname without doing DNS."""
+def validate_target(url: str) -> UrlTarget:
+    """Canonical outbound URL policy shared by fetchers, search, browser guard and browser proxy.
+
+    Validates URL syntax, scheme, standard port, credentials and hostname without doing DNS.
+    """
     if not isinstance(url, str):
         raise InvalidURLError("The URL must be a string.")
     raw = url.strip()
@@ -192,6 +195,11 @@ def parse_and_validate_url(url: str) -> UrlTarget:
     query = quote(parts.query, safe="=&?/:;+,%@!$'()*-._~[]")
     normalized = urlunsplit((scheme, host_for_netloc, path, query, ""))
     return UrlTarget(original=raw, normalized=normalized, scheme=scheme, host=ascii_host, port=port)
+
+
+def parse_and_validate_url(url: str) -> UrlTarget:
+    """Backward-compatible alias for validate_target()."""
+    return validate_target(url)
 
 
 class SafeResolver:

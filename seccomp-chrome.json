@@ -1,0 +1,78 @@
+{
+  "comment": "Minimal hardening profile for the L402 Web Tools API container. Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls. Use together with cap_drop: ALL and no-new-privileges.",
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": [
+    "SCMP_ARCH_X86_64",
+    "SCMP_ARCH_X86",
+    "SCMP_ARCH_X32",
+    "SCMP_ARCH_AARCH64"
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "kexec_load",
+        "kexec_file_load",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "create_module",
+        "get_kernel_syms",
+        "query_module"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    },
+    {
+      "names": [
+        "bpf",
+        "perf_event_open",
+        "userfaultfd",
+        "keyctl",
+        "add_key",
+        "request_key",
+        "ptrace",
+        "process_vm_readv",
+        "process_vm_writev"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    },
+    {
+      "names": [
+        "open_by_handle_at",
+        "name_to_handle_at",
+        "_sysctl",
+        "sysfs",
+        "syslog",
+        "acct",
+        "quotactl",
+        "nfsservctl",
+        "lookup_dcookie",
+        "uselib",
+        "vm86",
+        "vm86old",
+        "ioperm",
+        "iopl",
+        "vhangup",
+        "modify_ldt"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    },
+    {
+      "names": [
+        "swapon",
+        "swapoff",
+        "reboot",
+        "sethostname",
+        "setdomainname",
+        "settimeofday",
+        "clock_settime",
+        "clock_adjtime",
+        "adjtimex"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1
+    }
+  ]
+}

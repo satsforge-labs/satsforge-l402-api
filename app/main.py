@@ -6,13 +6,13 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from typing import Any, Callable
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .catalog import ENDPOINTS, ENDPOINTS_BY_PATH
+from .catalog import ENDPOINTS, ENDPOINTS_BY_PATH, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC
 from .config import Settings
 from .discovery import (
     build_ai_plugin,
@@ -27,23 +27,34 @@ from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
 from .markdown_service import extract_clean_markdown
 from .metadata_service import extract_metadata as extract_page_metadata
-from .middleware import (
+from .eur import SatsEurConverter
+from .http_guards import (
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
-    L402Middleware,
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
     SlidingWindowRateLimiter,
 )
+from .middleware import L402Middleware
 from .models import (
     CleanMarkdownResponse,
     DnsSslReport,
     DomainRequest,
     ExtractMetadataResponse,
+    PageMetadata,
+    RenderExtractRequest,
+    RenderExtractResponse,
+    SearchResult,
+    TopupRequest,
+    TopupResponse,
     UrlRequest,
+    WebSearchRequest,
+    WebSearchResponse,
 )
+from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
-from .revenue import RevenueTracker
+from .search_service import WebSearchService
+from .state_store import StateStore
 from .security import SafeFetcher, SafeResolver
 
 logger = logging.getLogger("app.main")
@@ -73,16 +84,31 @@ def create_app(
     lightning_backend: LightningBackend | None = None,
     fetcher: Any | None = None,
     auditor: Any | None = None,
+    renderer: Any | None = None,
+    search_service: Any | None = None,
+    eur_converter: SatsEurConverter | None = None,
     now_fn: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Application factory. Dependencies can be injected for tests."""
     _configure_logging()
     settings = settings or Settings()
-    revenue = RevenueTracker(settings.revenue_ledger_path, settings.revenue_goal_sats)
+    store = StateStore(
+        settings.state_db_path,
+        settings.revenue_goal_eur,
+        fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
+        clock=now_fn,
+        free_calls_per_window=settings.free_calls_per_window,
+        free_tier_window_seconds=settings.free_tier_window_seconds,
+    )
+    converter = eur_converter or SatsEurConverter(
+        settings.fallback_btc_eur_rate,
+        cache_ttl_seconds=settings.btc_eur_cache_seconds,
+        timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
+    )
     backend: LightningBackend = lightning_backend or create_lightning_backend(settings)
 
+    fetch_resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
     if fetcher is None:
-        fetch_resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
         fetcher = SafeFetcher(
             max_bytes=settings.fetch_max_bytes,
             max_redirects=settings.fetch_max_redirects,
@@ -91,6 +117,10 @@ def create_app(
             user_agent=settings.resolved_user_agent,
             resolver=fetch_resolver,
         )
+    if renderer is None:
+        renderer = PlaywrightRenderer(settings, fetch_resolver)
+    if search_service is None:
+        search_service = WebSearchService(fetcher, backend=settings.search_backend)
     if auditor is None:
         tls_resolver = SafeResolver(timeout=min(settings.tls_timeout_seconds, settings.fetch_connect_timeout_seconds))
         auditor = DnsSslAuditor(
@@ -99,11 +129,12 @@ def create_app(
             tls_timeout_seconds=settings.tls_timeout_seconds,
         )
 
-    l402_service = L402Service(settings, backend, revenue, now_fn=now_fn)
+    l402_service = L402Service(settings, backend, now_fn=now_fn)
     limiter = SlidingWindowRateLimiter(settings.rate_limit_requests, settings.rate_limit_window_seconds)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        store.initialize()
         if settings.demo_mode:
             logger.warning(
                 "DEMO_MODE is enabled: payments are simulated with a fixed test preimage; no real sats are collected."
@@ -117,12 +148,20 @@ def create_app(
             settings.rate_limit_requests,
             settings.rate_limit_window_seconds,
         )
-        if revenue.payment_count:
+        logger.info(
+            "Free tier: %d free calls per %d seconds per client IP; prepaid top-ups: %s sats; "
+            "revenue goal: EUR %.2f.",
+            settings.free_calls_per_window,
+            settings.free_tier_window_seconds,
+            ", ".join(str(amount) for amount in TOPUP_AMOUNTS),
+            settings.revenue_goal_eur,
+        )
+        if store.payment_count:
             logger.info(
-                "Loaded %d logged payments from the revenue ledger (total %d sats, goal %d sats).",
-                revenue.payment_count,
-                revenue.total_sats,
-                revenue.goal_sats,
+                "Loaded %d logged payments from the state database (total %d sats, goal EUR %.2f).",
+                store.payment_count,
+                store.total_sats,
+                store.goal_eur,
             )
         yield
         close_fetcher = getattr(fetcher, "close", None)
@@ -137,6 +176,10 @@ def create_app(
         if callable(close_auditor):
             with suppress(Exception):
                 await close_auditor()
+        close_renderer = getattr(renderer, "close", None)
+        if callable(close_renderer):
+            with suppress(Exception):
+                await close_renderer()
 
     app = FastAPI(
         title=settings.app_name,
@@ -150,16 +193,22 @@ def create_app(
             {"name": "discovery", "description": "Free, self-describing endpoints. No payment required."},
             {
                 "name": "paid",
-                "description": "Pay-per-call endpoints protected by L402 (HTTP 402). Prices are in satoshis.",
+                "description": (
+                    "Pay-per-call endpoints protected by L402 (HTTP 402). Prices are in satoshis. "
+                    "Each client IP gets a free tier before payment starts."
+                ),
             },
         ],
     )
 
     app.state.settings = settings
-    app.state.revenue = revenue
+    app.state.store = store
+    app.state.eur_converter = converter
     app.state.lightning_backend = backend
     app.state.fetcher = fetcher
     app.state.auditor = auditor
+    app.state.renderer = renderer
+    app.state.search = search_service
     app.state.l402 = l402_service
     app.state.rate_limiter = limiter
 
@@ -286,6 +335,63 @@ def create_app(
             external_links=extracted["external_links"],
         )
 
+    render_spec = ENDPOINTS_BY_PATH["/v1/render-extract"]
+
+    @app.post(
+        render_spec.path,
+        tags=["paid"],
+        summary=f"{render_spec.name} ({render_spec.price_sats} sats)",
+        description=render_spec.description,
+        response_model=RenderExtractResponse,
+    )
+    async def render_extract_endpoint(payload: RenderExtractRequest, request: Request) -> RenderExtractResponse:
+        rendered = await request.app.state.renderer.render(payload.url, payload.selectors)
+        extracted = extract_clean_markdown(rendered.html, rendered.url)
+        metadata = extract_page_metadata(rendered.html, rendered.url)
+        markdown = str(extracted["markdown"])
+        return RenderExtractResponse(
+            requested_url=rendered.requested_url,
+            url=rendered.url,
+            title=extracted["title"] if isinstance(extracted["title"], str) else None,
+            markdown=markdown,
+            word_count=int(extracted["word_count"]),
+            markdown_characters=len(markdown),
+            metadata=PageMetadata(
+                title=metadata["title"],
+                language=metadata["language"],
+                canonical_url=metadata["canonical_url"],
+                open_graph=metadata["open_graph"],
+                json_ld=metadata["json_ld"],
+                external_links=metadata["external_links"],
+            ),
+            structured=rendered.structured,
+            wait_until=settings.render_wait_until,
+            render_time_ms=int(rendered.render_time_ms),
+        )
+
+    search_spec = ENDPOINTS_BY_PATH["/v1/web-search"]
+
+    @app.post(
+        search_spec.path,
+        tags=["paid"],
+        summary=f"{search_spec.name} ({search_spec.price_sats} sats)",
+        description=search_spec.description,
+        response_model=WebSearchResponse,
+    )
+    async def web_search_endpoint(payload: WebSearchRequest, request: Request) -> WebSearchResponse:
+        service = request.app.state.search
+        hits, backend_used = await service.search_with_backend(payload.query, payload.max_results)
+        results = [
+            SearchResult(title=hit.title, url=hit.url, snippet=hit.snippet, rank=hit.rank)
+            for hit in hits
+        ]
+        return WebSearchResponse(
+            query=payload.query,
+            backend=backend_used,
+            results=results,
+            result_count=len(results),
+        )
+
     audit_spec = ENDPOINTS_BY_PATH["/v1/dns-ssl-audit"]
 
     @app.post(
@@ -298,6 +404,18 @@ def create_app(
     async def dns_ssl_audit_endpoint(payload: DomainRequest, request: Request) -> DnsSslReport:
         report = await request.app.state.auditor.audit(payload.domain)
         return DnsSslReport.model_validate(report)
+
+    @app.post(
+        TOPUP_PATH,
+        tags=["paid"],
+        summary="Prepaid credit top-up (100, 500 or 5,000 sats)",
+        description=TOPUP_SPEC.description,
+        response_model=TopupResponse,
+    )
+    async def topup_endpoint(payload: TopupRequest) -> TopupResponse:
+        # Every POST /v1/topup request is answered by L402Middleware before it reaches this
+        # route. The route exists so the endpoint and its models appear in the OpenAPI schema.
+        raise HTTPException(status_code=500, detail="Top-up requests are handled by the payment layer.")
 
     # ------------------------------------------------------------------
     # OpenAPI customisation: public server URL, L402 scheme, 402 metadata
@@ -338,7 +456,11 @@ def create_app(
                 "reason": {
                     "type": "string",
                     "example": "missing_authorization",
-                    "description": "Why the request was challenged, e.g. missing_authorization, token_expired or token_already_used.",
+                    "description": (
+                        "Why the request was challenged, e.g. missing_authorization, free_tier_exhausted, "
+                        "token_expired, token_already_used, token_in_use, prepaid_not_activated or "
+                        "prepaid_insufficient_balance."
+                    ),
                 },
                 "message": {"type": "string"},
                 "endpoint": {"type": "string"},
@@ -359,6 +481,19 @@ def create_app(
                         "mcp_manifest": {"type": "string"},
                     },
                 },
+                "topup": {
+                    "type": "object",
+                    "description": "Prepaid top-up endpoint and allowed amounts in sats.",
+                    "properties": {
+                        "endpoint": {"type": "string"},
+                        "amounts_sats": {"type": "array", "items": {"type": "integer"}},
+                        "balance_header": {"type": "string"},
+                    },
+                },
+                "token_kind": {"type": "string", "enum": ["single", "prepaid"]},
+                "invoice_expires_at": {"type": "string", "format": "date-time"},
+                "invoice_expires_in_seconds": {"type": "integer"},
+                "prepaid_balance_sats": {"type": "integer"},
                 "demo_preimage": {"type": "string", "description": "Only present when DEMO_MODE=true."},
                 "instructions": {"type": "array", "items": {"type": "string"}},
             },
@@ -385,7 +520,29 @@ def create_app(
                 "content": {"application/json": {"schema": payment_required_schema}},
             }
             responses["503"] = {
-                "description": "Lightning backend or revenue ledger temporarily unavailable.",
+                "description": "Lightning backend or state database temporarily unavailable.",
+            }
+
+        topup_operation = paths.get(TOPUP_PATH, {}).get("post")
+        if isinstance(topup_operation, dict):
+            topup_operation["x-topup-amounts-sats"] = list(TOPUP_AMOUNTS)
+            topup_operation["security"] = [{"L402": []}]
+            topup_responses = topup_operation.setdefault("responses", {})
+            topup_responses["402"] = {
+                "description": (
+                    "Payment required: pay the top-up invoice and repeat the request with "
+                    "Authorization: L402 <macaroon>:<preimage> to activate the prepaid balance."
+                ),
+                "headers": {
+                    "WWW-Authenticate": {
+                        "description": 'L402 macaroon="...", invoice="..."',
+                        "schema": {"type": "string"},
+                    }
+                },
+                "content": {"application/json": {"schema": payment_required_schema}},
+            }
+            topup_responses["503"] = {
+                "description": "Lightning backend or state database temporarily unavailable.",
             }
         app.openapi_schema = schema
         return schema
@@ -394,7 +551,7 @@ def create_app(
 
     # Starlette runs the last added middleware first:
     # SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
-    app.add_middleware(L402Middleware, service=l402_service)
+    app.add_middleware(L402Middleware, service=l402_service, store=store, converter=converter)
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_payload_bytes)
     app.add_middleware(RateLimitMiddleware, limiter=limiter, trust_proxy_headers=settings.trust_proxy_headers)
     app.add_middleware(SecurityHeadersMiddleware)

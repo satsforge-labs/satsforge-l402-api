@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = "1.0.0"
+    api_version: str = "1.1.0"
     public_base_url: str = "http://localhost:8000"
 
     # Payment mode
@@ -44,9 +44,19 @@ class Settings(BaseSettings):
     lnbits_invoice_key: SecretStr = SecretStr("")
     alby_nwc_url: SecretStr = SecretStr("")
 
-    # Revenue tracking
-    revenue_goal_sats: int = Field(default=20000, ge=1)
-    revenue_ledger_path: Path = Path("data/revenue.jsonl")
+    # Revenue tracking, EUR milestone and SQLite state store
+    revenue_goal_eur: float = Field(default=15.0, gt=0, le=1_000_000)
+    fallback_btc_eur_rate: float = Field(default=75_000.0, gt=0, le=100_000_000)
+    btc_eur_cache_seconds: int = Field(default=900, ge=60, le=86_400)
+    btc_eur_ticker_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+    state_db_path: Path = Path("data/api_state.db")
+
+    # Free tier: successful calls per client IP in a rolling window
+    free_calls_per_window: int = Field(default=5, ge=0, le=1000)
+    free_tier_window_seconds: int = Field(default=86_400, ge=60, le=31_536_000)
+
+    # Prepaid L402 macaroons (multi-use credit)
+    prepaid_macaroon_expiry_seconds: int = Field(default=2_592_000, ge=600, le=31_536_000)
 
     # Limits
     rate_limit_requests: int = Field(default=60, ge=1, le=1_000_000)
@@ -62,6 +72,16 @@ class Settings(BaseSettings):
     dns_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
     tls_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
     user_agent: str = ""
+
+    # Headless browser rendering (POST /v1/render-extract)
+    render_timeout_seconds: float = Field(default=20.0, ge=3.0, le=60.0)
+    render_wait_until: Literal["domcontentloaded", "load", "networkidle"] = "networkidle"
+    render_max_html_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
+
+    # Web search backend (POST /v1/web-search). Lite is the default because the HTML endpoint
+    # often answers with a bot challenge; the service falls back to the other endpoint when a
+    # result page is not recognized.
+    search_backend: Literal["duckduckgo_html", "duckduckgo_lite"] = "duckduckgo_lite"
 
     @field_validator("public_base_url")
     @classmethod

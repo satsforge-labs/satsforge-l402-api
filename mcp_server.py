@@ -2,14 +2,20 @@
 """MCP stdio server and L402 client for the L402 Web Tools API.
 
 Tools exposed to MCP clients:
+- web_search(query, max_results=5)
+- render_extract(url, selectors=None)
 - clean_markdown(url)
 - extract_metadata(url)
 - dns_ssl_audit(domain)
 
-The client handles HTTP 402 automatically:
+The API gives every client IP 5 free calls per rolling 24 hours. After that the
+client handles HTTP 402 automatically:
 - In demo mode it uses the demo_preimage returned in the 402 JSON body.
 - For real payments, set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string.
   L402_MCP_MAX_PRICE_SATS (default 100) caps what the client will pay per call.
+
+Agents that make many calls can buy prepaid credit at POST /v1/topup (100, 500 or
+5,000 sats) and reuse one multi-use macaroon on any paid endpoint.
 
 Environment:
     L402_API_BASE_URL       Base URL of the API (default: http://127.0.0.1:8000)
@@ -314,12 +320,17 @@ class L402Client:
 mcp = MCPServer(
     name="l402-web-tools",
     instructions=(
-        "Pay-per-call web tools for AI agents. clean_markdown returns clean LLM-ready Markdown, a title and "
-        "word count for a public URL (10 sats). extract_metadata returns OpenGraph tags, JSON-LD, canonical URL, "
-        "language and external links (5 sats). dns_ssl_audit returns DNS records (A, AAAA, MX, TXT, SPF, DMARC), "
-        "TLS certificate details and security findings for a domain (15 sats). Calls are paid with Bitcoin "
-        "Lightning via L402 (HTTP 402). This MCP server handles 402 automatically: demo mode uses demo_preimage; "
-        "real payments use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS."
+        "Pay-per-call web tools for AI agents. web_search returns ranked live web search results with title, "
+        "URL and snippet (20 sats). render_extract renders a JavaScript page (React, Next.js, SPA) in sandboxed "
+        "headless Chromium and returns clean Markdown, rendered metadata and optional structured JSON from a "
+        "'selectors' map (35 sats). clean_markdown returns clean LLM-ready Markdown, a title and word count for "
+        "a public URL (10 sats). extract_metadata returns OpenGraph tags, JSON-LD, canonical URL, language and "
+        "external links (5 sats). dns_ssl_audit returns DNS records (A, AAAA, MX, TXT, SPF, DMARC), TLS "
+        "certificate details and security findings for a domain (15 sats). Every client IP gets 5 free calls "
+        "per rolling 24 hours; after that, calls are paid with Bitcoin Lightning via L402 (HTTP 402). This MCP "
+        "server handles 402 automatically: demo mode uses demo_preimage; real payments use L402_MCP_NWC_URL "
+        "(Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Failed upstream calls are not charged. "
+        "Agents can also buy prepaid credit at POST /v1/topup (100, 500 or 5,000 sats) and reuse one macaroon."
     ),
 )
 
@@ -334,7 +345,7 @@ async def _call_paid(path: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @mcp.tool()
 async def clean_markdown(url: str) -> dict[str, Any]:
-    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402).
+    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402; the first 5 calls per IP every 24 hours are free).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
@@ -344,7 +355,7 @@ async def clean_markdown(url: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def extract_metadata(url: str) -> dict[str, Any]:
-    """Fetch a public web page and extract OpenGraph tags, JSON-LD, canonical URL, language and external links (5 sats via L402).
+    """Fetch a public web page and extract OpenGraph tags, JSON-LD, canonical URL, language and external links (5 sats via L402; the first 5 calls per IP every 24 hours are free).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
@@ -353,8 +364,33 @@ async def extract_metadata(url: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Search the live web and return ranked results with title, URL, snippet and rank (20 sats via L402; the first 5 calls per IP every 24 hours are free).
+
+    Args:
+        query: Search query, 1-200 printable characters.
+        max_results: Number of results to return (1-10, default 5).
+    """
+    return await _call_paid("/v1/web-search", {"query": query, "max_results": max_results})
+
+
+@mcp.tool()
+async def render_extract(url: str, selectors: dict[str, str | list[str]] | None = None) -> dict[str, Any]:
+    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; the first 5 calls per IP every 24 hours are free).
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        selectors: Optional map of output keys to CSS selectors. A string selector returns the first match; a list of selectors returns every match in order.
+    """
+    payload: dict[str, Any] = {"url": url}
+    if selectors is not None:
+        payload["selectors"] = selectors
+    return await _call_paid("/v1/render-extract", payload)
+
+
+@mcp.tool()
 async def dns_ssl_audit(domain: str) -> dict[str, Any]:
-    """Audit a public domain's DNS records, SPF, DMARC and TLS certificate, returning a JSON security report (15 sats via L402).
+    """Audit a public domain's DNS records, SPF, DMARC and TLS certificate, returning a JSON security report (15 sats via L402; the first 5 calls per IP every 24 hours are free).
 
     Args:
         domain: Bare public domain name without scheme, path or port, for example example.com.

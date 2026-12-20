@@ -11,5 +11,6 @@ cryptography==51.0.1
 pymacaroons==0.13.0
 nostr-sdk==0.45.2
 mcp==2.4.0
+playwright==1.66.1
 python-dotenv==1.2.4
 certifi==2026.11.20

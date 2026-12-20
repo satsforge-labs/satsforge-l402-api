@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import gzip
+import sys
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
@@ -54,9 +56,14 @@ from app.errors import (
     InvalidDomainError,
     InvalidURLError,
     LightningError,
+    RenderError,
+    RenderUnavailableError,
+    SearchError,
     SSRFBlockedError,
+    StateStoreError,
     TooManyRedirectsError,
     UnsupportedContentTypeError,
+    UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
 from app.l402 import L402Service
@@ -72,7 +79,23 @@ from app.main import create_app
 from app.markdown_service import count_words, extract_clean_markdown
 from app.metadata_service import extract_metadata
 from app.models import DnsSslReport
-from app.revenue import RevenueTracker, build_revenue_report
+import sqlite3
+
+from app.render_service import (
+    BrowserRequestGuard,
+    PlaywrightRenderer,
+    RenderedPage,
+    SafeBrowserProxy,
+    extract_structured_data,
+)
+from app.revenue import SatsEurConverter, StateStore, build_revenue_report, sats_to_eur
+from app.search_service import (
+    SearchHit,
+    WebSearchService,
+    parse_html_results,
+    parse_lite_results,
+    resolve_result_url,
+)
 from app.security import (
     FetchedPage,
     PinnedNetworkBackend,
@@ -118,6 +141,23 @@ def _isolate_app_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+def macaroon_payment_id(macaroon_or_challenge: str | dict[str, Any]) -> str:
+    """Return the payment_id embedded in an L402 macaroon or a 402 challenge body."""
+    token = macaroon_or_challenge["macaroon"] if isinstance(macaroon_or_challenge, dict) else macaroon_or_challenge
+    identifier = Macaroon.deserialize(token).identifier
+    if isinstance(identifier, bytes):
+        identifier = identifier.decode("utf-8")
+    return identifier.split(":", 1)[1]
+
+
+def prepaid_session(client: TestClient, amount_sats: int = 100) -> tuple[dict[str, Any], str]:
+    """Create a top-up challenge, activate it, and return (challenge, payment_id)."""
+    challenge = request_challenge(client, "/v1/topup", {"amount_sats": amount_sats})
+    activated = client.post("/v1/topup", json={"amount_sats": amount_sats}, headers=auth_headers(challenge))
+    assert activated.status_code == 200, activated.text
+    return challenge, macaroon_payment_id(challenge)
+
+
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "_env_file": None,
@@ -125,10 +165,16 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "demo_mode": True,
         "demo_preimage": SecretStr(TEST_PREIMAGE),
         "l402_secret_key": SecretStr(TEST_SECRET),
-        "revenue_ledger_path": tmp_path / "revenue.jsonl",
+        "state_db_path": tmp_path / "api_state.db",
+        "revenue_goal_eur": 15.0,
+        "fallback_btc_eur_rate": 75_000.0,
+        "free_calls_per_window": 0,
+        "free_tier_window_seconds": 86_400,
         "rate_limit_requests": 1000,
         "rate_limit_window_seconds": 60,
         "trust_proxy_headers": False,
+        # Tests pin the HTML backend explicitly; production defaults to duckduckgo_lite.
+        "search_backend": "duckduckgo_html",
     }
     values.update(overrides)
     return Settings(**values)
@@ -143,6 +189,24 @@ def make_prod_settings(tmp_path: Path, **overrides: Any) -> Settings:
     }
     values.update(overrides)
     return make_settings(tmp_path, **values)
+
+
+def make_free_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    """Settings with the production free tier enabled (5 calls per 24 hours)."""
+    values: dict[str, Any] = {"free_calls_per_window": 5}
+    values.update(overrides)
+    return make_settings(tmp_path, **values)
+
+
+def offline_converter(settings: Settings, *, rate: float | None = None) -> SatsEurConverter:
+    """EUR converter with no network tickers: fixed rate, no outbound calls."""
+    return SatsEurConverter(rate if rate is not None else settings.fallback_btc_eur_rate, tickers=())
+
+
+def make_app(settings: Settings, **kwargs: Any):
+    """create_app with an offline EUR converter unless a test injects its own."""
+    kwargs.setdefault("eur_converter", offline_converter(settings))
+    return create_app(settings, **kwargs)
 
 
 SAMPLE_ARTICLE_HTML = """<!doctype html>
@@ -376,6 +440,30 @@ def paid_post(
     return client.post(path, json=payload, headers=auth_headers(challenge, preimage))
 
 
+def db_rows(tmp_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    """Read rows straight from the SQLite state database for assertions."""
+    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def db_dump(tmp_path: Path) -> str:
+    """Concatenate every row of every user table as text for secret-leak assertions."""
+    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    try:
+        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
+        chunks: list[str] = []
+        for table in tables:
+            for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+                chunks.append(" ".join(str(value) for value in row))
+        return "\n".join(chunks)
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -385,7 +473,12 @@ def test_env_example_is_valid_demo_configuration() -> None:
     settings = Settings(_env_file=str(PROJECT_ROOT / ".env.example"))
     assert settings.demo_mode is True
     assert settings.public_base_url == "http://localhost:8000"
-    assert settings.revenue_goal_sats == 20000
+    assert settings.revenue_goal_eur == 15.0
+    assert settings.fallback_btc_eur_rate == 75_000.0
+    assert settings.btc_eur_cache_seconds == 900
+    assert settings.render_wait_until == "networkidle"
+    assert settings.search_backend == "duckduckgo_lite"
+    assert settings.state_db_path == Path("data/api_state.db")
     assert settings.trust_proxy_headers is False
     assert settings.demo_preimage.get_secret_value() == TEST_PREIMAGE
     assert settings.lnbits_invoice_key.get_secret_value().startswith("fake-")
@@ -1194,7 +1287,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
     settings = make_settings(tmp_path)
     fetcher = FakeFetcher()
     auditor = FakeAuditor()
-    app = create_app(settings, fetcher=fetcher, auditor=auditor)
+    app = make_app(settings, fetcher=fetcher, auditor=auditor)
     with TestClient(app) as client:
         index = client.get("/")
         assert index.status_code == 200
@@ -1203,8 +1296,13 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         assert {item["path"]: item["price_sats"] for item in index_data["paid_endpoints"]} == {
             "/v1/clean-markdown": 10,
             "/v1/extract-metadata": 5,
+            "/v1/render-extract": 35,
+            "/v1/web-search": 20,
             "/v1/dns-ssl-audit": 15,
         }
+        assert index_data["free_tier"]["calls_per_window"] == 0
+        assert index_data["prepaid_topup"]["amounts_sats"] == [100, 500, 5000]
+        assert index_data["fair_billing"] is True
         assert index_data["discovery"]["llms_txt"] == f"{PUBLIC_BASE}/llms.txt"
         assert index.headers["x-content-type-options"] == "nosniff"
         assert index.headers["x-frame-options"] == "DENY"
@@ -1223,12 +1321,18 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             f"Base URL: {PUBLIC_BASE}",
             "POST /v1/clean-markdown - 10 sats",
             "POST /v1/extract-metadata - 5 sats",
+            "POST /v1/render-extract - 35 sats",
+            "POST /v1/web-search - 20 sats",
             "POST /v1/dns-ssl-audit - 15 sats",
             "WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"",
             "Authorization: L402 <macaroon>:<preimage>",
             "HTTP 402",
             "DEMO_MODE=true",
             "mcp_server.py",
+            "five tools",
+            "Recommended AI-agent workflow",
+            f"POST {PUBLIC_BASE}/v1/topup",
+            "Fair billing",
         ):
             assert needle in text
         assert "http://localhost" not in text
@@ -1243,18 +1347,35 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         assert plugin_data["x-l402"]["prices_sats"] == {
             "/v1/clean-markdown": 10,
             "/v1/extract-metadata": 5,
+            "/v1/render-extract": 35,
+            "/v1/web-search": 20,
             "/v1/dns-ssl-audit": 15,
         }
         assert plugin_data["x-l402"]["demo_mode"] is True
+        assert plugin_data["x-l402"]["prepaid"]["amounts_sats"] == [100, 500, 5000]
+        assert plugin_data["x-l402"]["free_tier"]["header_remaining"] == "X-Free-Calls-Remaining"
+        assert "render-extract" in plugin_data["description_for_model"]
+        assert "web-search" in plugin_data["description_for_model"]
 
         manifest = client.get("/.well-known/mcp.json")
         assert manifest.status_code == 200
         manifest_data = manifest.json()
         assert manifest_data["name"] == "l402-web-tools"
-        assert [tool["name"] for tool in manifest_data["tools"]] == ["clean_markdown", "extract_metadata", "dns_ssl_audit"]
-        assert [tool["price_sats"] for tool in manifest_data["tools"]] == [10, 5, 15]
+        assert [tool["name"] for tool in manifest_data["tools"]] == [
+            "clean_markdown",
+            "extract_metadata",
+            "render_extract",
+            "web_search",
+            "dns_ssl_audit",
+        ]
+        tools_by_name = {tool["name"]: tool for tool in manifest_data["tools"]}
+        assert [tool["price_sats"] for tool in manifest_data["tools"]] == [10, 5, 35, 20, 15]
         assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/clean-markdown"
-        assert manifest_data["tools"][2]["input_schema"]["required"] == ["domain"]
+        assert tools_by_name["dns_ssl_audit"]["input_schema"]["required"] == ["domain"]
+        assert tools_by_name["render_extract"]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
+        assert tools_by_name["render_extract"]["input_schema"]["required"] == ["url"]
+        assert tools_by_name["web_search"]["input_schema"]["required"] == ["query"]
+        assert tools_by_name["web_search"]["price_sats"] == 20
         assert manifest_data["server"]["command"] == "python"
         assert manifest_data["server"]["args"] == ["mcp_server.py"]
         assert manifest_data["server"]["env"]["L402_API_BASE_URL"] == PUBLIC_BASE
@@ -1269,7 +1390,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         schema = openapi_response.json()
         assert schema["servers"] == [{"url": PUBLIC_BASE, "description": "Public base URL"}]
         assert schema["components"]["securitySchemes"]["L402"]["name"] == "Authorization"
-        for path, price in (("/v1/clean-markdown", 10), ("/v1/extract-metadata", 5), ("/v1/dns-ssl-audit", 15)):
+        for path, price in (("/v1/clean-markdown", 10), ("/v1/extract-metadata", 5), ("/v1/render-extract", 35), ("/v1/web-search", 20), ("/v1/dns-ssl-audit", 15)):
             operation = schema["paths"][path]["post"]
             assert operation["x-price-sats"] == price
             assert operation["security"] == [{"L402": []}]
@@ -1278,7 +1399,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             assert "requestBody" in operation
         for free_path in ("/llms.txt", "/.well-known/ai-plugin.json", "/.well-known/mcp.json", "/healthz"):
             assert free_path in schema["paths"]
-        for path in ("/v1/clean-markdown", "/v1/extract-metadata", "/v1/dns-ssl-audit"):
+        for path in ("/v1/clean-markdown", "/v1/extract-metadata", "/v1/render-extract", "/v1/web-search", "/v1/dns-ssl-audit"):
             schema_402 = schema["paths"][path]["post"]["responses"]["402"]["content"]["application/json"]["schema"]
             properties = schema_402["properties"]
             for field in (
@@ -1289,13 +1410,17 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
                 assert field in properties
                 assert field in schema_402["required"] or field == "demo_preimage"
             assert "protocol" not in properties
+        topup_operation = schema["paths"]["/v1/topup"]["post"]
+        assert topup_operation["x-topup-amounts-sats"] == [100, 500, 5000]
+        assert "402" in topup_operation["responses"]
         assert "L402" in schema["info"]["description"]
         assert "DEMO_MODE=true" in schema["info"]["description"]
+        assert "EUR 15.00" in schema["info"]["description"]
 
 
 def test_discovery_production_mode_hides_demo_details(tmp_path: Path) -> None:
     settings = make_prod_settings(tmp_path)
-    app = create_app(settings, lightning_backend=FakeLightningBackend(), fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, lightning_backend=FakeLightningBackend(), fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         assert client.get("/healthz").json()["demo_mode"] is False
         llms = client.get("/llms.txt").text
@@ -1320,7 +1445,7 @@ def test_discovery_production_mode_hides_demo_details(tmp_path: Path) -> None:
 )
 def test_paid_endpoints_return_402_with_clear_l402_challenge(tmp_path: Path, path: str, payload: dict[str, Any], price: int) -> None:
     settings = make_settings(tmp_path)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         response = client.post(path, json=payload)
         assert response.status_code == 402
@@ -1365,7 +1490,7 @@ def test_paid_endpoints_return_402_with_clear_l402_challenge(tmp_path: Path, pat
 def test_demo_paid_flow_clean_markdown_logs_revenue_and_blocks_replay(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     fetcher = FakeFetcher()
-    app = create_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
     with TestClient(app) as client:
         challenge = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         response = client.post(
@@ -1388,15 +1513,15 @@ def test_demo_paid_flow_clean_markdown_logs_revenue_and_blocks_replay(tmp_path: 
         assert "x-revenue-milestone" not in response.headers
         assert len(fetcher.calls) == 1 and fetcher.calls[0] == {"url": "https://example.com/article", "require_html": True}
 
-        ledger_lines = (tmp_path / "revenue.jsonl").read_text(encoding="utf-8").strip().splitlines()
-        assert len(ledger_lines) == 1
-        record = json.loads(ledger_lines[0])
+        rows = db_rows(tmp_path, "SELECT * FROM payments")
+        assert len(rows) == 1
+        record = rows[0]
         assert record["endpoint"] == "/v1/clean-markdown"
         assert record["amount_sats"] == 10
         assert record["provider"] == "demo"
         assert record["payment_hash"] == TEST_PAYMENT_HASH
         assert "preimage" not in json.dumps(record).lower()
-        assert "preimage" not in ledger_lines[0]
+        assert TEST_PREIMAGE not in db_dump(tmp_path)
 
         replay = client.post(
             "/v1/clean-markdown",
@@ -1406,16 +1531,15 @@ def test_demo_paid_flow_clean_markdown_logs_revenue_and_blocks_replay(tmp_path: 
         assert replay.status_code == 402
         assert replay.json()["reason"] == "token_already_used"
         assert replay.headers["www-authenticate"].startswith("L402 ")
-        records = [json.loads(line) for line in (tmp_path / "revenue.jsonl").read_text(encoding="utf-8").splitlines()]
-        assert len(records) == 1
-        assert app.state.revenue.total_sats == 10
-        assert app.state.revenue.payment_count == 1
+        assert len(db_rows(tmp_path, "SELECT * FROM payments")) == 1
+        assert app.state.store.total_sats == 10
+        assert app.state.store.payment_count == 1
 
 
 def test_demo_paid_flow_extract_metadata(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     fetcher = FakeFetcher(html=METADATA_HTML)
-    app = create_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
     url = "https://example.com/articles/1"
     with TestClient(app) as client:
         challenge = request_challenge(client, "/v1/extract-metadata", {"url": url})
@@ -1433,13 +1557,13 @@ def test_demo_paid_flow_extract_metadata(tmp_path: Path) -> None:
             "https://other.org/path?x=1#frag",
         ]
         assert response.headers["x-l402-paid-sats"] == "5"
-        assert app.state.revenue.total_sats == 5
+        assert app.state.store.total_sats == 5
 
 
 def test_demo_paid_flow_dns_ssl_audit(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     auditor = FakeAuditor()
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=auditor)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=auditor)
     with TestClient(app) as client:
         challenge = request_challenge(client, "/v1/dns-ssl-audit", {"domain": "Example.COM"})
         response = client.post("/v1/dns-ssl-audit", json={"domain": "Example.COM"}, headers=auth_headers(challenge))
@@ -1451,12 +1575,12 @@ def test_demo_paid_flow_dns_ssl_audit(tmp_path: Path) -> None:
         assert data["tls"]["issuer"] == "DigiCert Inc"
         assert response.headers["x-l402-paid-sats"] == "15"
         assert auditor.calls == ["Example.COM"]
-        assert app.state.revenue.total_sats == 15
+        assert app.state.store.total_sats == 15
 
 
 def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=1000)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         challenge = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         url_payload = {"url": "https://example.com/article"}
@@ -1494,17 +1618,16 @@ def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> N
         assert wrong_price.json()["reason"] == "token_wrong_price"
 
         # None of the rejected tokens consumed the valid challenge or produced revenue.
-        assert app.state.revenue.total_sats == 0
+        assert app.state.store.total_sats == 0
         valid = client.post("/v1/clean-markdown", json=url_payload, headers=auth_headers(challenge))
         assert valid.status_code == 200
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
 
 
 async def test_l402_service_expiry_macaroons_and_invalid_backend_invoice(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, invoice_expiry_seconds=300)
     clock = [1_700_000_000.0]
-    revenue = RevenueTracker(tmp_path / "service-ledger.jsonl", 20_000)
-    service = L402Service(settings, DemoBackend(TEST_PREIMAGE), revenue, now_fn=lambda: clock[0])
+    service = L402Service(settings, DemoBackend(TEST_PREIMAGE), now_fn=lambda: clock[0])
     spec = ENDPOINTS_BY_PATH["/v1/clean-markdown"]
 
     challenge = await service.create_challenge(spec)
@@ -1517,17 +1640,36 @@ async def test_l402_service_expiry_macaroons_and_invalid_backend_invoice(tmp_pat
     assert caveat_keys == {"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"}
     assert macaroon.identifier == "l402:" + dict(c.caveat_id.split("=", 1) for c in macaroon.caveats)["payment_id"]
 
+    parsed = service.parse_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}")
+    assert parsed.valid is True and parsed.kind == "single"
+    assert parsed.resource == spec.path and parsed.amount_sats == 10
+    assert parsed.preimage == TEST_PREIMAGE
+    check = await service.check_settlement(parsed)
+    assert check.ok is True
+
+    wrong_preimage = service.parse_authorization(f"L402 {challenge.macaroon}:{'0' * 64}")
+    assert wrong_preimage.valid is False and wrong_preimage.reason == "invalid_preimage"
+
     clock[0] += 301
-    expired = await service.verify_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}", spec)
+    expired = service.parse_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}")
     assert expired.valid is False and expired.reason == "token_expired"
-    assert revenue.total_sats == 0
+
+    topup = await service.create_topup_challenge(100)
+    assert topup.kind == "prepaid" and topup.price_sats == 100 and topup.resource == "/v1/topup"
+    assert topup.invoice_expires_at == 1_700_000_301 + 300
+    assert topup.expires_at == 1_700_000_301 + settings.prepaid_macaroon_expiry_seconds
+    topup_macaroon = Macaroon.deserialize(topup.macaroon)
+    assert {c.caveat_id.split("=", 1)[0] for c in topup_macaroon.caveats} == {
+        "kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"
+    }
+    topup_parsed = service.parse_authorization(f"L402 {topup.macaroon}:{TEST_PREIMAGE}")
+    assert topup_parsed.valid is True and topup_parsed.kind == "prepaid"
+    assert topup_parsed.resource == "prepaid" and topup_parsed.amount_sats == 100
+    with pytest.raises(ValueError):
+        await service.create_topup_challenge(7)
 
     fresh = await service.create_challenge(spec)
-    ok = await service.verify_authorization(f"L402 {fresh.macaroon}:{TEST_PREIMAGE}", spec)
-    assert ok.valid is True and ok.total_sats == 10
-    replay = await service.verify_authorization(f"L402 {fresh.macaroon}:{TEST_PREIMAGE}", spec)
-    assert replay.valid is False and replay.reason == "token_already_used"
-    assert revenue.total_sats == 10
+    assert service.parse_authorization(f"L402 {fresh.macaroon}:{TEST_PREIMAGE}").valid is True
 
     class BadInvoiceBackend:
         provider_name = "bad"
@@ -1541,7 +1683,7 @@ async def test_l402_service_expiry_macaroons_and_invalid_backend_invoice(tmp_pat
         async def close(self) -> None:
             return None
 
-    bad_service = L402Service(settings, BadInvoiceBackend(), RevenueTracker(tmp_path / "bad-ledger.jsonl", 100))
+    bad_service = L402Service(settings, BadInvoiceBackend())
     with pytest.raises(LightningError):
         await bad_service.create_challenge(spec)
 
@@ -1551,7 +1693,7 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
     backend = FakeLightningBackend()
     fetcher = FakeFetcher()
     auditor = FakeAuditor()
-    app = create_app(settings, lightning_backend=backend, fetcher=fetcher, auditor=auditor)
+    app = make_app(settings, lightning_backend=backend, fetcher=fetcher, auditor=auditor)
     payload = {"url": "https://example.com/article"}
     with TestClient(app) as client:
         first = client.post("/v1/clean-markdown", json=payload)
@@ -1572,9 +1714,9 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         assert paid.status_code == 200, paid.text
         assert paid.headers["x-l402-paid-sats"] == "10"
         assert backend.status_calls == 1
-        assert app.state.revenue.total_sats == 10
-        record = json.loads((tmp_path / "revenue.jsonl").read_text(encoding="utf-8").splitlines()[0])
-        assert record["provider"] == "fake"
+        assert app.state.store.total_sats == 10
+        rows = db_rows(tmp_path, "SELECT * FROM payments")
+        assert len(rows) == 1 and rows[0]["provider"] == "fake"
 
         # Unpaid invoice: valid macaroon + preimage, backend says not settled.
         backend.paid = False
@@ -1582,7 +1724,7 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         unpaid = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {unpaid_challenge['macaroon']}:{TEST_PREIMAGE}"})
         assert unpaid.status_code == 402
         assert unpaid.json()["reason"] == "payment_not_settled"
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
 
         # Backend says paid but returns a different preimage.
         backend.paid = True
@@ -1591,7 +1733,7 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         mismatch = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {mismatch_challenge['macaroon']}:{TEST_PREIMAGE}"})
         assert mismatch.status_code == 402
         assert mismatch.json()["reason"] == "invalid_preimage"
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
         backend.status_preimage = TEST_PREIMAGE
 
         # Invoice creation failure -> 503.
@@ -1608,7 +1750,7 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         failed = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {fail_challenge['macaroon']}:{TEST_PREIMAGE}"})
         assert failed.status_code == 503
         assert failed.json()["error"] == "lightning_unavailable"
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
         backend.fail_status = False
 
     assert backend.closed is True
@@ -1616,98 +1758,117 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
     assert auditor.closed is True
 
 
-async def test_revenue_tracker_goal_boundary_logging_persistence_and_report(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    ledger = tmp_path / "nested" / "revenue.jsonl"
-    tracker = RevenueTracker(ledger, goal_sats=20, goal_label="EUR 15 Level 1 goal")
+def test_state_store_eur_goal_boundary_logging_persistence_and_report(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "nested" / "api_state.db"
+    # At 1,000,000 EUR/BTC: 20 sats = EUR 0.20 exactly (not exceeded), 21 sats crosses.
+    store = StateStore(db, 0.20, fallback_btc_eur_rate=1_000_000.0)
 
-    async def record(payment_id: str, amount: int, endpoint: str = "/v1/clean-markdown") -> Any:
-        return await tracker.record_payment(
+    def pay(payment_id: str, amount: int, endpoint: str = "/v1/clean-markdown") -> Any:
+        state = store.reserve_token(
             payment_id=payment_id,
             payment_hash=TEST_PAYMENT_HASH,
             endpoint=endpoint,
             amount_sats=amount,
             provider="demo",
         )
+        assert state == "reserved"
+        return store.settle_token(payment_id, btc_eur_rate=1_000_000.0)
 
     with caplog.at_level(logging.WARNING, logger="app.revenue"):
-        first = await record("pay-1", 5)
-        assert first.recorded is True and first.total_sats == 5 and first.milestone_reached_now is False
-        duplicate = await record("pay-1", 5)
-        assert duplicate.recorded is False and duplicate.total_sats == 5
-        second = await record("pay-2", 15)
-        assert second.recorded is True and second.total_sats == 20 and second.milestone_reached_now is False
-        assert tracker.is_consumed("pay-1") and tracker.is_consumed("pay-2")
+        first = pay("pay-1", 5)
+        assert first.total_sats == 5 and first.total_eur == pytest.approx(0.05)
+        assert first.milestone_reached_now is False
+        assert store.reserve_token(
+            payment_id="pay-1", payment_hash=TEST_PAYMENT_HASH, endpoint="/v1/clean-markdown", amount_sats=5, provider="demo"
+        ) == "already_used"
+        assert store.settle_token("pay-1", btc_eur_rate=1_000_000.0) is None
+        second = pay("pay-2", 15)
+        assert second.total_sats == 20 and second.milestone_reached_now is False
         assert "REVENUE MILESTONE REACHED" not in caplog.text
 
-        crossing = await record("pay-3", 1, "/v1/extract-metadata")
-        assert crossing.recorded is True and crossing.total_sats == 21 and crossing.milestone_reached_now is True
+        crossing = pay("pay-3", 1, "/v1/extract-metadata")
+        assert crossing.total_sats == 21 and crossing.total_eur == pytest.approx(0.21)
+        assert crossing.milestone_reached_now is True
         assert "REVENUE MILESTONE REACHED" in caplog.text
-        assert "21 sats" in caplog.text and "20 sats" in caplog.text and "EUR 15 Level 1 goal" in caplog.text
+        assert "21 sats" in caplog.text and "EUR 0.2100" in caplog.text and "EUR 0.20 goal" in caplog.text
 
-        after = await record("pay-4", 10)
-        assert after.recorded is True and after.total_sats == 31 and after.milestone_reached_now is False
+        after = pay("pay-4", 10)
+        assert after.total_sats == 31 and after.milestone_reached_now is False
 
-    milestone_messages = [msg for msg in caplog.messages if "REVENUE MILESTONE REACHED" in msg]
-    assert len(milestone_messages) == 1
+    assert len([msg for msg in caplog.messages if "REVENUE MILESTONE REACHED" in msg]) == 1
 
-    stored = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
-    assert len(stored) == 4
-    assert sum(item["amount_sats"] for item in stored) == 31
-    assert all("preimage" not in line.lower() for line in ledger.read_text(encoding="utf-8").splitlines())
+    conn = sqlite3.connect(str(db))
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 4
+        assert conn.execute("SELECT SUM(amount_sats) FROM payments").fetchone()[0] == 31
+    finally:
+        conn.close()
 
-    # A malformed trailing line is ignored on reload.
-    with ledger.open("a", encoding="utf-8") as handle:
-        handle.write("not-json\n")
-    reloaded = RevenueTracker(ledger, goal_sats=20)
-    assert reloaded.total_sats == 31
-    assert reloaded.payment_count == 4
+    # Persistence across instances: totals, consumed tokens and the milestone flag survive.
+    reloaded = StateStore(db, 0.20, fallback_btc_eur_rate=1_000_000.0)
+    assert reloaded.total_sats == 31 and reloaded.payment_count == 4
     assert reloaded.is_consumed("pay-3")
-    duplicate_after_reload = await reloaded.record_payment(
+    assert reloaded.reserve_token(
         payment_id="pay-3", payment_hash=TEST_PAYMENT_HASH, endpoint="/v1/clean-markdown", amount_sats=1, provider="demo"
-    )
-    assert duplicate_after_reload.recorded is False
+    ) == "already_used"
     assert reloaded.total_sats == 31
+    assert len([msg for msg in caplog.messages if "REVENUE MILESTONE REACHED" in msg]) == 1
 
-    report = build_revenue_report(ledger, 20)
-    assert report["payments"] == 4
-    assert report["total_sats"] == 31
-    assert report["goal_sats"] == 20
-    assert report["goal_exceeded"] is True
-    assert report["sats_remaining_to_goal"] == 0
-    assert report["per_endpoint"]["/v1/clean-markdown"] == {"payments": 3, "sats": 31 - 1}
-    assert report["per_endpoint"]["/v1/extract-metadata"] == {"payments": 1, "sats": 1}
+    report = reloaded.report(btc_eur_rate=1_000_000.0, rate_source="fallback")
+    assert report["payments"] == 4 and report["total_sats"] == 31
+    assert report["total_eur"] == pytest.approx(0.31)
+    assert report["goal_eur"] == 0.20 and report["goal_exceeded"] is True
+    assert report["eur_remaining_to_goal"] == 0.0
+    assert report["goal_sats_equivalent"] == pytest.approx(20.0)
+    assert report["per_endpoint"]["/v1/clean-markdown"] == {"payments": 3, "sats": 30, "eur": 0.3}
+    assert report["per_endpoint"]["/v1/extract-metadata"] == {"payments": 1, "sats": 1, "eur": 0.01}
+    cli_report = build_revenue_report(db, 0.20, btc_eur_rate=1_000_000.0)
+    assert cli_report["total_sats"] == 31 and cli_report["goal_exceeded"] is True
+    assert TEST_PREIMAGE not in db_dump(tmp_path)
 
 
-def test_api_revenue_goal_milestone_is_logged_and_returned_as_header(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    settings = make_settings(tmp_path, revenue_goal_sats=20, rate_limit_requests=1000)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+def test_api_eur_milestone_is_logged_and_returned_as_header(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # 1,000,000 EUR/BTC and EUR 0.20 goal: 30 sats = EUR 0.30 crosses the goal.
+    settings = make_settings(
+        tmp_path,
+        revenue_goal_eur=0.20,
+        fallback_btc_eur_rate=1_000_000.0,
+        rate_limit_requests=1000,
+    )
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    article = {"url": "https://example.com/article"}
     with TestClient(app) as client:
         with caplog.at_level(logging.WARNING, logger="app.revenue"):
-            first = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"}, headers=auth_headers(request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})))
+            first = client.post("/v1/clean-markdown", json=article, headers=auth_headers(request_challenge(client, "/v1/clean-markdown", article)))
             assert first.status_code == 200
             assert "x-revenue-milestone" not in first.headers
-            second = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}, headers=auth_headers(request_challenge(client, "/v1/extract-metadata", {"url": "https://example.com/article"})))
+            second = client.post("/v1/extract-metadata", json=article, headers=auth_headers(request_challenge(client, "/v1/extract-metadata", article)))
             assert second.status_code == 200
             assert "x-revenue-milestone" not in second.headers
             assert "REVENUE MILESTONE REACHED" not in caplog.text
 
             third = client.post("/v1/dns-ssl-audit", json={"domain": "example.com"}, headers=auth_headers(request_challenge(client, "/v1/dns-ssl-audit", {"domain": "example.com"})))
             assert third.status_code == 200
-            assert third.headers["x-revenue-milestone"] == "level-1-20-sats"
+            assert third.headers["x-revenue-milestone"] == "level-1-0.20-eur"
             assert "REVENUE MILESTONE REACHED" in caplog.text
-            assert "30 sats" in caplog.text
+            assert "30 sats" in caplog.text and "EUR 0.3000" in caplog.text
+            assert "EUR 0.20 goal" in caplog.text
+            assert TEST_PREIMAGE not in caplog.text
 
-            fourth = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}, headers=auth_headers(request_challenge(client, "/v1/extract-metadata", {"url": "https://example.com/article"})))
+            fourth = client.post("/v1/extract-metadata", json=article, headers=auth_headers(request_challenge(client, "/v1/extract-metadata", article)))
             assert fourth.status_code == 200
             assert "x-revenue-milestone" not in fourth.headers
             assert len([msg for msg in caplog.messages if "REVENUE MILESTONE REACHED" in msg]) == 1
-        assert app.state.revenue.total_sats == 35
-        assert app.state.revenue.payment_count == 4
+        assert app.state.store.total_sats == 35
+        assert app.state.store.payment_count == 4
 
 
 def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=2, rate_limit_window_seconds=60, trust_proxy_headers=True)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         ip_a = {"CF-Connecting-IP": "203.0.113.10"}
         first = client.get("/healthz", headers=ip_a)
@@ -1742,7 +1903,7 @@ def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> Non
 
 def test_rate_limit_ignores_spoofed_headers_when_proxy_headers_are_not_trusted(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=2, trust_proxy_headers=False)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.1"}).status_code == 200
         assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 200
@@ -1752,7 +1913,7 @@ def test_rate_limit_ignores_spoofed_headers_when_proxy_headers_are_not_trusted(t
 
 def test_max_payload_size_is_one_mebibyte(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     base = b'{"url":"https://example.com/article"}'
     with TestClient(app) as client:
         over_limit = base + b" " * (1_048_577 - len(base))
@@ -1763,7 +1924,7 @@ def test_max_payload_size_is_one_mebibyte(tmp_path: Path) -> None:
             "message": "Request body exceeds the maximum size of 1048576 bytes.",
             "max_bytes": 1048576,
         }
-        assert app.state.revenue.total_sats == 0
+        assert app.state.store.total_sats == 0
 
         challenge = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         exact_limit = base + b" " * (1_048_576 - len(base))
@@ -1783,12 +1944,12 @@ def test_max_payload_size_is_one_mebibyte(tmp_path: Path) -> None:
             headers={"Content-Type": "application/json"},
         )
         assert blocked.status_code == 413
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
 
 
 def test_ssrf_checks_block_private_targets_at_the_api_boundary(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=1000)
-    app = create_app(settings)  # real SafeFetcher and real DnsSslAuditor
+    app = make_app(settings)  # real SafeFetcher and real DnsSslAuditor
     with TestClient(app) as client:
         for url, expected_status, expected_error in (
             ("http://127.0.0.1/secret", 403, "ssrf_blocked"),
@@ -1816,7 +1977,7 @@ def test_ssrf_checks_block_private_targets_at_the_api_boundary(tmp_path: Path) -
 
 def test_validation_errors_are_machine_readable_and_do_not_leak_large_inputs(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=1000)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         for body, expected_type, expected_loc in (
             ({"url": 123}, "string_type", ["body", "url"]),
@@ -1848,7 +2009,7 @@ def test_validation_errors_are_machine_readable_and_do_not_leak_large_inputs(tmp
 
 def test_unknown_routes_methods_and_trailing_slash(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=1000)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         not_found = client.get("/v1/unknown")
         assert not_found.status_code == 404
@@ -1863,7 +2024,7 @@ def test_unknown_routes_methods_and_trailing_slash(tmp_path: Path) -> None:
         assert redirect.status_code in (301, 302, 307, 308)
         assert redirect.headers["location"].endswith("/v1/clean-markdown")
         assert redirect.status_code != 402
-        assert app.state.revenue.total_sats == 0
+        assert app.state.store.total_sats == 0
 
         followed = client.post("/v1/clean-markdown/", json={"url": "https://example.com/a"})
         assert followed.status_code == 402
@@ -1873,7 +2034,7 @@ def test_unexpected_errors_return_generic_json_500_without_leaking_details(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     settings = make_settings(tmp_path)
-    app = create_app(
+    app = make_app(
         settings,
         fetcher=FakeFetcher(error=RuntimeError("secret-internal-detail")),
         auditor=FakeAuditor(),
@@ -1892,14 +2053,15 @@ def test_unexpected_errors_return_generic_json_500_without_leaking_details(
     assert response.headers["referrer-policy"] == "no-referrer"
     assert "geolocation=()" in response.headers["permissions-policy"]
     assert response.headers["cache-control"] == "no-store"
-    assert app.state.revenue.total_sats == 10
+    # Fair billing: a 500 response leaves the single-use token unspent and books nothing.
+    assert app.state.store.total_sats == 0
+    assert app.state.store.payment_count == 0
     assert "Unhandled error while processing POST /v1/clean-markdown" in caplog.text
 
 
 def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, rate_limit_requests=1000)
-    app = create_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
-    ledger = tmp_path / "revenue.jsonl"
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
         payload_ok = {"url": "https://example.com/article"}
         # Without Authorization the paywall still answers 402 first, even for invalid input.
@@ -1927,19 +2089,18 @@ def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(
         assert malformed.status_code == 422 and malformed.json()["error"] == "validation_error"
 
         # None of the rejected requests redeemed the token or booked revenue.
-        assert app.state.revenue.total_sats == 0
-        assert app.state.revenue.payment_count == 0
-        assert not ledger.exists()
+        assert app.state.store.total_sats == 0
+        assert app.state.store.payment_count == 0
 
         # The same token still works with corrected input, and is single-use afterwards.
         ok = client.post("/v1/clean-markdown", json=payload_ok, headers=headers)
         assert ok.status_code == 200, ok.text
         assert ok.headers["x-l402-paid-sats"] == "10"
-        assert app.state.revenue.total_sats == 10
-        assert app.state.revenue.payment_count == 1
+        assert app.state.store.total_sats == 10
+        assert app.state.store.payment_count == 1
         again = client.post("/v1/clean-markdown", json=payload_ok, headers=headers)
         assert again.status_code == 402 and again.json()["reason"] == "token_already_used"
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
 
         # Domain validation happens before redemption as well.
         domain_challenge = request_challenge(client, "/v1/dns-ssl-audit", {"domain": "example.com"})
@@ -1948,10 +2109,10 @@ def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(
             "/v1/dns-ssl-audit", json={"domain": "https://example.com"}, headers=domain_headers
         )
         assert bad_domain.status_code == 400 and bad_domain.json()["error"] == "invalid_domain"
-        assert app.state.revenue.total_sats == 10
+        assert app.state.store.total_sats == 10
         good_domain = client.post("/v1/dns-ssl-audit", json={"domain": "example.com"}, headers=domain_headers)
         assert good_domain.status_code == 200 and good_domain.headers["x-l402-paid-sats"] == "15"
-        assert app.state.revenue.total_sats == 25
+        assert app.state.store.total_sats == 25
 
 
 # ---------------------------------------------------------------------------
@@ -2123,27 +2284,25 @@ async def test_alby_nwc_backend_adapter_maps_requests_and_responses() -> None:
 
 async def test_mcp_client_handles_demo_402_flow_against_the_api(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
-    app = create_app(settings, fetcher=FakeFetcher(html=SAMPLE_ARTICLE_HTML), auditor=FakeAuditor())
+    app = make_app(settings, fetcher=FakeFetcher(html=SAMPLE_ARTICLE_HTML), auditor=FakeAuditor())
     transport = httpx.ASGITransport(app=app)
     client = mcp_server.L402Client(base_url=PUBLIC_BASE, transport=transport, demo_preimage="", nwc_url="", max_price_sats=100)
 
     clean = await client.post_paid("/v1/clean-markdown", {"url": "https://example.com/article"})
     assert clean["title"] == "Paginatitel - Voorbeeldsite"
     assert "# Grote kop" in clean["markdown"]
-    assert app.state.revenue.total_sats == 10
+    assert app.state.store.total_sats == 10
 
     metadata = await client.post_paid("/v1/extract-metadata", {"url": "https://example.com/article"})
     assert metadata["title"] == "Paginatitel - Voorbeeldsite"
     assert isinstance(metadata["external_links"], list)
-    assert app.state.revenue.total_sats == 15
+    assert app.state.store.total_sats == 15
 
     audit = await client.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"})
     assert audit["score"] == 100
-    assert app.state.revenue.total_sats == 30
-    assert app.state.revenue.payment_count == 3
-
-    lines = (tmp_path / "revenue.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 3
+    assert app.state.store.total_sats == 30
+    assert app.state.store.payment_count == 3
+    assert len(db_rows(tmp_path, "SELECT * FROM payments")) == 3
 
 
 async def test_mcp_real_payment_requires_wallet_honors_cap_and_uses_payer() -> None:
@@ -2246,6 +2405,14 @@ async def test_mcp_client_rejects_invalid_input_before_contacting_the_api() -> N
         ("/v1/extract-metadata", {"url": "http://localhost/"}),
         ("/v1/dns-ssl-audit", {"domain": "https://example.com"}),
         ("/v1/dns-ssl-audit", {"domain": "localhost"}),
+        ("/v1/web-search", {"query": "x" * 201}),
+        ("/v1/web-search", {"query": "ok", "max_results": 11}),
+        ("/v1/web-search", {"query": "bad\x00query"}),
+        ("/v1/web-search", {"query": "ok", "max_results": 0}),
+        ("/v1/render-extract", {"url": "https://example.com", "selectors": {"x": "div["}}),
+        ("/v1/render-extract", {"url": "http://169.254.169.254/"}),
+        ("/v1/render-extract", {"url": "https://example.com", "selectors": {"k": 3}}),
+        ("/v1/render-extract", {"url": "https://example.com", "selectors": {f"s{i}": "div" for i in range(21)}}),
     ):
         with pytest.raises(mcp_server.InvalidInputError):
             await client.post_paid(path, payload)
@@ -2266,13 +2433,2152 @@ async def test_mcp_tools_surface_actionable_errors_to_the_agent() -> None:
     assert "invalid_domain" in str(exc_info.value)
 
 
-async def test_mcp_server_exposes_three_tools_with_prices() -> None:
+async def test_mcp_server_exposes_five_tools_with_prices() -> None:
     tools = await mcp_server.mcp.list_tools()
     by_name = {tool.name: tool for tool in tools}
-    assert set(by_name) == {"clean_markdown", "extract_metadata", "dns_ssl_audit"}
+    assert set(by_name) == {"clean_markdown", "extract_metadata", "render_extract", "web_search", "dns_ssl_audit"}
     assert by_name["clean_markdown"].input_schema["required"] == ["url"]
     assert by_name["extract_metadata"].input_schema["required"] == ["url"]
+    assert by_name["render_extract"].input_schema["required"] == ["url"]
+    assert by_name["web_search"].input_schema["required"] == ["query"]
     assert by_name["dns_ssl_audit"].input_schema["required"] == ["domain"]
     assert "10 sats" in by_name["clean_markdown"].description
     assert "5 sats" in by_name["extract_metadata"].description
+    assert "35 sats" in by_name["render_extract"].description
+    assert "20 sats" in by_name["web_search"].description
     assert "15 sats" in by_name["dns_ssl_audit"].description
+
+# ---------------------------------------------------------------------------
+# Level 1.1 helpers and fixtures
+# ---------------------------------------------------------------------------
+
+JS_RENDERED_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <title>Rendered Shop</title>
+  <meta property="og:title" content="Rendered OG">
+  <meta property="og:type" content="product">
+  <link rel="canonical" href="/shop">
+  <script type="application/ld+json">{"@type":"Product","name":"Widget"}</script>
+</head>
+<body>
+  <main>
+    <h1>Rendered heading</h1>
+    <p>Loaded by JavaScript after hydration with extra words.</p>
+    <span class="price">€19.99</span>
+    <h2 class="title">Alpha</h2>
+    <h2 class="title">Beta</h2>
+    <a href="https://other.test/x">Other site</a>
+  </main>
+</body>
+</html>
+"""
+
+DDG_HTML = """<html><body>
+<div class="result result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ads.test">Ad result</a><div class="result__snippet">Buy now</div></div>
+<div class="result results_links"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Falpha%3Fx%3D1&amp;rut=abc">Alpha Result</a></h2><a class="result__snippet" href="#">Alpha <b>snippet</b> text</a></div>
+<div class="result results_links"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Falpha%3Fx%3D1">Alpha Duplicate</a></h2><div class="result__snippet">Dup</div></div>
+<div class="result results_links"><h2><a class="result__a" href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F127.0.0.1%2Fsecret">Local Admin</a></h2><div class="result__snippet">Should drop</div></div>
+<div class="result results_links"><h2><a class="result__a" href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F">Metadata</a></h2><div class="result__snippet">Drop</div></div>
+<div class="result results_links"><h2><a class="result__a" href="file:///etc/passwd">File scheme</a></h2><div class="result__snippet">Drop</div></div>
+<div class="result results_links"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fbeta">Beta Result</a></h2><div class="result__snippet">Beta snippet</div></div>
+<div class="result results_links"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.net%2Fgamma%3Fa%3D1%26b%3D2">Gamma</a></h2><div class="result__snippet">Gamma snippet</div></div>
+</body></html>
+"""
+
+DDG_LITE_HTML = """<html><body><table>
+<tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flite.example%2Fone">Lite One</a></td></tr>
+<tr><td class="result-snippet">Lite one snippet</td></tr>
+<tr><td><a class="result-link" href="https://duckduckgo.com/l/?uddg=http%3A%2F%2F10.0.0.5%2Ftwo">Local Two</a></td></tr>
+<tr><td class="result-snippet">Should drop</td></tr>
+<tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Flite.example%2Fthree">Lite Three</a></td></tr>
+<tr><td class="result-snippet">Lite three snippet</td></tr>
+</table></body></html>
+"""
+
+
+class FakeRenderer:
+    def __init__(
+        self,
+        *,
+        html: str = JS_RENDERED_HTML,
+        final_url: str | None = None,
+        error: Exception | None = None,
+        delay: float = 0.0,
+        status_code: int = 200,
+    ) -> None:
+        self.html = html
+        self.final_url = final_url
+        self.error = error
+        self.delay = delay
+        self.status_code = status_code
+        self.calls: list[tuple[str, Any]] = []
+        self.closed = False
+
+    async def render(self, url: str, selectors: dict[str, Any] | None = None) -> RenderedPage:
+        self.calls.append((url, selectors))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None:
+            raise self.error
+        structured = extract_structured_data(self.html, selectors) if selectors else None
+        return RenderedPage(
+            requested_url=url.strip(),
+            url=self.final_url or url.strip(),
+            status_code=self.status_code,
+            html=self.html,
+            structured=structured,
+            render_time_ms=42,
+        )
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class SlowFetcher(FakeFetcher):
+    def __init__(self, *, delay: float = 0.05, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.delay = delay
+
+    async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+        await asyncio.sleep(self.delay)
+        return await super().fetch(url, require_html=require_html)
+
+
+class RoutingFetcher(FakeFetcher):
+    """Return DuckDuckGo HTML for search URLs and the sample article for everything else."""
+
+    async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+        if "duckduckgo.com" in url:
+            self.calls.append({"url": url, "require_html": require_html})
+            return FetchedPage(
+                requested_url=url,
+                url=url,
+                status_code=200,
+                content_type="text/html",
+                text=DDG_HTML,
+                size_bytes=len(DDG_HTML),
+            )
+        return await super().fetch(url, require_html=require_html)
+
+
+def make_resolver(mapping: dict[str, list[str]], *, mutable: dict[str, list[str]] | None = None) -> SafeResolver:
+    table = mutable if mutable is not None else mapping
+
+    def resolve(host: str, port: int) -> list[str]:
+        return list(table.get(host.lower(), []))
+
+    return SafeResolver(resolve_fn=resolve, timeout=1.0)
+
+
+def make_macaroon(
+    identifier: str,
+    caveats: dict[str, str],
+    *,
+    key: str = TEST_SECRET,
+    extra: list[str] | None = None,
+) -> str:
+    macaroon = Macaroon(location=PUBLIC_BASE, identifier=identifier, key=key)
+    for name, value in caveats.items():
+        macaroon.add_first_party_caveat(f"{name}={value}")
+    for item in extra or []:
+        macaroon.add_first_party_caveat(item)
+    return macaroon.serialize()
+
+
+# ---------------------------------------------------------------------------
+# Free tier (5 calls per 24 hours)
+# ---------------------------------------------------------------------------
+
+
+def test_free_tier_five_calls_then_402_headers_and_persistence(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    fetcher = FakeFetcher()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        for index in range(5):
+            response = client.post("/v1/clean-markdown", json=payload)
+            assert response.status_code == 200, response.text
+            assert response.headers["x-free-calls-remaining"] == str(4 - index)
+            assert response.headers["x-free-calls-limit"] == "5"
+            assert int(response.headers["x-free-calls-reset"]) >= 1
+            assert "x-l402-paid-sats" not in response.headers
+            assert response.headers["cache-control"] == "no-store"
+        sixth = client.post("/v1/clean-markdown", json=payload)
+        assert sixth.status_code == 402, sixth.text
+        assert sixth.json()["reason"] == "free_tier_exhausted"
+        assert sixth.json()["price_sats"] == 10
+        assert sixth.json()["demo_preimage"] == TEST_PREIMAGE
+        assert sixth.headers["x-free-calls-remaining"] == "0"
+        assert int(sixth.headers["x-free-calls-reset"]) >= 1
+        assert sixth.headers["www-authenticate"].startswith("L402 macaroon=\"")
+        assert len(fetcher.calls) == 5
+        assert app.state.store.total_sats == 0
+        assert app.state.store.payment_count == 0
+        rows = db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM free_calls GROUP BY status")
+        assert rows == [{"status": "used", "n": 5}]
+
+    # A new worker process on the same database keeps the used quota.
+    app2 = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app2) as client:
+        blocked = client.post("/v1/clean-markdown", json=payload)
+        assert blocked.status_code == 402
+        assert blocked.json()["reason"] == "free_tier_exhausted"
+
+
+def test_free_tier_invalid_input_and_upstream_failures_do_not_use_calls(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    fetcher = FakeFetcher()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        assert client.post("/v1/clean-markdown", json={"url": 123}).status_code == 422
+        assert app.state.store.free_quota("testclient").remaining == 5
+        assert client.post("/v1/clean-markdown", json={"url": "http://127.0.0.1/"}).status_code == 403
+        assert app.state.store.free_quota("testclient").remaining == 5
+
+        fetcher.error = FetchError("upstream down")
+        assert client.post("/v1/clean-markdown", json=payload).status_code == 502
+        assert app.state.store.free_quota("testclient").remaining == 5
+        fetcher.error = UpstreamTimeoutError("too slow")
+        assert client.post("/v1/clean-markdown", json=payload).status_code == 504
+        assert app.state.store.free_quota("testclient").remaining == 5
+        # A 422 extraction error after a successful fetch is also not billed.
+        fetcher.error = None
+        fetcher._html = "<html><head><title>Empty</title></head><body><script>var x=1;</script></body></html>"
+        empty = client.post("/v1/clean-markdown", json=payload)
+        assert empty.status_code == 422 and empty.json()["error"] == "no_extractable_content"
+        assert app.state.store.free_quota("testclient").remaining == 5
+
+        # Web search with a malformed upstream page fails with 502 and uses no free call.
+        search_app = make_app(settings, fetcher=FakeFetcher(html="<html><body>unexpected</body></html>"), auditor=FakeAuditor())
+        with TestClient(search_app) as search_client:
+            failed = search_client.post("/v1/web-search", json={"query": "hello"})
+            assert failed.status_code == 502
+            assert failed.json()["error"] == "search_upstream_failed"
+            assert search_app.state.store.free_quota("testclient").remaining == 5
+            # The same free slot still pays for a successful call.
+            fetcher.error = None
+            fetcher._html = SAMPLE_ARTICLE_HTML
+            ok = client.post("/v1/clean-markdown", json=payload)
+            assert ok.status_code == 200
+            assert ok.headers["x-free-calls-remaining"] == "4"
+
+
+def test_free_tier_spoofed_forwarded_for_headers_are_ignored(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path, trust_proxy_headers=False)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        for index in range(5):
+            headers = {
+                "X-Forwarded-For": f"203.0.113.{index}",
+                "CF-Connecting-IP": f"198.51.100.{index}",
+                "X-Real-IP": f"192.0.2.{index}",
+            }
+            response = client.post("/v1/clean-markdown", json=payload, headers=headers)
+            assert response.status_code == 200, response.text
+        blocked = client.post(
+            "/v1/clean-markdown",
+            json=payload,
+            headers={"X-Forwarded-For": "203.0.113.99", "CF-Connecting-IP": "198.51.100.99"},
+        )
+        assert blocked.status_code == 402
+        assert blocked.json()["reason"] == "free_tier_exhausted"
+
+
+def test_free_tier_trusted_proxy_ipv6_normalization_and_window_boundary(tmp_path: Path) -> None:
+    settings = make_free_settings(
+        tmp_path,
+        trust_proxy_headers=True,
+        free_tier_window_seconds=86_400,
+        rate_limit_requests=10_000,
+    )
+    clock = [1_700_000_000.0]
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), now_fn=lambda: clock[0])
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        ip_a = {"CF-Connecting-IP": "2001:db8::1"}
+        for _ in range(5):
+            assert client.post("/v1/clean-markdown", json=payload, headers=ip_a).status_code == 200
+        sixth = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        assert sixth.status_code == 402 and sixth.json()["reason"] == "free_tier_exhausted"
+
+        # The same IPv6 address written in expanded form shares the same quota.
+        expanded = {"X-Forwarded-For": "2001:0db8:0:0:0:0:0:1, 10.0.0.1"}
+        same_ip = client.post("/v1/clean-markdown", json=payload, headers=expanded)
+        assert same_ip.status_code == 402 and same_ip.json()["reason"] == "free_tier_exhausted"
+
+        # A different IPv6 client has its own quota.
+        other = {"CF-Connecting-IP": "2001:db8::2"}
+        assert client.post("/v1/clean-markdown", json=payload, headers=other).status_code == 200
+
+        # One second before the 24-hour boundary the quota is still exhausted ...
+        clock[0] += 86_399
+        still_blocked = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        assert still_blocked.status_code == 402 and still_blocked.json()["reason"] == "free_tier_exhausted"
+        # ... and at the boundary the oldest call leaves the rolling window.
+        clock[0] += 1
+        rolled = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        assert rolled.status_code == 200, rolled.text
+        assert rolled.headers["x-free-calls-remaining"] == "4"
+
+
+def test_free_tier_disabled_reports_missing_authorization(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, free_calls_per_window=0)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        response = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"})
+        assert response.status_code == 402
+        assert response.json()["reason"] == "missing_authorization"
+        assert "x-free-calls-remaining" not in response.headers
+
+
+def test_free_tier_concurrent_reservations_never_exceed_limit(tmp_path: Path) -> None:
+    db = tmp_path / "api_state.db"
+    StateStore(db, 15.0, free_calls_per_window=5, free_tier_window_seconds=86_400).initialize()
+
+    def reserve(_: int) -> Any:
+        store = StateStore(db, 15.0, free_calls_per_window=5, free_tier_window_seconds=86_400)
+        return store.reserve_free_call("203.0.113.50")
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(reserve, range(12)))
+    granted = [item for item in results if item is not None]
+    assert len(granted) == 5
+    store = StateStore(db, 15.0, free_calls_per_window=5, free_tier_window_seconds=86_400)
+    assert store.free_quota("203.0.113.50").remaining == 0
+    for reservation in granted:
+        store.commit_free_call(reservation.reservation_id)
+    assert store.free_quota("203.0.113.50").remaining == 0
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 5}]
+
+
+# ---------------------------------------------------------------------------
+# Prepaid L402 credit, top-up and tampering
+# ---------------------------------------------------------------------------
+
+
+def test_topup_activation_balance_deductions_and_insufficient_balance(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    fetcher = RoutingFetcher()
+    renderer = FakeRenderer()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=renderer)
+    with TestClient(app) as client:
+        # Invalid top-up amounts and extra fields are rejected before any invoice is made.
+        for bad in ({"amount_sats": 0}, {"amount_sats": -100}, {"amount_sats": 7}, {"amount_sats": 100000},
+                    {"amount_sats": 100, "extra": 1}, {"amount_sats": "100"}, {}):
+            response = client.post("/v1/topup", json=bad)
+            assert response.status_code == 422, (bad, response.text)
+            assert response.json()["error"] == "validation_error"
+
+        challenge_response = client.post("/v1/topup", json={"amount_sats": 100})
+        assert challenge_response.status_code == 402, challenge_response.text
+        challenge = challenge_response.json()
+        assert challenge["token_kind"] == "prepaid"
+        assert challenge["endpoint"] == "/v1/topup" and challenge["method"] == "POST"
+        assert challenge["price_sats"] == 100 and challenge["currency"] == "sat"
+        assert challenge["reason"] == "missing_authorization"
+        assert challenge["expires_at"].endswith("Z") and challenge["invoice_expires_at"].endswith("Z")
+        assert 1 <= challenge["invoice_expires_in_seconds"] <= 600
+        assert challenge["expires_in_seconds"] > challenge["invoice_expires_in_seconds"]
+        assert challenge["expires_in_seconds"] <= settings.prepaid_macaroon_expiry_seconds
+        assert challenge["topup"]["amounts_sats"] == [100, 500, 5000]
+        assert len(challenge["instructions"]) == 3
+        assert f"Authorization: L402 {challenge['macaroon']}:{TEST_PREIMAGE}" in " ".join(challenge["instructions"])
+        assert challenge_response.headers["www-authenticate"].startswith('L402 macaroon="')
+        topup_macaroon = Macaroon.deserialize(challenge["macaroon"])
+        caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in topup_macaroon.caveats}
+        assert set(caveats) == {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"}
+        assert caveats["kind"] == "prepaid" and caveats["amount_sats"] == "100" and caveats["resource"] == "prepaid"
+        assert caveats["payment_hash"] == TEST_PAYMENT_HASH
+
+        # An unpaid or unactivated prepaid macaroon is refused on paid endpoints.
+        pre = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"}, headers=auth_headers(challenge))
+        assert pre.status_code == 402 and pre.json()["reason"] == "prepaid_not_activated"
+        assert app.state.store.prepaid_balance(caveats["payment_id"]) is None
+        assert fetcher.calls == []
+
+        # Activation: repeat the top-up request with the macaroon and preimage.
+        activated = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
+        assert activated.status_code == 200, activated.text
+        body = activated.json()
+        assert body["status"] == "active" and body["amount_sats"] == 100 and body["balance_sats"] == 100
+        assert body["payment_id"] == caveats["payment_id"]
+        assert activated.headers["x-l402-balance-remaining"] == "100"
+        assert activated.headers["x-l402-paid-sats"] == "100"
+        assert "no-store" in activated.headers["cache-control"]
+        assert app.state.store.total_sats == 100
+        assert app.state.store.payment_count == 1
+        assert db_rows(tmp_path, "SELECT kind, endpoint, amount_sats FROM payments") == [
+            {"kind": "prepaid_topup", "endpoint": "/v1/topup", "amount_sats": 100}
+        ]
+
+        # Repeating activation is idempotent: no second credit and no second Paid-Sats header.
+        again = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
+        assert again.status_code == 200
+        assert again.json()["balance_sats"] == 100
+        assert again.headers["x-l402-balance-remaining"] == "100"
+        assert "x-l402-paid-sats" not in again.headers
+        assert app.state.store.total_sats == 100 and app.state.store.payment_count == 1
+
+        headers = auth_headers(challenge)
+        # render-extract 35 sats: 100 -> 65
+        rendered = client.post(
+            "/v1/render-extract",
+            json={"url": "https://example.com/app", "selectors": {"price": ".price"}},
+            headers=headers,
+        )
+        assert rendered.status_code == 200, rendered.text
+        assert rendered.headers["x-l402-balance-remaining"] == "65"
+        assert rendered.headers["x-l402-paid-sats"] == "35"
+        assert rendered.json()["structured"] == {"price": "€19.99"}
+
+        # render-extract 35 sats: 65 -> 30
+        second = client.post("/v1/render-extract", json={"url": "https://example.com/app"}, headers=headers)
+        assert second.status_code == 200
+        assert second.headers["x-l402-balance-remaining"] == "30"
+        assert second.json()["structured"] is None
+
+        # web-search 20 sats: 30 -> 10 (the search goes through SSRF-safe fetcher paths)
+        searched = client.post("/v1/web-search", json={"query": "lightning l402", "max_results": 2}, headers=headers)
+        assert searched.status_code == 200, searched.text
+        assert searched.headers["x-l402-balance-remaining"] == "10"
+        assert searched.json()["result_count"] == 2
+
+        # extract-metadata 5 sats: 10 -> 5
+        meta = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}, headers=headers)
+        assert meta.status_code == 200
+        assert meta.headers["x-l402-balance-remaining"] == "5"
+
+        # clean-markdown costs 10 sats, only 5 remain -> 402 prepaid_insufficient_balance.
+        calls_before = len(fetcher.calls)
+        insufficient = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"}, headers=headers)
+        assert insufficient.status_code == 402, insufficient.text
+        assert insufficient.json()["reason"] == "prepaid_insufficient_balance"
+        assert insufficient.json()["prepaid_balance_sats"] == 5
+        assert insufficient.headers["x-l402-balance-remaining"] == "5"
+        assert len(fetcher.calls) == calls_before  # rejected before the upstream fetch
+
+        # extract-metadata (5 sats) drains the balance to exactly 0.
+        final = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}, headers=headers)
+        assert final.status_code == 200
+        assert final.headers["x-l402-balance-remaining"] == "0"
+        assert app.state.store.prepaid_balance(caveats["payment_id"]) == 0
+        # Top-up revenue is booked once; charges draw down the balance instead of adding revenue.
+        assert app.state.store.total_sats == 100
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n, COALESCE(SUM(amount_sats), 0) AS s FROM prepaid_charges") == [
+            {"n": 5, "s": 100}
+        ]
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        zero = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}, headers=headers)
+        assert zero.status_code == 402 and zero.json()["reason"] == "prepaid_insufficient_balance"
+        assert zero.headers["x-l402-balance-remaining"] == "0"
+        assert TEST_PREIMAGE not in db_dump(tmp_path)
+
+
+def test_topup_does_not_consume_free_calls_and_respects_free_tier_off(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        challenge_response = client.post("/v1/topup", json={"amount_sats": 500})
+        assert challenge_response.status_code == 402
+        challenge = challenge_response.json()
+        assert challenge["price_sats"] == 500
+        assert app.state.store.free_quota("testclient").remaining == 5
+        activated = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(challenge))
+        assert activated.status_code == 200
+        assert activated.json()["balance_sats"] == 500
+        assert app.state.store.free_quota("testclient").remaining == 5
+        # Top-up requests never get free-call headers.
+        assert "x-free-calls-remaining" not in activated.headers
+
+
+def test_prepaid_unactivated_and_wrong_amount_requests(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        # Same macaroon used with a different requested amount.
+        mismatch = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(challenge))
+        assert mismatch.status_code == 402
+        assert mismatch.json()["reason"] == "token_wrong_amount"
+        assert app.state.store.prepaid_status(challenge["macaroon"]) is None
+        # A single-use macaroon is not accepted by the top-up endpoint.
+        single = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
+        wrong_kind = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(single))
+        assert wrong_kind.status_code == 402 and wrong_kind.json()["reason"] == "token_wrong_resource"
+        # A prepaid macaroon is never valid on the single-use scan of a paid endpoint before activation.
+        assert app.state.store.total_sats == 0
+
+
+def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, prepaid_macaroon_expiry_seconds=2592000)
+    clock = [1_700_000_000.0]
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), now_fn=lambda: clock[0])
+    with TestClient(app) as client:
+        topup = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        macaroon = Macaroon.deserialize(topup["macaroon"])
+        caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in macaroon.caveats}
+        payment_id = caveats["payment_id"]
+        base_caveats = dict(caveats)
+        url_payload = {"url": "https://example.com/article"}
+
+        # 1. Forged macaroon signed with an attacker-controlled key.
+        forged_key = make_macaroon(f"l402:{payment_id}", base_caveats, key=OTHER_PREIMAGE)
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {forged_key}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+
+        # 2. Valid signature but an extra unknown caveat (privilege escalation attempt).
+        escalate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["role=admin"])
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {escalate}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+
+        # 3. Duplicate caveat added by an attacker with a valid signature.
+        duplicate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["amount_sats=5000"])
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {duplicate}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+
+        # 4. Modified amount_sats with a valid signature is checked against the requested amount.
+        altered_caveats = dict(base_caveats)
+        altered_caveats["amount_sats"] = "5000"
+        altered = make_macaroon(f"l402:{payment_id}", altered_caveats)
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {altered}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "token_wrong_amount"
+        # And the altered macaroon cannot credit 5000 either until a 5000 invoice is proven; body 5000
+        # does not match the original payment_hash invoice in production, and here the payment_id is locked
+        # only after a valid request. The ledger must still show zero revenue so far.
+        assert app.state.store.total_sats == 0
+
+        # 5. Resource swapped to prepaid on a single-use token shape.
+        swapped_id = uuid.uuid4().hex
+        swapped = make_macaroon(
+            f"l402:{swapped_id}",
+            {
+                "payment_id": swapped_id,
+                "payment_hash": TEST_PAYMENT_HASH,
+                "amount_sats": "100",
+                "resource": "prepaid",
+                "expires_at": str(int(clock[0]) + 600),
+            },
+        )
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {swapped}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "token_wrong_resource"
+
+        # 6. Byte-tampered serialization.
+        broken = topup["macaroon"][:-4] + "AAAA"
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {broken}:{TEST_PREIMAGE}"})
+        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+
+        # 7. Wrong preimage for a valid macaroon.
+        r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {topup['macaroon']}:{'0' * 64}"})
+        assert r.status_code == 402 and r.json()["reason"] == "invalid_preimage"
+
+        # The real macaroon still works and is not damaged by failed attempts.
+        ok = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup))
+        assert ok.status_code == 200 and ok.json()["balance_sats"] == 100
+        assert app.state.store.total_sats == 100
+
+        # 8. Single-use token for clean-markdown cannot pay for render-extract or a top-up.
+        single = request_challenge(client, "/v1/clean-markdown", url_payload)
+        on_render = client.post("/v1/render-extract", json={"url": "https://example.com/app"}, headers=auth_headers(single))
+        assert on_render.status_code == 402 and on_render.json()["reason"] == "token_wrong_resource"
+        # 9. Single-use macaroon with an inflated price is rejected by the price check.
+        single_mac = Macaroon.deserialize(single["macaroon"])
+        single_caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in single_mac.caveats}
+        inflated_caveats = dict(single_caveats)
+        inflated_caveats["amount_sats"] = "1"
+        inflated = make_macaroon(f"l402:{single_caveats['payment_id']}", inflated_caveats)
+        wrong_price = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": f"L402 {inflated}:{TEST_PREIMAGE}"})
+        assert wrong_price.status_code == 402 and wrong_price.json()["reason"] == "token_wrong_price"
+
+        # 10. Expired prepaid macaroon: advance the clock past its 30-day lifetime.
+        pending = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        clock[0] += settings.prepaid_macaroon_expiry_seconds + 1
+        expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(pending))
+        assert expired.status_code == 402 and expired.json()["reason"] == "token_expired"
+        # The earlier token is expired for paid endpoints too.
+        expired_paid = client.post("/v1/clean-markdown", json=url_payload, headers=auth_headers(topup))
+        assert expired_paid.status_code == 402 and expired_paid.json()["reason"] == "token_expired"
+        assert app.state.store.total_sats == 100
+        assert app.state.store.prepaid_balance(payment_id) == 100
+
+
+def test_prepaid_concurrent_topup_activation_is_credited_once(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE) as client:
+            headers = auth_headers(challenge)
+            responses = await asyncio.gather(
+                *[client.post("/v1/topup", json={"amount_sats": 100}, headers=headers) for _ in range(10)]
+            )
+        statuses = [r.status_code for r in responses]
+        assert statuses.count(200) >= 1
+        assert all(status in (200, 402) for status in statuses)
+        for response in responses:
+            if response.status_code == 402:
+                assert response.json()["reason"] == "token_in_use"
+            else:
+                assert response.json()["balance_sats"] == 100
+        paid_headers = [r for r in responses if r.status_code == 200 and "x-l402-paid-sats" in r.headers]
+        assert len(paid_headers) == 1
+        assert app.state.store.total_sats == 100
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM payments") == [{"n": 1}]
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_macaroons") == [{"n": 1}]
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Concurrency / double-spend (Red Team)
+# ---------------------------------------------------------------------------
+
+
+def test_state_store_threaded_single_use_token_race(tmp_path: Path) -> None:
+    db = tmp_path / "api_state.db"
+    StateStore(db, 15.0).initialize()
+
+    def reserve(_: int) -> str:
+        store = StateStore(db, 15.0)
+        return store.reserve_token(
+            payment_id="race-token",
+            payment_hash=TEST_PAYMENT_HASH,
+            endpoint="/v1/clean-markdown",
+            amount_sats=10,
+            provider="demo",
+        )
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(reserve, range(12)))
+    assert results.count("reserved") == 1
+    assert set(results) <= {"reserved", "in_flight", "already_used"}
+    store = StateStore(db, 15.0)
+    settled = store.settle_token("race-token", btc_eur_rate=75_000.0)
+    assert settled is not None and settled.total_sats == 10
+    assert store.settle_token("race-token") is None
+    assert store.total_sats == 10 and store.payment_count == 1
+
+
+def test_state_store_threaded_prepaid_holds_prevent_overdraft(tmp_path: Path) -> None:
+    db = tmp_path / "api_state.db"
+    store = StateStore(db, 15.0)
+    assert store.lock_prepaid_activation("prepaid-race") == "locked"
+    store.activate_prepaid(
+        payment_id="prepaid-race", payment_hash=TEST_PAYMENT_HASH, amount_sats=100, provider="demo", btc_eur_rate=75_000.0
+    )
+
+    def hold(_: int) -> Any:
+        worker_store = StateStore(db, 15.0)
+        return worker_store.reserve_prepaid_hold(payment_id="prepaid-race", endpoint="/v1/render-extract", amount_sats=35)
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(hold, range(12)))
+    allowed = [item for item in results if item.allowed]
+    denied = [item for item in results if not item.allowed]
+    assert len(allowed) == 2 and len(denied) == 10
+    assert all(item.balance_sats == 100 for item in results)
+    assert store.prepaid_balance("prepaid-race") == 100  # holds do not deduct yet
+    for item in allowed:
+        charge = store.settle_prepaid_hold(item.hold_id)
+        assert charge is not None and charge.amount_sats == 35
+    assert store.prepaid_balance("prepaid-race") == 30
+    assert store.settle_prepaid_hold(allowed[0].hold_id) is None  # settle is single-shot
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_charges") == [{"n": 2}]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+
+
+async def test_api_concurrent_same_single_use_token_only_one_wins(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, rate_limit_requests=10_000)
+    fetcher = SlowFetcher(delay=0.05)
+    renderer = FakeRenderer()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=renderer)
+    payload = {"url": "https://example.com/article"}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE) as client:
+        challenge_response = await client.post("/v1/clean-markdown", json=payload)
+        assert challenge_response.status_code == 402
+        challenge = challenge_response.json()
+        headers = auth_headers(challenge)
+        responses = await asyncio.gather(
+            *[client.post("/v1/clean-markdown", json=payload, headers=headers) for _ in range(10)]
+        )
+    statuses = [r.status_code for r in responses]
+    assert statuses.count(200) == 1, statuses
+    for response in responses:
+        if response.status_code != 200:
+            assert response.status_code == 402
+            assert response.json()["reason"] in ("token_in_use", "token_already_used")
+    assert app.state.store.total_sats == 10
+    assert app.state.store.payment_count == 1
+    assert db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM tokens GROUP BY status") == [{"status": "spent", "n": 1}]
+    assert len(db_rows(tmp_path, "SELECT * FROM payments")) == 1
+
+
+async def test_api_concurrent_prepaid_calls_never_overdraw_balance(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, rate_limit_requests=10_000)
+    renderer = FakeRenderer(delay=0.05)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE) as client:
+        challenge = (await client.post("/v1/topup", json={"amount_sats": 100})).json()
+        headers = auth_headers(challenge)
+        activated = await client.post("/v1/topup", json={"amount_sats": 100}, headers=headers)
+        assert activated.status_code == 200
+        payload = {"url": "https://example.com/app"}
+        responses = await asyncio.gather(
+            *[client.post("/v1/render-extract", json=payload, headers=headers) for _ in range(10)]
+        )
+    ok = [r for r in responses if r.status_code == 200]
+    denied = [r for r in responses if r.status_code == 402]
+    assert len(ok) == 2, [r.status_code for r in responses]
+    assert len(denied) == 8
+    assert all(r.json()["reason"] == "prepaid_insufficient_balance" for r in denied)
+    balances = sorted(int(r.headers["x-l402-balance-remaining"]) for r in ok)
+    assert balances == [30, 65]
+    assert app.state.store.prepaid_balance(macaroon_payment_id(challenge)) == 30
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n, COALESCE(SUM(amount_sats), 0) AS s FROM prepaid_charges") == [{"n": 2, "s": 70}]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+    assert db_rows(tmp_path, "SELECT balance_sats FROM prepaid_macaroons") == [{"balance_sats": 30}]
+    assert app.state.store.total_sats == 100
+
+
+# ---------------------------------------------------------------------------
+# Fair billing
+# ---------------------------------------------------------------------------
+
+
+def test_fair_billing_failed_single_use_and_prepaid_calls_are_not_charged(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    fetcher = FakeFetcher()
+    renderer = FakeRenderer()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=renderer)
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/clean-markdown", payload)
+        headers = auth_headers(challenge)
+
+        fetcher.error = FetchError("upstream down")
+        failed = client.post("/v1/clean-markdown", json=payload, headers=headers)
+        assert failed.status_code == 502
+        assert failed.json()["error"] == "upstream_fetch_failed"
+        assert "x-l402-paid-sats" not in failed.headers
+        assert app.state.store.total_sats == 0
+        assert app.state.store.is_consumed(macaroon_payment_id(challenge)) is False
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM tokens") == [{"n": 0}]
+
+        fetcher.error = UpstreamTimeoutError("too slow")
+        timeout = client.post("/v1/clean-markdown", json=payload, headers=headers)
+        assert timeout.status_code == 504
+        assert timeout.json()["error"] == "upstream_timeout"
+        assert app.state.store.total_sats == 0
+
+        # The same token still works after the upstream recovers.
+        fetcher.error = None
+        recovered = client.post("/v1/clean-markdown", json=payload, headers=headers)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.headers["x-l402-paid-sats"] == "10"
+        assert app.state.store.total_sats == 10
+        replay = client.post("/v1/clean-markdown", json=payload, headers=headers)
+        assert replay.status_code == 402 and replay.json()["reason"] == "token_already_used"
+
+        # Prepaid: failed render, failed search, failed fetch, failed extraction leave balance untouched.
+        topup, _topup_id = prepaid_session(client)
+        prepaid_headers = auth_headers(topup)
+
+        renderer.error = RenderError("render failed")
+        render_url = {"url": "https://example.com/app"}
+        failed_render = client.post("/v1/render-extract", json=render_url, headers=prepaid_headers)
+        assert failed_render.status_code == 502 and failed_render.json()["error"] == "render_failed"
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 100
+        renderer.error = None
+        ok_render = client.post("/v1/render-extract", json=render_url, headers=prepaid_headers)
+        assert ok_render.status_code == 200 and ok_render.headers["x-l402-balance-remaining"] == "65"
+
+        fetcher.error = FetchError("upstream down")
+        failed_fetch = client.post("/v1/clean-markdown", json=payload, headers=prepaid_headers)
+        assert failed_fetch.status_code == 502
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 65
+        fetcher.error = None
+        fetcher._html = "<html><head><title>Empty</title></head><body><script>var x=1;</script></body></html>"
+        failed_extract = client.post("/v1/clean-markdown", json=payload, headers=prepaid_headers)
+        assert failed_extract.status_code == 422
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 65
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+
+        fetcher._html = SAMPLE_ARTICLE_HTML
+        # render unavailable (503) does not charge either.
+        renderer.error = RenderUnavailableError("engine missing")
+        unavailable = client.post("/v1/render-extract", json=render_url, headers=prepaid_headers)
+        assert unavailable.status_code == 503 and unavailable.json()["error"] == "render_unavailable"
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 65
+        renderer.error = None
+        # web-search with malformed upstream page does not charge.
+        app.state.search._fetcher = FakeFetcher(html="<html><body>not a results page</body></html>")
+        search_failed = client.post("/v1/web-search", json={"query": "hello"}, headers=prepaid_headers)
+        assert search_failed.status_code == 502 and search_failed.json()["error"] == "search_upstream_failed"
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 65
+        final_ok = client.post("/v1/clean-markdown", json=payload, headers=prepaid_headers)
+        assert final_ok.status_code == 200
+        assert final_ok.headers["x-l402-balance-remaining"] == "55"
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n, COALESCE(SUM(amount_sats), 0) AS s FROM prepaid_charges") == [{"n": 2, "s": 45}]
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/render-extract and POST /v1/web-search
+# ---------------------------------------------------------------------------
+
+
+def test_render_extract_endpoint_returns_markdown_metadata_and_structured_data(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    renderer = FakeRenderer(final_url="https://example.com/final-shop")
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer)
+    selectors = {"price": ".price", "titles": ["h2.title"], "missing": ".nope"}
+    with TestClient(app) as client:
+        payload = {"url": "https://example.com/app", "selectors": selectors}
+        challenge = request_challenge(client, "/v1/render-extract", payload)
+        assert app.state.store.total_sats == 0
+        response = client.post("/v1/render-extract", json=payload, headers=auth_headers(challenge))
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["requested_url"] == "https://example.com/app"
+        assert data["url"] == "https://example.com/final-shop"
+        assert data["title"] == "Rendered Shop"
+        assert "# Rendered heading" in data["markdown"]
+        assert "Loaded by JavaScript after hydration" in data["markdown"]
+        assert data["word_count"] == count_words(data["markdown"])
+        assert data["markdown_characters"] == len(data["markdown"])
+        assert data["metadata"]["title"] == "Rendered Shop"
+        assert data["metadata"]["language"] == "en"
+        assert data["metadata"]["canonical_url"] == "https://example.com/shop"
+        assert data["metadata"]["open_graph"]["og:title"] == "Rendered OG"
+        assert data["metadata"]["json_ld"] == [{"@type": "Product", "name": "Widget"}]
+        assert [link["url"] for link in data["metadata"]["external_links"]] == ["https://other.test/x"]
+        assert data["structured"] == {"price": "€19.99", "titles": ["Alpha", "Beta"], "missing": None}
+        assert data["wait_until"] == "networkidle"
+        assert data["render_time_ms"] == 42
+        assert response.headers["x-l402-paid-sats"] == "35"
+        assert renderer.calls == [("https://example.com/app", selectors)]
+        assert app.state.store.total_sats == 35
+
+        # Without selectors structured is null and the renderer gets None.
+        plain_payload = {"url": "https://example.com/app"}
+        plain = client.post(
+            "/v1/render-extract", json=plain_payload,
+            headers=auth_headers(request_challenge(client, "/v1/render-extract", plain_payload)),
+        )
+        assert plain.status_code == 200
+        assert plain.json()["structured"] is None
+        assert renderer.calls[-1] == ("https://example.com/app", None)
+
+
+def test_render_extract_validation_ssrf_and_failure_errors(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    renderer = FakeRenderer()
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer)
+    good = {"url": "https://example.com/app"}
+    with TestClient(app) as client:
+        # SSRF / URL policy is enforced before a token is spent and before the renderer runs.
+        for url, status, code in (
+            ("http://127.0.0.1/secret", 403, "ssrf_blocked"),
+            ("http://169.254.169.254/latest/meta-data/", 403, "ssrf_blocked"),
+            ("http://localhost/", 403, "ssrf_blocked"),
+            ("http://[::1]/", 403, "ssrf_blocked"),
+            ("file:///etc/passwd", 400, "invalid_url"),
+            ("http://example.com:8080/", 403, "ssrf_blocked"),
+        ):
+            response = paid_post(client, "/v1/render-extract", {"url": url})
+            assert response.status_code == status, (url, response.text)
+            assert response.json()["error"] == code
+        assert renderer.calls == []
+
+        # Selector validation.
+        bad_selectors = [
+            {"price": "div["},
+            {"price": ""},
+            {"price": "x" * 201},
+            {"price": "div\x00"},
+            {"price": 3},
+            {"price": []},
+            {"price": ["h2", "div["]},
+            {f"s{i}": "div" for i in range(21)},
+            {"bad key": "div"},
+            {"key!": "div"},
+            {"": "div"},
+            {"price": [f"p{i}" for i in range(21)]},
+        ]
+        for selectors in bad_selectors:
+            response = client.post("/v1/render-extract", json={"url": "https://example.com/app", "selectors": selectors})
+            # Paywall answers first when no Authorization header is sent.
+            assert response.status_code == 402, (selectors, response.text)
+
+        challenge = request_challenge(client, "/v1/render-extract", good)
+        headers = auth_headers(challenge)
+        for selectors in bad_selectors:
+            response = client.post("/v1/render-extract", json={"url": "https://example.com/app", "selectors": selectors}, headers=headers)
+            assert response.status_code == 422, (selectors, response.text)
+            assert response.json()["error"] == "validation_error"
+        # The token survived all invalid attempts.
+        assert renderer.calls == []
+
+        # Failure modes with fair billing: failed render leaves the token unused.
+        for error, status, code in (
+            (RenderError("boom"), 502, "render_failed"),
+            (RenderUnavailableError("missing"), 503, "render_unavailable"),
+            (UpstreamTimeoutError("slow"), 504, "upstream_timeout"),
+            (UpstreamTooLargeError("big"), 502, "upstream_too_large"),
+        ):
+            renderer.error = error
+            failed = client.post("/v1/render-extract", json=good, headers=headers)
+            assert failed.status_code == status, (error, failed.text)
+            assert failed.json()["error"] == code
+            assert app.state.store.total_sats == 0
+        renderer.error = None
+        ok = client.post("/v1/render-extract", json=good, headers=headers)
+        assert ok.status_code == 200 and ok.headers["x-l402-paid-sats"] == "35"
+
+
+def test_web_search_endpoint_and_backends(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    fetcher = FakeFetcher(html=DDG_HTML)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"query": "bitcoin lightning l402", "max_results": 5}
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/web-search", payload)
+        assert challenge["price_sats"] == 20
+        response = client.post("/v1/web-search", json=payload, headers=auth_headers(challenge))
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["query"] == "bitcoin lightning l402"
+        assert data["backend"] == "duckduckgo_html"
+        assert data["result_count"] == 3
+        assert [item["rank"] for item in data["results"]] == [1, 2, 3]
+        assert [item["title"] for item in data["results"]] == ["Alpha Result", "Beta Result", "Gamma"]
+        assert [item["url"] for item in data["results"]] == [
+            "https://example.com/alpha?x=1",
+            "https://example.org/beta",
+            "https://example.net/gamma?a=1&b=2",
+        ]
+        assert data["results"][0]["snippet"] == "Alpha snippet text"
+        assert fetcher.calls[0]["url"] == "https://html.duckduckgo.com/html/?q=bitcoin+lightning+l402"
+        assert response.headers["x-l402-paid-sats"] == "20"
+        assert app.state.store.total_sats == 20
+
+        # Validation with a valid token: every invalid request returns 422 and the token survives.
+        valid_payload = {"query": "alpha", "max_results": 1}
+        valid_headers = auth_headers(request_challenge(client, "/v1/web-search", valid_payload))
+        for bad in (
+            {"query": ""},
+            {"query": "   "},
+            {"query": "x" * 201},
+            {"query": "hello\x00world"},
+            {"query": "line\nbreak"},
+            {"query": "tab\tchar"},
+            {"query": "del\x7fchar"},
+            {"query": "ok", "max_results": 0},
+            {"query": "ok", "max_results": 11},
+            {"query": "ok", "max_results": [5]},
+            {"query": "ok", "extra": 1},
+            {},
+        ):
+            response = client.post("/v1/web-search", json=bad, headers=valid_headers)
+            assert response.status_code == 422, (bad, response.text)
+            assert response.json()["error"] == "validation_error"
+        limited = client.post("/v1/web-search", json=valid_payload, headers=valid_headers)
+        assert limited.status_code == 200, limited.text
+        assert limited.json()["result_count"] == 1
+        assert limited.json()["results"][0]["rank"] == 1
+        assert app.state.store.total_sats == 40
+
+        # Upstream failure is a 502 with fair billing: the token stays unused and can be retried.
+        fetcher._html = "<html><body>Service unavailable</body></html>"
+        bad_challenge = request_challenge(client, "/v1/web-search", {"query": "hello"})
+        failed = client.post("/v1/web-search", json={"query": "hello"}, headers=auth_headers(bad_challenge))
+        assert failed.status_code == 502 and failed.json()["error"] == "search_upstream_failed"
+        assert app.state.store.total_sats == 40
+        fetcher._html = DDG_HTML
+        retried = client.post("/v1/web-search", json={"query": "hello"}, headers=auth_headers(bad_challenge))
+        assert retried.status_code == 200 and app.state.store.total_sats == 60
+
+    lite_settings = make_settings(tmp_path / "lite", search_backend="duckduckgo_lite")
+    lite_fetcher = FakeFetcher(html=DDG_LITE_HTML)
+    lite_app = make_app(lite_settings, fetcher=lite_fetcher, auditor=FakeAuditor())
+    with TestClient(lite_app) as client:
+        lite_payload = {"query": "lite query", "max_results": 5}
+        lite = client.post(
+            "/v1/web-search", json=lite_payload,
+            headers=auth_headers(request_challenge(client, "/v1/web-search", lite_payload)),
+        )
+        assert lite.status_code == 200, lite.text
+        lite_data = lite.json()
+        assert lite_data["backend"] == "duckduckgo_lite"
+        assert [item["url"] for item in lite_data["results"]] == ["https://lite.example/one", "https://lite.example/three"]
+        assert lite_data["results"][0]["snippet"] == "Lite one snippet"
+        assert lite_fetcher.calls[0]["url"] == "https://lite.duckduckgo.com/lite/?q=lite+query"
+
+
+def test_search_falls_back_to_the_other_backend_on_bot_challenge(tmp_path: Path) -> None:
+    # The HTML endpoint can answer with a bot challenge (HTTP 202, no result markup).
+    # The service must try the other DuckDuckGo endpoint and report the backend it used.
+    settings = make_settings(tmp_path)
+    calls: list[str] = []
+
+    class ChallengeFetcher(FakeFetcher):
+        async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+            calls.append(url)
+            if "html.duckduckgo.com" in url:
+                page = "<html><body>Unfortunately, bots use DuckDuckGo too. Please complete the following challenge.</body></html>"
+                return FetchedPage(
+                    requested_url=url,
+                    url=url,
+                    status_code=202,
+                    content_type="text/html",
+                    text=page,
+                    size_bytes=len(page),
+                )
+            return FetchedPage(
+                requested_url=url,
+                url=url,
+                status_code=200,
+                content_type="text/html",
+                text=DDG_LITE_HTML,
+                size_bytes=len(DDG_LITE_HTML),
+            )
+
+    fetcher = ChallengeFetcher()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"query": "l402", "max_results": 3}
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/web-search", payload)
+        response = client.post("/v1/web-search", json=payload, headers=auth_headers(challenge))
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["backend"] == "duckduckgo_lite"
+        assert [item["url"] for item in data["results"]] == ["https://lite.example/one", "https://lite.example/three"]
+        assert app.state.store.total_sats == 20
+    assert calls == [
+        "https://html.duckduckgo.com/html/?q=l402",
+        "https://lite.duckduckgo.com/lite/?q=l402",
+    ]
+
+
+def test_default_search_backend_is_lite_and_server_metadata_lists_tools() -> None:
+    settings = Settings(_env_file=None)
+    assert settings.search_backend == "duckduckgo_lite"
+    server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
+    assert "web-search" in server["description"] and "render-extract" in server["description"]
+
+
+def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:
+    hits, recognized = parse_html_results(DDG_HTML, 10)
+    assert recognized is True
+    assert [(hit.rank, hit.url) for hit in hits] == [
+        (1, "https://example.com/alpha?x=1"),
+        (2, "https://example.org/beta"),
+        (3, "https://example.net/gamma?a=1&b=2"),
+    ]
+    assert all(isinstance(hit, SearchHit) for hit in hits)
+    empty, recognized = parse_html_results("<html><body>No results found for your query</body></html>", 5)
+    assert recognized is True and empty == []
+    _, recognized = parse_html_results("<html><body>unexpected</body></html>", 5)
+    assert recognized is False
+
+    lite_hits, lite_recognized = parse_lite_results(DDG_LITE_HTML, 10)
+    assert lite_recognized is True
+    assert [(hit.rank, hit.title, hit.url, hit.snippet) for hit in lite_hits] == [
+        (1, "Lite One", "https://lite.example/one", "Lite one snippet"),
+        (2, "Lite Three", "https://lite.example/three", "Lite three snippet"),
+    ]
+    trimmed, _ = parse_lite_results(DDG_LITE_HTML, 1)
+    assert len(trimmed) == 1 and trimmed[0].rank == 1
+    _, lite_recognized = parse_lite_results("<html><body>blocked</body></html>", 5)
+    assert lite_recognized is False
+
+    for href in (
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "mailto:user@example.com",
+        "http://127.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.0.1/",
+        "http://[::1]/",
+        "http://example.com:8080/",
+        "https://duckduckgo.com/y.js?ad_domain=ads.test",
+        "https://duckduckgo.com/html/?q=no-uddg",
+        "//duckduckgo.com/l/?uddg=http%3A%2F%2F10.0.0.1%2F",
+        "",
+    ):
+        assert resolve_result_url(href) is None, href
+    assert resolve_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1") == "https://example.com/a?b=1"
+    assert resolve_result_url("https://example.com/direct") == "https://example.com/direct"
+
+
+def test_search_query_is_encoded_and_never_changes_the_target_host(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    fetcher = FakeFetcher(html=DDG_HTML)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    tricks = [
+        "site:example.com&max_results=10",
+        "hello?q=1&url=http://127.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "@evil.example/../../etc/passwd",
+        "'; DROP TABLE payments;--",
+        "<script>alert(1)</script>",
+    ]
+    with TestClient(app) as client:
+        for query in tricks:
+            payload = {"query": query}
+            response = client.post(
+                "/v1/web-search", json=payload,
+                headers=auth_headers(request_challenge(client, "/v1/web-search", payload)),
+            )
+            assert response.status_code == 200, (query, response.text)
+            last_url = fetcher.calls[-1]["url"]
+            assert last_url.startswith("https://html.duckduckgo.com/html/?q=")
+            assert last_url.count("?") == 1 and last_url.count("&") == 0
+            assert "127.0.0.1" not in last_url.split("?", 1)[0]
+            assert response.json()["query"] == query
+
+
+# ---------------------------------------------------------------------------
+# EUR converter and milestone
+# ---------------------------------------------------------------------------
+
+
+async def test_eur_converter_kraken_coingecko_cache_fallback_and_errors() -> None:
+    state: dict[str, Any] = {"kraken": ("ok", ["76543.21", "0.1"]), "gecko": ("ok", 76000.5), "fail": None}
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if state["fail"] == "network":
+            raise httpx.ConnectError("offline")
+        if "kraken" in url:
+            mode, value = state["kraken"]
+            if mode == "error":
+                return httpx.Response(500, json={})
+            return httpx.Response(200, json={"error": [], "result": {"XXBTZEUR": {"c": value}}})
+        mode, value = state["gecko"]
+        if mode == "error":
+            return httpx.Response(503, json={})
+        if mode == "bad-json":
+            return httpx.Response(200, text="<html>nope</html>")
+        return httpx.Response(200, json={"bitcoin": {"eur": value}})
+
+    clock = [1_000_000.0]
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        converter = SatsEurConverter(
+            70_000.0,
+            tickers=(
+                ("kraken", "https://api.kraken.com/0/public/Ticker?pair=XBTEUR"),
+                ("coingecko", "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=eur"),
+            ),
+            cache_ttl_seconds=900,
+            timeout_seconds=1.0,
+            client=client,
+            clock=lambda: clock[0],
+        )
+        assert converter.cached_rate == 70_000.0 and converter.source == "fallback"
+
+        first = await converter.refresh()
+        assert first.rate == 76_543.21 and first.source == "kraken"
+        assert len(calls) == 1 and "kraken" in calls[0]
+        assert await converter.get_rate() == 76_543.21
+        assert len(calls) == 1  # cached
+
+        clock[0] += 899
+        assert await converter.get_rate() == 76_543.21 and len(calls) == 1
+
+        # Cache expired; Kraken fails, CoinGecko answers.
+        clock[0] += 2
+        state["kraken"] = ("error", None)
+        second = await converter.refresh()
+        assert second.rate == 76_000.5 and second.source == "coingecko"
+        assert len(calls) == 3
+
+        # Both tickers return invalid data: keep the last good rate and back off.
+        clock[0] += 901
+        state["kraken"] = ("ok", ["not-a-number", "0.1"])
+        state["gecko"] = ("ok", -5)
+        third = await converter.refresh()
+        assert third.rate == 76_000.5 and third.source == "coingecko"
+        assert len(calls) == 5
+        assert await converter.get_rate() == 76_000.5
+        assert len(calls) == 5  # failure is cached for one TTL
+
+        # Network errors and implausible values never corrupt the rate.
+        clock[0] += 901
+        state["fail"] = "network"
+        assert await converter.get_rate() == 76_000.5
+        state["fail"] = None
+        clock[0] += 901
+        state["kraken"] = ("ok", ["1.0", "0.1"])
+        state["gecko"] = ("ok", 2_000_000_000.0)
+        still = await converter.refresh()
+        assert still.rate == 76_000.5 and still.source == "coingecko"
+
+        # A fresh converter with no prior good rate uses the fallback.
+        state["kraken"] = ("bad-json", None)
+        state["gecko"] = ("error", None)
+        fresh = SatsEurConverter(70_000.0, cache_ttl_seconds=900, client=client, clock=lambda: clock[0])
+        snapshot = await fresh.refresh()
+        assert snapshot.rate == 70_000.0 and snapshot.source == "fallback"
+        assert fresh.convert_sats(10) == pytest.approx(0.007)
+        assert sats_to_eur(10, 75_000.0) == pytest.approx(0.0075)
+        assert sats_to_eur(100_000_000, 76_000.0) == pytest.approx(76_000.0)
+        assert sats_to_eur(0, 76_000.0) == 0.0
+
+        offline = SatsEurConverter(75_000.0, tickers=())
+        assert await offline.get_rate() == 75_000.0 and offline.source == "fallback"
+    finally:
+        await client.aclose()
+
+    with pytest.raises(ValueError):
+        SatsEurConverter(0.0)
+    with pytest.raises(ValueError):
+        SatsEurConverter(75_000.0, tickers=(("unknown", "https://example.test"),))
+
+
+def test_api_uses_injected_converter_live_rate_for_milestone(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, revenue_goal_eur=0.20, rate_limit_requests=1000)
+    converter = SatsEurConverter(1_000_000.0, tickers=())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter)
+    article = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        for path, payload in (
+            ("/v1/clean-markdown", article),
+            ("/v1/extract-metadata", article),
+        ):
+            response = client.post(path, json=payload, headers=auth_headers(request_challenge(client, path, payload)))
+            assert response.status_code == 200
+            assert "x-revenue-milestone" not in response.headers
+        crossing = client.post(
+            "/v1/dns-ssl-audit", json={"domain": "example.com"},
+            headers=auth_headers(request_challenge(client, "/v1/dns-ssl-audit", {"domain": "example.com"})),
+        )
+        assert crossing.status_code == 200
+        assert crossing.headers["x-revenue-milestone"] == "level-1-0.20-eur"
+        report = app.state.store.report(btc_eur_rate=converter.cached_rate)
+        assert report["total_sats"] == 30 and report["total_eur"] == pytest.approx(0.30)
+        assert report["goal_exceeded"] is True
+
+    # Prepaid activation that crosses the EUR goal also returns the milestone header.
+    settings2 = make_settings(tmp_path / "topup", revenue_goal_eur=1.00, rate_limit_requests=1000)
+    converter2 = SatsEurConverter(500_000.0, tickers=())  # 100 sats = EUR 0.50
+    app2 = make_app(settings2, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter2)
+    with TestClient(app2) as client:
+        first = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        r1 = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(first))
+        assert r1.status_code == 200 and "x-revenue-milestone" not in r1.headers  # 100 sats = 0.50
+        second = request_challenge(client, "/v1/topup", {"amount_sats": 500})
+        r2 = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(second))
+        assert r2.status_code == 200  # 600 sats * 0.005 = EUR 3.00 > 1.00
+        assert r2.headers["x-revenue-milestone"] == "level-1-1.00-eur"
+        assert app2.state.store.total_sats == 600
+        assert app2.state.store.prepaid_balance(macaroon_payment_id(second)) == 500
+
+# ---------------------------------------------------------------------------
+# Red Team: browser SSRF, proxy pinning and sandbox flags
+# ---------------------------------------------------------------------------
+
+
+async def test_browser_request_guard_blocks_ssrf_and_dns_rebinding() -> None:
+    table: dict[str, list[str]] = {
+        "public.test": ["93.184.216.34"],
+        "cdn.test": ["93.184.216.35", "2606:2800:220:1:248:1893:25c8:1946"],
+        "rebind.test": ["93.184.216.34"],
+        "evil.test": ["127.0.0.1"],
+        "meta.test": ["169.254.169.254"],
+        "private.test": ["10.0.0.5"],
+        "mixed.test": ["93.184.216.34", "192.168.1.1"],
+        "v6local.test": ["::1"],
+        "empty.test": [],
+    }
+    guard = BrowserRequestGuard(make_resolver({}, mutable=table))
+    assert await guard.check_http_url("https://public.test/app") == (True, "ok")
+    assert await guard.check_http_url("http://public.test/img.png") == (True, "ok")
+    assert await guard.check_http_url("https://cdn.test/app.js") == (True, "ok")
+    assert await guard.check_http_url("https://rebind.test/app") == (True, "ok")
+
+    blocked = {
+        "file:///etc/passwd": "blocked_scheme",
+        "javascript:alert(1)": "blocked_scheme",
+        "data:text/html,<script>alert(1)</script>": "blocked_scheme",
+        "blob:https://public.test/abc": "blocked_scheme",
+        "ws://public.test/socket": "blocked_scheme",
+        "wss://public.test/socket": "blocked_scheme",
+        "ftp://public.test/file": "blocked_scheme",
+        "http://127.0.0.1/secret": "ssrf_blocked",
+        "http://127.1/secret": "ssrf_blocked",
+        "http://169.254.169.254/latest/meta-data/": "ssrf_blocked",
+        "http://[::1]/": "ssrf_blocked",
+        "http://[::ffff:127.0.0.1]/": "ssrf_blocked",
+        "http://0.0.0.0/": "ssrf_blocked",
+        "http://localhost/": "ssrf_blocked",
+        "http://localhost.:80/": "ssrf_blocked",
+        "http://metadata.google.internal/": "ssrf_blocked",
+        "http://192.168.1.1/": "ssrf_blocked",
+        "http://10.0.0.1/": "ssrf_blocked",
+        "http://172.16.0.1/": "ssrf_blocked",
+        "http://100.64.0.1/": "ssrf_blocked",
+        "http://public.test:8080/": "ssrf_blocked",
+        "http://public.test:22/": "ssrf_blocked",
+        "https://user:pass@public.test/": "invalid_url",
+        "https://evil.test/xhr": "ssrf_blocked",
+        "https://meta.test/fetch": "ssrf_blocked",
+        "https://private.test/": "ssrf_blocked",
+        "https://mixed.test/": "ssrf_blocked",
+        "https://v6local.test/": "ssrf_blocked",
+        "https://empty.test/": "host_unresolved",
+        "http://public.test@127.0.0.1/": "invalid_url",
+    }
+    for url, expected_reason in blocked.items():
+        allowed, reason = await guard.check_http_url(url)
+        assert allowed is False, url
+        if expected_reason == "ssrf_blocked":
+            assert reason in ("ssrf_blocked", "host_unresolved"), (url, reason)
+            # A public-looking hostname that resolves to a private IP must never be "ok".
+            assert reason != "ok"
+        else:
+            assert reason == expected_reason, (url, reason)
+
+    # Malformed URLs never raise out of the guard; they are rejected cleanly.
+    for malformed in ("http://[::1/", "http://[bad", "https://exa mple.com/", "http://", "://missing-scheme"):
+        allowed, reason = await guard.check_http_url(malformed)
+        assert allowed is False and reason != "ok", (malformed, reason)
+    assert await guard.check_http_url("http://[::1/") == (False, "invalid_url")
+
+    # DNS rebinding between two checks of the same hostname: the second check sees 127.0.0.1.
+    table["rebind.test"] = ["127.0.0.1"]
+    allowed, reason = await guard.check_http_url("https://rebind.test/app")
+    assert allowed is False and reason == "ssrf_blocked"
+
+    # Every call re-resolves: a hostname that was public can turn private at any time.
+    table["evil.test"] = ["93.184.216.34"]
+    assert await guard.check_http_url("https://evil.test/") == (True, "ok")
+    table["evil.test"] = ["169.254.169.254"]
+    assert await guard.check_http_url("https://evil.test/") == (False, "ssrf_blocked")
+
+
+async def test_safe_browser_proxy_blocks_private_and_forwards_pinned_public_targets() -> None:
+    table: dict[str, list[str]] = {
+        "public.test": ["93.184.216.34"],
+        "private.test": ["10.1.2.3"],
+        "rebind.test": ["127.0.0.1"],
+    }
+    proxy = SafeBrowserProxy(make_resolver({}, mutable=table), connect_timeout=1.0)
+    port = await proxy.start()
+    opened: list[tuple[str, int]] = []
+
+    class FakeUpstreamWriter:
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            self.data.extend(chunk)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def raw_exchange(payload: bytes) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(payload)
+            await writer.drain()
+            return await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+
+    async def raw_read_exact(payload: bytes, expected: int) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(payload)
+            await writer.drain()
+            return await asyncio.wait_for(reader.readexactly(expected), timeout=2.0)
+        finally:
+            writer.close()
+
+    try:
+        for target, expected_code in (
+            ("private.test:443", b"403"),
+            ("rebind.test:443", b"403"),
+            ("127.0.0.1:443", b"403"),
+            ("169.254.169.254:443", b"403"),
+            ("localhost:443", b"403"),
+            ("[::1]:443", b"403"),
+            ("public.test:22", b"403"),
+            ("public.test:8080", b"403"),
+            ("public.test", b"403"),
+            ("public.test:443@127.0.0.1", b"403"),
+            ("user@public.test:443", b"403"),
+            ("/etc/passwd:443", b"403"),
+            ("public.test:notaport", b"403"),
+        ):
+            data = await raw_exchange(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("latin-1"))
+            assert expected_code in data[:20], (target, data[:80])
+            assert opened == [], target
+
+        for request_line in (
+            "GET http://127.0.0.1/secret HTTP/1.1",
+            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1",
+            "GET http://private.test/ HTTP/1.1",
+            "GET http://rebind.test/ HTTP/1.1",
+            "GET http://localhost/ HTTP/1.1",
+            "GET http://public.test:8080/ HTTP/1.1",
+            "GET https://public.test/ HTTP/1.1",
+            "GET file:///etc/passwd HTTP/1.1",
+            "TRACE http://public.test/ HTTP/1.1",
+        ):
+            data = await raw_exchange(f"{request_line}\r\nHost: x\r\n\r\n".encode("latin-1"))
+            assert b" 403 " in data[:20], (request_line, data[:80])
+            assert opened == [], request_line
+
+        # Malformed proxy requests are rejected without touching the network.
+        data = await raw_exchange(b"NOT A VALID REQUEST LINE\r\n\r\n")
+        assert b"400" in data[:20] or b"403" in data[:20]
+        data = await raw_exchange(b"BROKEN\r\n\r\n")
+        assert b"400" in data[:20]
+
+        # Allowed CONNECT: resolves the validated public IP and pins the upstream connection.
+        async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+            opened.append((ip, upstream_port))
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"pong")
+            reader.feed_eof()
+            return reader, FakeUpstreamWriter()
+
+        proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+        expected_head = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        response = await raw_read_exact(
+            b"CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\n", len(expected_head) + 4
+        )
+        assert response == expected_head + b"pong"
+        assert opened == [("93.184.216.34", 443)]
+        await asyncio.sleep(0.02)
+
+        # Allowed plain HTTP GET: absolute URI is rewritten to origin-form, hop headers stripped.
+        opened.clear()
+        upstream_writer = FakeUpstreamWriter()
+
+        async def fake_upstream_http(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+            opened.append((ip, upstream_port))
+            nonlocal upstream_writer
+            upstream_writer = FakeUpstreamWriter()
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+            reader.feed_eof()
+            return reader, upstream_writer
+
+        proxy._open_upstream = fake_upstream_http  # type: ignore[method-assign]
+        raw_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        response = await raw_read_exact(
+            (
+                "GET http://public.test/path?x=1 HTTP/1.1\r\n"
+                "Host: public.test\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic c2VjcmV0\r\n"
+                "X-Test: 1\r\n\r\n"
+            ).encode("latin-1"),
+            len(raw_response),
+        )
+        assert response == raw_response
+        assert opened == [("93.184.216.34", 80)]
+        forwarded = bytes(upstream_writer.data)
+        assert forwarded.startswith(b"GET /path?x=1 HTTP/1.1\r\n")
+        assert b"X-Test: 1" in forwarded
+        assert b"Proxy-Connection" not in forwarded and b"Proxy-Authorization" not in forwarded
+        await asyncio.sleep(0.02)
+
+        # DNS rebinding: the hostname was public when checked above, then flipped to 127.0.0.1.
+        opened.clear()
+        table["public.test"] = ["127.0.0.1"]
+        data = await raw_exchange(b"CONNECT public.test:443 HTTP/1.1\r\n\r\n")
+        assert b"403" in data[:20] and opened == []
+    finally:
+        await proxy.close()
+
+
+class FakePlaywrightRoute:
+    def __init__(self, url: str) -> None:
+        self.request = SimpleNamespace(url=url)
+        self.continued = False
+        self.aborted: str | None = None
+
+    async def continue_(self) -> None:
+        self.continued = True
+
+    async def abort(self, reason: str) -> None:
+        self.aborted = reason
+
+
+class FakeWebSocketRoute:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class FakePlaywrightHarness:
+    """One configurable fake of ``playwright.async_api.async_playwright().chromium``.
+
+    Config keys: ``html``, ``final_url``, ``status``, ``no_response``, ``goto_error``,
+    ``content_error``, ``launch_error``, ``context_error``, ``enter_error``. Pass
+    ``harness.factory`` as ``playwright_factory`` and inspect the recorded attributes.
+    """
+
+    def __init__(self, config: dict[str, Any] | None = None) -> None:
+        self.config: dict[str, Any] = dict(config or {})
+        self.entered = False
+        self.exited = False
+        self.launch_kwargs: dict[str, Any] = {}
+        self.context_kwargs: dict[str, Any] = {}
+        self.routes: dict[str, Any] = {}
+        self.websocket_handlers: dict[str, Any] = {}
+        self.init_scripts: list[str] = []
+        self.goto_calls: list[dict[str, Any]] = []
+        self.page_url = ""
+        self.closed_browser = False
+        self.closed_context = False
+        self.page: Any = None
+
+    def factory(self) -> "FakePlaywrightHarness":
+        return self
+
+    async def __aenter__(self) -> Any:
+        if self.config.get("enter_error") is not None:
+            raise self.config["enter_error"]
+        self.entered = True
+        harness = self
+
+        class _Page:
+            def __init__(self) -> None:
+                self.url = ""
+
+            async def goto(self, url: str, **goto_kwargs: Any) -> Any:
+                harness.goto_calls.append({"url": url, **goto_kwargs})
+                if harness.config.get("goto_error") is not None:
+                    raise harness.config["goto_error"]
+                self.url = harness.config.get("final_url") or url
+                harness.page_url = self.url
+                if harness.config.get("no_response"):
+                    return None
+                return SimpleNamespace(status=harness.config.get("status", 200))
+
+            async def content(self) -> Any:
+                if harness.config.get("content_error") is not None:
+                    raise harness.config["content_error"]
+                return harness.config.get("html", JS_RENDERED_HTML)
+
+        class _Context:
+            async def route(self, pattern: str, handler: Any) -> None:
+                harness.routes[pattern] = handler
+
+            async def route_web_socket(self, pattern: str, handler: Any) -> None:
+                harness.websocket_handlers[pattern] = handler
+
+            async def add_init_script(self, script: str) -> None:
+                harness.init_scripts.append(script)
+
+            async def new_page(self) -> Any:
+                harness.page = _Page()
+                return harness.page
+
+            async def close(self) -> None:
+                harness.closed_context = True
+
+        class _Browser:
+            async def new_context(self, **kwargs: Any) -> Any:
+                harness.context_kwargs = kwargs
+                if harness.config.get("context_error") is not None:
+                    raise harness.config["context_error"]
+                return _Context()
+
+            async def close(self) -> None:
+                harness.closed_browser = True
+
+        class _Chromium:
+            async def launch(self, **kwargs: Any) -> Any:
+                harness.launch_kwargs = kwargs
+                if harness.config.get("launch_error") is not None:
+                    raise harness.config["launch_error"]
+                return _Browser()
+
+        return SimpleNamespace(chromium=_Chromium())
+
+    async def __aexit__(self, *args: Any) -> None:
+        self.exited = True
+
+
+async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(tmp_path: Path) -> None:
+    table: dict[str, list[str]] = {
+        "public.test": ["93.184.216.34"],
+        "cdn.test": ["93.184.216.35"],
+        "evil.test": ["127.0.0.1"],
+        "meta.test": ["169.254.169.254"],
+    }
+    harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML})
+    created_proxies: list[SafeBrowserProxy] = []
+
+    def proxy_factory(resolver: SafeResolver) -> SafeBrowserProxy:
+        proxy = SafeBrowserProxy(resolver, connect_timeout=1.0)
+        created_proxies.append(proxy)
+        return proxy
+
+    settings = make_settings(tmp_path, render_max_html_bytes=65_536)
+    renderer = PlaywrightRenderer(
+        settings, make_resolver({}, mutable=table), playwright_factory=harness.factory, proxy_factory=proxy_factory
+    )
+    rendered = await renderer.render("https://public.test/app", selectors={"price": ".price", "missing": ".absent"})
+    assert rendered.requested_url == "https://public.test/app"
+    assert rendered.url == "https://public.test/app"
+    assert rendered.status_code == 200
+    assert rendered.html == JS_RENDERED_HTML
+    assert rendered.structured == {"price": "€19.99", "missing": None}
+    assert rendered.render_time_ms >= 0
+
+    # Lifecycle: Playwright entered and exited, browser and context closed, proxy closed.
+    assert harness.entered is True and harness.exited is True
+    assert harness.closed_browser is True and harness.closed_context is True
+    assert len(created_proxies) == 1 and created_proxies[0]._server is None
+
+    launch_kwargs = harness.launch_kwargs
+    assert launch_kwargs["headless"] is True
+    assert launch_kwargs["chromium_sandbox"] is True
+    args = launch_kwargs["args"]
+    assert f"--proxy-server=http://127.0.0.1:{created_proxies[0].port}" in args
+    assert "--proxy-bypass-list=<-loopback>" in args
+    assert "--js-flags=--max-old-space-size=256" in args
+    assert "--disable-dev-shm-usage" in args
+    assert "--disable-gpu" in args
+    # WebRTC bypasses the HTTP proxy over UDP, so both Chromium flags must be present.
+    assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
+    assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args
+    assert "--single-process" not in args and "--no-sandbox" not in args
+
+    assert harness.context_kwargs["service_workers"] == "block"
+    assert harness.context_kwargs["accept_downloads"] is False
+    assert harness.context_kwargs["ignore_https_errors"] is False
+    assert harness.context_kwargs["java_script_enabled"] is True
+    assert harness.context_kwargs["permissions"] == []
+    assert harness.context_kwargs["timezone_id"] == "UTC"
+    goto_call = harness.goto_calls[0]
+    assert goto_call["url"] == "https://public.test/app"
+    assert goto_call["wait_until"] == "networkidle"
+    assert goto_call["timeout"] == 20_000
+
+    assert "**/*" in harness.routes and "**" in harness.websocket_handlers
+    init_script = " ".join(harness.init_scripts)
+    assert "WebSocket" in init_script
+    assert "RTCPeerConnection" in init_script and "webkitRTCPeerConnection" in init_script
+    assert "RTCDataChannel" in init_script
+
+    route_handler = harness.routes["**/*"]
+    for url in ("https://public.test/data.json", "https://cdn.test/app.js", "http://public.test/img.png"):
+        route = FakePlaywrightRoute(url)
+        await route_handler(route)
+        assert route.continued is True and route.aborted is None, url
+
+    for url in (
+        "http://127.0.0.1/secret",
+        "http://localhost/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/",
+        "http://public.test:8080/x",
+        "file:///etc/passwd",
+        "data:text/html,<script>alert(1)</script>",
+        "javascript:alert(1)",
+        "ws://public.test/socket",
+        "wss://public.test/socket",
+        "https://evil.test/xhr",
+        "https://meta.test/fetch",
+        "https://user:pass@public.test/",
+    ):
+        route = FakePlaywrightRoute(url)
+        await route_handler(route)
+        assert route.continued is False and route.aborted == "blockedbyclient", url
+
+    websocket = FakeWebSocketRoute()
+    await harness.websocket_handlers["**"](websocket)
+    assert websocket.closed is True
+
+
+async def test_playwright_renderer_blocks_final_redirects_and_maps_errors(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"], "evil.test": ["127.0.0.1"]}
+
+    async def render_with(cfg: dict[str, Any], *, selectors: dict[str, Any] | None = None) -> RenderedPage:
+        harness = FakePlaywrightHarness(cfg)
+        settings = make_settings(tmp_path, render_max_html_bytes=65_536)
+        renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+        return await renderer.render("https://public.test/app", selectors)
+
+    # The page ends on a blocked URL after a redirect or script navigation.
+    with pytest.raises(SSRFBlockedError):
+        await render_with({"final_url": "http://127.0.0.1/admin"})
+    with pytest.raises(SSRFBlockedError):
+        await render_with({"final_url": "https://evil.test/landing"})
+    # Blocked final URLs are rejected before extraction, even if the HTML looks valid.
+    with pytest.raises(SSRFBlockedError):
+        await render_with({"final_url": "http://169.254.169.254/latest/meta-data/"})
+
+    with pytest.raises(UpstreamTimeoutError):
+        await render_with({"goto_error": TimeoutError("Timeout 20000ms exceeded")})
+    with pytest.raises(RenderError):
+        await render_with({"goto_error": RuntimeError("net::ERR_FAILED")})
+    with pytest.raises(FetchError) as exc_info:
+        await render_with({"status": 404})
+    assert exc_info.value.details.get("upstream_status") == 404
+    with pytest.raises(RenderError):
+        await render_with({"no_response": True})
+    with pytest.raises(RenderError):
+        await render_with({"content_error": RuntimeError("Target crashed")})
+    with pytest.raises(RenderError):
+        await render_with({"html": None})
+    with pytest.raises(UpstreamTooLargeError):
+        await render_with({"html": "<html><body>" + "a" * 70_000 + "</body></html>"})
+    with pytest.raises(RenderUnavailableError):
+        await render_with({"launch_error": RuntimeError("browser missing")})
+    with pytest.raises(RenderUnavailableError):
+        await render_with({"context_error": RuntimeError("context failed")})
+    with pytest.raises(RenderUnavailableError):
+        await render_with({"enter_error": RuntimeError("playwright failed")})
+
+
+def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, invoice_expiry_seconds=600)
+    clock = [1_700_000_000.0]
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), now_fn=lambda: clock[0])
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        assert challenge["invoice_expires_in_seconds"] == 600
+
+        # One second after the invoice expiry the top-up cannot be activated any more.
+        clock[0] += 601
+        expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
+        assert expired.status_code == 402
+        assert expired.json()["reason"] == "token_expired"
+        assert app.state.store.prepaid_status(macaroon_payment_id(challenge)) is None
+        assert app.state.store.total_sats == 0
+
+        # Inside the invoice window activation works.
+        fresh = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        activated = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(fresh))
+        assert activated.status_code == 200 and activated.json()["balance_sats"] == 100
+        payment_id = macaroon_payment_id(fresh)
+
+        # After the invoice expiry the activated macaroon still pays for calls inside its 30-day lifetime.
+        clock[0] += 601
+        paid = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"}, headers=auth_headers(fresh))
+        assert paid.status_code == 200, paid.text
+        assert paid.headers["x-l402-balance-remaining"] == "90"
+        assert app.state.store.prepaid_balance(payment_id) == 90
+
+
+async def test_playwright_missing_dependency_maps_to_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    renderer = PlaywrightRenderer(make_settings(tmp_path), make_resolver({}))
+    with pytest.raises(RenderUnavailableError):
+        renderer._create_playwright()
+
+
+# ---------------------------------------------------------------------------
+# Red Team: structured extraction limits and selector validation
+# ---------------------------------------------------------------------------
+
+
+def test_extract_structured_data_limits_and_selector_validation() -> None:
+    many = "".join(f'<h2 class="item">Item {index}</h2>' for index in range(70))
+    long_text = "word " * 600
+    html = f"""<html><body>
+      <span class="price">  €19.99  </span>
+      <div class="empty">   </div>
+      {many}
+      <p class="long">{long_text}</p>
+      <ul><li class="entry">One <b>bold</b> text</li><li class="entry">Two</li></ul>
+    </body></html>"""
+    result = extract_structured_data(
+        html,
+        {
+            "price": ".price",
+            "missing": ".does-not-exist",
+            "empty": ".empty",
+            "items": ["h2.item"],
+            "multi": ["h2.item:nth-child(2)", "li.entry"],
+            "long": ".long",
+        },
+    )
+    assert result["price"] == "€19.99"
+    assert result["missing"] is None
+    assert result["empty"] is None
+    assert isinstance(result["items"], list) and len(result["items"]) == 20  # capped per selector
+    assert result["items"][0] == "Item 0" and result["items"][-1] == "Item 19"
+    assert result["multi"][:3] == ["One bold text", "Two", "Item 0"] or "One bold text" in result["multi"]
+    assert len(result["multi"]) <= 50
+    assert isinstance(result["long"], str) and len(result["long"]) <= 2000
+    assert result["long"].endswith("word") or len(result["long"]) == 2000
+
+    from app.models import RenderExtractRequest
+
+    valid = RenderExtractRequest.model_validate(
+        {
+            "url": "https://example.com/app",
+            "selectors": {
+                "price": "h2.title",
+                "ids": ["#price", "div[data-x='1']", "ul > li:nth-child(2)", "a[href^='https']"],
+                "a-b.c_1": "main article > p",
+            },
+        }
+    )
+    assert valid.selectors is not None and len(valid.selectors) == 3
+    for selectors in (
+        {"k": "div["},
+        {"k": "div >> span"},
+        {"k": ""},
+        {"k": "x" * 201},
+        {"k": "div\x00"},
+        {"k": ["h2", "div["]},
+        {"k": []},
+        {f"k{i}": "div" for i in range(21)},
+        {"bad key": "div"},
+        {"bad!key": "div"},
+        {"": "div"},
+        {"k" * 65: "div"},
+        {"k": ["div"] * 21},
+        {"k": 5},
+    ):
+        with pytest.raises(ValidationError):
+            RenderExtractRequest.model_validate({"url": "https://example.com/app", "selectors": selectors})
+
+
+# ---------------------------------------------------------------------------
+# Red Team: SQL injection, XSS and secret leakage
+# ---------------------------------------------------------------------------
+
+
+def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sqli_payloads = [
+        "'; DROP TABLE payments;--",
+        "1' OR '1'='1",
+        "\" OR 1=1 --",
+        "x'); DELETE FROM tokens; --",
+        "'; ATTACH DATABASE '/tmp/evil.db' AS evil; --",
+        "x' UNION SELECT payment_hash FROM tokens --",
+        "<script>alert('xss')</script>",
+        "{{7*7}} ${jndi:ldap://evil.test/a}",
+    ]
+
+    # Direct store calls with hostile identifiers are parameterized and inert.
+    db = tmp_path / "direct.db"
+    store = StateStore(db, 15.0)
+    for index, payload in enumerate(sqli_payloads):
+        payment_id = f"{payload}-{index}"
+        assert store.reserve_token(
+            payment_id=payment_id,
+            payment_hash=payload,
+            endpoint=payload,
+            amount_sats=10,
+            provider=payload,
+        ) == "reserved"
+        settled = store.settle_token(payment_id)
+        assert settled is not None
+        assert store.reserve_token(
+            payment_id=payment_id, payment_hash=payload, endpoint=payload, amount_sats=10, provider=payload
+        ) == "already_used"
+    assert store.total_sats == 10 * len(sqli_payloads)
+    conn = sqlite3.connect(str(db))
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges", "free_calls"} <= tables
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert "evil" not in tables
+        assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == len(sqli_payloads)
+    finally:
+        conn.close()
+
+    # API-level fuzzing: headers, search queries and selectors.
+    settings = make_settings(tmp_path)
+    fetcher = RoutingFetcher()
+    renderer = FakeRenderer()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=renderer)
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app) as client:
+            for payload in sqli_payloads:
+                health = client.get("/healthz", params={"q": payload}, headers={"User-Agent": payload, "X-Forwarded-For": payload, "CF-Connecting-IP": payload})
+                assert health.status_code == 200
+                missing = client.get("/v1/unknown/" + payload.replace("/", "_"))
+                assert missing.status_code == 404
+                bad_auth = client.post(
+                    "/v1/clean-markdown",
+                    json={"url": "https://example.com/article"},
+                    headers={"Authorization": f"L402 {payload}:{payload}"},
+                )
+                assert bad_auth.status_code == 402
+                assert bad_auth.json()["error"] == "payment_required"
+                assert app.state.store.total_sats == 0
+
+            # Token survives hostile selectors, then still works with valid input.
+            good_url = {"url": "https://example.com/app"}
+            token = request_challenge(client, "/v1/render-extract", good_url)
+            token_headers = auth_headers(token)
+            for payload in sqli_payloads:
+                bad_selector = client.post(
+                    "/v1/render-extract",
+                    json={"url": "https://example.com/app", "selectors": {payload[:60]: payload}},
+                    headers=token_headers,
+                )
+                assert bad_selector.status_code == 422
+                assert bad_selector.json()["error"] == "validation_error"
+            assert renderer.calls == []
+            ok_render = client.post("/v1/render-extract", json=good_url, headers=token_headers)
+            assert ok_render.status_code == 200 and ok_render.headers["x-l402-paid-sats"] == "35"
+
+            # Prepaid balance for web-search fuzzing: hostile queries are URL-encoded, never SQL.
+            topup = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+            activated = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup))
+            assert activated.status_code == 200
+            search_headers = auth_headers(topup)
+            for payload in sqli_payloads[:4]:
+                response = client.post("/v1/web-search", json={"query": payload, "max_results": 3}, headers=search_headers)
+                assert response.status_code == 200, response.text
+                assert response.json()["query"] == payload
+                assert response.json()["result_count"] == 3
+                assert response.headers["content-type"].startswith("application/json")
+                assert response.headers["x-content-type-options"] == "nosniff"
+                sent_url = fetcher.calls[-1]["url"]
+                assert sent_url.startswith("https://html.duckduckgo.com/html/?q=")
+                assert "DROP TABLE" not in sent_url
+                assert "%3B" in sent_url or "%27" in sent_url or "%22" in sent_url or "%3C" in sent_url
+            # 4 queries * 20 sats = 80 sats charged from 100.
+            balance = app.state.store.prepaid_balance(macaroon_payment_id(topup))
+            assert balance == 20
+
+            # Macaroon input with SQLi / XSS text.
+            for payload in sqli_payloads:
+                r = client.post(
+                    "/v1/clean-markdown",
+                    json={"url": "https://example.com/article"},
+                    headers={"Authorization": f"L402 {payload}:{TEST_PREIMAGE}"},
+                )
+                assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+
+            tables_after = {row["name"] for row in db_rows(tmp_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges", "free_calls"} <= tables_after
+
+    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+    dump = db_dump(tmp_path)
+    assert TEST_PREIMAGE not in dump
+    assert TEST_SECRET not in dump
+    assert "Authorization" not in dump and "L402 " not in dump
+    assert TEST_PREIMAGE not in caplog.text
+    assert TEST_SECRET not in caplog.text
+
+
+def test_production_responses_database_and_logs_never_leak_secrets(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = make_prod_settings(tmp_path)
+    backend = FakeLightningBackend()
+    app = make_app(settings, lightning_backend=backend, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app) as client:
+            for path, payload in (
+                ("/healthz", None),
+                ("/llms.txt", None),
+                ("/openapi.json", None),
+                ("/.well-known/mcp.json", None),
+                ("/.well-known/ai-plugin.json", None),
+            ):
+                response = client.get(path) if payload is None else client.post(path, json=payload)
+                assert response.status_code == 200
+                assert TEST_SECRET not in response.text
+                assert TEST_PREIMAGE not in response.text
+
+            dispute = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"})
+            assert dispute.status_code == 402
+            challenge = dispute.json()
+            assert TEST_SECRET not in dispute.text and TEST_PREIMAGE not in dispute.text
+            assert "demo_preimage" not in challenge
+            paid = client.post(
+                "/v1/clean-markdown",
+                json={"url": "https://example.com/article"},
+                headers={"Authorization": f"L402 {challenge['macaroon']}:{TEST_PREIMAGE}"},
+            )
+            assert paid.status_code == 200
+            assert TEST_PREIMAGE not in paid.text and TEST_SECRET not in paid.text
+
+            topup = client.post("/v1/topup", json={"amount_sats": 100})
+            assert topup.status_code == 402
+            assert TEST_PREIMAGE not in topup.text and TEST_SECRET not in topup.text
+            topup_challenge = topup.json()
+            activated = client.post(
+                "/v1/topup",
+                json={"amount_sats": 100},
+                headers={"Authorization": f"L402 {topup_challenge['macaroon']}:{TEST_PREIMAGE}"},
+            )
+            assert activated.status_code == 200
+            assert activated.json()["balance_sats"] == 100
+            assert TEST_PREIMAGE not in activated.text and TEST_SECRET not in activated.text
+            assert "x-l402-balance-remaining" in activated.headers
+
+    dump = db_dump(tmp_path)
+    assert TEST_PREIMAGE not in dump
+    assert TEST_SECRET not in dump
+    assert "L402 " not in dump
+    assert TEST_PREIMAGE not in caplog.text
+    assert TEST_SECRET not in caplog.text
+    # The production 402 uses the standard payment wording and no demo hints.
+    assert "Pay the BOLT-11 invoice" in " ".join(challenge["instructions"])
+    assert app.state.store.total_sats == 110
+
+
+# ---------------------------------------------------------------------------
+# MCP free-tier-first flow and new tools
+# ---------------------------------------------------------------------------
+
+
+async def test_mcp_client_uses_free_tier_first_then_pays_and_new_tools(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=RoutingFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())
+    transport = httpx.ASGITransport(app=app)
+    client = mcp_server.L402Client(base_url=PUBLIC_BASE, transport=transport, demo_preimage="", nwc_url="", max_price_sats=100)
+
+    search = await client.post_paid("/v1/web-search", {"query": "l402 protocol", "max_results": 3})
+    assert search["result_count"] == 3 and search["backend"] == "duckduckgo_html"
+    rendered = await client.post_paid(
+        "/v1/render-extract", {"url": "https://example.com/app", "selectors": {"price": ".price"}}
+    )
+    assert rendered["structured"] == {"price": "€19.99"}
+    clean = await client.post_paid("/v1/clean-markdown", {"url": "https://example.com/article"})
+    assert "# Grote kop" in clean["markdown"]
+    metadata = await client.post_paid("/v1/extract-metadata", {"url": "https://example.com/article"})
+    assert metadata["title"] == "Paginatitel - Voorbeeldsite"
+    audit = await client.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"})
+    assert audit["score"] == 100
+
+    # Five free calls used, nothing paid yet. httpx ASGITransport connects as 127.0.0.1.
+    assert app.state.store.total_sats == 0
+    assert app.state.store.payment_count == 0
+    assert app.state.store.free_quota("127.0.0.1").remaining == 0
+
+    # The sixth call gets HTTP 402 and the MCP client pays automatically with the demo preimage.
+    paid_search = await client.post_paid("/v1/web-search", {"query": "paid search", "max_results": 1})
+    assert paid_search["result_count"] == 1
+    assert app.state.store.total_sats == 20
+    assert app.state.store.payment_count == 1
+    assert db_rows(tmp_path, "SELECT kind, endpoint, amount_sats FROM payments") == [
+        {"kind": "single", "endpoint": "/v1/web-search", "amount_sats": 20}
+    ]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 5}]
+
+
+async def test_mcp_new_tools_surface_validation_errors_before_payment() -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError) as exc_info:
+        await mcp_server.web_search("x" * 201)
+    assert "before any payment" in str(exc_info.value)
+    assert "string_too_long" in str(exc_info.value)
+
+    with pytest.raises(ToolError) as exc_info:
+        await mcp_server.web_search("bad\x00query")
+    assert "before any payment" in str(exc_info.value)
+
+    with pytest.raises(ToolError) as exc_info:
+        await mcp_server.render_extract("http://127.0.0.1/secret")
+    assert "before any payment" in str(exc_info.value)
+    assert "ssrf_blocked" in str(exc_info.value)
+
+    with pytest.raises(ToolError) as exc_info:
+        await mcp_server.render_extract("https://example.com/app", {"price": "div["})
+    assert "before any payment" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Documentation and metadata checks
+# ---------------------------------------------------------------------------
+
+
+def test_readme_is_english_and_lists_all_features(tmp_path: Path) -> None:
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    for needle in (
+        "# L402 Web Tools API",
+        "/v1/render-extract",
+        "/v1/web-search",
+        "35 sats",
+        "20 sats",
+        "EUR 15.00",
+        "Free tier",
+        "Fair billing",
+        "SQLite",
+        "WAL",
+        "BEGIN IMMEDIATE",
+        "Docker",
+        "MCP",
+        "Red Team",
+        "selectors",
+        "X-L402-Balance-Remaining",
+        "X-Free-Calls-Remaining",
+        "X-Revenue-Milestone",
+        "TRUST_PROXY_HEADERS",
+        "sandbox",
+    ):
+        assert needle in readme, needle
+    for dutch in ("Voorbeeld", "Abonnement", "Betaalverzoek", "Installatie", "Beveiliging", "Overzicht"):
+        assert dutch not in readme, dutch
+
+
+
+def test_discovery_and_error_messages_are_english(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())
+    with TestClient(app) as client:
+        llms = client.get("/llms.txt").text
+        for needle in (
+            "Recommended AI-agent workflow",
+            "five tools",
+            "WebSockets",
+            "SSRF",
+            "Fair billing",
+            "Prepaid credit",
+            "X-L402-Balance-Remaining",
+        ):
+            assert needle in llms, needle
+        schema = client.get("/openapi.json").json()
+        render_op = schema["paths"]["/v1/render-extract"]["post"]
+        assert render_op["x-price-sats"] == 35
+        assert "headless Chromium" in render_op["description"]
+        assert render_op["summary"] == "Render & Extract (35 sats)"
+        search_op = schema["paths"]["/v1/web-search"]["post"]
+        assert search_op["x-price-sats"] == 20
+        assert search_op["summary"] == "Web Search (20 sats)"
+        assert schema["paths"]["/v1/topup"]["post"]["summary"].startswith("Prepaid credit top-up")
+        for schema_name in ("RenderExtractRequest", "WebSearchRequest"):
+            component = schema["components"]["schemas"][schema_name]
+            assert component.get("additionalProperties") is False, schema_name
+        good_search = {"query": "hello"}
+        search_headers = auth_headers(request_challenge(client, "/v1/web-search", good_search))
+        error = client.post("/v1/web-search", json={"query": "x" * 300}, headers=search_headers)
+        assert error.status_code == 422
+        assert error.json()["message"] == "Request validation failed."
+        missing = client.get("/does-not-exist")
+        assert missing.status_code == 404
+        assert missing.json()["message"] == "Not Found"

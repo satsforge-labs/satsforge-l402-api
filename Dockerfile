@@ -32,6 +32,13 @@ RUN groupadd --system --gid 10001 app \
     && chown -R app:app /app \
     && chmod 0750 /app/data
 
+# Headless Chromium for POST /v1/render-extract, plus its system libraries.
+# The browser binaries live outside the virtualenv and are readable by the app user.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN python -m playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY --from=builder --chown=root:root /opt/venv /opt/venv
@@ -46,7 +53,8 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
 
-# Single worker on purpose: rate limits, single-use L402 tokens and the revenue
-# tracker live in process memory (the ledger itself is persisted on disk).
+# Single worker on purpose: the rate limiter lives in process memory. Tokens,
+# prepaid balances, free-tier usage and revenue live in SQLite (WAL mode,
+# BEGIN IMMEDIATE transactions), so the state store is safe across workers.
 # --no-proxy-headers: client IP trust is controlled by TRUST_PROXY_HEADERS in the app.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers"]

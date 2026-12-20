@@ -2,9 +2,30 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
+from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MAX_SELECTORS = 20
+_MAX_SELECTOR_LENGTH = 200
+
+
+def _validate_css_selector(selector: str, key: str) -> str:
+    cleaned = selector.strip()
+    if not cleaned:
+        raise ValueError(f"Selector for '{key}' must not be empty.")
+    if len(cleaned) > _MAX_SELECTOR_LENGTH:
+        raise ValueError(f"Selector for '{key}' is too long (maximum {_MAX_SELECTOR_LENGTH} characters).")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Selector for '{key}' must not contain control characters.")
+    try:
+        BeautifulSoup("", "html.parser").select(cleaned)
+    except Exception as exc:
+        raise ValueError(f"Selector for '{key}' is not a valid CSS selector.") from exc
+    return cleaned
 
 
 class UrlRequest(BaseModel):
@@ -45,6 +66,113 @@ class DomainRequest(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class TopupRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"amount_sats": 100}]},
+    )
+
+    amount_sats: Literal[100, 500, 5000] = Field(
+        ...,
+        description="Top-up amount in satoshis: 100, 500 or 5000.",
+    )
+
+
+class RenderExtractRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/app",
+                    "selectors": {"price": ".price", "titles": ["h2.title"]},
+                }
+            ]
+        },
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    selectors: dict[str, str | list[str]] | None = Field(
+        default=None,
+        json_schema_extra={
+            "maxProperties": 20,
+            "additionalProperties": {
+                "oneOf": [
+                    {"type": "string", "maxLength": 200},
+                    {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
+                ]
+            },
+        },
+        description=(
+            "Optional map of output keys to CSS selectors. A string selector returns the text of the first "
+            "matching element (or null). A list of selectors returns a list with the text of every matching "
+            "element, in order. At most 20 keys and 200 characters per selector."
+        ),
+    )
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("selectors", mode="after")
+    @classmethod
+    def _validate_selectors(cls, value: dict[str, str | list[str]] | None) -> dict[str, str | list[str]] | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_SELECTORS:
+            raise ValueError(f"At most {_MAX_SELECTORS} selectors are allowed.")
+        cleaned: dict[str, str | list[str]] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not _SELECTOR_KEY_RE.fullmatch(key):
+                raise ValueError("Selector keys must be 1-64 characters: letters, digits, '_', '-' or '.'.")
+            if isinstance(item, str):
+                cleaned[key] = _validate_css_selector(item, key)
+            elif isinstance(item, list):
+                if not item:
+                    raise ValueError(f"Selector list for '{key}' must not be empty.")
+                if len(item) > _MAX_SELECTORS:
+                    raise ValueError(f"Selector list for '{key}' allows at most {_MAX_SELECTORS} selectors.")
+                cleaned[key] = [_validate_css_selector(entry, key) for entry in item]
+            else:
+                raise ValueError(f"Selector for '{key}' must be a string or a list of strings.")
+        return cleaned
+
+
+class WebSearchRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"query": "bitcoin lightning l402 api", "max_results": 5}]},
+    )
+
+    query: str = Field(..., min_length=1, max_length=200, description="Search query, 1-200 printable characters.")
+    max_results: int = Field(default=5, ge=1, le=10, description="Number of results to return (1-10).")
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _clean_query(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        stripped = value.strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            raise ValueError("The query must not contain control characters.")
+        return stripped
+
+
+class TopupResponse(BaseModel):
+    status: Literal["active"]
+    amount_sats: int = Field(ge=1, description="Top-up amount that was paid.")
+    balance_sats: int = Field(ge=0, description="Prepaid balance available on this macaroon.")
+    payment_id: str
+    expires_at: str = Field(description="Time when the prepaid macaroon stops working.")
+    message: str
+
+
 class CleanMarkdownResponse(BaseModel):
     requested_url: str
     url: str = Field(description="Final URL after redirects.")
@@ -77,6 +205,49 @@ class ExtractMetadataResponse(BaseModel):
     external_links: list[ExternalLink] = Field(
         description="Every anchor whose host differs from the page host (a leading www. is ignored)."
     )
+
+
+class PageMetadata(BaseModel):
+    title: str | None
+    language: str | None = Field(description="Value of <html lang>, content-language or og:locale.")
+    canonical_url: str | None
+    open_graph: dict[str, str | list[str]] = Field(
+        description="All OpenGraph meta tags, keyed by property name. Repeated properties become a list."
+    )
+    json_ld: list[Any] = Field(description="All valid application/ld+json blocks, parsed as JSON.")
+    external_links: list[ExternalLink] = Field(
+        description="Every anchor whose host differs from the page host (a leading www. is ignored)."
+    )
+
+
+class RenderExtractResponse(BaseModel):
+    requested_url: str
+    url: str = Field(description="Final URL after redirects.")
+    title: str | None
+    markdown: str = Field(description="Clean Markdown extracted from the rendered DOM.")
+    word_count: int = Field(ge=0)
+    markdown_characters: int = Field(ge=0)
+    metadata: PageMetadata = Field(description="Metadata extracted from the rendered DOM.")
+    structured: dict[str, str | list[str] | None] | None = Field(
+        default=None,
+        description="Structured values for the requested 'selectors' map, or null when no selectors were sent.",
+    )
+    wait_until: str = Field(description="Page load condition used by the headless browser.")
+    render_time_ms: int = Field(ge=0, description="Time spent rendering the page in milliseconds.")
+
+
+class SearchResult(BaseModel):
+    title: str
+    url: str
+    snippet: str
+    rank: int = Field(ge=1, description="1-based position in the result list.")
+
+
+class WebSearchResponse(BaseModel):
+    query: str
+    backend: str
+    results: list[SearchResult]
+    result_count: int = Field(ge=0)
 
 
 class DnsQuerySection(BaseModel):
