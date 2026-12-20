@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""MCP stdio server and L402 client for the L402 Web Tools API.
+
+Tools exposed to MCP clients:
+- clean_markdown(url)
+- extract_metadata(url)
+- dns_ssl_audit(domain)
+
+The client handles HTTP 402 automatically:
+- In demo mode it uses the demo_preimage returned in the 402 JSON body.
+- For real payments, set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string.
+  L402_MCP_MAX_PRICE_SATS (default 100) caps what the client will pay per call.
+
+Environment:
+    L402_API_BASE_URL       Base URL of the API (default: http://127.0.0.1:8000)
+    L402_MCP_NWC_URL        Optional NWC connection string for real Lightning payments
+    L402_MCP_MAX_PRICE_SATS Maximum price per call in sats (default: 100)
+    L402_MCP_DEMO_PREIMAGE  Optional demo preimage override (normally taken from the 402 body)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Any, Awaitable, Callable
+
+import httpx
+from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from app.catalog import ENDPOINTS_BY_PATH
+from app.errors import AppError
+from app.request_validation import prevalidate_paid_payload
+
+try:
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError as exc:  # pragma: no cover - dependency is pinned in requirements.txt
+    raise SystemExit("The 'mcp' package (v2) is required. Install it with: pip install -r requirements.txt") from exc
+
+load_dotenv(override=False)
+
+DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
+DEFAULT_MAX_PRICE_SATS = 100
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
+_INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')
+
+
+class PaymentRequiredError(RuntimeError):
+    """Raised when the API requires payment and the client cannot complete it."""
+
+
+class ApiError(RuntimeError):
+    """Raised for network failures or non-L402 error responses from the API."""
+
+
+class InvalidInputError(ValueError):
+    """Raised when tool input is invalid; the client stops before requesting an invoice."""
+
+
+def _unquote_header_value(value: str) -> str:
+    return value.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _normalize_preimage(value: Any, source: str = "wallet") -> str:
+    if not isinstance(value, str):
+        raise PaymentRequiredError(f"The {source} did not provide a payment preimage.")
+    preimage = value.strip().lower()
+    if not _HEX64_RE.fullmatch(preimage):
+        raise PaymentRequiredError(f"The {source} returned an invalid payment preimage.")
+    return preimage
+
+
+def _safe_json_object(response: httpx.Response) -> dict[str, Any] | None:
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _describe_error(response: httpx.Response) -> str:
+    data = _safe_json_object(response)
+    if data is not None:
+        code = data.get("error")
+        message = data.get("message")
+        if code and message:
+            return f"HTTP {response.status_code}: {code}: {message}"
+        if code:
+            return f"HTTP {response.status_code}: {code}"
+        if message:
+            return f"HTTP {response.status_code}: {message}"
+        if data.get("detail"):
+            detail = str(data["detail"])
+            return f"HTTP {response.status_code}: {detail[:300]}"
+    text = response.text.strip()
+    if text:
+        return f"HTTP {response.status_code}: {text[:300]}"
+    return f"HTTP {response.status_code}"
+
+
+def _extract_challenge(response: httpx.Response) -> dict[str, Any]:
+    data = _safe_json_object(response) or {}
+    headers = response.headers.get("www-authenticate", "")
+    macaroon = data.get("macaroon")
+    invoice = data.get("invoice")
+    if not isinstance(macaroon, str) or not macaroon:
+        match = _MACAROON_RE.search(headers)
+        if match:
+            macaroon = _unquote_header_value(match.group(1))
+    if not isinstance(invoice, str) or not invoice:
+        match = _INVOICE_RE.search(headers)
+        if match:
+            invoice = _unquote_header_value(match.group(1))
+    if not isinstance(macaroon, str) or not macaroon or not isinstance(invoice, str) or not invoice:
+        raise ApiError("The API returned HTTP 402 without a parsable L402 macaroon and invoice.")
+
+    raw_price = data.get("price_sats")
+    price_sats = raw_price if isinstance(raw_price, int) and not isinstance(raw_price, bool) else None
+    demo_preimage = data.get("demo_preimage")
+    demo_mode = data.get("demo_mode") is True or isinstance(demo_preimage, str)
+    reason = data.get("reason")
+    return {
+        "macaroon": macaroon,
+        "invoice": invoice,
+        "price_sats": price_sats,
+        "demo_mode": demo_mode,
+        "demo_preimage": demo_preimage if isinstance(demo_preimage, str) else None,
+        "reason": reason if isinstance(reason, str) else None,
+    }
+
+
+async def pay_invoice_nwc(nwc_url: str, invoice: str) -> str:
+    """Pay a BOLT-11 invoice with a Nostr Wallet Connect wallet and return the preimage."""
+    try:
+        import nostr_sdk
+    except ImportError as exc:  # pragma: no cover
+        raise PaymentRequiredError("The nostr-sdk package is required for automatic Lightning payments.") from exc
+
+    uri = nostr_sdk.NostrWalletConnectUri.parse(nwc_url)
+    nwc = nostr_sdk.NostrWalletConnectBuilder(uri).build()
+    try:
+        result = await nwc.pay_invoice(nostr_sdk.PayInvoiceRequest(id=None, invoice=invoice, amount=None))
+    finally:
+        try:
+            await nwc.client().shutdown()
+        except Exception:
+            pass
+    return _normalize_preimage(getattr(result, "preimage", None), "NWC wallet")
+
+
+class L402Client:
+    """Minimal L402 client: POST JSON, handle HTTP 402, pay/use preimage, retry once."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        demo_preimage: str | None = None,
+        nwc_url: str | None = None,
+        max_price_sats: int | None = None,
+        invoice_payer: Callable[[str], Awaitable[str]] | None = None,
+        timeout: float = 60.0,
+    ) -> None:
+        resolved_base = base_url if base_url is not None else os.getenv("L402_API_BASE_URL", DEFAULT_API_BASE_URL)
+        self.base_url = resolved_base.strip().rstrip("/")
+        if not self.base_url.startswith(("http://", "https://")):
+            raise ValueError("L402_API_BASE_URL must start with http:// or https://.")
+
+        env_preimage = os.getenv("L402_MCP_DEMO_PREIMAGE") or None
+        chosen_preimage = demo_preimage if demo_preimage is not None else env_preimage
+        self.demo_preimage = _normalize_preimage(chosen_preimage, "environment") if chosen_preimage else None
+
+        env_nwc = os.getenv("L402_MCP_NWC_URL") or None
+        self.nwc_url = nwc_url if nwc_url is not None else env_nwc
+
+        if max_price_sats is None:
+            raw_cap = os.getenv("L402_MCP_MAX_PRICE_SATS", str(DEFAULT_MAX_PRICE_SATS))
+            try:
+                max_price_sats = int(raw_cap)
+            except ValueError:
+                max_price_sats = DEFAULT_MAX_PRICE_SATS
+        self.max_price_sats = max(0, int(max_price_sats))
+
+        self.invoice_payer = invoice_payer
+        self.timeout = float(timeout)
+        self._transport = transport
+
+    def _http_client(self) -> httpx.AsyncClient:
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self.timeout, connect=10.0),
+            "follow_redirects": False,
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.AsyncClient(**kwargs)
+
+    async def _obtain_preimage(self, challenge: dict[str, Any]) -> str:
+        if challenge["demo_mode"]:
+            candidate = self.demo_preimage or challenge.get("demo_preimage")
+            if not candidate:
+                raise PaymentRequiredError(
+                    "Demo payment required, but the 402 response did not include demo_preimage and "
+                    "L402_MCP_DEMO_PREIMAGE is not set."
+                )
+            return _normalize_preimage(candidate, "demo configuration")
+
+        price_sats = challenge.get("price_sats")
+        if not isinstance(price_sats, int):
+            raise PaymentRequiredError(
+                "The API did not state price_sats in its 402 response; refusing to pay automatically."
+            )
+        if price_sats > self.max_price_sats:
+            raise PaymentRequiredError(
+                f"The invoice costs {price_sats} sats, above L402_MCP_MAX_PRICE_SATS={self.max_price_sats}. "
+                "Raise the cap if you trust this API and want to pay automatically."
+            )
+
+        if self.invoice_payer is not None:
+            try:
+                preimage = await self.invoice_payer(challenge["invoice"])
+            except Exception as exc:
+                raise PaymentRequiredError(f"Paying the Lightning invoice failed ({type(exc).__name__}).") from exc
+            return _normalize_preimage(preimage, "invoice payer")
+        if self.nwc_url:
+            try:
+                preimage = await pay_invoice_nwc(self.nwc_url, challenge["invoice"])
+            except PaymentRequiredError:
+                raise
+            except Exception as exc:
+                raise PaymentRequiredError(f"Paying the Lightning invoice via NWC failed ({type(exc).__name__}).") from exc
+            return _normalize_preimage(preimage, "NWC wallet")
+
+        raise PaymentRequiredError(
+            f"Payment of {price_sats} sats is required, but this MCP client has no wallet configured. "
+            "Set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string, or pay the BOLT-11 invoice "
+            "manually and call the API with 'Authorization: L402 <macaroon>:<preimage>'. "
+            f"Invoice: {challenge['invoice']}"
+        )
+
+    def _prevalidate_input(self, path: str, payload: Any) -> None:
+        """Reject bad input locally so the client never pays for a request the API would reject."""
+        spec = ENDPOINTS_BY_PATH.get(path)
+        if spec is None:
+            return
+        try:
+            prevalidate_paid_payload(spec, payload)
+        except ValidationError as exc:
+            errors = exc.errors()
+            first = errors[0] if errors else {}
+            location = ".".join(str(part) for part in first.get("loc", ())) or "input"
+            raise InvalidInputError(
+                f"Input rejected before any payment was attempted ({location}: {first.get('type', 'invalid')})."
+            ) from exc
+        except AppError as exc:
+            raise InvalidInputError(
+                f"Input rejected before any payment was attempted ({exc.error_code}: {exc.message})."
+            ) from exc
+
+    async def post_paid(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call a paid POST endpoint and automatically handle one HTTP 402 challenge."""
+        if not path.startswith("/"):
+            raise ValueError("path must start with '/'")
+        self._prevalidate_input(path, payload)
+        url = f"{self.base_url}{path}"
+        async with self._http_client() as client:
+            try:
+                response = await client.post(url, json=payload, headers={"Accept": "application/json"})
+            except httpx.HTTPError as exc:
+                raise ApiError(f"Could not reach the API at {self.base_url} ({type(exc).__name__}).") from exc
+
+            if response.status_code == 200:
+                data = _safe_json_object(response)
+                if data is None:
+                    raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+                return data
+            if response.status_code != 402:
+                raise ApiError(f"API request failed with {_describe_error(response)}.")
+
+            challenge = _extract_challenge(response)
+            preimage = await self._obtain_preimage(challenge)
+
+            try:
+                retry = await client.post(
+                    url,
+                    json=payload,
+                    headers={
+                        "Accept": "application/json",
+                        "Authorization": f"L402 {challenge['macaroon']}:{preimage}",
+                    },
+                )
+            except httpx.HTTPError as exc:
+                raise ApiError(f"Could not reach the API at {self.base_url} ({type(exc).__name__}).") from exc
+
+            if retry.status_code == 200:
+                data = _safe_json_object(retry)
+                if data is None:
+                    raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+                return data
+            if retry.status_code == 402:
+                detail = _safe_json_object(retry) or {}
+                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else "payment_required"
+                hint = ""
+                if reason == "token_already_used":
+                    hint = " The token was already redeemed; call the tool again to request a new challenge."
+                raise PaymentRequiredError(
+                    f"The API did not accept the L402 payment (reason: {reason}).{hint}"
+                )
+            raise ApiError(f"Paid request failed with {_describe_error(retry)}.")
+
+
+mcp = MCPServer(
+    name="l402-web-tools",
+    instructions=(
+        "Pay-per-call web tools for AI agents. clean_markdown returns clean LLM-ready Markdown, a title and "
+        "word count for a public URL (10 sats). extract_metadata returns OpenGraph tags, JSON-LD, canonical URL, "
+        "language and external links (5 sats). dns_ssl_audit returns DNS records (A, AAAA, MX, TXT, SPF, DMARC), "
+        "TLS certificate details and security findings for a domain (15 sats). Calls are paid with Bitcoin "
+        "Lightning via L402 (HTTP 402). This MCP server handles 402 automatically: demo mode uses demo_preimage; "
+        "real payments use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS."
+    ),
+)
+
+
+async def _call_paid(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Call a paid endpoint and convert expected failures into tool errors the agent can read."""
+    try:
+        return await L402Client().post_paid(path, payload)
+    except (InvalidInputError, PaymentRequiredError, ApiError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+async def clean_markdown(url: str) -> dict[str, Any]:
+    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402).
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+    """
+    return await _call_paid("/v1/clean-markdown", {"url": url})
+
+
+@mcp.tool()
+async def extract_metadata(url: str) -> dict[str, Any]:
+    """Fetch a public web page and extract OpenGraph tags, JSON-LD, canonical URL, language and external links (5 sats via L402).
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+    """
+    return await _call_paid("/v1/extract-metadata", {"url": url})
+
+
+@mcp.tool()
+async def dns_ssl_audit(domain: str) -> dict[str, Any]:
+    """Audit a public domain's DNS records, SPF, DMARC and TLS certificate, returning a JSON security report (15 sats via L402).
+
+    Args:
+        domain: Bare public domain name without scheme, path or port, for example example.com.
+    """
+    return await _call_paid("/v1/dns-ssl-audit", {"domain": domain})
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
