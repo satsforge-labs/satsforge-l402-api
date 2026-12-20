@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from .catalog import ENDPOINTS, SERVICE_TAGLINE, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC, EndpointSpec
+from .catalog import (
+    ENDPOINTS,
+    SERVICE_TAGLINE,
+    TOPUP_AMOUNTS,
+    TOPUP_PATH,
+    TOPUP_SPEC,
+    EndpointSpec,
+    format_topup_amounts,
+)
 from .config import Settings
 
 
@@ -21,11 +29,6 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
 
 def _price_list(endpoints: tuple[EndpointSpec, ...] = ENDPOINTS) -> str:
     return "\n".join(f"- `POST {spec.path}`: {spec.price_sats} sats. {spec.summary}" for spec in endpoints)
-
-
-def _topup_amounts_text() -> str:
-    amounts = [str(amount) for amount in TOPUP_AMOUNTS]
-    return ", ".join(amounts[:-1]) + " or " + amounts[-1]
 
 
 def _window_label(seconds: int) -> str:
@@ -87,7 +90,7 @@ def openapi_description(settings: Settings) -> str:
         "failed upstream call does not use a free call. When the free calls are used up, the API returns "
         "HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
-        f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": 100}}` (allowed: {_topup_amounts_text()} sats) returns HTTP 402 "
+        f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": 100}}` (allowed: {format_topup_amounts()} sats) returns HTTP 402 "
         "with a prepaid macaroon and a Lightning invoice. Pay the invoice and repeat the same request with "
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
@@ -193,7 +196,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "## Prepaid credit (multi-use macaroon)",
             "",
-            f"1. Send `POST {base}{TOPUP_PATH}` with JSON body `{{\"amount_sats\": 100}}`. Allowed amounts: {_topup_amounts_text()} sats.",
+            f"1. Send `POST {base}{TOPUP_PATH}` with JSON body `{{\"amount_sats\": 100}}`. Allowed amounts: {format_topup_amounts()} sats.",
             "2. You receive HTTP 402 with a prepaid macaroon and a BOLT-11 invoice for the top-up amount.",
             "3. Pay the invoice and repeat the same request with `Authorization: L402 <macaroon>:<preimage>`. "
             "The API returns HTTP 200 with `balance_sats` and the header `X-L402-Balance-Remaining`.",
@@ -323,7 +326,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             f"rolling {window}; free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
-            "Agents can also buy prepaid credit at POST /v1/topup (100, 500 or 5000 sats) and reuse one macaroon; each "
+            f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats) and reuse one macaroon; each "
             "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Failed upstream calls are "
             f"not charged. Read {base}/llms.txt or {base}/openapi.json for full instructions. An MCP server is "
             f"described at {base}/.well-known/mcp.json."

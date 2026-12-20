@@ -64,8 +64,8 @@ _BROWSER_ARGS_TAIL = (
 _BROWSER_LOCKDOWN_SCRIPT = "".join(
     [
         # WebSockets and WebRTC are not needed for rendering and bypass the HTTP proxy.
-        "Object.defineProperty(window, 'WebSocket', { value: function () { "
-        "throw new Error('WebSocket is blocked during rendering'); }, writable: false, configurable: false });",
+        "try { Object.defineProperty(window, 'WebSocket', { value: function () { "
+        "throw new Error('WebSocket is blocked during rendering'); }, writable: false, configurable: false }); } catch (e) {}",
         "for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) {",
         " try { Object.defineProperty(window, name, { value: function () {",
         " throw new Error(name + ' is blocked during rendering'); },",

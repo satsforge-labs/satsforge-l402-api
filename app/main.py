@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager, suppress
+from copy import deepcopy
 from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
@@ -12,7 +13,15 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .catalog import ENDPOINTS, ENDPOINTS_BY_PATH, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC
+from .catalog import (
+    ENDPOINTS,
+    ENDPOINTS_BY_PATH,
+    RENDER_SELECTORS_SCHEMA,
+    TOPUP_AMOUNTS,
+    TOPUP_PATH,
+    TOPUP_SPEC,
+    format_topup_amounts,
+)
 from .config import Settings
 from .discovery import (
     build_ai_plugin,
@@ -408,7 +417,7 @@ def create_app(
     @app.post(
         TOPUP_PATH,
         tags=["paid"],
-        summary="Prepaid credit top-up (100, 500 or 5,000 sats)",
+        summary=f"Prepaid credit top-up ({format_topup_amounts()} sats)",
         description=TOPUP_SPEC.description,
         response_model=TopupResponse,
     )
@@ -433,6 +442,13 @@ def create_app(
         )
         schema["servers"] = [{"url": settings.public_base_url, "description": "Public base URL"}]
         components = schema.setdefault("components", {})
+        # Keep the generated selectors schema identical to the catalog schema served to agents.
+        component_schemas = components.setdefault("schemas", {})
+        render_request_schema = component_schemas.get("RenderExtractRequest")
+        if isinstance(render_request_schema, dict):
+            render_properties = render_request_schema.get("properties")
+            if isinstance(render_properties, dict):
+                render_properties["selectors"] = deepcopy(RENDER_SELECTORS_SCHEMA)
         components["securitySchemes"] = {
             "L402": {
                 "type": "apiKey",

@@ -1,78 +1,61 @@
 {
-  "comment": "Minimal hardening profile for the L402 Web Tools API container. Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls. Use together with cap_drop: ALL and no-new-privileges.",
+  "comment": "Minimal hardening profile for the L402 Web Tools API container (x86_64 and aarch64 hosts). Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls (ptrace, bpf, mount, module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, perf events, ...). Use together with cap_drop: ALL and no-new-privileges. Verify it with 'docker compose up' on the target host before deploying.",
   "defaultAction": "SCMP_ACT_ALLOW",
-  "architectures": [
-    "SCMP_ARCH_X86_64",
-    "SCMP_ARCH_X86",
-    "SCMP_ARCH_X32",
-    "SCMP_ARCH_AARCH64"
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"]
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64"
+    }
   ],
   "syscalls": [
     {
       "names": [
-        "kexec_load",
-        "kexec_file_load",
-        "init_module",
-        "finit_module",
-        "delete_module",
-        "create_module",
-        "get_kernel_syms",
-        "query_module"
-      ],
-      "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1
-    },
-    {
-      "names": [
-        "bpf",
-        "perf_event_open",
-        "userfaultfd",
-        "keyctl",
-        "add_key",
-        "request_key",
-        "ptrace",
-        "process_vm_readv",
-        "process_vm_writev"
-      ],
-      "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1
-    },
-    {
-      "names": [
-        "open_by_handle_at",
-        "name_to_handle_at",
-        "_sysctl",
-        "sysfs",
-        "syslog",
         "acct",
+        "add_key",
+        "adjtimex",
+        "bpf",
+        "chroot",
+        "clock_adjtime",
+        "clock_settime",
+        "delete_module",
+        "finit_module",
+        "init_module",
+        "io_uring_enter",
+        "io_uring_register",
+        "io_uring_setup",
+        "kexec_file_load",
+        "kexec_load",
+        "keyctl",
+        "mount",
+        "open_by_handle_at",
+        "perf_event_open",
+        "pivot_root",
+        "ptrace",
         "quotactl",
-        "nfsservctl",
-        "lookup_dcookie",
-        "uselib",
-        "vm86",
-        "vm86old",
-        "ioperm",
-        "iopl",
-        "vhangup",
-        "modify_ldt"
+        "reboot",
+        "request_key",
+        "setdomainname",
+        "sethostname",
+        "settimeofday",
+        "swapoff",
+        "swapon",
+        "syslog",
+        "umount2",
+        "userfaultfd"
       ],
       "action": "SCMP_ACT_ERRNO",
       "errnoRet": 1
     },
     {
-      "names": [
-        "swapon",
-        "swapoff",
-        "reboot",
-        "sethostname",
-        "setdomainname",
-        "settimeofday",
-        "clock_settime",
-        "clock_adjtime",
-        "adjtimex"
-      ],
+      "names": ["ioperm", "iopl", "modify_ldt", "uselib"],
       "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1
+      "errnoRet": 1,
+      "includes": {
+        "arches": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"]
+      }
     }
   ]
 }

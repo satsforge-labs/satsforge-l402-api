@@ -370,6 +370,33 @@ class L402Middleware:
             return
 
         token = self._service.parse_authorization(authorization, for_activation=True)
+        if not token.valid and token.reason == "token_expired":
+            # A prepaid macaroon that was already activated stays valid for paid endpoints.
+            # Retrying POST /v1/topup with it after the invoice expiry must return the active
+            # balance again instead of a fresh invoice.
+            existing = self._service.parse_authorization(authorization)
+            if existing.valid and existing.kind == "prepaid" and existing.amount_sats == amount_sats:
+                payment_id = existing.payment_id or ""
+                try:
+                    status = self._store.prepaid_status(payment_id)
+                    balance: int | None = None
+                    if status == "active":
+                        balance = self._store.prepaid_balance(payment_id) or 0
+                except StateStoreError as exc:
+                    logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
+                    await self._send_unavailable(
+                        scope,
+                        receive,
+                        send,
+                        "state_store_unavailable",
+                        "The payment state could not be read. Try again shortly.",
+                    )
+                    return
+                if balance is not None:
+                    await self._send_topup_active(
+                        scope, receive, send, token=existing, balance_sats=balance, activated_now=False
+                    )
+                    return
         if not token.valid:
             await self._issue_challenge(
                 scope,

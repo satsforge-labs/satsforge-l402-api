@@ -23,6 +23,24 @@ class EndpointSpec:
     kind: str = "single"  # "single" = one endpoint and one price; "prepaid" = top-up credit
 
 
+# Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
+# generated FastAPI schema and the catalog schema served to agents cannot drift apart.
+RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "maxProperties": 20,
+    "additionalProperties": {
+        "oneOf": [
+            {"type": "string", "maxLength": 200},
+            {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
+        ]
+    },
+    "description": (
+        "Optional map of output keys to CSS selectors. A string selector returns the text of "
+        "the first matching element (or null). A list of selectors returns a list with the "
+        "text of every matching element, in order."
+    ),
+}
+
 ENDPOINTS: tuple[EndpointSpec, ...] = (
     EndpointSpec(
         id="clean-markdown",
@@ -117,21 +135,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "maxLength": 2048,
                     "description": "Public http:// or https:// URL on the standard port (80 or 443).",
                 },
-                "selectors": {
-                    "type": "object",
-                    "maxProperties": 20,
-                    "additionalProperties": {
-                        "oneOf": [
-                            {"type": "string", "maxLength": 200},
-                            {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
-                        ]
-                    },
-                    "description": (
-                        "Optional map of output keys to CSS selectors. A string selector returns the text of "
-                        "the first matching element (or null). A list of selectors returns a list with the "
-                        "text of every matching element, in order."
-                    ),
-                },
+                "selectors": RENDER_SELECTORS_SCHEMA,
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -224,13 +228,21 @@ ENDPOINTS_BY_ID: dict[str, EndpointSpec] = {spec.id: spec for spec in ENDPOINTS}
 # Prepaid credit: one multi-use macaroon per top-up.
 TOPUP_PATH = "/v1/topup"
 TOPUP_AMOUNTS: tuple[int, ...] = (100, 500, 5000)
+
+
+def format_topup_amounts() -> str:
+    """Return the allowed top-up amounts as human-readable text, e.g. "100, 500 or 5000"."""
+    amounts = [str(amount) for amount in TOPUP_AMOUNTS]
+    return ", ".join(amounts[:-1]) + " or " + amounts[-1]
+
+
 TOPUP_SPEC = EndpointSpec(
     id="topup",
     path=TOPUP_PATH,
     method="POST",
     name="Prepaid Top-up",
     price_sats=0,  # the price is the requested top-up amount
-    summary="Buy prepaid L402 credit (100, 500 or 5,000 sats) on one multi-use macaroon.",
+    summary=f"Buy prepaid L402 credit ({format_topup_amounts()} sats) on one multi-use macaroon.",
     description=(
         "Creates a Lightning invoice for prepaid credit. Pay the invoice, then send the same "
         "request with 'Authorization: L402 <macaroon>:<preimage>' to activate the balance. "
@@ -245,7 +257,7 @@ TOPUP_SPEC = EndpointSpec(
             "amount_sats": {
                 "type": "integer",
                 "enum": list(TOPUP_AMOUNTS),
-                "description": "Top-up amount in satoshis: 100, 500 or 5000.",
+                "description": f"Top-up amount in satoshis: {format_topup_amounts()}.",
             }
         },
         "required": ["amount_sats"],
