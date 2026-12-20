@@ -1,0 +1,120 @@
+## MCP-server voor AI-agents
+
+`mcp_server.py` is een stdio-MCP-server (MCP Python SDK v2) met drie tools:
+
+| Tool | Endpoint | Prijs |
+| --- | --- | ---: |
+| `clean_markdown(url)` | `POST /v1/clean-markdown` | 10 sats |
+| `extract_metadata(url)` | `POST /v1/extract-metadata` | 5 sats |
+| `dns_ssl_audit(domain)` | `POST /v1/dns-ssl-audit` | 15 sats |
+
+De meegeleverde `L402Client` valideert de tool-invoer eerst lokaal (JSON-schema, URL-syntax, geblokkeerde hosts/IP's en domeinnaam). Ongeldige invoer geeft direct een `InvalidInputError` zonder HTTP-call, invoice of betaling. Daarna handelt de client HTTP 402 automatisch af:
+
+1. Eerste POST zonder `Authorization`.
+2. Bij 402: challenge uit de JSON-body (of `WWW-Authenticate`-header) lezen.
+3. **Demo-modus**: `demo_preimage` uit het 402-body (of `L402_MCP_DEMO_PREIMAGE`) gebruiken.
+4. **Echte modus**: `price_sats` moet aanwezig zijn en mag niet boven `L402_MCP_MAX_PRICE_SATS` (standaard 100) liggen. De invoice wordt betaald via `L402_MCP_NWC_URL` (Nostr Wallet Connect, `pay_invoice`) of via een geïnjecteerde `invoice_payer`.
+5. Eén keer opnieuw proberen met `Authorization: L402 <macaroon>:<preimage>`. Daarna wordt het token niet opnieuw gebruikt. Wijst de API het verzoek met 400/403/422 af, dan is het token aan API-zijde niet ingewisseld; de client probeert het niet automatisch opnieuw.
+
+Zonder wallet en zonder demo-preimage geeft de tool een duidelijke foutmelding met de factuur, zodat de gebruiker handmatig kan betalen.
+
+### Configuratie in een MCP-client
+
+Voorbeeld voor een MCP-client die stdio-servers start (pas paden aan; gebruik de juiste Python uit je `.venv`):
+
+```json
+{
+  "mcpServers": {
+    "l402-web-tools": {
+      "command": "D:/tomske/l402-m2m-api/.venv/Scripts/python.exe",
+      "args": ["D:/tomske/l402-m2m-api/mcp_server.py"],
+      "env": {
+        "L402_API_BASE_URL": "http://127.0.0.1:8000",
+        "L402_MCP_MAX_PRICE_SATS": "100",
+        "L402_MCP_NWC_URL": ""
+      }
+    }
+  }
+}
+```
+
+- `L402_API_BASE_URL`: basis-URL van de API (standaard `http://127.0.0.1:8000`). In productie bijvoorbeeld `https://api.jouw-domein.nl`.
+- `L402_MCP_NWC_URL`: optioneel; echte NWC-connection string voor automatische betalingen. Laat leeg voor demo of handmatige betaling.
+- `L402_MCP_MAX_PRICE_SATS`: prijsplafond per tool-call in sats (standaard 100). Ontbreekt `price_sats` in een 402-respons, dan weigert de client automatisch te betalen.
+- `L402_MCP_DEMO_PREIMAGE`: optioneel; normaal komt de demo-preimage uit de 402-respons.
+
+Machine-leesbare manifesten staan op `GET /.well-known/mcp.json` en in de repository (`mcp_server.py`, `smithery.yaml` en `glama.json`). De MCP-server gebruikt dezelfde `.env` (via `python-dotenv`, zonder bestaande omgevingsvariabelen te overschrijven) en heeft geen extra afhankelijkheden nodig buiten `requirements.txt`.
+
+## Tests draaien
+
+```bash
+cd l402-m2m-api
+.venv/Scripts/python.exe -m pytest -q
+```
+
+`test_suite.py` bevat 134 tests en parametrisaties die onder andere dekken:
+
+- configuratievalidatie en `.env.example` (demo-configuratie, productie-weigering van placeholders);
+- 402-challenges, `WWW-Authenticate`, single-use tokens, replay, verlopen tokens, verkeerd endpoint, verkeerde preimage;
+- inputvalidatie vóór inwisseling: een ongeldige body, URL of domein met een geldig token geeft 400/403/422 zonder ledger-regel, en hetzelfde token werkt daarna nog voor gecorrigeerde invoer;
+- de volledige demo-flow voor alle drie endpoints en de echte-providerflow met een nep-backend;
+- markdown-, metadata- en DNS/TLS-logica, inclusief SPF/DMARC-parsing, certificaatanalyse en scoreberekening;
+- SSRF-blokkades (private/loopback/link-local/reserved, redirects, DNS-pinning, numerieke hosts, credentials, poorten);
+- rate limiting per IP, payload-limiet van 1 MiB, beveiligingsheaders en generieke JSON-500-foutafhandeling;
+- inkomsten-ledger, eenmalige milestone-melding boven 20.000 sats, CLI-rapport;
+- discovery-documenten, OpenAPI en productie-variant zonder demo-details;
+- de MCP-server: tools, lokale invoervalidatie zonder HTTP-call, automatische demo-betaling, prijsplafond, NWC-aanroep en foutpaden.
+
+De tests gebruiken geen echte Lightning-betalingen en geen echte externe netwerken voor de functionele paden (alleen lokale sockets voor de TLS-tests).
+
+## Projectstructuur
+
+```text
+l402-m2m-api/
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # create_app(), routes, middleware, OpenAPI, foutafhandeling
+│   ├── config.py            # Settings (pydantic-settings) en validatie
+│   ├── catalog.py           # endpoints, prijzen, schema's, MCP-toolnamen
+│   ├── models.py            # Pydantic request/response-modellen
+│   ├── errors.py            # AppError-hiërarchie en HTTP-mapping
+│   ├── l402.py              # L402Service: macaroons, challenge, verificatie
+│   ├── lightning.py         # DemoBackend, LnbitsBackend, AlbyNwcBackend
+│   ├── revenue.py           # RevenueTracker, ledger, milestone, CLI
+│   ├── middleware.py        # L402-middleware, rate limiter, bodylimiet, headers
+│   ├── discovery.py         # llms.txt, ai-plugin, mcp-manifest, root-index
+│   ├── request_validation.py # gedeelde invoervalidatie vóór inwisseling en 422-payload
+│   ├── security.py          # URL-validatie, SSRF-blokkade, SafeResolver, PinnedNetworkBackend, SafeFetcher
+│   ├── html_utils.py        # gedeelde HTML-helpers
+│   ├── markdown_service.py  # clean-markdown
+│   ├── metadata_service.py  # extract-metadata
+│   └── dns_ssl_service.py   # dns-ssl-audit
+├── mcp_server.py            # MCP stdio-server + L402Client
+├── smithery.yaml            # Smithery-configuratie voor stdio-MCP-server
+├── glama.json               # Glama-maintainersbestand
+├── test_suite.py            # Pytest-suite
+├── pytest.ini
+├── requirements.txt
+├── requirements-dev.txt
+├── .env.example             # alleen neppe voorbeeldwaarden
+├── .gitignore
+├── .dockerignore
+├── Dockerfile               # multi-stage, non-root uid 10001
+├── docker-compose.yml       # api + cloudflared, geen hostpoorten
+└── README.md
+```
+
+## Beperkingen en ontwerpkeuzes
+
+- **Eén worker.** Rate limiter, openstaande challenges en de in-memory state van de `RevenueTracker` leven in het proces. Draai daarom één uvicorn-worker (zoals in de Dockerfile). De ledger op schijf voorkomt dubbeleboekingen en replay na herstart. Voor meerdere workers of replicas is een gedeelde store (bijvoorbeeld Redis) nodig; die zit niet in dit project.
+- **Rate-limit-vensters en openstaande invoices** verdwijnen bij een herstart. Dat is veilig: ongebruikte tokens blijven geldig tot `expires_at`, gebruikte tokens staan in het ledger.
+- **Geen JavaScript-rendering.** Pagina's worden als HTML opgehaald en server-side geparsed. Sites die volledig client-side renderen leveren weinig Markdown of metadata op.
+- **Alleen poorten 80 en 443** voor uitgaande requests, en alleen voor URL's zonder credentials. Dat is een bewuste SSRF-beperking.
+- **`dns-ssl-audit` gebruikt directe DNS-queries** via de resolvers van de host/container en een directe TLS-verbinding op poort 443 naar een gevalideerd publiek IP. Bij domeinen zonder A/AAAA-record wordt de TLS-controle overgeslagen en verschijnt er een bevinding.
+- **Score is een heuristiek** (100 minus severity-gewichten), geen formeel beveiligingscertificaat. SPF telt mecanismen die extra DNS-lookups kosten; de 10-lookup-limiet van RFC 7208 is een benadering.
+- **Streaming responses** worden niet ondersteund; de onderzochte pagina's zijn begrensd in grootte en tijd.
+- **Echte LNbits- en NWC-betalingen** zijn in deze ontwikkelomgeving niet live tegen een wallet getest; de integratie is getest met gemockte HTTP/NWC-aanroepen en de DEMO-flow is end-to-end getest. Doe voor productie een kleine live-smoketest: zet `DEMO_MODE=false` met je LNbits- of NWC-wallet, vraag één 402-challenge op voor het goedkoopste endpoint (`extract-metadata`, 5 sats), betaal de invoice, controleer de 200-response en de header `X-L402-Paid-Sats: 5`, en bekijk daarna het ledger en het CLI-rapport (commando: python -m app.revenue). Controleer daarna de replay (zelfde token nogmaals → 402 `token_already_used`).
+- **Cloudflare Tunnel** is niet live getest (geen echt token/account in de ontwikkelomgeving); de Compose-configuratie en de `api`-service zijn wel getest. Volg de stappen hierboven, controleer `docker compose logs cloudflared` en roep `https://<jouw-hostname>/healthz` aan met curl.
+- **Geen restituties.** Een betaald token dat tijdens de verwerking faalt (upstream-fout, DNS-resolutie naar een privaat IP, extractiefout) is verbruikt en de omzet is geboekt. Alleen validatiefouten die vóór inwisseling worden gevonden (400/403/422 op schema, URL-syntax, geblokkeerde host of domein) laten het token intact.
+- **EUR-conversie** is niet geïmplementeerd: het doel staat vast in sats (20.000 sats ≈ € 15,- Level 1). De milestone-melding gebruikt de sats-drempel.
+- **`L402_SECRET_KEY` roteren** maakt alle openstaande macaroons ongeldig; dat is een veilige manier om lopende tokens in te trekken.
