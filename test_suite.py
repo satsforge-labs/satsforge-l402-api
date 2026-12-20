@@ -3481,6 +3481,9 @@ def test_default_search_backend_is_lite_and_server_metadata_lists_tools() -> Non
     assert settings.search_backend == "duckduckgo_lite"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
     assert "web-search" in server["description"] and "render-extract" in server["description"]
+    # The MCP Registry schema rejects descriptions longer than 100 characters.
+    assert len(server["description"]) <= 100
+    assert "# Windows:" not in (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
 
 def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:

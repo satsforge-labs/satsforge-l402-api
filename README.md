@@ -29,7 +29,7 @@ Free, no payment: `GET /`, `GET /healthz`, `GET /llms.txt`, `GET /openapi.json`,
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate            # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
 python -m playwright install chromium  # only needed for /v1/render-extract
 cp .env.example .env                 # DEMO_MODE=true works out of the box
