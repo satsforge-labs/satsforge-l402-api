@@ -5,10 +5,16 @@ Run from the project root:  python -m pytest -q
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import copy
 import gzip
+import importlib.util
+import io
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -4572,6 +4578,117 @@ async def test_mcp_new_tools_surface_validation_errors_before_payment() -> None:
 # ---------------------------------------------------------------------------
 # Documentation and metadata checks
 # ---------------------------------------------------------------------------
+
+
+def test_examples_are_valid_and_linked_from_readme() -> None:
+    examples_dir = PROJECT_ROOT / "examples"
+    script_path = examples_dir / "python_prepaid_agent.py"
+    config_path = examples_dir / "claude_cursor_mcp.json"
+    assert script_path.is_file()
+    assert config_path.is_file()
+
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "## Quick Integration Examples" in readme
+    assert "examples/python_prepaid_agent.py" in readme
+    assert "examples/claude_cursor_mcp.json" in readme
+    assert "claude_desktop_config.json" in readme
+
+    source = script_path.read_text(encoding="utf-8")
+    compile(source, str(script_path), "exec")
+    tree = ast.parse(source)
+    stdlib = set(sys.stdlib_module_names) | {"__future__"}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] in stdlib, alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] in stdlib, node.module
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    server = config["mcpServers"]["l402-web-tools"]
+    assert server["type"] == "stdio"
+    assert "python" in server["command"]
+    assert server["args"][-1].endswith("mcp_server.py")
+    assert server["env"]["L402_API_BASE_URL"].startswith(("http://", "https://"))
+    assert server["env"]["L402_MCP_MAX_PRICE_SATS"] == "100"
+
+
+def test_prepaid_agent_example_uses_free_tier_then_tops_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_path = PROJECT_ROOT / "examples" / "python_prepaid_agent.py"
+    spec = importlib.util.spec_from_file_location("python_prepaid_agent_example", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    settings = make_free_settings(tmp_path, free_calls_per_window=1)
+    app = make_app(
+        settings,
+        lightning_backend=FakeLightningBackend(),
+        fetcher=RoutingFetcher(),
+        renderer=FakeRenderer(),
+        auditor=FakeAuditor(),
+    )
+    with TestClient(app) as client:
+        class FakeResponse:
+            def __init__(self, status: int, headers: Any, body: bytes) -> None:
+                self.status = status
+                self.headers = headers
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *exc_info: Any) -> bool:
+                return False
+
+        def fake_urlopen(request: urllib.request.Request, timeout: float = 0) -> Any:
+            # Route the example's real urllib request/response handling through TestClient.
+            parsed = urllib.parse.urlsplit(request.full_url)
+            response = client.request(
+                request.get_method(),
+                parsed.path,
+                content=request.data,
+                headers=dict(request.header_items()),
+            )
+            if response.status_code >= 400:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    response.status_code,
+                    response.reason_phrase,
+                    response.headers,
+                    io.BytesIO(response.content),
+                )
+            return FakeResponse(response.status_code, response.headers, response.content)
+
+        monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+        agent = module.L402Agent("http://testserver", topup_sats=100)
+
+        # First call uses the free tier; no top-up happens while free calls remain.
+        search, search_billing = agent.call("/v1/web-search", {"query": "l402", "max_results": 3})
+        assert search_billing == "free tier (0 free calls left)"
+        assert search["result_count"] >= 1
+        assert agent.macaroon is None and agent.balance_sats is None
+
+        # Second call gets HTTP 402, activates 100 sats of prepaid credit, and retries.
+        rendered, render_billing = agent.call(
+            "/v1/render-extract",
+            {"url": "https://example.com/", "selectors": {"title": "h1"}},
+        )
+        assert render_billing == "prepaid credit (35 sats, balance 65 sats)"
+        assert agent.macaroon is not None and agent.preimage is not None
+        assert agent.balance_sats == 65
+        assert "title" in (rendered.get("structured") or {})
+
+        # Later calls reuse the same prepaid macaroon and deduct the endpoint price.
+        follow_up, follow_billing = agent.call("/v1/web-search", {"query": "l402", "max_results": 2})
+        assert follow_billing == "prepaid credit (20 sats, balance 45 sats)"
+        assert agent.balance_sats == 45
 
 
 def test_readme_is_english_and_lists_all_features(tmp_path: Path) -> None:

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "l402-web-tools": {
+      "type": "stdio",
+      "command": "/absolute/path/to/satsforge-l402-api/.venv/bin/python",
+      "args": [
+        "/absolute/path/to/satsforge-l402-api/mcp_server.py"
+      ],
+      "env": {
+        "L402_API_BASE_URL": "http://127.0.0.1:8000",
+        "L402_MCP_NWC_URL": "",
+        "L402_MCP_MAX_PRICE_SATS": "100"
+      }
+    }
+  }
+}

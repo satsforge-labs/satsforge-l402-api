@@ -92,6 +92,19 @@ curl -s -X POST http://127.0.0.1:8000/v1/web-search \
 
 Responses that spend prepaid credit include `X-L402-Balance-Remaining`. A top-up response includes `X-L402-Balance-Remaining` and, when the invoice was just activated, `X-L402-Paid-Sats`.
 
+## Quick Integration Examples
+
+Ready-to-use examples are in [`examples/`](examples/):
+
+- [`examples/python_prepaid_agent.py`](examples/python_prepaid_agent.py): a compact standard-library Python agent that calls `POST /v1/web-search` and `POST /v1/render-extract` using the free tier first, then handles HTTP 402 automatically: it buys prepaid credit with `POST /v1/topup`, activates the macaroon and retries with `Authorization: L402 <macaroon>:<preimage>`. In demo mode it uses `demo_preimage`; for real sats set `L402_NWC_URL` to a Nostr Wallet Connect string (optional NWC support uses `nostr-sdk` from `requirements.txt`).
+
+  ```bash
+  L402_API_BASE_URL=http://127.0.0.1:8000 python examples/python_prepaid_agent.py
+  L402_SKIP_FREE_TIER=1 python examples/python_prepaid_agent.py  # exercise the top-up path now
+  ```
+
+- [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json): a ready-to-paste stdio MCP configuration (`type: "stdio"` in the `mcpServers` shape) for Claude Desktop (`claude_desktop_config.json`), Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`). Replace `/absolute/path/to/satsforge-l402-api` with your clone path and set `L402_API_BASE_URL` to your API URL. In demo mode the MCP server uses `demo_preimage`; for live payments set `L402_MCP_NWC_URL` to your NWC connection string.
+
 ## Free tier
 
 - **5 successful calls per rolling 24 hours per client IP**, shared across all paid endpoints.
@@ -180,23 +193,7 @@ Preimages, secrets and raw request headers are never stored or logged. Only paym
 
 `mcp_server.py` exposes five tools over stdio: `web_search`, `render_extract`, `clean_markdown`, `extract_metadata` and `dns_ssl_audit`. It validates tool input locally, handles HTTP 402 automatically and never pays above `L402_MCP_MAX_PRICE_SATS`.
 
-Example MCP client configuration:
-
-```json
-{
-  "mcpServers": {
-    "l402-web-tools": {
-      "command": "python",
-      "args": ["mcp_server.py"],
-      "env": {
-        "L402_API_BASE_URL": "https://your-api.example",
-        "L402_MCP_NWC_URL": "nostr+walletconnect://...",
-        "L402_MCP_MAX_PRICE_SATS": "100"
-      }
-    }
-  }
-}
-```
+Ready-to-paste MCP client configuration for Claude Desktop (`claude_desktop_config.json`), Claude Code (`.mcp.json`) and Cursor (`.cursor/mcp.json`): [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json).
 
 In demo mode the client uses `demo_preimage` from the 402 response. For real payments set `L402_MCP_NWC_URL` to a Nostr Wallet Connect string.
 
