@@ -2,6 +2,18 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.2] - 2026-12-21
+
+### Deep security hardening
+- Constant-time comparisons (`hmac.compare_digest`) for preimage hashes, backend preimage checks and demo payment hash checks.
+- `SafeBrowserProxy` now permits HTTP `CONNECT` only to port 443; port 80 and all other ports get HTTP 403 before DNS resolution or any upstream socket is opened.
+- Disabled cross-request keep-alive pooling on the DNS-pinned SSRF fetcher (`max_keepalive_connections=0` plus `Connection: close`), so every request binds to a freshly validated public IP.
+- Replaced the seccomp blacklist with a strict default-deny `SCMP_ACT_ERRNO` (EPERM) allowlist for x86_64 and aarch64. `clone`, `unshare` and `setns` allow only user/PID/net namespace flags; `clone3` returns ENOSYS so callers fall back to filtered `clone`; high-risk syscalls such as `ptrace`, `bpf`, `io_uring_*`, `userfaultfd`, `keyctl`, `perf_event_open`, `kexec_load`, `mount`, `umount2`, `pivot_root`, `swapon`, `reboot`, `process_vm_readv` and `process_vm_writev` are denied.
+- MCP client: cumulative session spend cap `L402_MCP_MAX_SESSION_SATS` (default 500, integer >= 0) with atomic reservation for concurrent calls.
+- MCP client: custom pure-Python BOLT-11 amount decoder verifies that every invoice has a positive amount, matches both the 402 `price_sats` and the endpoint catalog price, and obeys `L402_MCP_MAX_PRICE_SATS` and `L402_MCP_MAX_SESSION_SATS` before any wallet call.
+- Chromium launch flags block local DNS resolution, QUIC/HTTP3, DNS prefetch, non-proxied WebRTC UDP, background networking, component updates and pings.
+- Pre-serialization DOM size guard runs before `page.content()`: `page.evaluate` measures `outerHTML.length`, and a CDP isolated-world byte counter prevents page-JS `outerHTML` spoofing and UTF-16 undercounting. DOM bombs abort with HTTP 502 without consuming free-tier, prepaid or single-use billing.
+
 ## [1.1.1] - 2026-12-21
 
 ### Permanent public URL and discovery

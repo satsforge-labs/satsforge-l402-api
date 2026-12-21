@@ -6,6 +6,8 @@ Every outbound connection:
 3. Resolves DNS and rejects the target if ANY returned address is not globally routable.
 4. Connects to the validated IP through a pinned httpcore network backend, so the hostname
    cannot be re-resolved to an internal address between validation and connection (DNS rebinding).
+   Cross-request keep-alive pooling is disabled (max_keepalive_connections=0 plus
+   Connection: close) so a pooled socket can never be reused after a DNS change.
 5. Validates every redirect target again and limits redirects, response size and time.
 """
 
@@ -441,10 +443,13 @@ class SafeFetcher:
         self._user_agent = user_agent
         self._resolver = resolver or SafeResolver(timeout=self._connect_timeout)
         self._ssl_context = ssl.create_default_context(cafile=certifi.where())
+        # No cross-request keep-alive: every request opens a fresh connection that is
+        # DNS-validated and pinned to its public IP at connect time. Connection: close is
+        # also sent upstream, so sockets cannot be reused across a DNS rebinding change.
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=self._ssl_context,
             max_connections=10,
-            max_keepalive_connections=5,
+            max_keepalive_connections=0,
             keepalive_expiry=30.0,
             http1=True,
             http2=False,
@@ -457,6 +462,7 @@ class SafeFetcher:
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
             "Accept-Encoding": "identity",
             "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
+            "Connection": "close",
         }
         extensions = {
             "timeout": {
@@ -550,6 +556,8 @@ class SafeFetcher:
         }
         if headers:
             request_headers.update(headers)
+        # Never let caller headers keep a pinned connection alive across DNS changes.
+        request_headers["Connection"] = "close"
         body: bytes | None = None
         if payload is not None:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")

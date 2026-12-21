@@ -15,6 +15,7 @@ only. This module never logs, stores or returns a preimage.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
 import time
 import uuid
@@ -243,6 +244,7 @@ class L402Service:
             return key in _ALLOWED_CAVEAT_KEYS
 
         try:
+            # pymacaroons compares the computed HMAC signature with hmac.compare_digest.
             verifier = Verifier()
             verifier.satisfy_general(allow_known_caveat)
             if not verifier.verify(macaroon, self._secret):
@@ -305,7 +307,7 @@ class L402Service:
             calculated_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
         except ValueError:
             return ParsedToken(valid=False, reason="invalid_preimage")
-        if calculated_hash != payment_hash:
+        if not hmac.compare_digest(calculated_hash, payment_hash):
             return ParsedToken(valid=False, reason="invalid_preimage")
 
         return ParsedToken(
@@ -335,6 +337,6 @@ class L402Service:
                 backend_preimage = _normalize_preimage(status.preimage)
             except ValueError as exc:
                 raise LightningError("Lightning backend returned an invalid preimage.") from exc
-            if backend_preimage != token.preimage:
+            if not hmac.compare_digest(backend_preimage, token.preimage):
                 return BackendCheck(ok=False, reason="invalid_preimage")
         return BackendCheck(ok=True)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import importlib
 import logging
 import re
@@ -89,7 +90,8 @@ class DemoBackend:
         )
 
     async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
-        if payment_hash == self._payment_hash:
+        candidate = payment_hash.strip().lower() if isinstance(payment_hash, str) else ""
+        if hmac.compare_digest(candidate.encode("utf-8"), self._payment_hash.encode("ascii")):
             return PaymentStatus(paid=True, preimage=self._preimage)
         return PaymentStatus(paid=False, preimage=None)
 

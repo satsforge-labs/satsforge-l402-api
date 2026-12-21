@@ -16,6 +16,11 @@ startCommand:
         description: Maximum price in sats per tool call that the client will pay automatically.
         default: 100
         minimum: 0
+      maxSessionSats:
+        type: integer
+        description: Cumulative maximum in sats that the client will pay automatically during one running MCP server session.
+        default: 500
+        minimum: 0
       nwcUrl:
         type: string
         description: Optional Nostr Wallet Connect (NIP-47) connection string for automatic Lightning payments. Leave empty for demo mode or manual payment.
@@ -27,10 +32,12 @@ startCommand:
       env: {
         L402_API_BASE_URL: config.apiBaseUrl || 'https://satsforge.tail55ceab.ts.net',
         L402_MCP_MAX_PRICE_SATS: String(config.maxPriceSats ?? 100),
+        L402_MCP_MAX_SESSION_SATS: String(config.maxSessionSats ?? 500),
         L402_MCP_NWC_URL: config.nwcUrl || ''
       }
     })
   exampleConfig:
     apiBaseUrl: https://satsforge.tail55ceab.ts.net
     maxPriceSats: 100
+    maxSessionSats: 500
     nwcUrl: ""

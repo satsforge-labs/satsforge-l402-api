@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = "1.1.1"
+    api_version: str = "1.1.2"
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode

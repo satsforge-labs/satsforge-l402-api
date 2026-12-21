@@ -39,6 +39,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from pymacaroons import Macaroon
 
+import app.l402 as l402_module
 import app.lightning as lightning_module
 import app.markdown_service as markdown_module
 import mcp_server
@@ -144,6 +145,7 @@ def _isolate_app_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "L402_API_BASE_URL",
         "L402_MCP_NWC_URL",
         "L402_MCP_MAX_PRICE_SATS",
+        "L402_MCP_MAX_SESSION_SATS",
         "L402_MCP_DEMO_PREIMAGE",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -2357,11 +2359,11 @@ async def test_mcp_real_payment_requires_wallet_honors_cap_and_uses_payer() -> N
                         "error": "payment_required",
                         "reason": "missing_authorization",
                         "macaroon": "MACAROON",
-                        "invoice": "lnbc15n1realinvoice",
+                        "invoice": "lnbc150n1realinvoice",
                         "price_sats": 15,
                         "demo_mode": False,
                     },
-                    headers={"WWW-Authenticate": 'L402 macaroon="MACAROON", invoice="lnbc15n1realinvoice"'},
+                    headers={"WWW-Authenticate": 'L402 macaroon="MACAROON", invoice="lnbc150n1realinvoice"'},
                 )
             if retry_reason is not None:
                 return httpx.Response(402, json={"error": "payment_required", "reason": retry_reason})
@@ -2381,7 +2383,7 @@ async def test_mcp_real_payment_requires_wallet_honors_cap_and_uses_payer() -> N
         await no_wallet.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"})
     message = str(exc_info.value)
     assert "no wallet configured" in message
-    assert "lnbc15n1realinvoice" in message
+    assert "lnbc150n1realinvoice" in message
     assert "15 sats" in message
 
     capped = mcp_server.L402Client(
@@ -2410,7 +2412,7 @@ async def test_mcp_real_payment_requires_wallet_honors_cap_and_uses_payer() -> N
         invoice_payer=fake_payer,
     )
     assert await payer_client.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"}) == {"ok": True}
-    assert paid_invoices == ["lnbc15n1realinvoice"]
+    assert paid_invoices == ["lnbc150n1realinvoice"]
 
     already_used = mcp_server.L402Client(
         base_url="https://api.example.test",
@@ -2455,6 +2457,8 @@ async def test_mcp_client_rejects_invalid_input_before_contacting_the_api() -> N
         ("/v1/render-extract", {"url": "http://169.254.169.254/"}),
         ("/v1/render-extract", {"url": "https://example.com", "selectors": {"k": 3}}),
         ("/v1/render-extract", {"url": "https://example.com", "selectors": {f"s{i}": "div" for i in range(21)}}),
+        ("/v1/extract-metadata?debug=1", {"url": "ftp://example.com/x"}),
+        ("/v1/extract-metadata/../web-search", {"query": ""}),
     ):
         with pytest.raises(mcp_server.InvalidInputError):
             await client.post_paid(path, payload)
@@ -3521,7 +3525,7 @@ def test_default_search_backend_is_auto_and_server_metadata_lists_tools() -> Non
     settings = Settings(_env_file=None)
     assert settings.search_backend == "auto"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.1"
+    assert server["version"] == "1.1.2"
     assert server["websiteUrl"].startswith("https://satsforge.tail55ceab.ts.net")
     assert "web-search" in server["description"] and "render-extract" in server["description"]
     # The MCP Registry schema rejects descriptions longer than 100 characters.
@@ -3539,13 +3543,71 @@ def test_dockerfile_prepares_playwright_before_installing_chromium() -> None:
     assert copy_venv < libatomic < chromium
 
 
-def test_seccomp_profile_keeps_chromium_sandbox_syscalls_allowed() -> None:
+def test_seccomp_profile_is_strict_default_deny_allowlist() -> None:
     profile = json.loads((PROJECT_ROOT / "seccomp-chrome.json").read_text(encoding="utf-8"))
-    denied = {name for rule in profile["syscalls"] for name in rule["names"]}
-    # Chromium's namespace sandbox needs these inside its own user namespace. Capabilities
-    # are still dropped for the container, so they stay out of the seccomp deny list.
-    assert not denied & {"chroot", "mount", "pivot_root", "unshare", "setns"}
-    assert {"ptrace", "bpf", "init_module", "swapoff", "reboot"} <= denied
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert profile["defaultErrnoRet"] == 1
+    arches = {entry["architecture"] for entry in profile["archMap"]}
+    assert {"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"} <= arches
+
+    allowed: set[str] = set()
+    for rule in profile["syscalls"]:
+        assert rule["action"] in ("SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO")
+        assert rule["names"] and all(isinstance(name, str) and name for name in rule["names"])
+        if rule["action"] == "SCMP_ACT_ALLOW":
+            if "args" not in rule:
+                allowed.update(rule["names"])
+
+    # Core Python 3.14 / Uvicorn / SQLite WAL / Playwright / Chromium syscalls.
+    required = {
+        "read", "write", "openat", "close", "fstat", "newfstatat", "statx", "lseek",
+        "pread64", "pwrite64", "fsync", "fdatasync", "fcntl", "flock", "ioctl", "mmap",
+        "mprotect", "munmap", "brk", "mremap", "madvise", "futex", "epoll_create1",
+        "epoll_ctl", "epoll_wait", "epoll_pwait", "eventfd2", "socket", "socketpair",
+        "connect", "accept4", "sendmsg", "recvmsg", "setsockopt", "getsockopt",
+        "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "execve", "exit_group",
+        "wait4", "prctl", "set_tid_address", "set_robust_list", "getrandom", "clock_gettime",
+        "nanosleep", "memfd_create", "chroot", "seccomp",
+    }
+    assert required <= allowed, sorted(required - allowed)
+
+    # High-risk syscalls must never be in the unconditional allowlist (default ERRNO denies them).
+    high_risk = {
+        "ptrace", "bpf", "io_uring_setup", "io_uring_enter", "io_uring_register",
+        "userfaultfd", "keyctl", "add_key", "request_key", "perf_event_open",
+        "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module",
+        "mount", "umount", "umount2", "pivot_root", "swapon", "swapoff", "reboot",
+        "process_vm_readv", "process_vm_writev", "open_by_handle_at", "clock_settime",
+        "clock_adjtime", "adjtimex", "settimeofday", "sethostname", "setdomainname", "syslog",
+    }
+    assert not high_risk & allowed, sorted(high_risk & allowed)
+    assert "clone3" not in allowed
+
+    # clone / unshare / setns are allowed only with masked user/PID/net namespace flags.
+    ns_mask = 0x7E020000
+    user, pid, net = 0x10000000, 0x20000000, 0x40000000
+    allowed_combos = {0, user, pid, net, user | pid, user | net, pid | net, user | pid | net}
+    for name in ("clone", "unshare"):
+        rules = [r for r in profile["syscalls"] if r["action"] == "SCMP_ACT_ALLOW" and r["names"] == [name]]
+        assert rules, name
+        seen: set[int] = set()
+        for rule in rules:
+            assert len(rule["args"]) == 1
+            arg = rule["args"][0]
+            assert arg["index"] == 0 and arg["op"] == "SCMP_CMP_MASKED_EQ"
+            assert arg["value"] == ns_mask
+            assert arg["valueTwo"] & ~(user | pid | net) == 0
+            seen.add(arg["valueTwo"])
+        assert seen == allowed_combos, (name, sorted(seen))
+    setns_rules = [r for r in profile["syscalls"] if r["action"] == "SCMP_ACT_ALLOW" and r["names"] == ["setns"]]
+    assert setns_rules
+    for rule in setns_rules:
+        assert len(rule["args"]) == 1
+        arg = rule["args"][0]
+        assert arg["index"] == 1 and arg["op"] == "SCMP_CMP_MASKED_EQ" and arg["value"] == ns_mask
+        assert arg["valueTwo"] in {0, user, pid, net}
+    clone3 = [r for r in profile["syscalls"] if r["names"] == ["clone3"]]
+    assert len(clone3) == 1 and clone3[0]["action"] == "SCMP_ACT_ERRNO" and clone3[0]["errnoRet"] == 38
 
 
 def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:
@@ -4022,6 +4084,7 @@ class FakePlaywrightHarness:
         self.enter_count = 0
         self.exit_count = 0
         self.launch_kwargs: dict[str, Any] = {}
+        self.launch_history: list[dict[str, Any]] = []
         self.context_kwargs: dict[str, Any] = {}
         self.routes: dict[str, Any] = {}
         self.websocket_handlers: dict[str, Any] = {}
@@ -4037,6 +4100,13 @@ class FakePlaywrightHarness:
         self.context_closes = 0
         self.active_gotos = 0
         self.max_active_gotos = 0
+        self.content_calls = 0
+        self.evaluate_calls = 0
+        self.evaluated_expressions: list[str] = []
+        self.isolated_expressions: list[str] = []
+        self.cdp_commands: list[tuple[str, dict[str, Any]]] = []
+        self.cdp_sessions: list[Any] = []
+        self.cdp_detached = 0
 
     def factory(self) -> "FakePlaywrightHarness":
         return self
@@ -4077,10 +4147,48 @@ class FakePlaywrightHarness:
                     return None
                 return SimpleNamespace(status=harness.config.get("status", 200))
 
+            async def evaluate(self, expression: str) -> Any:
+                harness.evaluated_expressions.append(expression)
+                harness.evaluate_calls += 1
+                if harness.config.get("evaluate_error") is not None:
+                    raise harness.config["evaluate_error"]
+                hook = harness.config.get("on_evaluate")
+                if callable(hook):
+                    hook(self, harness)
+                if "dom_size" in harness.config:
+                    size = harness.config["dom_size"]
+                    return size(self, harness) if callable(size) else size
+                html = harness.config.get("html", JS_RENDERED_HTML)
+                return len(html) if isinstance(html, str) else 0
+
             async def content(self) -> Any:
+                harness.content_calls += 1
                 if harness.config.get("content_error") is not None:
                     raise harness.config["content_error"]
                 return harness.config.get("html", JS_RENDERED_HTML)
+
+        class _CdpSession:
+            async def send(self, method: str, params: dict[str, Any] | None = None) -> Any:
+                harness.cdp_commands.append((method, dict(params or {})))
+                if harness.config.get("cdp_send_error") is not None:
+                    raise harness.config["cdp_send_error"]
+                if method == "Page.getFrameTree":
+                    return {"frameTree": {"frame": {"id": "main-frame"}}}
+                if method == "Page.createIsolatedWorld":
+                    return {"executionContextId": 42}
+                if method == "Runtime.evaluate":
+                    expression = str((params or {}).get("expression", ""))
+                    harness.isolated_expressions.append(expression)
+                    if harness.config.get("cdp_exception"):
+                        return {"exceptionDetails": {"text": "boom"}}
+                    size = harness.config.get("cdp_dom_bytes", 0)
+                    if callable(size):
+                        size = size()
+                    return {"result": {"type": "number", "value": size}}
+                raise AssertionError(f"unexpected CDP method: {method}")
+
+            async def detach(self) -> None:
+                harness.cdp_detached += 1
 
         class _Context:
             def __init__(self, browser: Any) -> None:
@@ -4089,6 +4197,15 @@ class FakePlaywrightHarness:
                 self.storage: dict[str, str] = {}
                 self.closed = False
                 self.pages: list[Any] = []
+                if harness.config.get("enable_cdp"):
+                    async def new_cdp_session(_page: Any) -> Any:
+                        error = harness.config.get("cdp_session_error")
+                        if error is not None:
+                            raise error
+                        session = _CdpSession()
+                        harness.cdp_sessions.append(session)
+                        return session
+                    self.new_cdp_session = new_cdp_session
 
             async def route(self, pattern: str, handler: Any) -> None:
                 harness.routes[pattern] = handler
@@ -4146,6 +4263,10 @@ class FakePlaywrightHarness:
         class _Chromium:
             async def launch(self, **kwargs: Any) -> Any:
                 harness.launch_kwargs = kwargs
+                recorded = dict(kwargs)
+                if isinstance(recorded.get("args"), list):
+                    recorded["args"] = list(recorded["args"])
+                harness.launch_history.append(recorded)
                 if harness.config.get("launch_error") is not None:
                     raise harness.config["launch_error"]
                 browser = _Browser()
@@ -4923,16 +5044,16 @@ def _search_json(status: int, payload: Any) -> RawResponse:
 def test_release_version_official_url_and_production_topology_are_documented() -> None:
     import app as app_package
 
-    assert app_package.__version__ == "1.1.1"
+    assert app_package.__version__ == "1.1.2"
     settings = Settings(_env_file=None)
-    assert settings.api_version == "1.1.1"
+    assert settings.api_version == "1.1.2"
     assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.1"
+    assert server["version"] == "1.1.2"
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "https://satsforge.tail55ceab.ts.net" in readme
-    assert "1.1.1" in readme
+    assert "1.1.2" in readme
     for stale in ("trycloudflare.com", "CLOUDFLARED_TUNNEL_TOKEN", "dakota-uncertainty"):
         assert stale not in readme, stale
     env_example = (root / ".env.example").read_text(encoding="utf-8")
@@ -4945,6 +5066,7 @@ def test_release_version_official_url_and_production_topology_are_documented() -
         "RENDER_MAX_CONCURRENCY=2",
         "RENDER_MAX_USES=25",
         "NWC_TIMEOUT_SECONDS=10",
+        "L402_MCP_MAX_SESSION_SATS=500",
     ):
         assert needle in env_example, needle
     assert "CLOUDFLARED_TUNNEL_TOKEN" not in env_example
@@ -5076,7 +5198,7 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     data = card.json()
     assert card.headers["content-type"].startswith("application/json")
     assert data["name"] == "SatsForge L402 Web Tools API"
-    assert data["version"] == "1.1.1"
+    assert data["version"] == "1.1.2"
     assert data["url"] == PUBLIC_BASE
     assert data["provider"] == {
         "organization": "SatsForge Labs",
@@ -6579,7 +6701,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
     root = PROJECT_ROOT
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     lowered = changelog.lower()
-    for heading in ("## [1.1.1]", "## [1.1.0]", "## [1.0.0]"):
+    for heading in ("## [1.1.2]", "## [1.1.1]", "## [1.1.0]", "## [1.0.0]"):
         assert heading in changelog, heading
     for needle in (
         "tailscale funnel",
@@ -6607,7 +6729,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert needle in lowered, needle
 
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-1.1.1" in readme and "CHANGELOG.md" in readme
+    assert "version-1.1.2" in readme and "CHANGELOG.md" in readme
     assert readme.index("CHANGELOG.md") < 1500
     assert "https://satsforge.tail55ceab.ts.net" in readme
     assert "GET /v1/topup" in readme and "/favicon.ico" in readme
@@ -6625,7 +6747,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert stale not in env_example, stale
 
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.1"
+    assert server["version"] == "1.1.2"
     assert server["websiteUrl"] == "https://satsforge.tail55ceab.ts.net/llms.txt"
     assert "https://satsforge.tail55ceab.ts.net" in server["websiteUrl"]
 
@@ -6636,3 +6758,967 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
     assert "TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}" in compose
     for stale in ("trycloudflare", "http://localhost", "http://127.0.0.1"):
         assert stale not in compose, stale
+
+
+# ---------------------------------------------------------------------------
+# v1.1.2 deep security hardening tests
+# ---------------------------------------------------------------------------
+
+
+async def test_l402_and_lightning_digest_checks_use_hmac_compare_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    import app.state_store as state_store_module
+
+    l402_src = inspect.getsource(l402_module)
+    assert "hmac.compare_digest(calculated_hash, payment_hash)" in l402_src
+    assert "hmac.compare_digest(backend_preimage, token.preimage)" in l402_src
+    assert "calculated_hash != payment_hash" not in l402_src
+    assert "backend_preimage != token.preimage" not in l402_src
+    lightning_src = inspect.getsource(lightning_module)
+    assert "payment_hash == self._payment_hash" not in lightning_src
+    # The state store never compares payment hashes or preimage digests directly.
+    state_src = inspect.getsource(state_store_module)
+    assert "payment_hash ==" not in state_src and "preimage ==" not in state_src
+
+    settings = make_settings(tmp_path)
+    service = L402Service(settings, DemoBackend(TEST_PREIMAGE))
+    spec = ENDPOINTS_BY_PATH["/v1/clean-markdown"]
+    challenge = await service.create_challenge(spec)
+    real_compare = l402_module.hmac.compare_digest
+    calls: list[tuple[Any, Any]] = []
+
+    def spy(a: Any, b: Any) -> bool:
+        calls.append((a, b))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(l402_module.hmac, "compare_digest", spy)
+    calls.clear()
+    parsed = service.parse_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}")
+    assert parsed.valid is True
+    assert any(a == TEST_PAYMENT_HASH and b == TEST_PAYMENT_HASH for a, b in calls)
+
+    before = len(calls)
+    wrong = service.parse_authorization(f"L402 {challenge.macaroon}:{OTHER_PREIMAGE}")
+    assert wrong.valid is False and wrong.reason == "invalid_preimage"
+    assert len(calls) > before
+
+    class MismatchBackend:
+        provider_name = "mismatch"
+
+        async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
+            raise AssertionError("not used")
+
+        async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+            return PaymentStatus(paid=True, preimage=OTHER_PREIMAGE)
+
+        async def close(self) -> None:
+            return None
+
+    mismatch_service = L402Service(settings, MismatchBackend())
+    parsed_mismatch = mismatch_service.parse_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}")
+    assert parsed_mismatch.valid is True
+    before = len(calls)
+    check = await mismatch_service.check_settlement(parsed_mismatch)
+    assert check.ok is False and check.reason == "invalid_preimage"
+    assert len(calls) > before
+
+    # DemoBackend hash lookup also uses constant-time comparison and rejects wrong hashes.
+    demo = DemoBackend(TEST_PREIMAGE)
+    before = len(calls)
+    assert (await demo.get_payment_status(TEST_PAYMENT_HASH)).paid is True
+    assert len(calls) > before
+    assert (await demo.get_payment_status("0" * 64)).paid is False
+
+
+async def test_connect_tunnel_is_rejected_for_port_80_and_all_non_443_targets() -> None:
+    table: dict[str, list[str]] = {"public.test": ["93.184.216.34"]}
+    proxy = SafeBrowserProxy(make_resolver({}, mutable=table), connect_timeout=1.0)
+    port = await proxy.start()
+    opened: list[tuple[str, int]] = []
+    resolved: list[tuple[str, int]] = []
+    original_resolve = proxy._resolve_public
+
+    async def spy_resolve(host: str, upstream_port: int) -> str | None:
+        resolved.append((host, upstream_port))
+        return await original_resolve(host, upstream_port)
+
+    proxy._resolve_public = spy_resolve  # type: ignore[method-assign]
+
+    class RecordingWriter:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        opened.append((ip, upstream_port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"ok")
+        reader.feed_eof()
+        return reader, RecordingWriter()
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+
+    async def exchange(payload: bytes) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(payload)
+            await writer.drain()
+            return await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+
+    try:
+        # Every port other than 443 is rejected with HTTP 403 before any upstream socket opens.
+        forced_403 = (
+            b"CONNECT public.test:80 HTTP/1.1\r\nHost: public.test:80\r\n\r\n",
+            b"CONNECT public.test:8080 HTTP/1.1\r\nHost: public.test:8080\r\n\r\n",
+            b"CONNECT public.test:0443 HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test:4430 HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test:22 HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test:443:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT ::1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT public.test\u200b:443 HTTP/1.1\r\n\r\n".encode("utf-8"),
+            b"connect public.test:80 HTTP/1.1\r\n\r\n",
+            b"CoNnEcT public.test:80 HTTP/1.1\r\n\r\n",
+            b"CONNECT  public.test:80 HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test:80  HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test\t:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT public.test:443@127.0.0.1 HTTP/1.1\r\n\r\n",
+            b"CONNECT [::1]:80 HTTP/1.1\r\n\r\n",
+            b"CONNECT [::1]:8080 HTTP/1.1\r\n\r\n",
+        )
+        for payload in forced_403:
+            data = await exchange(payload)
+            assert b" 403 " in data[:24], (payload, data[:80])
+            assert opened == [], payload
+
+        # Loopback IPv6 on 443 is rejected after SSRF validation and never opens a socket.
+        data = await exchange(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")
+        assert b" 403 " in data[:24] and opened == []
+        # Port-80/8080 targets must never even reach DNS resolution.
+        assert ("public.test", 80) not in resolved
+        assert ("public.test", 8080) not in resolved
+        for target in (
+            "public.test:80",
+            "public.test:8080",
+            "[::1]:80",
+            "public.test:0443",
+            "public.test",
+            "public.test:443\n",
+            "public.test:\t443",
+            "public.test:443:443",
+            "::1:443",
+            "public.test\u200b:443",
+        ):
+            assert SafeBrowserProxy._parse_connect_host(target) is None, target
+        assert SafeBrowserProxy._parse_connect_host("public.test:443") == ("public.test", 443)
+
+        # The one allowed tunnel type still works: CONNECT host:443.
+        expected_head = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\n")
+            await writer.drain()
+            response = await asyncio.wait_for(reader.readexactly(len(expected_head) + 2), timeout=2.0)
+        finally:
+            writer.close()
+        assert response == expected_head + b"ok"
+        assert opened == [("93.184.216.34", 443)]
+    finally:
+        await proxy.close()
+
+
+async def test_pinned_network_backend_blocks_dns_rebinding_on_next_connection() -> None:
+    inner_calls: list[tuple[str, int]] = []
+
+    class FakeInnerBackend:
+        async def connect_tcp(
+            self, host: str, port: int, timeout: float | None = None,
+            local_address: str | None = None, socket_options: Any = None,
+        ) -> str:
+            inner_calls.append((host, port))
+            return "stream"
+
+        async def connect_unix_socket(self, path: str, timeout: float | None = None, socket_options: Any = None) -> str:
+            return "unix"
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    answers = [["93.184.216.34"], ["10.0.0.5"]]
+    resolver = SafeResolver(resolve_fn=lambda host, port: answers.pop(0))
+    backend = PinnedNetworkBackend(resolver, inner=FakeInnerBackend())  # type: ignore[arg-type]
+    assert await backend.connect_tcp("rebind.test", 443) == "stream"
+    with pytest.raises(SSRFBlockedError):
+        await backend.connect_tcp("rebind.test", 443)
+    # The second connection was freshly validated and rejected; the old public socket is never reused.
+    assert inner_calls == [("93.184.216.34", 443)]
+
+
+async def test_safe_fetcher_disables_keepalive_and_revalidates_dns_per_request() -> None:
+    class FakePoolResponse:
+        status = 200
+        headers = [(b"content-type", b"text/html; charset=utf-8")]
+
+        async def aiter_stream(self) -> Any:
+            yield b"<html><body>ok</body></html>"
+
+    class FakePoolContext:
+        async def __aenter__(self) -> FakePoolResponse:
+            return FakePoolResponse()
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+    class FakePool:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.closed = False
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> FakePoolContext:
+            self.calls.append({"method": method, "url": url, **kwargs})
+            return FakePoolContext()
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    probe = SafeFetcher()
+    try:
+        assert probe._pool._max_keepalive_connections == 0
+    finally:
+        await probe.close()
+
+    table: dict[str, list[str]] = {"public.test": ["93.184.216.34"]}
+    resolve_calls: list[tuple[str, int]] = []
+
+    def resolver_fn(host: str, port: int) -> list[str]:
+        resolve_calls.append((host, port))
+        return table[host]
+
+    fetcher = SafeFetcher(resolver=SafeResolver(resolve_fn=resolver_fn))
+    original_pool = fetcher._pool
+    await original_pool.aclose()
+    fake_pool = FakePool()
+    fetcher._pool = fake_pool  # type: ignore[assignment]
+    try:
+        page = await fetcher.fetch("https://public.test/page")
+        assert page.status_code == 200
+        assert len(fake_pool.calls) == 1
+        first_headers = fake_pool.calls[0]["headers"]
+        assert first_headers["Connection"] == "close"
+        assert ("public.test", 443) in resolve_calls
+
+        resolve_count = len(resolve_calls)
+        raw = await fetcher.request_json(
+            "POST",
+            "https://public.test/api",
+            headers={"Connection": "keep-alive", "X-Test": "1"},
+            payload={"a": 1},
+        )
+        assert raw.status == 200
+        assert len(fake_pool.calls) == 2
+        second_headers = fake_pool.calls[1]["headers"]
+        assert second_headers["Connection"] == "close"
+        assert second_headers["X-Test"] == "1"
+        assert len(resolve_calls) > resolve_count
+
+        # DNS rebinding after the validated request: every new request re-resolves and fails closed.
+        table["public.test"] = ["127.0.0.1"]
+        calls_before = len(fake_pool.calls)
+        with pytest.raises(SSRFBlockedError):
+            await fetcher.fetch("https://public.test/page")
+        with pytest.raises(SSRFBlockedError):
+            await fetcher.request_json("GET", "https://public.test/api")
+        assert len(fake_pool.calls) == calls_before
+    finally:
+        await fetcher.close()
+
+
+async def test_bolt11_amount_decoder_parses_multipliers_and_rejects_bad_invoices() -> None:
+    valid = {
+        "lnbc1qqqq": 0,
+        "lnbc1...": 0,
+        "lntb1qqqq": 0,
+        "lnbcrt1qqqq": 0,
+        "LNBC1QQQQ": 0,
+        "lnbc150n1realinvoice": 15,
+        "LNBC150N1REALINVOICE": 15,
+        "lnbc150000p1x": 15,
+        "lnbc10000p1x": 1,
+        "lnbc10n1x": 1,
+        "lnbc1u1x": 100,
+        "lnbc50u1x": 5_000,
+        "lnbc1m1x": 100_000,
+        "lnbcrt500n1x": 50,
+        "lntb25u1x": 2_500,
+        "lnbc11x": 100_000_000,
+    }
+    for invoice, expected in valid.items():
+        assert mcp_server.decode_bolt11_amount_sats(invoice) == expected, invoice
+        assert mcp_server.parse_bolt11_amount_sats(invoice) == expected, invoice
+
+    malformed = (
+        "",
+        "notaninvoice",
+        "lnbc",
+        "lnbc150n1",
+        "lnbc1",
+        "lnbc15p1x",
+        "lnbc1p1x",
+        "lnbc15n1x",
+        "lnbc0150n1x",
+        "lnbc01x",
+        "lnbc0m1x",
+        "lnbc00n1x",
+        "lnbc0x",
+        "lnbc150nm1x",
+        "lnbc150nfoo1x",
+        "lnbc150n1x1y",
+        "lnbc50n1!!!",
+        "lnbc50n1not-a-real-invoice",
+        "lnbc50n1abc_def",
+        "lnbc50n1abc/def",
+        "lnbc50n1abc=def",
+        "LnBc150n1x",
+        "lnbc150N1x",
+        "lnbc150n1x ",
+        " lnbc150n1x",
+        "lnbc150n1x\n",
+        f"lnbc{'9' * 21}n1x",
+        "lnsb150n1x",
+    )
+    for invoice in malformed:
+        with pytest.raises(ValueError):
+            mcp_server.decode_bolt11_amount_sats(invoice)
+
+
+def _mcp_real_transport(invoice: str, price_sats: int) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if "authorization" in request.headers:
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(
+            402,
+            json={
+                "error": "payment_required",
+                "reason": "free_tier_exhausted",
+                "macaroon": "MACAROON",
+                "invoice": invoice,
+                "price_sats": price_sats,
+                "demo_mode": False,
+            },
+            headers={"WWW-Authenticate": f'L402 macaroon="MACAROON", invoice="{invoice}"'},
+        )
+
+    return httpx.MockTransport(handler), requests
+
+
+async def test_mcp_rejects_zero_fractional_malformed_and_bait_and_switch_invoices_before_payment() -> None:
+    paid: list[str] = []
+
+    async def payer(invoice: str) -> str:
+        paid.append(invoice)
+        return TEST_PREIMAGE
+
+    def client_for(invoice: str, price_sats: int, *, path_price: int | None = None, max_price: int = 100, max_session: int = 500) -> tuple[mcp_server.L402Client, list[httpx.Request]]:
+        transport, requests = _mcp_real_transport(invoice, price_sats)
+        client = mcp_server.L402Client(
+            base_url="https://api.example.test",
+            transport=transport,
+            demo_preimage="",
+            nwc_url="",
+            max_price_sats=max_price,
+            max_session_sats=max_session,
+            invoice_payer=payer,
+        )
+        return client, requests
+
+    payload = {"url": "https://example.com/page"}
+
+    # Zero-amount invoice: price 5 but invoice has no amount at all.
+    zero_client, _ = client_for("lnbc1qqqq", 5)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await zero_client.post_paid("/v1/extract-metadata", payload)
+    assert "zero amount" in str(exc.value)
+
+    # Sub-satoshi fractional pico and nano invoices.
+    for bad in ("lnbc15p1qqqq", "lnbc15n1qqqq"):
+        bad_client, _ = client_for(bad, 5)
+        with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+            await bad_client.post_paid("/v1/extract-metadata", payload)
+        assert "fractional" in str(exc.value) or "below one satoshi" in str(exc.value)
+
+    # Malformed invoice string.
+    malformed_client, _ = client_for("not-a-bolt11-invoice", 5)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await malformed_client.post_paid("/v1/extract-metadata", payload)
+    assert "invalid BOLT-11 invoice amount" in str(exc.value)
+
+    # Bait-and-switch: JSON says 5 sats but the invoice charges 50,000 sats.
+    higher_client, _ = client_for("lnbc500000n1qqqq", 5)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await higher_client.post_paid("/v1/extract-metadata", payload)
+    assert "does not match" in str(exc.value) and "50000" in str(exc.value)
+
+    # Lower invoice than the advertised endpoint price.
+    lower_client, _ = client_for("lnbc140n1qqqq", 15)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await lower_client.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"})
+    assert "does not match" in str(exc.value) and "14 sats" in str(exc.value)
+
+    # JSON and invoice agree on 15 sats for a 20-sat endpoint: the catalog price wins.
+    catalog_client, _ = client_for("lnbc150n1qqqq", 15)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await catalog_client.post_paid("/v1/web-search", {"query": "test"})
+    assert "endpoint price" in str(exc.value) and "20 sats" in str(exc.value)
+
+    # Query strings and dot segments cannot bypass the endpoint catalog price check.
+    query_client, _ = client_for("lnbc100n1qqqq", 10)  # 10 sats, matches advertised but not extract-metadata's 5
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await query_client.post_paid("/v1/extract-metadata?debug=1", payload)
+    assert "endpoint price" in str(exc.value) and "5 sats" in str(exc.value)
+    traversal_client, _ = client_for("lnbc150n1qqqq", 15)  # 15 sats, matches advertised but web-search is 20
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await traversal_client.post_paid("/v1/extract-metadata/../web-search", {"query": "test"})
+    assert "endpoint price" in str(exc.value) and "20 sats" in str(exc.value)
+
+    # Per-call cap is checked against the decoded invoice amount.
+    capped_client, _ = client_for("lnbc50n1qqqq", 5, max_price=4)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await capped_client.post_paid("/v1/extract-metadata", payload)
+    assert "above L402_MCP_MAX_PRICE_SATS=4" in str(exc.value)
+
+    assert paid == []
+
+    # A valid invoice that matches the catalog and 402 body is paid exactly once.
+    good_client, requests = client_for("lnbc50n1qqqq", 5)
+    assert await good_client.post_paid("/v1/extract-metadata", payload) == {"ok": True}
+    assert paid == ["lnbc50n1qqqq"]
+    assert good_client.session_spent_sats == 5
+    assert requests[-1].headers["authorization"] == f"L402 MACAROON:{TEST_PREIMAGE}"
+
+
+async def test_mcp_nwc_is_never_called_for_invalid_or_oversized_invoices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nwc_calls: list[str] = []
+
+    async def fake_nwc(url: str, invoice: str) -> str:
+        nwc_calls.append(invoice)
+        return TEST_PREIMAGE
+
+    monkeypatch.setattr(mcp_server, "pay_invoice_nwc", fake_nwc)
+
+    def make_nwc_client(invoice: str, price_sats: int, **kwargs: Any) -> mcp_server.L402Client:
+        transport, _ = _mcp_real_transport(invoice, price_sats)
+        return mcp_server.L402Client(
+            base_url="https://api.example.test",
+            transport=transport,
+            demo_preimage="",
+            nwc_url="nostr+walletconnect://dummy",
+            max_price_sats=kwargs.get("max_price", 100),
+            max_session_sats=kwargs.get("max_session", 500),
+        )
+
+    for invoice, price, path, payload in (
+        ("lnbc1qqqq", 5, "/v1/extract-metadata", {"url": "https://example.com"}),
+        ("lnbc15p1qqqq", 5, "/v1/extract-metadata", {"url": "https://example.com"}),
+        ("lnbc500000n1qqqq", 5, "/v1/extract-metadata", {"url": "https://example.com"}),
+        ("lnbc50n1qqqq", 5, "/v1/extract-metadata", {"url": "https://example.com"}),
+    ):
+        kwargs = {"max_price": 4} if invoice == "lnbc50n1qqqq" else {}
+        client = make_nwc_client(invoice, price, **kwargs)
+        with pytest.raises(mcp_server.PaymentRequiredError):
+            await client.post_paid(path, payload)
+    assert nwc_calls == []
+
+    good = make_nwc_client("lnbc50n1qqqq", 5)
+    assert await good.post_paid("/v1/extract-metadata", {"url": "https://example.com"}) == {"ok": True}
+    assert nwc_calls == ["lnbc50n1qqqq"]
+    assert good.session_spent_sats == 5
+
+
+async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> None:
+    paid: list[str] = []
+
+    async def payer(invoice: str) -> str:
+        paid.append(invoice)
+        return TEST_PREIMAGE
+
+    transport, _ = _mcp_real_transport("lnbc150n1qqqq", 15)
+    client = mcp_server.L402Client(
+        base_url="https://api.example.test",
+        transport=transport,
+        demo_preimage="",
+        nwc_url="",
+        max_price_sats=100,
+        max_session_sats=30,
+        invoice_payer=payer,
+    )
+    payload = {"domain": "example.com"}
+    assert await client.post_paid("/v1/dns-ssl-audit", payload) == {"ok": True}
+    assert await client.post_paid("/v1/dns-ssl-audit", payload) == {"ok": True}
+    assert client.session_spent_sats == 30
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await client.post_paid("/v1/dns-ssl-audit", payload)
+    message = str(exc.value)
+    assert "session_spend_cap_exceeded" in message
+    assert "spent_sats=30" in message and "L402_MCP_MAX_SESSION_SATS=30" in message
+    assert len(paid) == 2
+    assert client.session_spent_sats == 30
+
+    # Concurrent calls reserve their amount atomically; only one 15-sat call fits under a 15-sat cap.
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    concurrent_paid: list[str] = []
+
+    async def slow_payer(invoice: str) -> str:
+        concurrent_paid.append(invoice)
+        entered.set()
+        await release.wait()
+        return TEST_PREIMAGE
+
+    transport2, _ = _mcp_real_transport("lnbc150n1qqqq", 15)
+    concurrent = mcp_server.L402Client(
+        base_url="https://api.example.test",
+        transport=transport2,
+        demo_preimage="",
+        nwc_url="",
+        max_price_sats=100,
+        max_session_sats=15,
+        invoice_payer=slow_payer,
+    )
+    first_task = asyncio.create_task(concurrent.post_paid("/v1/dns-ssl-audit", payload))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await concurrent.post_paid("/v1/dns-ssl-audit", payload)
+    assert "session_spend_cap_exceeded" in str(exc.value)
+    release.set()
+    assert await first_task == {"ok": True}
+    assert len(concurrent_paid) == 1
+    assert concurrent.session_spent_sats == 15
+    assert concurrent.session_tracker.reserved_sats == 0
+
+    # The session cap is enforced before wallet selection, with a clear cap error even without a wallet.
+    transport_nowallet, _ = _mcp_real_transport("lnbc50n1qqqq", 5)
+    nowallet = mcp_server.L402Client(
+        base_url="https://api.example.test",
+        transport=transport_nowallet,
+        demo_preimage="",
+        nwc_url="",
+        max_price_sats=100,
+        max_session_sats=0,
+    )
+    with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+        await nowallet.post_paid("/v1/extract-metadata", {"url": "https://example.com/page"})
+    assert "session_spend_cap_exceeded" in str(exc.value)
+    assert nowallet.session_tracker.reserved_sats == 0
+
+    # A failed wallet attempt releases its reservation and does not count as spent.
+    async def failing_payer(invoice: str) -> str:
+        raise RuntimeError("wallet offline")
+
+    transport3, _ = _mcp_real_transport("lnbc150n1qqqq", 15)
+    tracker = mcp_server.SessionSpendTracker()
+    failing = mcp_server.L402Client(
+        base_url="https://api.example.test",
+        transport=transport3,
+        demo_preimage="",
+        nwc_url="",
+        max_price_sats=100,
+        max_session_sats=15,
+        session_tracker=tracker,
+        invoice_payer=failing_payer,
+    )
+    with pytest.raises(mcp_server.PaymentRequiredError):
+        await failing.post_paid("/v1/dns-ssl-audit", payload)
+    assert tracker.spent_sats == 0 and tracker.reserved_sats == 0
+
+
+async def test_mcp_session_cap_config_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def make(monkeypatch_obj: pytest.MonkeyPatch | None = None) -> mcp_server.L402Client:
+        return mcp_server.L402Client(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+            demo_preimage="",
+            nwc_url="",
+        )
+
+    assert make().max_session_sats == 500
+    monkeypatch.setenv("L402_MCP_MAX_SESSION_SATS", "25")
+    assert make().max_session_sats == 25
+    monkeypatch.setenv("L402_MCP_MAX_SESSION_SATS", "0")
+    assert make().max_session_sats == 0
+    monkeypatch.setenv("L402_MCP_MAX_SESSION_SATS", "-5")
+    assert make().max_session_sats == 0
+    monkeypatch.setenv("L402_MCP_MAX_SESSION_SATS", "not-a-number")
+    assert make().max_session_sats == 500
+    monkeypatch.delenv("L402_MCP_MAX_SESSION_SATS", raising=False)
+    assert mcp_server.L402Client(base_url="https://api.example.test", max_session_sats=-10).max_session_sats == 0
+    assert mcp_server.DEFAULT_MAX_SESSION_SATS == 500
+    mcp_server.reset_mcp_session_spend()
+    assert mcp_server._SESSION_TRACKER.spent_sats == 0
+
+    # The tool helper uses the process-wide session tracker so separate tool calls share the cap.
+    import inspect
+
+    source = inspect.getsource(mcp_server._call_paid)
+    assert "L402Client(session_tracker=_SESSION_TRACKER)" in source
+
+
+async def test_chromium_zero_leak_flags_are_present_on_every_launch(tmp_path: Path) -> None:
+    required_flags = {
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--disable-quic",
+        "--disable-dns-prefetch",
+        "--dns-prefetch-disable",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--no-pings",
+    }
+    table = {"public.test": ["93.184.216.34"]}
+    harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML})
+    renderer = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_uses=1, render_max_concurrency=1),
+        make_resolver({}, mutable=table),
+        playwright_factory=harness.factory,
+    )
+    try:
+        await renderer.render("https://public.test/one")
+        await renderer.render("https://public.test/two")  # triggers recycle + second launch
+        args = renderer._browser_args()
+        required_flags.add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        assert required_flags <= set(args)
+        # Returning a copy prevents callers from mutating the hardened flag tuple.
+        args.clear()
+        assert required_flags <= set(renderer._browser_args())
+    finally:
+        await renderer.close()
+
+    assert len(harness.launch_history) == 2
+    for launch in harness.launch_history:
+        assert launch["chromium_sandbox"] is True
+        launch_args = launch["args"]
+        assert required_flags <= set(launch_args)
+        joined = " ".join(launch_args)
+        for forbidden in ("--no-sandbox", "--single-process", "--disable-web-security", "--proxy-server"):
+            assert forbidden not in joined, forbidden
+        assert all("--proxy-server" not in arg for arg in launch_args)
+
+
+async def test_renderer_aborts_dom_bombs_before_page_content_and_closes_context(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    limit = 65_536
+    expected_js = "document.documentElement ? document.documentElement.outerHTML.length : 0"
+    bomb_configs = (
+        {"html": "<html><body>" + "A" * 200_000 + "</body></html>"},
+        {"html": JS_RENDERED_HTML, "dom_size": 500_000},
+        {
+            "html": '<html><body><svg><image href="data:image/png;base64,' + "A" * 100_000 + '"/></svg></body></html>'
+        },
+    )
+    for config in bomb_configs:
+        harness = FakePlaywrightHarness(config)
+        renderer = PlaywrightRenderer(
+            make_settings(tmp_path, render_max_html_bytes=limit),
+            make_resolver({}, mutable=table),
+            playwright_factory=harness.factory,
+        )
+        try:
+            with pytest.raises(UpstreamTooLargeError) as exc_info:
+                await renderer.render("https://public.test/app")
+            assert str(limit) in exc_info.value.message
+            assert harness.evaluate_calls == 1
+            assert harness.evaluated_expressions == [expected_js]
+            assert harness.content_calls == 0
+            assert len(harness.contexts) == 1 and harness.contexts[0].closed is True
+            assert harness.closed_context is True
+            assert harness.closed_browser is False  # the warm browser survives for the next request
+        finally:
+            await renderer.close()
+
+    # Exactly at the limit is allowed and proceeds to page.content().
+    boundary = FakePlaywrightHarness({"html": JS_RENDERED_HTML, "dom_size": limit})
+    boundary_renderer = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_html_bytes=limit),
+        make_resolver({}, mutable=table),
+        playwright_factory=boundary.factory,
+    )
+    try:
+        page = await boundary_renderer.render("https://public.test/app")
+        assert page.status_code == 200
+        assert boundary.evaluate_calls == 1 and boundary.content_calls == 1
+        assert boundary.closed_context is True
+    finally:
+        await boundary_renderer.close()
+
+    # Evaluation failure or an invalid size fails closed without serializing the DOM.
+    for config in (
+        {"evaluate_error": RuntimeError("page crashed")},
+        {"dom_size": -1},
+        {"dom_size": "not-a-number"},
+        {"dom_size": float("nan")},
+    ):
+        harness = FakePlaywrightHarness(config)
+        renderer = PlaywrightRenderer(
+            make_settings(tmp_path, render_max_html_bytes=limit),
+            make_resolver({}, mutable=table),
+            playwright_factory=harness.factory,
+        )
+        try:
+            with pytest.raises(RenderError):
+                await renderer.render("https://public.test/app")
+            assert harness.content_calls == 0
+            assert harness.closed_context is True
+        finally:
+            await renderer.close()
+
+
+def test_dom_bomb_abort_preserves_fair_billing(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    dom_bomb = [True]
+    limit = 65_536
+    payload = {"url": "https://public.test/app", "selectors": {"title": "h1"}}
+
+    def setup(settings_dir: Path, *, free_calls: int = 1) -> tuple[Any, FakePlaywrightHarness]:
+        def dom_size(*_args: Any) -> int:
+            return 500_000 if dom_bomb[0] else len(JS_RENDERED_HTML)
+
+        settings = make_settings(
+            settings_dir,
+            free_calls_per_window=free_calls,
+            render_max_html_bytes=limit,
+        )
+        harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML, "dom_size": dom_size})
+        renderer = PlaywrightRenderer(
+            settings,
+            make_resolver({}, mutable=table),
+            playwright_factory=harness.factory,
+        )
+        return make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer), harness
+
+    # Free tier: DOM-bomb abort consumes no free call and never calls page.content().
+    app, harness = setup(tmp_path / "free")
+    with TestClient(app) as client:
+        dom_bomb[0] = True
+        failed = client.post("/v1/render-extract", json=payload)
+        assert failed.status_code == 502
+        assert failed.json()["error"] == "upstream_too_large"
+        assert db_rows(tmp_path / "free", "SELECT * FROM free_calls WHERE status = 'used'") == []
+        assert harness.content_calls == 0
+        assert harness.closed_context is True
+        dom_bomb[0] = False
+        ok = client.post("/v1/render-extract", json=payload)
+        assert ok.status_code == 200, ok.text
+        assert ok.headers["x-free-calls-remaining"] == "0"
+        assert harness.content_calls == 1
+    assert harness.exited is True and harness.closed_browser is True
+
+    # Prepaid credit: failed DOM-bomb render leaves the balance untouched.
+    dom_bomb[0] = True
+    app2, harness2 = setup(tmp_path / "prepaid")
+    with TestClient(app2) as client:
+        topup_challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        activated = client.post(
+            "/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup_challenge)
+        )
+        assert activated.status_code == 200 and activated.json()["balance_sats"] == 100
+        payment_id = macaroon_payment_id(topup_challenge)
+        failed = client.post("/v1/render-extract", json=payload, headers=auth_headers(topup_challenge))
+        assert failed.status_code == 502 and failed.json()["error"] == "upstream_too_large"
+        assert app2.state.store.prepaid_balance(payment_id) == 100
+        assert harness2.content_calls == 0
+        dom_bomb[0] = False
+        ok = client.post("/v1/render-extract", json=payload, headers=auth_headers(topup_challenge))
+        assert ok.status_code == 200, ok.text
+        assert ok.headers["x-l402-balance-remaining"] == "65"
+        assert app2.state.store.prepaid_balance(payment_id) == 65
+        assert harness2.content_calls == 1
+
+    # Single-use token: DOM-bomb abort releases the token; retry succeeds and charges once.
+    dom_bomb[0] = True
+    app3, harness3 = setup(tmp_path / "single", free_calls=0)
+    with TestClient(app3) as client:
+        single_challenge = request_challenge(client, "/v1/render-extract", payload)
+        failed_single = client.post(
+            "/v1/render-extract", json=payload, headers=auth_headers(single_challenge)
+        )
+        assert failed_single.status_code == 502 and failed_single.json()["error"] == "upstream_too_large"
+        assert app3.state.store.total_sats == 0
+        assert harness3.content_calls == 0
+        dom_bomb[0] = False
+        ok = client.post(
+            "/v1/render-extract", json=payload, headers=auth_headers(single_challenge)
+        )
+        assert ok.status_code == 200, ok.text
+        assert app3.state.store.total_sats == 35
+        assert harness3.content_calls == 1
+
+
+async def test_renderer_trusted_isolated_dom_guard_blocks_tampering_and_multibyte_bombs(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    limit = 65_536
+    expected_main_js = "document.documentElement ? document.documentElement.outerHTML.length : 0"
+    for config in (
+        # Page JS shadowed outerHTML so the main-world evaluate reports 0; isolated CDP sees the real DOM.
+        {"html": JS_RENDERED_HTML, "dom_size": 0, "enable_cdp": True, "cdp_dom_bytes": 500_000},
+        # UTF-16 .length is under the cap but real UTF-8 bytes exceed it.
+        {"html": JS_RENDERED_HTML, "dom_size": 10, "enable_cdp": True, "cdp_dom_bytes": limit + 1},
+    ):
+        harness = FakePlaywrightHarness(config)
+        renderer = PlaywrightRenderer(
+            make_settings(tmp_path, render_max_html_bytes=limit),
+            make_resolver({}, mutable=table),
+            playwright_factory=harness.factory,
+        )
+        try:
+            with pytest.raises(UpstreamTooLargeError):
+                await renderer.render("https://public.test/app")
+            assert harness.evaluate_calls == 1 and harness.evaluated_expressions == [expected_main_js]
+            assert len(harness.isolated_expressions) == 1
+            assert "outerHTML" in harness.isolated_expressions[0]
+            assert harness.cdp_detached == 1
+            methods = [method for method, _params in harness.cdp_commands]
+            assert methods == ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
+            assert harness.content_calls == 0
+            assert len(harness.contexts) == 1 and harness.contexts[0].closed is True
+        finally:
+            await renderer.close()
+
+    # Both measurements exactly at the limit are accepted and reach content() once.
+    boundary = FakePlaywrightHarness(
+        {"html": JS_RENDERED_HTML, "dom_size": limit, "enable_cdp": True, "cdp_dom_bytes": limit}
+    )
+    boundary_renderer = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_html_bytes=limit),
+        make_resolver({}, mutable=table),
+        playwright_factory=boundary.factory,
+    )
+    try:
+        page = await boundary_renderer.render("https://public.test/app")
+        assert page.status_code == 200
+        assert boundary.evaluate_calls == 1 and boundary.content_calls == 1
+        assert len(boundary.isolated_expressions) == 1 and boundary.cdp_detached == 1
+        assert boundary.contexts[0].closed is True
+    finally:
+        await boundary_renderer.close()
+
+    # With CDP available, measurement errors fail closed without calling content().
+    for config in (
+        {"html": JS_RENDERED_HTML, "enable_cdp": True, "cdp_exception": True},
+        {"html": JS_RENDERED_HTML, "enable_cdp": True, "cdp_send_error": OSError("cdp gone")},
+        {"html": JS_RENDERED_HTML, "enable_cdp": True, "cdp_session_error": RuntimeError("no cdp")},
+    ):
+        harness = FakePlaywrightHarness(config)
+        renderer = PlaywrightRenderer(
+            make_settings(tmp_path, render_max_html_bytes=limit),
+            make_resolver({}, mutable=table),
+            playwright_factory=harness.factory,
+        )
+        try:
+            with pytest.raises(RenderError):
+                await renderer.render("https://public.test/app")
+            assert harness.evaluate_calls == 1 and harness.content_calls == 0
+            assert harness.contexts[0].closed is True
+        finally:
+            await renderer.close()
+
+
+async def test_mcp_demo_preimage_cannot_bypass_real_invoice_verification() -> None:
+    payer_calls: list[str] = []
+
+    async def payer(invoice: str) -> str:
+        payer_calls.append(invoice)
+        return TEST_PREIMAGE
+
+    for extra in (
+        {"demo_mode": False, "demo_preimage": TEST_PREIMAGE},
+        {"demo_preimage": TEST_PREIMAGE},
+    ):
+        def handler(request: httpx.Request, extra: dict[str, Any] = extra) -> httpx.Response:
+            if "authorization" not in request.headers:
+                return httpx.Response(
+                    402,
+                    json={
+                        "error": "payment_required",
+                        "reason": "missing_authorization",
+                        "macaroon": "MACAROON",
+                        "invoice": "lnbc500000n1qqqq",  # 50,000 sats, but advertised price is 5
+                        "price_sats": 5,
+                        **extra,
+                    },
+                    headers={"WWW-Authenticate": 'L402 macaroon="MACAROON", invoice="lnbc500000n1qqqq"'},
+                )
+            return httpx.Response(200, json={"should_not_be_reached": True})
+
+        client = mcp_server.L402Client(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(handler),
+            demo_preimage="",
+            nwc_url="",
+            max_price_sats=100,
+            max_session_sats=500,
+            invoice_payer=payer,
+        )
+        with pytest.raises(mcp_server.PaymentRequiredError) as exc:
+            await client.post_paid("/v1/extract-metadata", {"url": "https://example.com/page"})
+        assert "does not match" in str(exc.value)
+        assert client.session_spent_sats == 0 and client.session_tracker.reserved_sats == 0
+    assert payer_calls == []
+
+
+def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Path) -> None:
+    from app.discovery import build_mcp_manifest
+
+    root = PROJECT_ROOT
+    server = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert server["version"] == "1.1.2"
+    publisher_meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
+    env_docs = {item["name"]: item for item in publisher_meta["environmentVariables"]}
+    assert "L402_MCP_MAX_SESSION_SATS" in env_docs
+    assert env_docs["L402_MCP_MAX_SESSION_SATS"]["default"] == "500"
+
+    smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
+    assert "maxSessionSats:" in smithery
+    assert "L402_MCP_MAX_SESSION_SATS: String(config.maxSessionSats ?? 500)" in smithery
+    assert "maxSessionSats: 500" in smithery
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "L402_MCP_MAX_SESSION_SATS=500" in env_example
+
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    for needle in (
+        "L402_MCP_MAX_SESSION_SATS",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--disable-quic",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "CONNECT",
+        "SCMP_ACT_ERRNO",
+        "BOLT-11",
+        "page.content()",
+    ):
+        assert needle in readme, needle
+
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [1.1.2]" in changelog
+    for needle in ("L402_MCP_MAX_SESSION_SATS", "SCMP_ACT_ERRNO", "BOLT-11", "CONNECT", "hmac.compare_digest"):
+        assert needle in changelog, needle
+
+    manifest = build_mcp_manifest(make_settings(tmp_path))
+    assert manifest["server"]["env"]["L402_MCP_MAX_SESSION_SATS"] == "500"
+    assert "L402_MCP_MAX_SESSION_SATS" in manifest["server"]["optional_env"]
