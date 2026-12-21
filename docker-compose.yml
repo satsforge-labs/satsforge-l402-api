@@ -5,8 +5,8 @@
 # - The container runs read-only, without Linux capabilities and as non-root.
 # - The API container receives ONLY its own settings (explicit allowlist below).
 #   Host-side secrets and MCP wallet credentials are never injected into it.
-# - Tailscale Funnel routes https://satsforge.tail55ceab.ts.net to http://127.0.0.1:8000
-#   with automatic TLS. No cloudflared service or tunnel token is needed.
+# - Tailscale Funnel routes https://satsforge.tail55ceab.ts.net to the loopback port
+#   127.0.0.1:8000 with automatic TLS. No cloudflared service or tunnel token is needed.
 # - Chromium runs with its own sandbox enabled (chromium_sandbox=True). The bundled
 #   seccomp-chrome.json profile permits clone(CLONE_NEWUSER) / unshare for Chromium's
 #   user-namespace sandbox, which Docker's default seccomp profile blocks, while
@@ -47,9 +47,12 @@ services:
       PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-2592000}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
-      # The API is bound only to 127.0.0.1 behind Tailscale Funnel, so proxy headers
-      # from localhost may be trusted to determine the real client IP for rate limiting.
+      # The API is bound only to 127.0.0.1 behind Tailscale Funnel. Only the configured
+      # header is read, only from a loopback/private proxy peer, and X-Forwarded-For
+      # uses the rightmost proxy-appended hop (TRUSTED_PROXY_HOPS=1).
       TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-X-Forwarded-For}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
       FETCH_TIMEOUT_SECONDS: ${FETCH_TIMEOUT_SECONDS:-15}
       FETCH_CONNECT_TIMEOUT_SECONDS: ${FETCH_CONNECT_TIMEOUT_SECONDS:-5}
       FETCH_MAX_BYTES: ${FETCH_MAX_BYTES:-2000000}

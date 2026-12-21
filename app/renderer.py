@@ -69,35 +69,22 @@ _BROWSER_ARGS_TAIL = (
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 )
 
-# Media that can exhaust memory or fill the session byte budget. Requests of type "media"
-# are always aborted; these extensions are aborted even when fetched as XHR/fetch (HLS/DASH).
+# Unambiguous streaming audio/video extensions aborted only for fetch/xhr/other requests.
+# Type "media" is always aborted; documents and scripts are never aborted by extension.
 _MEDIA_EXTENSIONS = frozenset(
     {
+        ".mp4",
+        ".webm",
+        ".mkv",
+        ".avi",
+        ".mov",
         ".m3u8",
         ".mpd",
-        ".m4s",
-        ".ts",
-        ".mp4",
-        ".m4v",
-        ".webm",
-        ".mov",
-        ".avi",
-        ".mkv",
-        ".flv",
-        ".wmv",
-        ".mpg",
-        ".mpeg",
-        ".ogv",
-        ".3gp",
         ".mp3",
-        ".m4a",
         ".aac",
         ".ogg",
-        ".oga",
-        ".opus",
-        ".wav",
         ".flac",
-        ".weba",
+        ".wav",
     }
 )
 
@@ -118,13 +105,13 @@ _BROWSER_LOCKDOWN_SCRIPT = "".join(
 
 
 def is_media_request(url: str, resource_type: str) -> bool:
-    """Return True for media streams and obvious streaming audio/video extensions."""
+    """Return True for media streams and unambiguous streaming audio/video fetches."""
     kind = (resource_type or "").strip().lower()
     if kind == "media":
         return True
-    # Documents, scripts, stylesheets and fonts are never aborted by URL extension:
-    # a legitimate page (for example a TypeScript docs page ending in .ts) must load.
-    if kind in ("document", "script", "stylesheet", "font"):
+    # Only fetch/xhr/other sub-resources are filtered by extension. Documents and
+    # scripts are never aborted here (for example a TypeScript docs page ending in .ts).
+    if kind not in ("fetch", "xhr", "other"):
         return False
     try:
         path = urlsplit(url or "").path.lower()
@@ -407,13 +394,33 @@ class PlaywrightRenderer:
         requested_url = url.strip()
         normalized = await self._validate_target(requested_url)
         timeout = float(self._settings.render_timeout_seconds)
+        deadline = time.monotonic() + timeout
 
         async def _render_in_slot() -> RenderedPage:
-            async with self._semaphore:
-                return await self._render_with_browser(requested_url, normalized, selectors, timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise UpstreamTimeoutError("The page did not finish rendering in time.")
+            try:
+                await asyncio.wait_for(self._semaphore.acquire(), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UpstreamTimeoutError("The page did not finish rendering in time.")
+                try:
+                    return await asyncio.wait_for(
+                        self._render_with_browser(requested_url, normalized, selectors, remaining),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+            finally:
+                self._semaphore.release()
 
-        # The hard deadline covers both the wait for a concurrency slot and the render
-        # itself, so queued requests cannot outlive the in-flight reservation TTL.
+        # The semaphore wait and the render share the render_timeout_seconds budget, so
+        # queued requests fail fast and never outlive the in-flight reservation TTL. The
+        # outer wait_for adds cleanup grace without extending the queue deadline.
         try:
             return await asyncio.wait_for(_render_in_slot(), timeout=timeout + _RENDER_HARD_GRACE_SECONDS)
         except asyncio.TimeoutError as exc:
@@ -471,7 +478,7 @@ class PlaywrightRenderer:
                     response = await page.goto(
                         normalized,
                         wait_until=self._settings.render_wait_until,
-                        timeout=int(timeout * 1000),
+                        timeout=max(1, int(timeout * 1000)),
                     )
                 except AppError:
                     raise

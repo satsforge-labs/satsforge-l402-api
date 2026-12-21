@@ -152,8 +152,8 @@ def openapi_description(settings: Settings) -> str:
         "(Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs.\n"
         "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
-        "- Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are used for the client IP "
-        "only when `TRUST_PROXY_HEADERS=true`."
+        "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
+        "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer."
     )
 
 
@@ -177,6 +177,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
         f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
+        f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR estimates and instructions (GET is free; POST creates an L402 invoice challenge).",
         f"- [{base}/healthz]({base}/healthz): health check.",
         "",
         "## Free tier",
@@ -190,7 +191,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
                 "- IPv6 clients are grouped by their /64 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
-                "- Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are used for the client IP only when `TRUST_PROXY_HEADERS=true`.",
+                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer.",
                 "",
             ]
         )
@@ -582,6 +583,16 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     }
 
 
+def _topup_tiers(rate: float) -> list[dict[str, Any]]:
+    return [
+        {
+            "amount_sats": amount,
+            "estimated_eur": round(sats_to_eur(amount, rate), 8),
+        }
+        for amount in TOPUP_AMOUNTS
+    ]
+
+
 def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "fallback") -> dict[str, Any]:
     """Build the machine-readable pricing sheet in satoshis and euro."""
     base = settings.public_base_url
@@ -599,13 +610,6 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
                 "estimated_eur": round(sats_to_eur(spec.price_sats, rate), 8),
             }
         )
-    tiers = [
-        {
-            "amount_sats": amount,
-            "estimated_eur": round(sats_to_eur(amount, rate), 8),
-        }
-        for amount in TOPUP_AMOUNTS
-    ]
     return {
         "currency": "sat",
         "btc_eur_rate": rate,
@@ -617,9 +621,37 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
             "endpoint": f"{base}{TOPUP_PATH}",
             "method": TOPUP_SPEC.method,
             "amounts_sats": list(TOPUP_AMOUNTS),
-            "tiers": tiers,
+            "tiers": _topup_tiers(rate),
             "balance_header": "X-L402-Balance-Remaining",
         },
+    }
+
+
+def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str = "fallback") -> dict[str, Any]:
+    """Build the free GET /v1/topup discovery document for prepaid credit."""
+    base = settings.public_base_url
+    rate = float(btc_eur_rate)
+    return {
+        "currency": "sat",
+        "btc_eur_rate": rate,
+        "btc_eur_rate_source": rate_source,
+        "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "endpoint": f"{base}{TOPUP_PATH}",
+        "method": TOPUP_SPEC.method,
+        "amounts_sats": list(TOPUP_AMOUNTS),
+        "tiers": _topup_tiers(rate),
+        "macaroon_validity_seconds": settings.prepaid_macaroon_expiry_seconds,
+        "macaroon_validity_days": round(settings.prepaid_macaroon_expiry_seconds / 86400, 2),
+        "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+        "balance_header": "X-L402-Balance-Remaining",
+        "authorization_header": "Authorization: L402 <topup-macaroon>:<preimage>",
+        "multi_use": True,
+        "how_to_initiate": [
+            f"1. POST {base}{TOPUP_PATH} with a JSON body {{\"amount_sats\": 100|500|5000}} and no Authorization header.",
+            "2. The API returns HTTP 402 with a top-up macaroon, BOLT-11 invoice, payment_hash and instructions.",
+            "3. Pay the invoice and POST the same amount to /v1/topup with 'Authorization: L402 <topup-macaroon>:<preimage>' to activate the balance.",
+            "4. Send the same Authorization header to any paid endpoint; each HTTP 200 response shows the remaining balance in X-L402-Balance-Remaining.",
+        ],
     }
 
 

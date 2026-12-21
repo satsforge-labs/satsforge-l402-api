@@ -1903,9 +1903,15 @@ def test_api_eur_milestone_is_logged_and_returned_as_header(tmp_path: Path, capl
 
 
 def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path, rate_limit_requests=2, rate_limit_window_seconds=60, trust_proxy_headers=True)
+    settings = make_settings(
+        tmp_path,
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+        trust_proxy_headers=True,
+        trusted_proxy_header="CF-Connecting-IP",
+    )
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         ip_a = {"CF-Connecting-IP": "203.0.113.10"}
         first = client.get("/healthz", headers=ip_a)
         second = client.get("/healthz", headers=ip_a)
@@ -2734,8 +2740,8 @@ def test_free_tier_trusted_proxy_ipv6_normalization_and_window_boundary(tmp_path
     clock = [1_700_000_000.0]
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), now_fn=lambda: clock[0])
     payload = {"url": "https://example.com/article"}
-    with TestClient(app) as client:
-        ip_a = {"CF-Connecting-IP": "2001:db8::1"}
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        ip_a = {"X-Forwarded-For": "2001:db8::1"}
         for _ in range(5):
             assert client.post("/v1/clean-markdown", json=payload, headers=ip_a).status_code == 200
         sixth = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
@@ -2748,12 +2754,12 @@ def test_free_tier_trusted_proxy_ipv6_normalization_and_window_boundary(tmp_path
         assert same_ip.status_code == 402 and same_ip.json()["reason"] == "free_tier_exhausted"
 
         # A different host inside the same /64 shares the free-tier bucket.
-        same_prefix = {"CF-Connecting-IP": "2001:db8::2"}
+        same_prefix = {"X-Forwarded-For": "2001:db8::2"}
         shared = client.post("/v1/clean-markdown", json=payload, headers=same_prefix)
         assert shared.status_code == 402 and shared.json()["reason"] == "free_tier_exhausted"
 
         # A client in a different /64 prefix has its own quota.
-        other = {"CF-Connecting-IP": "2001:db8:0:1::1"}
+        other = {"X-Forwarded-For": "2001:db8:0:1::1"}
         other_response = client.post("/v1/clean-markdown", json=payload, headers=other)
         assert other_response.status_code == 200
         assert other_response.headers["x-free-calls-remaining"] == "4"
@@ -4213,7 +4219,7 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     goto_call = harness.goto_calls[0]
     assert goto_call["url"] == "https://public.test/app"
     assert goto_call["wait_until"] == "networkidle"
-    assert goto_call["timeout"] == 20_000
+    assert 19_000 <= goto_call["timeout"] <= 20_000
 
     assert "**/*" in harness.routes and "**" in harness.websocket_handlers
     init_script = " ".join(harness.init_scripts)
@@ -5418,17 +5424,22 @@ async def test_renderer_aborts_media_and_rejects_byte_cap_exhausted_sessions(tmp
             ("https://cdn.test/movie.mp4", "media"),
             ("https://cdn.test/movie.mp4", "fetch"),
             ("https://cdn.test/stream.m3u8", "xhr"),
+            ("https://cdn.test/stream.mpd", "other"),
             ("https://cdn.test/app.js", "media"),
-            ("https://cdn.test/segment.ts", "fetch"),
+            ("https://cdn.test/audio.mp3", "fetch"),
         ):
             route = FakePlaywrightRoute(url, resource_type)
             await route_handler(route)
             assert route.continued is False and route.aborted == "blockedbyclient", (url, resource_type)
-        # Legitimate scripts and documents with a media-like extension are not aborted.
+        # TypeScript and media-like extensions on scripts, documents and non-media requests are allowed.
         for url, resource_type in (
             ("https://cdn.test/app.js", "script"),
             ("https://cdn.test/audio.mp3", "script"),
             ("https://cdn.test/docs.ts", "document"),
+            ("https://cdn.test/page.mp4", "document"),
+            ("https://cdn.test/segment.ts", "fetch"),
+            ("https://cdn.test/segment.ts", "script"),
+            ("https://cdn.test/segment.ts", "xhr"),
         ):
             route = FakePlaywrightRoute(url, resource_type)
             await route_handler(route)
@@ -5583,7 +5594,7 @@ def test_ipv6_slash64_normalization_helpers_and_forwarded_headers() -> None:
         "headers": [(b"cf-connecting-ip", b"[2001:db8:abcd:12::9]:5555")],
         "client": ("10.0.0.1", 1234),
     }
-    assert get_client_ip(scope, True) == "2001:db8:abcd:12::/64"
+    assert get_client_ip(scope, True, trusted_proxy_header="CF-Connecting-IP") == "2001:db8:abcd:12::/64"
     scope_xff = {
         "type": "http",
         "headers": [(b"x-forwarded-for", b"203.0.113.1, [2001:db8:abcd:77::1]:443")],
@@ -5622,13 +5633,13 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
         trust_proxy_headers=True,
     )
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         ip_a = {"X-Forwarded-For": "203.0.113.99, 2001:db8:abcd:12::1"}
         same_prefix = {
             "X-Forwarded-For": "203.0.113.250, 2001:db8:abcd:12:ffff::9999",
             "CF-Connecting-IP": "198.51.100.55",
         }
-        other_prefix = {"CF-Connecting-IP": "2001:db8:abcd:13::1"}
+        other_prefix = {"X-Forwarded-For": "2001:db8:abcd:13::1"}
         assert client.get("/healthz", headers=ip_a).status_code == 200
         assert client.get("/healthz", headers=same_prefix).status_code == 200
         shared_limit = client.get(
@@ -5644,9 +5655,9 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
 
         # IPv4 stays a /32 bucket: each address has its own limit.
         for ip in ("203.0.113.10", "203.0.113.10"):
-            assert client.get("/healthz", headers={"CF-Connecting-IP": ip}).status_code == 200
-        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.10"}).status_code == 429
-        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.11"}).status_code == 200
+            assert client.get("/healthz", headers={"X-Forwarded-For": ip}).status_code == 200
+        assert client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 429
+        assert client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
 
     # SQLite free-tier store normalizes IPv6 to /64 before storing or checking.
     folder = tmp_path / "store"
@@ -6291,6 +6302,8 @@ async def test_plain_http_proxy_rejects_malformed_upstream_response_framing() ->
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello",
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nX-Test: ok\nSet-Cookie: evil=1\r\nContent-Length: 5\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\nSet-Cookie: evil=1\r\nContent-Length: 5\r\n\r\nhello",
     )
 
     class RecordingWriter:
@@ -6327,6 +6340,7 @@ async def test_plain_http_proxy_rejects_malformed_upstream_response_framing() ->
                 writer.close()
             assert data.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"), (raw, data[:120])
             assert b"Content-Length: 99" not in data and b"hello" not in data
+            assert b"evil=1" not in data
             assert upstream_writer.closed is True
         finally:
             await proxy.close()
@@ -6358,17 +6372,12 @@ async def test_plain_http_proxy_normalizes_identical_duplicate_content_length() 
         await proxy.close()
 
 
-async def test_renderer_queue_wait_counts_toward_the_hard_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import app.renderer as renderer_module
-
+async def test_renderer_queue_wait_counts_toward_the_hard_deadline(tmp_path: Path) -> None:
     table = {"public.test": ["93.184.216.34"]}
-    monkeypatch.setattr(renderer_module, "_RENDER_HARD_GRACE_SECONDS", 0.05)
     settings = make_settings(tmp_path, render_max_concurrency=1).model_copy(
-        update={"render_timeout_seconds": 0.2}
+        update={"render_timeout_seconds": 0.4}
     )
-    harness = FakePlaywrightHarness({"goto_delay": 0.2})
+    harness = FakePlaywrightHarness({"goto_delay": 0.25})
     renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
     try:
         started = time.monotonic()
@@ -6380,8 +6389,250 @@ async def test_renderer_queue_wait_counts_toward_the_hard_deadline(
         elapsed = time.monotonic() - started
         assert sum(isinstance(result, RenderedPage) for result in results) == 1
         assert sum(isinstance(result, UpstreamTimeoutError) for result in results) == 1
-        assert elapsed < 0.6
+        # The queued render gets only the remaining deadline budget after it acquires the
+        # slot (0.4 s timeout, 0.25 s first render), so it fails at ~0.4 s instead of
+        # finishing a full second render.
+        assert elapsed < 0.65
         assert harness.max_active_gotos == 1
+        assert len(harness.goto_calls) == 2
+        assert len(harness.contexts) == 2
         assert all(ctx.closed for ctx in harness.contexts)
     finally:
         await renderer.close()
+
+
+def test_trusted_proxy_header_config_and_hop_peer_rules(tmp_path: Path) -> None:
+    defaults = make_settings(tmp_path)
+    assert defaults.trusted_proxy_header == "X-Forwarded-For"
+    assert defaults.trusted_proxy_hops == 1
+    for header in ("X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"):
+        assert make_settings(tmp_path, trusted_proxy_header=header).trusted_proxy_header == header
+    for bad_header in ("x-forwarded-for", "Forwarded", "Bingbot", ""):
+        with pytest.raises(ValidationError):
+            make_settings(tmp_path, trusted_proxy_header=bad_header)
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, trusted_proxy_hops=0)
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, trusted_proxy_hops=21)
+    assert make_settings(tmp_path, trusted_proxy_hops=5).trusted_proxy_hops == 5
+
+    def scope(headers: list[tuple[bytes, bytes]], client: tuple[str, int]) -> dict[str, Any]:
+        return {"type": "http", "headers": headers, "client": client}
+
+    multi = scope([(b"x-forwarded-for", b"203.0.113.5, 198.51.100.7, 172.18.0.1")], ("127.0.0.1", 443))
+    assert get_client_ip(multi, True) == "172.18.0.1"
+    assert get_client_ip(multi, True, trusted_proxy_hops=2) == "198.51.100.7"
+    assert get_client_ip(multi, True, trusted_proxy_hops=3) == "203.0.113.5"
+    # Fewer hops than requested or an invalid selected hop falls back to the socket peer.
+    assert get_client_ip(multi, True, trusted_proxy_hops=4) == "127.0.0.1"
+    invalid = scope([(b"x-forwarded-for", b"203.0.113.5, not-an-ip")], ("127.0.0.1", 443))
+    assert get_client_ip(invalid, True) == "127.0.0.1"
+    # A non-loopback/non-private peer cannot use proxy headers to spoof its identity.
+    public_peer = scope(
+        [
+            (b"x-forwarded-for", b"203.0.113.5"),
+            (b"cf-connecting-ip", b"203.0.113.6"),
+            (b"x-real-ip", b"203.0.113.7"),
+        ],
+        ("198.51.100.4", 443),
+    )
+    assert get_client_ip(public_peer, True) == "198.51.100.4"
+    assert get_client_ip(public_peer, True, trusted_proxy_header="CF-Connecting-IP") == "198.51.100.4"
+    assert get_client_ip(public_peer, True, trusted_proxy_header="X-Real-IP") == "198.51.100.4"
+    private_peer = scope([(b"x-real-ip", b"203.0.113.7")], ("172.18.0.1", 443))
+    assert get_client_ip(private_peer, True, trusted_proxy_header="X-Real-IP") == "203.0.113.7"
+    loopback_peer = scope([(b"x-real-ip", b"203.0.113.7")], ("127.0.0.1", 443))
+    assert get_client_ip(loopback_peer, True, trusted_proxy_header="X-Real-IP") == "203.0.113.7"
+    # Only the configured header is read: CF-Connecting-IP mode ignores X-Forwarded-For.
+    cf_only = scope(
+        [(b"cf-connecting-ip", b"203.0.113.8"), (b"x-forwarded-for", b"203.0.113.9")],
+        ("127.0.0.1", 443),
+    )
+    assert get_client_ip(cf_only, True, trusted_proxy_header="CF-Connecting-IP") == "203.0.113.8"
+    assert get_client_ip(cf_only, True) == "203.0.113.9"
+    # Duplicate header lines are combined in wire order; the rightmost entry wins.
+    dup_xff = scope(
+        [(b"x-forwarded-for", b"203.0.113.66"), (b"x-forwarded-for", b"203.0.113.10")],
+        ("127.0.0.1", 443),
+    )
+    assert get_client_ip(dup_xff, True) == "203.0.113.10"
+    assert get_client_ip(dup_xff, True, trusted_proxy_hops=2) == "203.0.113.66"
+    dup_cf = scope(
+        [(b"cf-connecting-ip", b"203.0.113.66"), (b"cf-connecting-ip", b"203.0.113.10")],
+        ("127.0.0.1", 443),
+    )
+    assert get_client_ip(dup_cf, True, trusted_proxy_header="CF-Connecting-IP") == "203.0.113.10"
+    dup_real = scope(
+        [(b"x-real-ip", b"203.0.113.66"), (b"x-real-ip", b"203.0.113.10")],
+        ("127.0.0.1", 443),
+    )
+    assert get_client_ip(dup_real, True, trusted_proxy_header="X-Real-IP") == "203.0.113.10"
+
+
+def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path,
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+        trust_proxy_headers=True,
+    )
+    assert settings.trusted_proxy_header == "X-Forwarded-For"
+    assert settings.trusted_proxy_hops == 1
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        real = {"X-Forwarded-For": "203.0.113.10"}
+        assert client.get("/healthz", headers=real).status_code == 200
+        assert client.get("/healthz", headers=real).status_code == 200
+        # The rightmost hop is exhausted. Spoofed CF-Connecting-IP / X-Real-IP and a spoofed
+        # leftmost X-Forwarded-For entry must not select a fresh bucket.
+        spoofed_cf = client.get(
+            "/healthz",
+            headers={"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.55"},
+        )
+        assert spoofed_cf.status_code == 429
+        spoofed_left = client.get(
+            "/healthz",
+            headers={
+                "X-Forwarded-For": "198.51.100.55, 203.0.113.10",
+                "CF-Connecting-IP": "192.0.2.9",
+                "X-Real-IP": "192.0.2.8",
+            },
+        )
+        assert spoofed_left.status_code == 429
+        spoofed_duplicate = client.get(
+            "/healthz",
+            headers=[("X-Forwarded-For", "198.51.100.55"), ("X-Forwarded-For", "203.0.113.10")],
+        )
+        assert spoofed_duplicate.status_code == 429
+        # With no X-Forwarded-For, CF-Connecting-IP and X-Real-IP are ignored and the peer
+        # bucket is used; changing spoofed headers cannot create new buckets.
+        for index in range(2):
+            peer_ok = client.get(
+                "/healthz",
+                headers={"CF-Connecting-IP": f"198.51.100.{index}", "X-Real-IP": f"192.0.2.{index}"},
+            )
+            assert peer_ok.status_code == 200, index
+        peer_limited = client.get(
+            "/healthz",
+            headers={"CF-Connecting-IP": "198.51.100.99", "X-Real-IP": "192.0.2.99"},
+        )
+        assert peer_limited.status_code == 429
+
+    # A direct public peer cannot spoof proxy headers even when TRUST_PROXY_HEADERS=true.
+    direct_settings = make_settings(
+        tmp_path / "direct",
+        rate_limit_requests=1,
+        rate_limit_window_seconds=60,
+        trust_proxy_headers=True,
+    )
+    direct_app = make_app(direct_settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(direct_app, client=("198.51.100.4", 50000)) as client:
+        first = client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.5"})
+        second = client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.6"})
+        assert first.status_code == 200 and second.status_code == 429
+
+
+def test_topup_get_and_favicon_are_free_discovery_endpoints(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    converter = SatsEurConverter(80_000.0, tickers=())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter)
+    with TestClient(app) as client:
+        topup = client.get("/v1/topup")
+        favicon = client.get("/favicon.ico")
+        llms = client.get("/llms.txt").text
+        schema = client.get("/openapi.json").json()
+        posted = client.post("/v1/topup", json={"amount_sats": 100})
+        assert db_rows(tmp_path, "SELECT * FROM free_calls") == []
+
+    assert topup.status_code == 200
+    assert topup.headers["content-type"].startswith("application/json")
+    assert topup.headers["cache-control"] == "no-store"
+    assert topup.headers["x-content-type-options"] == "nosniff"
+    assert "www-authenticate" not in topup.headers
+    data = topup.json()
+    assert data["currency"] == "sat"
+    assert data["btc_eur_rate"] == 80_000.0 and data["btc_eur_rate_source"] == "fallback"
+    assert data["endpoint"] == f"{PUBLIC_BASE}/v1/topup" and data["method"] == "POST"
+    assert data["amounts_sats"] == [100, 500, 5000]
+    assert [tier["amount_sats"] for tier in data["tiers"]] == [100, 500, 5000]
+    for tier in data["tiers"]:
+        assert tier["estimated_eur"] == pytest.approx(tier["amount_sats"] * 80_000.0 / 100_000_000.0)
+    assert data["macaroon_validity_seconds"] == settings.prepaid_macaroon_expiry_seconds
+    assert data["macaroon_validity_days"] == 30.0
+    assert data["invoice_expiry_seconds"] == settings.invoice_expiry_seconds
+    assert data["balance_header"] == "X-L402-Balance-Remaining"
+    assert data["multi_use"] is True
+    assert data["how_to_initiate"] and f"POST {PUBLIC_BASE}/v1/topup" in data["how_to_initiate"][0]
+    assert f"{PUBLIC_BASE}/v1/topup" in llms
+    assert "get" in schema["paths"]["/v1/topup"] and "post" in schema["paths"]["/v1/topup"]
+    assert posted.status_code == 402 and posted.json()["price_sats"] == 100
+
+    assert favicon.status_code == 200
+    assert favicon.headers["content-type"].startswith("image/svg+xml")
+    assert favicon.headers["cache-control"] == "public, max-age=86400"
+    assert favicon.headers["x-content-type-options"] == "nosniff"
+    assert "www-authenticate" not in favicon.headers
+    assert "<svg" in favicon.text and "<path" in favicon.text and "#f7931a" in favicon.text
+
+
+def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
+    root = PROJECT_ROOT
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    lowered = changelog.lower()
+    for heading in ("## [1.1.1]", "## [1.1.0]", "## [1.0.0]"):
+        assert heading in changelog, heading
+    for needle in (
+        "tailscale funnel",
+        "agent card",
+        "pricing",
+        "models",
+        "robots.txt",
+        "pooled",
+        "isolated",
+        "brave",
+        "tavily",
+        "duckduckgo",
+        "timeout",
+        "ipv6",
+        "framing",
+        "trusted-proxy",
+        "prepaid",
+        "fair billing",
+        "wal",
+        "mcp registry",
+        "free tier",
+        "/v1/topup",
+        "/favicon.ico",
+    ):
+        assert needle in lowered, needle
+
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "version-1.1.1" in readme and "CHANGELOG.md" in readme
+    assert readme.index("CHANGELOG.md") < 1500
+    assert "https://satsforge.tail55ceab.ts.net" in readme
+    assert "GET /v1/topup" in readme and "/favicon.ico" in readme
+    assert "TRUSTED_PROXY_HEADER" in readme and "TRUSTED_PROXY_HOPS" in readme
+    for stale in ("trycloudflare", "http://localhost", "http://127.0.0.1"):
+        assert stale not in readme, stale
+
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "PUBLIC_BASE_URL=https://satsforge.tail55ceab.ts.net" in env_example
+    assert "L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net" in env_example
+    assert "TRUST_PROXY_HEADERS=false" in env_example
+    assert "TRUSTED_PROXY_HEADER=X-Forwarded-For" in env_example
+    assert "TRUSTED_PROXY_HOPS=1" in env_example
+    for stale in ("trycloudflare", "http://localhost", "http://127.0.0.1", "[TEMPLATE]"):
+        assert stale not in env_example, stale
+
+    server = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert server["version"] == "1.1.1"
+    assert server["websiteUrl"] == "https://satsforge.tail55ceab.ts.net/llms.txt"
+    assert "https://satsforge.tail55ceab.ts.net" in server["websiteUrl"]
+
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '127.0.0.1:8000:8000' in compose
+    assert 'TRUST_PROXY_HEADERS: "true"' in compose
+    assert "TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-X-Forwarded-For}" in compose
+    assert "TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}" in compose
+    for stale in ("trycloudflare", "http://localhost", "http://127.0.0.1"):
+        assert stale not in compose, stale
