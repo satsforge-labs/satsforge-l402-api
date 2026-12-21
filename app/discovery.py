@@ -20,6 +20,9 @@ from .eur import sats_to_eur
 
 AGENT_CARD_PATH = "/.well-known/agent.json"
 AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
+X402_DISCOVERY_PATH = "/.well-known/x402"
+X402_DISCOVERY_JSON_PATH = "/.well-known/x402.json"
+L402_DISCOVERY_PATH = "/.well-known/l402.json"
 ROBOTS_PATH = "/robots.txt"
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
@@ -36,6 +39,9 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "ai_plugin": f"{base}/.well-known/ai-plugin.json",
         "mcp_manifest": f"{base}/.well-known/mcp.json",
         "agent_card": f"{base}{AGENT_CARD_PATH}",
+        "pricing": f"{base}{PRICING_PATH}",
+        "l402_discovery": f"{base}{L402_DISCOVERY_PATH}",
+        "x402_discovery": f"{base}{X402_DISCOVERY_PATH}",
         "health": f"{base}/healthz",
     }
 
@@ -135,6 +141,8 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}/.well-known/ai-plugin.json: AI plugin manifest.\n"
         f"- {base}/.well-known/mcp.json: MCP server and tool manifest.\n"
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
+        f"- {base}{X402_DISCOVERY_PATH}, {base}{X402_DISCOVERY_JSON_PATH} and {base}{L402_DISCOVERY_PATH}: "
+        "HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid credit and live euro prices.\n"
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
         f"- {base}/v1/models: OpenAI-compatible capability catalog.\n\n"
         "## Limits and security\n"
@@ -175,6 +183,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest.",
         f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices.",
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
+        f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
+        f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
+        f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
         f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
         f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR estimates and instructions (GET is free; POST creates an L402 invoice challenge).",
@@ -488,6 +499,9 @@ def build_robots_txt(settings: Settings) -> str:
         f"# MCP manifest: {base}/.well-known/mcp.json",
         f"# A2A Agent Card: {base}{AGENT_CARD_PATH}",
         f"# A2A Agent Card alias: {base}{AGENT_CARD_ALIAS_PATH}",
+        f"# HTTP 402 payment discovery: {base}{X402_DISCOVERY_PATH}",
+        f"# HTTP 402 payment discovery (JSON alias): {base}{X402_DISCOVERY_JSON_PATH}",
+        f"# L402 payment discovery: {base}{L402_DISCOVERY_PATH}",
         f"# Pricing: {base}/pricing",
         f"# Models catalog: {base}/v1/models",
         "",
@@ -629,6 +643,97 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
             "tiers": _topup_tiers(rate),
             "balance_header": "X-L402-Balance-Remaining",
         },
+    }
+
+
+def build_payment_discovery(
+    settings: Settings, btc_eur_rate: float, rate_source: str = "fallback"
+) -> dict[str, Any]:
+    """Build the free HTTP 402 (L402/x402) payment discovery document."""
+    base = settings.public_base_url
+    rate = float(btc_eur_rate)
+    window = _window_label(settings.free_tier_window_seconds)
+    pricing = build_pricing(settings, rate, rate_source)
+    discovery_links = _discovery_links(settings)
+    descriptions = {spec.path: spec.description for spec in ENDPOINTS}
+    endpoints = [
+        {**entry, "description": descriptions[entry["path"]]}
+        for entry in pricing["endpoints"]
+    ]
+    free_tier = {
+        **pricing["free_tier"],
+        "scope": "per client IP (IPv4 /32, IPv6 /64)",
+        "window": window,
+    }
+    prepaid_summary = _prepaid_summary(settings)
+    prepaid = {
+        **pricing["prepaid_topup"],
+        "topup_endpoint": prepaid_summary["topup_endpoint"],
+        "multi_use": prepaid_summary["multi_use"],
+        "macaroon_expiry_seconds": prepaid_summary["macaroon_expiry_seconds"],
+        "invoice_expiry_seconds": prepaid_summary["invoice_expiry_seconds"],
+        "summary": TOPUP_SPEC.summary,
+    }
+    links = {
+        "openapi": discovery_links["openapi"],
+        "agent_json": discovery_links["agent_card"],
+        "agent_card": discovery_links["agent_card"],
+        "mcp_json": discovery_links["mcp_manifest"],
+        "mcp_manifest": discovery_links["mcp_manifest"],
+        "pricing": discovery_links["pricing"],
+        "llms_txt": discovery_links["llms_txt"],
+    }
+    payment = {
+        "protocol": "L402",
+        "http_status": 402,
+        "payment_method": "Bitcoin Lightning",
+        "network": "Bitcoin Lightning",
+        "currency": "sat",
+        "invoice_format": "BOLT-11",
+        "challenge": {
+            "status": 402,
+            "header": "WWW-Authenticate",
+            "format": 'L402 macaroon="...", invoice="..."',
+            "json_fields": [
+                "macaroon",
+                "invoice",
+                "payment_hash",
+                "price_sats",
+                "expires_at",
+                "instructions",
+            ],
+        },
+        "authorization": {
+            "header": "Authorization",
+            "format": "L402 <macaroon>:<preimage>",
+        },
+        "single_use": True,
+        "fair_billing": True,
+        "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+        "demo_mode": settings.demo_mode,
+        "free_tier": free_tier,
+        "prepaid": prepaid,
+    }
+    return {
+        "schema_version": "1.0",
+        "name": settings.app_name,
+        "version": settings.api_version,
+        "description": SERVICE_TAGLINE,
+        "base_url": base,
+        "currency": "sat",
+        "btc_eur_rate": rate,
+        "btc_eur_rate_source": rate_source,
+        "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "demo_mode": settings.demo_mode,
+        "protocol": "L402",
+        "http_status": 402,
+        "payment_method": "Bitcoin Lightning",
+        "payment": payment,
+        "free_tier": free_tier,
+        "prepaid_topup": prepaid,
+        "endpoints": endpoints,
+        "links": links,
+        "discovery": discovery_links,
     }
 
 

@@ -14,6 +14,10 @@ All notable changes to the L402 Web Tools API are documented in this file.
 - Chromium launch flags block local DNS resolution, QUIC/HTTP3, DNS prefetch, non-proxied WebRTC UDP, background networking, component updates and pings.
 - Pre-serialization DOM size guard runs before `page.content()`: `page.evaluate` measures `outerHTML.length`, and a CDP isolated-world byte counter prevents page-JS `outerHTML` spoofing and UTF-16 undercounting. DOM bombs abort with HTTP 502 without consuming free-tier, prepaid or single-use billing.
 
+### Payment discovery
+
+- Added free HTTP 402 payment discovery endpoints `GET /.well-known/x402`, `GET /.well-known/x402.json` and `GET /.well-known/l402.json` (L402 over Bitcoin Lightning, 5-call/24h IP free tier, prepaid top-ups, live/cached BTC/EUR rate, all five endpoint prices in sats and euro, and links to the OpenAPI schema, Agent Card, MCP manifest, pricing and `llms.txt`), and exposed `l402_discovery` and `x402_discovery` in the `GET /` discovery object, `/llms.txt`, `/robots.txt` and the OpenAPI description.
+
 ## [1.1.1] - 2026-12-21
 
 ### Permanent public URL and discovery

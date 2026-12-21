@@ -83,6 +83,7 @@ Free, no payment and no free-tier usage:
 | `GET /.well-known/ai-plugin.json` | AI plugin manifest |
 | `GET /.well-known/mcp.json` | MCP server and tool manifest |
 | `GET /.well-known/agent.json` and `GET /.well-known/agent-card.json` | A2A (Agent2Agent) Agent Card with skills, schemas and prices |
+| `GET /.well-known/x402`, `GET /.well-known/x402.json` and `GET /.well-known/l402.json` | Free HTTP 402 payment discovery: L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and discovery links |
 | `GET /pricing` and `GET /api/pricing` | Live satoshi and euro price sheet (endpoints, free tier, top-up tiers) |
 | `GET /v1/models` and `GET /api/models` | OpenAI-compatible capability catalog for the five web tools |
 | `GET /v1/topup` | Free prepaid top-up information: tiers, EUR estimates, macaroon validity and instructions |
@@ -164,7 +165,8 @@ Responses that spend prepaid credit include `X-L402-Balance-Remaining`. A top-up
 ## AI crawler and agent discovery
 
 - `HEAD /` returns HTTP 200 with the same `Content-Type: application/json` and security headers as `GET /`, and an empty body.
-- `GET /robots.txt` returns `text/plain; charset=utf-8` with `User-agent: *`, `Allow: /` and discovery comments for `/llms.txt`, `/openapi.json`, `/.well-known/mcp.json` and `/.well-known/agent.json`.
+- `GET /.well-known/x402` (aliases `/.well-known/x402.json` and `/.well-known/l402.json`) returns a free JSON payment discovery document: `protocol: "L402"` over Bitcoin Lightning (`BOLT-11` invoices), `base_url`, `currency: "sat"`, the live or cached `btc_eur_rate`, the 5-call/24h IP free tier, prepaid top-up tiers, all five paid endpoints with `method`, `path`, `price_sats`, `estimated_eur` and `description`, plus links to `/openapi.json`, `/.well-known/agent.json`, `/.well-known/mcp.json`, `/pricing` and `/llms.txt`. These routes never consume free-tier quota.
+- `GET /robots.txt` returns `text/plain; charset=utf-8` with `User-agent: *`, `Allow: /` and discovery comments for `/llms.txt`, `/openapi.json`, `/.well-known/mcp.json`, `/.well-known/agent.json`, `/.well-known/x402` and `/.well-known/l402.json`.
 - `GET /.well-known/agent.json` (alias `/.well-known/agent-card.json`) returns an A2A Agent Card: name `SatsForge L402 Web Tools API`, version `1.1.2`, the live base URL, provider `SatsForge Labs`, capabilities (`streaming: false`, `pushNotifications: false`, `stateTransitionHistory: false`), authentication details (5-call/24h IP free tier, L402 HTTP 402 Lightning challenges, prepaid multi-use macaroons via `/v1/topup`), `application/json` input/output modes, and all five skills with descriptions, JSON schemas, examples and satoshi prices.
 - `GET /pricing` and `GET /api/pricing` return `currency: "sat"`, the live or cached `btc_eur_rate`, all five endpoints with `price_sats` and computed `estimated_eur`, the free tier allowance and the 100 / 500 / 5000 sat top-up tiers.
 - `GET /v1/models` and `GET /api/models` return an OpenAI-compatible `{"object": "list", "data": [...]}` catalog with one `model` entry per web tool (`id`, `owned_by: "satsforge-labs"`, `endpoint`, `price_sats`).
