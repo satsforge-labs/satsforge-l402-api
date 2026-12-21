@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 from .billing import BillingState, build_billing_send_wrapper
 from .catalog import ENDPOINTS_BY_PATH, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC, EndpointSpec
 from .config import Settings
+from .discovery import _discovery_links
 from .errors import AppError, LightningError, StateStoreError
 from .eur import SatsEurConverter
 from .http_guards import (
@@ -62,6 +63,7 @@ def build_payment_required_body(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = settings.public_base_url
+    discovery_links = _discovery_links(settings)
     body: dict[str, Any] = {
         "error": "payment_required",
         "reason": reason,
@@ -76,10 +78,10 @@ def build_payment_required_body(
         "expires_in_seconds": challenge.expires_in_seconds,
         "demo_mode": settings.demo_mode,
         "discovery": {
-            "llms_txt": f"{base}/llms.txt",
-            "openapi": f"{base}/openapi.json",
-            "mcp_manifest": f"{base}/.well-known/mcp.json",
-            "agent_card": f"{base}/.well-known/agent.json",
+            "llms_txt": discovery_links["llms_txt"],
+            "openapi": discovery_links["openapi"],
+            "mcp_manifest": discovery_links["mcp_manifest"],
+            "agent_card": discovery_links["agent_card"],
         },
         "topup": {
             "endpoint": f"{base}{TOPUP_PATH}",

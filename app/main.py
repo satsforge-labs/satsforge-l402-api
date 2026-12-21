@@ -26,14 +26,18 @@ from .config import Settings
 from .discovery import (
     AGENT_CARD_ALIAS_PATH,
     AGENT_CARD_PATH,
+    L402_DISCOVERY_PATH,
     MODELS_PATH,
     PRICING_PATH,
     ROBOTS_PATH,
+    X402_DISCOVERY_JSON_PATH,
+    X402_DISCOVERY_PATH,
     build_agent_card,
     build_ai_plugin,
     build_llms_txt,
     build_mcp_manifest,
     build_models_catalog,
+    build_payment_discovery,
     build_pricing,
     build_robots_txt,
     build_root_index,
@@ -333,6 +337,13 @@ def create_app(
     @app.get("/.well-known/mcp.json", tags=["discovery"], summary="MCP server and tool manifest")
     async def mcp_server_manifest() -> dict[str, Any]:
         return build_mcp_manifest(settings)
+
+    @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402)")
+    @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402 JSON alias)")
+    @app.get(L402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (L402)")
+    async def payment_discovery_document() -> dict[str, Any]:
+        snapshot = await converter.refresh()
+        return build_payment_discovery(settings, snapshot.rate, snapshot.source)
 
     @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and agents")
     async def robots_txt() -> PlainTextResponse:
