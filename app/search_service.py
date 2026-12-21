@@ -1,13 +1,23 @@
-"""SSRF-safe live web search for POST /v1/web-search.
+"""SSRF-safe multi-provider live web search for POST /v1/web-search.
 
-The service queries a DuckDuckGo HTML endpoint through the existing SafeFetcher
-(pinned DNS, redirect-by-redirect validation, size and time limits) and parses
-the result page with BeautifulSoup. Every result URL is validated with the same
-URL policy; private, loopback or non-http(s) links are dropped.
+Provider order in ``auto`` mode:
+1. Brave Search API (``BRAVE_SEARCH_API_KEY``), through the DNS-pinned SafeFetcher.
+2. Tavily Search API (``TAVILY_API_KEY``), through the DNS-pinned SafeFetcher.
+3. DuckDuckGo Lite, then DuckDuckGo HTML, through the same SafeFetcher.
+
+The explicit backends ``duckduckgo_lite`` and ``duckduckgo_html`` keep their old
+behaviour: the configured endpoint is tried first and the other DuckDuckGo endpoint
+is tried when the page is not recognized (for example a bot challenge).
+
+Every result URL from every provider is validated with the shared URL policy;
+private, loopback, link-local or non-http(s) links are dropped. API keys are only
+sent in outbound request headers/bodies and never logged or returned.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -17,11 +27,29 @@ from .html_utils import make_soup, normalize_whitespace
 from .security import parse_and_validate_url
 
 SEARCH_BACKENDS: dict[str, str] = {
-    "duckduckgo_html": "https://html.duckduckgo.com/html/",
     "duckduckgo_lite": "https://lite.duckduckgo.com/lite/",
+    "duckduckgo_html": "https://html.duckduckgo.com/html/",
 }
+BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+DUCKDUCKGO_ORDER = ("duckduckgo_lite", "duckduckgo_html")
 MAX_TITLE_LENGTH = 300
 MAX_SNIPPET_LENGTH = 500
+
+# Markers found on DuckDuckGo CAPTCHA / bot-challenge interstitials and block pages.
+_BOT_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "unfortunately, bots use duckduckgo too",
+    "bots use duckduckgo",
+    "complete the following challenge",
+    "anomaly modal",
+    "captcha",
+    "unusual traffic",
+    "verify you are human",
+    "are you a robot",
+    "challenge-form",
+    "too many requests",
+    "access denied",
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +58,14 @@ class SearchHit:
     url: str
     snippet: str
     rank: int
+
+
+class _ProviderError(Exception):
+    """Internal provider failure. Messages never contain API keys or response bodies."""
+
+    def __init__(self, message: str, *, challenge: bool = False) -> None:
+        super().__init__(message)
+        self.challenge = challenge
 
 
 def resolve_result_url(href: str) -> str | None:
@@ -59,6 +95,11 @@ def resolve_result_url(href: str) -> str | None:
 def _clean_text(value: str, limit: int) -> str:
     text = normalize_whitespace(value)
     return text[:limit]
+
+
+def _is_bot_challenge_html(html: str) -> bool:
+    text = (html or "").lower()
+    return any(marker in text for marker in _BOT_CHALLENGE_MARKERS)
 
 
 def _append_hit(
@@ -114,6 +155,8 @@ def parse_html_results(html: str, max_results: int) -> tuple[list[SearchHit], bo
             max_results,
         )
     if not recognized:
+        if _is_bot_challenge_html(html):
+            return [], False
         text = soup.get_text(" ", strip=True).lower()
         if "no results" in text:
             recognized = True
@@ -147,45 +190,226 @@ def parse_lite_results(html: str, max_results: int) -> tuple[list[SearchHit], bo
             max_results,
         )
     if not recognized:
+        if _is_bot_challenge_html(html):
+            return [], False
         text = soup.get_text(" ", strip=True).lower()
         if "no results" in text:
             recognized = True
     return hits, recognized
 
 
-class WebSearchService:
-    """Query DuckDuckGo through the SSRF-safe fetcher and return ranked hits.
+def parse_brave_results(payload: Any, max_results: int) -> tuple[list[SearchHit], bool]:
+    """Parse a Brave Web Search API JSON response. Returns (hits, recognized)."""
+    if not isinstance(payload, dict):
+        return [], False
+    web = payload.get("web")
+    if not isinstance(web, dict):
+        return [], False
+    results = web.get("results")
+    if not isinstance(results, list):
+        return [], False
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for item in results:
+        if len(hits) >= max_results:
+            break
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        url = item.get("url")
+        description = item.get("description", item.get("snippet", ""))
+        if not isinstance(title, str) or not isinstance(url, str):
+            continue
+        snippet = description if isinstance(description, str) else ""
+        _append_hit(hits, seen, title, url, snippet, max_results)
+    return hits, True
 
-    The configured backend is tried first. If its result page is not recognized (for
-    example a bot challenge or an HTML change), the other DuckDuckGo endpoint is tried
-    before the call fails. Network errors and timeouts are never retried here.
+
+def parse_tavily_results(payload: Any, max_results: int) -> tuple[list[SearchHit], bool]:
+    """Parse a Tavily Search API JSON response. Returns (hits, recognized)."""
+    if not isinstance(payload, dict):
+        return [], False
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return [], False
+    hits: list[SearchHit] = []
+    seen: set[str] = set()
+    for item in results:
+        if len(hits) >= max_results:
+            break
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        url = item.get("url")
+        content = item.get("content", item.get("snippet", ""))
+        if not isinstance(title, str) or not isinstance(url, str):
+            continue
+        snippet = content if isinstance(content, str) else ""
+        _append_hit(hits, seen, title, url, snippet, max_results)
+    return hits, True
+
+
+class WebSearchService:
+    """Run a live web search with automatic provider fallback.
+
+    In ``auto`` mode Brave is used when an API key is configured, then Tavily when its
+    key is configured, then DuckDuckGo Lite and DuckDuckGo HTML. An upstream HTTP
+    429/5xx, a network error/timeout or an unusable response from one provider falls
+    through to the next provider. Explicit DuckDuckGo backends keep the old
+    configured-endpoint-first behaviour.
     """
 
-    def __init__(self, fetcher: Any, *, backend: str = "duckduckgo_lite") -> None:
-        if backend not in SEARCH_BACKENDS:
+    def __init__(
+        self,
+        fetcher: Any,
+        *,
+        backend: str = "auto",
+        brave_api_key: str = "",
+        tavily_api_key: str = "",
+    ) -> None:
+        if backend not in ("auto", *SEARCH_BACKENDS):
             raise ValueError(f"Unsupported search backend: {backend!r}")
         self._fetcher = fetcher
         self._backend = backend
+        self._brave_api_key = (brave_api_key or "").strip()
+        self._tavily_api_key = (tavily_api_key or "").strip()
 
     @property
     def backend(self) -> str:
         return self._backend
 
-    def _backend_order(self) -> tuple[str, ...]:
-        return (self._backend, *(name for name in SEARCH_BACKENDS if name != self._backend))
+    def _duckduckgo_order(self) -> tuple[str, ...]:
+        if self._backend != "auto":
+            return (self._backend, *(name for name in DUCKDUCKGO_ORDER if name != self._backend))
+        return DUCKDUCKGO_ORDER
+
+    def _auto_providers(self) -> tuple[str, ...]:
+        providers: list[str] = []
+        if self._brave_api_key:
+            providers.append("brave")
+        if self._tavily_api_key:
+            providers.append("tavily")
+        providers.extend(DUCKDUCKGO_ORDER)
+        return tuple(providers)
+
+    async def _request_provider_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        request_json = getattr(self._fetcher, "request_json", None)
+        if not callable(request_json):
+            raise _ProviderError("The search provider client is not available.")
+        try:
+            raw = await request_json(method, url, headers=headers, payload=payload)
+        except (AppError, asyncio.TimeoutError) as exc:
+            raise _ProviderError("The search provider request failed.") from exc
+        status = int(getattr(raw, "status", 0))
+        if status != 200:
+            raise _ProviderError(f"The search provider returned HTTP {status}.")
+        body = getattr(raw, "body", b"")
+        if isinstance(body, bytes):
+            text = body.decode("utf-8", errors="replace")
+        elif isinstance(body, str):
+            text = body
+        else:
+            text = ""
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise _ProviderError("The search provider returned invalid JSON.") from exc
+
+    async def _search_brave(self, query: str, max_results: int) -> tuple[list[SearchHit], str]:
+        params = urlencode({"q": query, "count": str(max(1, min(int(max_results), 20)))})
+        payload = await self._request_provider_json(
+            "GET",
+            f"{BRAVE_SEARCH_URL}?{params}",
+            headers={
+                "Accept": "application/json",
+                "X-Subscription-Token": self._brave_api_key,
+            },
+        )
+        hits, recognized = parse_brave_results(payload, max_results)
+        if not recognized:
+            raise _ProviderError("The Brave search provider returned an unexpected response.")
+        return hits, "brave"
+
+    async def _search_tavily(self, query: str, max_results: int) -> tuple[list[SearchHit], str]:
+        payload = await self._request_provider_json(
+            "POST",
+            TAVILY_SEARCH_URL,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self._tavily_api_key}",
+            },
+            payload={
+                "api_key": self._tavily_api_key,
+                "query": query,
+                "max_results": int(max_results),
+                "search_depth": "basic",
+            },
+        )
+        hits, recognized = parse_tavily_results(payload, max_results)
+        if not recognized:
+            raise _ProviderError("The Tavily search provider returned an unexpected response.")
+        return hits, "tavily"
+
+    async def _search_duckduckgo_once(
+        self, backend: str, query: str, max_results: int
+    ) -> tuple[list[SearchHit], str]:
+        search_url = f"{SEARCH_BACKENDS[backend]}?{urlencode({'q': query})}"
+        page = await self._fetcher.fetch(search_url, require_html=True)
+        html = page.text if isinstance(page.text, str) else ""
+        status_code = int(getattr(page, "status_code", 200))
+        if status_code != 200:
+            raise _ProviderError("The search provider blocked the request.")
+        if backend == "duckduckgo_lite":
+            hits, recognized = parse_lite_results(html, max_results)
+        else:
+            hits, recognized = parse_html_results(html, max_results)
+        if not recognized:
+            if _is_bot_challenge_html(html):
+                raise _ProviderError("The search provider returned a bot challenge.", challenge=True)
+            raise _ProviderError("The search provider returned an unexpected response.")
+        return hits, backend
+
+    async def _search_auto(self, query: str, max_results: int) -> tuple[list[SearchHit], str]:
+        saw_challenge = False
+        for provider in self._auto_providers():
+            try:
+                if provider == "brave":
+                    return await self._search_brave(query, max_results)
+                if provider == "tavily":
+                    return await self._search_tavily(query, max_results)
+                return await self._search_duckduckgo_once(provider, query, max_results)
+            except _ProviderError as exc:
+                saw_challenge = saw_challenge or exc.challenge
+                continue
+            except AppError:
+                continue
+        if saw_challenge:
+            raise SearchError("The search provider blocked the request or returned a bot challenge.")
+        raise SearchError("The search providers are unavailable or returned an unexpected response.")
 
     async def search_with_backend(self, query: str, max_results: int = 5) -> tuple[list[SearchHit], str]:
-        """Return (hits, backend_used). Raises SearchError if no backend page is recognized."""
-        for backend in self._backend_order():
-            search_url = f"{SEARCH_BACKENDS[backend]}?{urlencode({'q': query})}"
-            page = await self._fetcher.fetch(search_url, require_html=True)
-            html = page.text if isinstance(page.text, str) else ""
-            if backend == "duckduckgo_lite":
-                hits, recognized = parse_lite_results(html, max_results)
-            else:
-                hits, recognized = parse_html_results(html, max_results)
-            if recognized:
-                return hits, backend
+        """Return (hits, backend_used). Raises SearchError if no provider produced results."""
+        if self._backend == "auto":
+            return await self._search_auto(query, max_results)
+
+        saw_challenge = False
+        for backend in self._duckduckgo_order():
+            # Network errors and timeouts from the SSRF-safe fetcher propagate unchanged for
+            # an explicitly configured DuckDuckGo backend (existing behaviour).
+            try:
+                return await self._search_duckduckgo_once(backend, query, max_results)
+            except _ProviderError as exc:
+                saw_challenge = saw_challenge or exc.challenge
+                continue
+        if saw_challenge:
+            raise SearchError("The search provider blocked the request or returned a bot challenge.")
         raise SearchError("The search backend returned an unexpected response.")
 
     async def search(self, query: str, max_results: int = 5) -> list[SearchHit]:

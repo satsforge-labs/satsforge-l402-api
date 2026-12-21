@@ -3,10 +3,10 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "L402 tools for AI agents: web-search, render-extract, Markdown, metadata and DNS/TLS audits.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/satsforge-labs/satsforge-l402-api#readme"
+  "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt"
 }

@@ -91,6 +91,17 @@ class HostResolutionError(Exception):
 class LightningError(Exception):
     """The configured Lightning backend could not create or verify an invoice."""
 
+    def __init__(self, message: str, *, reason: str = "lightning_unavailable") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class LightningTimeoutError(LightningError):
+    """The Lightning backend did not answer within its hard timeout."""
+
+    def __init__(self, message: str = "The Lightning backend timed out.") -> None:
+        super().__init__(message, reason="lightning_backend_timeout")
+
 
 class StateStoreError(Exception):
     """The SQLite state database could not be read or written."""

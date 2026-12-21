@@ -39,6 +39,7 @@ from typing import Any, Callable, Iterator, TypeVar
 from .catalog import TOPUP_PATH
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
+from .http_guards import normalize_client_ip
 
 logger = logging.getLogger("app.revenue")
 
@@ -252,6 +253,21 @@ class StateStore:
             conn.execute("ROLLBACK")
             raise
 
+    def _verify_integrity(self, conn: sqlite3.Connection) -> None:
+        """Fail fast when PRAGMA quick_check reports a corrupt state database."""
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        except sqlite3.Error as exc:
+            logger.error("SQLite integrity check failed for %s: %s", self._db_path, exc)
+            raise StateStoreError("The state database failed its integrity check.") from exc
+        problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
+        if not rows or problems:
+            detail = "; ".join(problems)[:500] if problems else "PRAGMA quick_check returned no result"
+            logger.error(
+                "SQLite integrity check (PRAGMA quick_check) failed for %s: %s", self._db_path, detail
+            )
+            raise StateStoreError("The state database failed its integrity check.")
+
     def initialize(self) -> None:
         """Create the database file, tables and WAL mode once per process."""
         with self._init_lock:
@@ -262,6 +278,7 @@ class StateStore:
                 conn = self._connect()
                 try:
                     conn.execute("PRAGMA journal_mode = WAL")
+                    self._verify_integrity(conn)
                     with self._write_transaction(conn):
                         for statement in _SCHEMA_STATEMENTS:
                             conn.execute(statement)
@@ -283,9 +300,41 @@ class StateStore:
                             )
                 finally:
                     conn.close()
+            except StateStoreError:
+                raise
             except (sqlite3.Error, OSError) as exc:
+                logger.error("Could not initialize the SQLite state database %s: %s", self._db_path, exc)
                 raise StateStoreError("Could not initialize the state database.") from exc
             self._initialized = True
+
+    def checkpoint(self) -> tuple[int, int, int] | None:
+        """Run PRAGMA wal_checkpoint(PASSIVE). Returns (busy, log, checkpointed) or None."""
+        with self._init_lock:
+            if not self._initialized:
+                return None
+            try:
+                conn = self._connect()
+                try:
+                    row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                logger.warning("SQLite WAL checkpoint on shutdown failed: %s", exc)
+                return None
+            if row is None:
+                return None
+            return (int(row[0]), int(row[1]), int(row[2]))
+
+    def close(self) -> None:
+        """Clean shutdown: coalesce the WAL back into the main database file."""
+        result = self.checkpoint()
+        if result is not None:
+            logger.info(
+                "SQLite WAL checkpoint (PASSIVE) on shutdown: busy=%d, log=%d, checkpointed=%d.",
+                result[0],
+                result[1],
+                result[2],
+            )
 
     def _run(self, action: str, operation: Callable[[sqlite3.Connection], T]) -> T:
         self.initialize()
@@ -680,15 +729,19 @@ class StateStore:
 
     def free_quota(self, client_ip: str) -> FreeQuota:
         """Read the free-tier quota for a client IP without changing it."""
+        bucket = normalize_client_ip(client_ip) or str(client_ip)
+
         def op(conn: sqlite3.Connection) -> FreeQuota:
             now = self._now()
-            count, earliest = self._free_counts_in_tx(conn, client_ip, now)
+            count, earliest = self._free_counts_in_tx(conn, bucket, now)
             return self._free_quota_from_counts(count, earliest, now)
 
         return self._run("read the free-tier quota", op)
 
     def reserve_free_call(self, client_ip: str) -> FreeCallReservation | None:
         """Reserve one free call atomically. Returns None when the quota is used up."""
+        bucket = normalize_client_ip(client_ip) or str(client_ip)
+
         def op(conn: sqlite3.Connection) -> FreeCallReservation | None:
             now = self._now()
             with self._write_transaction(conn):
@@ -697,13 +750,13 @@ class StateStore:
                     "OR (status = 'reserved' AND created_at <= ?)",
                     (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
                 )
-                count, _ = self._free_counts_in_tx(conn, client_ip, now)
+                count, _ = self._free_counts_in_tx(conn, bucket, now)
                 if self._free_limit <= 0 or count >= self._free_limit:
                     return None
                 cursor = conn.execute(
                     "INSERT INTO free_calls(client_ip, status, created_at, used_at) "
                     "VALUES(?, 'reserved', ?, NULL)",
-                    (client_ip, now),
+                    (bucket, now),
                 )
                 return FreeCallReservation(reservation_id=int(cursor.lastrowid))
 

@@ -16,7 +16,7 @@ In DEMO_MODE=true the 402 body includes demo_preimage, so no wallet is needed.
 For real sats, set L402_NWC_URL to a Nostr Wallet Connect connection string.
 
 Environment:
-    L402_API_BASE_URL      default http://127.0.0.1:8000
+    L402_API_BASE_URL      default https://satsforge.tail55ceab.ts.net
     L402_TOPUP_SATS        100, 500 or 5000 (default 100)
     L402_NWC_URL           optional Nostr Wallet Connect connection string
     L402_SKIP_FREE_TIER=1  buy prepaid credit before the first call
@@ -212,7 +212,7 @@ def main() -> int:
         except ValueError as exc:
             raise AgentError(f"L402_TOPUP_SATS must be one of {TOPUP_AMOUNTS}.") from exc
         agent = L402Agent(
-            os.getenv("L402_API_BASE_URL", "http://127.0.0.1:8000"),
+            os.getenv("L402_API_BASE_URL", "https://satsforge.tail55ceab.ts.net"),
             topup_sats=topup_sats,
             nwc_url=os.getenv("L402_NWC_URL") or None,
         )

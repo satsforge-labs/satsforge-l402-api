@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 
 from .catalog import (
@@ -14,6 +16,16 @@ from .catalog import (
     format_topup_amounts,
 )
 from .config import Settings
+from .eur import sats_to_eur
+
+AGENT_CARD_PATH = "/.well-known/agent.json"
+AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
+ROBOTS_PATH = "/robots.txt"
+PRICING_PATH = "/pricing"
+MODELS_PATH = "/v1/models"
+PROVIDER_NAME = "SatsForge Labs"
+PROVIDER_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
+AGENT_CARD_NAME = "SatsForge L402 Web Tools API"
 
 
 def _discovery_links(settings: Settings) -> dict[str, str]:
@@ -23,6 +35,7 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "openapi": f"{base}/openapi.json",
         "ai_plugin": f"{base}/.well-known/ai-plugin.json",
         "mcp_manifest": f"{base}/.well-known/mcp.json",
+        "agent_card": f"{base}{AGENT_CARD_PATH}",
         "health": f"{base}/healthz",
     }
 
@@ -117,19 +130,27 @@ def openapi_description(settings: Settings) -> str:
         "for a CLI report in sats and euro.\n\n"
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
+        f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
         f"- {base}/openapi.json: this OpenAPI 3.1 schema (operation extensions `x-price-sats`).\n"
         f"- {base}/.well-known/ai-plugin.json: AI plugin manifest.\n"
-        f"- {base}/.well-known/mcp.json: MCP server and tool manifest.\n\n"
+        f"- {base}/.well-known/mcp.json: MCP server and tool manifest.\n"
+        f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
+        f"- {base}/pricing: live satoshi and euro price sheet.\n"
+        f"- {base}/v1/models: OpenAI-compatible capability catalog.\n\n"
         "## Limits and security\n"
-        "- Maximum request body: 1 MiB. Requests are rate-limited per client IP.\n"
+        "- Maximum request body: 1 MiB. Requests are rate-limited per client IP (IPv4 /32; IPv6 addresses "
+        "are grouped by their /64 network prefix).\n"
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
         "link-local and reserved addresses are blocked before every request and on every redirect "
         "(DNS pinning prevents rebinding). The fetch and search endpoints do not execute JavaScript.\n"
-        "- `POST /v1/render-extract` runs a sandboxed headless Chromium with memory and time limits. Every "
-        "browser request (sub-resources, XHR/fetch, redirects) goes through a local proxy that checks the URL "
-        "and pins the validated public IP; WebSockets, WebRTC and non-http(s) schemes are blocked.\n"
-        "- `POST /v1/web-search` uses the same SSRF-safe fetcher, strips control characters from queries and "
-        "drops result URLs that are not public http/https URLs.\n"
+        "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, "
+        "isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard "
+        "per-session proxy byte cap. Every browser request (sub-resources, XHR/fetch, redirects) goes "
+        "through a local proxy that checks the URL and pins the validated public IP; WebSockets, WebRTC "
+        "and non-http(s) schemes are blocked.\n"
+        "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
+        "(Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
+        "and drops result URLs that are not public http/https URLs.\n"
         "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
         "- Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are used for the client IP "
         "only when `TRUST_PROXY_HEADERS=true`."
@@ -149,9 +170,13 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "",
         "## Discovery (free, no payment)",
         f"- [{base}/llms.txt]({base}/llms.txt): this file.",
+        f"- [{base}/robots.txt]({base}/robots.txt): crawler policy welcoming AI crawlers and agents.",
         f"- [{base}/openapi.json]({base}/openapi.json): OpenAPI schema with `x-price-sats` extensions and the `L402` security scheme.",
         f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest.",
         f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices.",
+        f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
+        f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
+        f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
         f"- [{base}/healthz]({base}/healthz): health check.",
         "",
         "## Free tier",
@@ -164,6 +189,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
                 "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
+                "- IPv6 clients are grouped by their /64 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
                 "- Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are used for the client IP only when `TRUST_PROXY_HEADERS=true`.",
                 "",
             ]
@@ -290,9 +316,10 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
             "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP.",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
+            "- IPv6 clients are grouped by their /64 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
-            "- `POST /v1/render-extract` runs a sandboxed headless Chromium with memory and time limits. All browser requests (sub-resources, XHR/fetch, redirects) pass a local proxy that enforces the SSRF blocklist and pins the validated public IP. WebSockets, WebRTC (UDP), `file://` and other non-http(s) schemes are blocked.",
-            "- `POST /v1/web-search` fetches DuckDuckGo Lite or HTML through the SSRF-safe fetcher, falls back to the other endpoint if a result page is not recognized, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
+            "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). All browser requests (sub-resources, XHR/fetch, redirects) pass a local proxy that enforces the SSRF blocklist, pins the validated public IP and closes plain HTTP connections after one response. WebSockets, WebRTC (UDP), `file://` and other non-http(s) schemes are blocked.",
+            "- `POST /v1/web-search` tries the configured providers in order (Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
             "- Payments, tokens, prepaid balances and free-tier usage are stored in SQLite (WAL mode). Preimages and secrets are never stored or logged.",
             "",
         ]
@@ -439,6 +466,186 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
         },
         "discovery": links,
     }
+
+
+def build_robots_txt(settings: Settings) -> str:
+    base = settings.public_base_url
+    lines = [
+        "# robots.txt for SatsForge L402 Web Tools API",
+        "# AI crawlers and agents are welcome. Discovery documents are free and need no payment.",
+        "User-agent: *",
+        "Allow: /",
+        "",
+        "# Discovery documents for AI crawlers and agents:",
+        f"# LLM instructions: {base}/llms.txt",
+        f"# OpenAPI schema: {base}/openapi.json",
+        f"# MCP manifest: {base}/.well-known/mcp.json",
+        f"# A2A Agent Card: {base}{AGENT_CARD_PATH}",
+        f"# A2A Agent Card alias: {base}{AGENT_CARD_ALIAS_PATH}",
+        f"# Pricing: {base}/pricing",
+        f"# Models catalog: {base}/v1/models",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_agent_card(settings: Settings) -> dict[str, Any]:
+    """Build the A2A (Agent2Agent) Agent Card for this API."""
+    base = settings.public_base_url
+    window = _window_label(settings.free_tier_window_seconds)
+    skills: list[dict[str, Any]] = []
+    for spec in ENDPOINTS:
+        skills.append(
+            {
+                "id": spec.mcp_tool,
+                "name": spec.name,
+                "description": spec.description,
+                "tags": ["l402", "web", spec.id],
+                "examples": [json.dumps(spec.input_example, separators=(",", ":"))],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"],
+                "inputSchema": spec.input_schema,
+                "input_example": spec.input_example,
+                "outputFields": list(spec.output_fields),
+                "endpoint": f"{base}{spec.path}",
+                "method": spec.method,
+                "price_sats": spec.price_sats,
+                "currency": "sat",
+            }
+        )
+    return {
+        "name": AGENT_CARD_NAME,
+        "description": SERVICE_TAGLINE,
+        "version": settings.api_version,
+        "protocolVersion": "0.3.0",
+        "url": base,
+        "provider": {"organization": PROVIDER_NAME, "url": PROVIDER_URL},
+        "documentationUrl": f"{base}/llms.txt",
+        "capabilities": {
+            "streaming": False,
+            "pushNotifications": False,
+            "stateTransitionHistory": False,
+        },
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json"],
+        "authentication": {
+            "schemes": ["L402", "prepaid_l402"],
+            "description": (
+                f"{settings.free_calls_per_window} free calls per {window} per client IP (IPv4 /32; IPv6 "
+                "grouped by /64). After the free tier, paid endpoints answer with HTTP 402 L402 Lightning "
+                f"challenges, or agents can buy prepaid multi-use credit at POST {base}{TOPUP_PATH}."
+            ),
+            "free_tier": {
+                "calls_per_window": settings.free_calls_per_window,
+                "window_seconds": settings.free_tier_window_seconds,
+                "scope": "per client IP (IPv4 /32, IPv6 /64)",
+                "headers": {
+                    "remaining": "X-Free-Calls-Remaining",
+                    "limit": "X-Free-Calls-Limit",
+                    "reset": "X-Free-Calls-Reset",
+                },
+            },
+            "l402": {
+                "protocol": "L402",
+                "currency": "sat",
+                "lightning": "BOLT-11",
+                "challenge_status": 402,
+                "challenge_header": 'WWW-Authenticate: L402 macaroon="...", invoice="..."',
+                "authorization_header": "Authorization: L402 <macaroon>:<preimage>",
+                "single_use": True,
+                "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+            },
+            "prepaid": {
+                "endpoint": f"{base}{TOPUP_PATH}",
+                "method": TOPUP_SPEC.method,
+                "amounts_sats": list(TOPUP_AMOUNTS),
+                "multi_use": True,
+                "balance_header": "X-L402-Balance-Remaining",
+                "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
+            },
+        },
+        "securitySchemes": {
+            "l402": {
+                "type": "http",
+                "scheme": "L402",
+                "description": "L402 macaroon and Lightning preimage in the Authorization header.",
+            }
+        },
+        "security": [{"l402": []}],
+        "skills": skills,
+        "pricing": {
+            "currency": "sat",
+            "endpoint": f"{base}{PRICING_PATH}",
+            "prices_sats": {spec.path: spec.price_sats for spec in ENDPOINTS},
+        },
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "fallback") -> dict[str, Any]:
+    """Build the machine-readable pricing sheet in satoshis and euro."""
+    base = settings.public_base_url
+    rate = float(btc_eur_rate)
+    endpoints = []
+    for spec in ENDPOINTS:
+        endpoints.append(
+            {
+                "method": spec.method,
+                "path": spec.path,
+                "endpoint": f"{base}{spec.path}",
+                "id": spec.id,
+                "name": spec.name,
+                "price_sats": spec.price_sats,
+                "estimated_eur": round(sats_to_eur(spec.price_sats, rate), 8),
+            }
+        )
+    tiers = [
+        {
+            "amount_sats": amount,
+            "estimated_eur": round(sats_to_eur(amount, rate), 8),
+        }
+        for amount in TOPUP_AMOUNTS
+    ]
+    return {
+        "currency": "sat",
+        "btc_eur_rate": rate,
+        "btc_eur_rate_source": rate_source,
+        "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "free_tier": _free_tier_summary(settings),
+        "endpoints": endpoints,
+        "prepaid_topup": {
+            "endpoint": f"{base}{TOPUP_PATH}",
+            "method": TOPUP_SPEC.method,
+            "amounts_sats": list(TOPUP_AMOUNTS),
+            "tiers": tiers,
+            "balance_header": "X-L402-Balance-Remaining",
+        },
+    }
+
+
+def build_models_catalog(settings: Settings) -> dict[str, Any]:
+    """Build an OpenAI-compatible /v1/models catalog for the five web tools."""
+    base = settings.public_base_url
+    created = int(time.time())
+    data: list[dict[str, Any]] = []
+    for spec in ENDPOINTS:
+        data.append(
+            {
+                "id": spec.mcp_tool,
+                "object": "model",
+                "created": created,
+                "owned_by": "satsforge-labs",
+                "name": spec.name,
+                "description": spec.summary,
+                "endpoint": f"{base}{spec.path}",
+                "method": spec.method,
+                "price_sats": spec.price_sats,
+                "currency": "sat",
+                "input_schema": spec.input_schema,
+                "output_fields": list(spec.output_fields),
+            }
+        )
+    return {"object": "list", "data": data}
 
 
 def build_root_index(settings: Settings) -> dict[str, Any]:

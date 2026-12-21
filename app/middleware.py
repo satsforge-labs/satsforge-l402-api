@@ -79,6 +79,7 @@ def build_payment_required_body(
             "llms_txt": f"{base}/llms.txt",
             "openapi": f"{base}/openapi.json",
             "mcp_manifest": f"{base}/.well-known/mcp.json",
+            "agent_card": f"{base}/.well-known/agent.json",
         },
         "topup": {
             "endpoint": f"{base}{TOPUP_PATH}",
@@ -236,16 +237,31 @@ class L402Middleware:
     # ------------------------------------------------------------------
 
     async def _send_unavailable(
-        self, scope: dict[str, Any], receive: Any, send: Any, error: str, message: str
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        error: str,
+        message: str,
+        *,
+        reason: str | None = None,
     ) -> None:
+        payload = _service_unavailable(error, message)
+        if reason:
+            payload["reason"] = reason
         await _send_json(
             scope,
             receive,
             send,
             503,
-            _service_unavailable(error, message),
+            payload,
             headers={"Retry-After": "5", "Cache-Control": "no-store"},
         )
+
+    @staticmethod
+    def _lightning_failure_reason(exc: LightningError) -> str | None:
+        reason = getattr(exc, "reason", None)
+        return reason if reason == "lightning_backend_timeout" else None
 
     def _release_token_safely(self, payment_id: str) -> None:
         try:
@@ -297,6 +313,7 @@ class L402Middleware:
                 send,
                 "lightning_unavailable",
                 "Could not create a Lightning invoice. Try again shortly.",
+                reason=self._lightning_failure_reason(exc),
             )
             return
         body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
@@ -311,6 +328,8 @@ class L402Middleware:
         headers = {
             "WWW-Authenticate": build_www_authenticate(challenge),
             "Cache-Control": "no-store",
+            "X-L402-Price-Sats": str(challenge.price_sats),
+            "X-L402-Topup-Url": f"{settings.public_base_url}{TOPUP_PATH}",
         }
         if extra_headers:
             headers.update(extra_headers)
@@ -466,6 +485,7 @@ class L402Middleware:
                 send,
                 "lightning_unavailable",
                 "Payment verification is temporarily unavailable. Try again shortly.",
+                reason=self._lightning_failure_reason(exc),
             )
             return
         if not check.ok:
@@ -784,6 +804,7 @@ class L402Middleware:
                 send,
                 "lightning_unavailable",
                 "Payment verification is temporarily unavailable. Try again shortly.",
+                reason=self._lightning_failure_reason(exc),
             )
             return
         if not check.ok:

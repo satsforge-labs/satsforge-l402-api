@@ -7,7 +7,7 @@
         "/absolute/path/to/satsforge-l402-api/mcp_server.py"
       ],
       "env": {
-        "L402_API_BASE_URL": "http://127.0.0.1:8000",
+        "L402_API_BASE_URL": "https://satsforge.tail55ceab.ts.net",
         "L402_MCP_NWC_URL": "",
         "L402_MCP_MAX_PRICE_SATS": "100"
       }

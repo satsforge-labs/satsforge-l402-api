@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -10,7 +11,7 @@ from typing import Any, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .catalog import (
@@ -24,9 +25,18 @@ from .catalog import (
 )
 from .config import Settings
 from .discovery import (
+    AGENT_CARD_ALIAS_PATH,
+    AGENT_CARD_PATH,
+    MODELS_PATH,
+    PRICING_PATH,
+    ROBOTS_PATH,
+    build_agent_card,
     build_ai_plugin,
     build_llms_txt,
     build_mcp_manifest,
+    build_models_catalog,
+    build_pricing,
+    build_robots_txt,
     build_root_index,
     openapi_description,
 )
@@ -129,7 +139,12 @@ def create_app(
     if renderer is None:
         renderer = PlaywrightRenderer(settings, fetch_resolver)
     if search_service is None:
-        search_service = WebSearchService(fetcher, backend=settings.search_backend)
+        search_service = WebSearchService(
+            fetcher,
+            backend=settings.search_backend,
+            brave_api_key=settings.brave_search_api_key.get_secret_value(),
+            tavily_api_key=settings.tavily_api_key.get_secret_value(),
+        )
     if auditor is None:
         tls_resolver = SafeResolver(timeout=min(settings.tls_timeout_seconds, settings.fetch_connect_timeout_seconds))
         auditor = DnsSslAuditor(
@@ -189,6 +204,10 @@ def create_app(
         if callable(close_renderer):
             with suppress(Exception):
                 await close_renderer()
+        close_store = getattr(store, "close", None)
+        if callable(close_store):
+            with suppress(Exception):
+                close_store()
 
     app = FastAPI(
         title=settings.app_name,
@@ -271,8 +290,19 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/", tags=["discovery"], summary="Service index and price list")
-    async def root() -> dict[str, Any]:
-        return build_root_index(settings)
+    @app.head("/", tags=["discovery"], summary="Service index headers only", include_in_schema=False)
+    async def root(request: Request) -> Any:
+        payload = build_root_index(settings)
+        if request.method.upper() == "HEAD":
+            # Same Content-Type and security headers as GET /, with an empty body.
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            return Response(
+                status_code=200,
+                content=b"",
+                media_type="application/json",
+                headers={"Content-Length": str(len(body))},
+            )
+        return JSONResponse(content=payload)
 
     @app.get("/healthz", tags=["discovery"], summary="Health check")
     async def healthz() -> dict[str, Any]:
@@ -294,6 +324,29 @@ def create_app(
     @app.get("/.well-known/mcp.json", tags=["discovery"], summary="MCP server and tool manifest")
     async def mcp_server_manifest() -> dict[str, Any]:
         return build_mcp_manifest(settings)
+
+    @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and agents")
+    async def robots_txt() -> PlainTextResponse:
+        return PlainTextResponse(build_robots_txt(settings), media_type="text/plain; charset=utf-8")
+
+    @app.get(AGENT_CARD_PATH, tags=["discovery"], summary="A2A Agent Card")
+    @app.get(AGENT_CARD_ALIAS_PATH, tags=["discovery"], summary="A2A Agent Card (alias)")
+    async def agent_card() -> dict[str, Any]:
+        return build_agent_card(settings)
+
+    async def _pricing_document() -> dict[str, Any]:
+        snapshot = await converter.refresh()
+        return build_pricing(settings, snapshot.rate, snapshot.source)
+
+    @app.get(PRICING_PATH, tags=["discovery"], summary="Pricing sheet in satoshis and euro")
+    @app.get("/api/pricing", tags=["discovery"], summary="Pricing sheet (alias)")
+    async def pricing() -> dict[str, Any]:
+        return await _pricing_document()
+
+    @app.get(MODELS_PATH, tags=["discovery"], summary="OpenAI-compatible capability catalog")
+    @app.get("/api/models", tags=["discovery"], summary="OpenAI-compatible capability catalog (alias)")
+    async def models_catalog() -> dict[str, Any]:
+        return build_models_catalog(settings)
 
     # ------------------------------------------------------------------
     # Paid endpoints (protected by L402Middleware)
@@ -495,6 +548,7 @@ def create_app(
                         "llms_txt": {"type": "string"},
                         "openapi": {"type": "string"},
                         "mcp_manifest": {"type": "string"},
+                        "agent_card": {"type": "string"},
                     },
                 },
                 "topup": {
@@ -531,7 +585,15 @@ def create_app(
                     "WWW-Authenticate": {
                         "description": 'L402 macaroon="...", invoice="..."',
                         "schema": {"type": "string"},
-                    }
+                    },
+                    "X-L402-Price-Sats": {
+                        "description": "Price of this challenge in satoshis.",
+                        "schema": {"type": "integer"},
+                    },
+                    "X-L402-Topup-Url": {
+                        "description": "URL of the prepaid credit top-up endpoint.",
+                        "schema": {"type": "string", "format": "uri"},
+                    },
                 },
                 "content": {"application/json": {"schema": payment_required_schema}},
             }
@@ -553,7 +615,15 @@ def create_app(
                     "WWW-Authenticate": {
                         "description": 'L402 macaroon="...", invoice="..."',
                         "schema": {"type": "string"},
-                    }
+                    },
+                    "X-L402-Price-Sats": {
+                        "description": "Top-up amount of this challenge in satoshis.",
+                        "schema": {"type": "integer"},
+                    },
+                    "X-L402-Topup-Url": {
+                        "description": "URL of the prepaid credit top-up endpoint.",
+                        "schema": {"type": "string", "format": "uri"},
+                    },
                 },
                 "content": {"application/json": {"schema": payment_required_schema}},
             }

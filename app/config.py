@@ -29,8 +29,8 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = "1.1.0"
-    public_base_url: str = "http://localhost:8000"
+    api_version: str = "1.1.1"
+    public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode
     demo_mode: bool = True
@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     lnbits_url: str = ""
     lnbits_invoice_key: SecretStr = SecretStr("")
     alby_nwc_url: SecretStr = SecretStr("")
+    # Hard timeout for every outbound Alby/NWC wallet call (make_invoice, lookup_invoice).
+    nwc_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
 
     # Revenue tracking, EUR milestone and SQLite state store
     revenue_goal_eur: float = Field(default=15.0, gt=0, le=1_000_000)
@@ -77,11 +79,19 @@ class Settings(BaseSettings):
     render_timeout_seconds: float = Field(default=20.0, ge=3.0, le=60.0)
     render_wait_until: Literal["domcontentloaded", "load", "networkidle"] = "networkidle"
     render_max_html_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
+    # Hard cap on all bytes relayed by the per-render validating proxy (request + response).
+    render_max_session_bytes: int = Field(default=15_000_000, ge=1, le=200_000_000)
+    # Maximum concurrent render sessions against the pooled warm Chromium browser.
+    render_max_concurrency: int = Field(default=2, ge=1, le=32)
+    # Recycled Chromium browser process after this many BrowserContexts.
+    render_max_uses: int = Field(default=25, ge=1, le=100_000)
 
-    # Web search backend (POST /v1/web-search). Lite is the default because the HTML endpoint
-    # often answers with a bot challenge; the service falls back to the other endpoint when a
-    # result page is not recognized.
-    search_backend: Literal["duckduckgo_html", "duckduckgo_lite"] = "duckduckgo_lite"
+    # Web search backend (POST /v1/web-search). "auto" uses Brave (when configured), then
+    # Tavily (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. The DuckDuckGo
+    # values remain valid explicit backends.
+    search_backend: Literal["auto", "duckduckgo_lite", "duckduckgo_html"] = "auto"
+    brave_search_api_key: SecretStr = SecretStr("")
+    tavily_api_key: SecretStr = SecretStr("")
 
     @field_validator("public_base_url")
     @classmethod
@@ -111,6 +121,11 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_user_agent(cls, value: str) -> str:
         return value.strip()
+
+    @field_validator("brave_search_api_key", "tavily_api_key")
+    @classmethod
+    def _strip_api_key(cls, value: SecretStr) -> SecretStr:
+        return SecretStr(value.get_secret_value().strip())
 
     @model_validator(mode="after")
     def _validate_runtime(self) -> "Settings":

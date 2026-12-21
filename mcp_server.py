@@ -18,7 +18,7 @@ Agents that make many calls can buy prepaid credit at POST /v1/topup (100, 500 o
 5,000 sats) and reuse one multi-use macaroon on any paid endpoint.
 
 Environment:
-    L402_API_BASE_URL       Base URL of the API (default: http://127.0.0.1:8000)
+    L402_API_BASE_URL       Base URL of the API (default: https://satsforge.tail55ceab.ts.net)
     L402_MCP_NWC_URL        Optional NWC connection string for real Lightning payments
     L402_MCP_MAX_PRICE_SATS Maximum price per call in sats (default: 100)
     L402_MCP_DEMO_PREIMAGE  Optional demo preimage override (normally taken from the 402 body)
@@ -46,7 +46,7 @@ except ImportError as exc:  # pragma: no cover - dependency is pinned in require
 
 load_dotenv(override=False)
 
-DEFAULT_API_BASE_URL = "http://127.0.0.1:8000"
+DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')

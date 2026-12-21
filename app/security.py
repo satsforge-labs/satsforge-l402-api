@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -504,6 +505,87 @@ class SafeFetcher:
                     chunks.append(chunk)
                 body = _decompress_body(b"".join(chunks), encoding, self._max_bytes)
                 return RawResponse(status=status, headers=response_headers, body=body)
+        except AppError:
+            raise
+        except HostResolutionError as exc:
+            raise FetchError("Could not resolve the upstream hostname.") from exc
+        except httpcore.TimeoutException as exc:
+            raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
+        except httpcore.NetworkError as exc:
+            raise FetchError("Could not connect to the upstream server.") from exc
+        except httpcore.ProtocolError as exc:
+            raise FetchError("The upstream server sent an invalid HTTP response.") from exc
+        except httpcore.HTTPError as exc:
+            raise FetchError("The upstream request failed.") from exc
+        except OSError as exc:
+            raise FetchError("The upstream request failed.") from exc
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> RawResponse:
+        """Call a public JSON API through the same DNS-pinned, SSRF-validated pool.
+
+        Redirects are not followed for API calls: the raw status is returned so the caller
+        can decide whether to fall back to another provider. Response size and time are
+        bounded like every other outbound fetch.
+        """
+        verb = method.upper()
+        if verb not in ("GET", "POST"):
+            raise FetchError("Unsupported upstream request method.")
+        target = parse_and_validate_url(url)
+        try:
+            await self._resolver.resolve_public_ips(target.host, target.port)
+        except HostResolutionError as exc:
+            raise FetchError("Could not resolve the upstream hostname.") from exc
+
+        request_headers = {
+            "User-Agent": self._user_agent,
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+        }
+        if headers:
+            request_headers.update(headers)
+        body: bytes | None = None
+        if payload is not None:
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        extensions = {
+            "timeout": {
+                "connect": self._connect_timeout,
+                "read": self._timeout,
+                "write": self._timeout,
+                "pool": self._timeout,
+            }
+        }
+        try:
+            async with self._pool.stream(
+                verb, target.normalized, headers=request_headers, content=body, extensions=extensions
+            ) as response:
+                status = int(response.status)
+                response_headers: dict[str, str] = {}
+                for raw_name, raw_value in response.headers:
+                    name = raw_name.decode("latin-1").lower() if isinstance(raw_name, bytes) else str(raw_name).lower()
+                    value = raw_value.decode("latin-1") if isinstance(raw_value, bytes) else str(raw_value)
+                    response_headers[name] = f"{response_headers[name]}, {value}" if name in response_headers else value
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_stream():
+                    total += len(chunk)
+                    if total > self._max_bytes:
+                        raise UpstreamTooLargeError(
+                            f"The upstream response exceeds the {self._max_bytes} byte limit."
+                        )
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+                encoding = response_headers.get("content-encoding", "").strip().lower()
+                if encoding and encoding != "identity":
+                    raw_body = _decompress_body(raw_body, encoding, self._max_bytes)
+                return RawResponse(status=status, headers=response_headers, body=raw_body)
         except AppError:
             raise
         except HostResolutionError as exc:

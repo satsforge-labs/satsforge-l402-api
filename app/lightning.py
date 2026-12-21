@@ -8,6 +8,7 @@ Supported modes:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import logging
@@ -19,7 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 import httpx
 
 from .config import Settings
-from .errors import LightningError
+from .errors import LightningError, LightningTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -182,18 +183,30 @@ class AlbyNwcBackend:
 
     provider_name = "alby_nwc"
 
-    def __init__(self, nwc_url: str, *, sdk: Any | None = None) -> None:
+    def __init__(self, nwc_url: str, *, sdk: Any | None = None, timeout_seconds: float = 10.0) -> None:
         if sdk is None:
             try:
                 sdk = importlib.import_module("nostr_sdk")
             except ImportError as exc:  # pragma: no cover - dependency is pinned in requirements.txt
                 raise LightningError("The nostr-sdk package is required for LIGHTNING_PROVIDER=alby_nwc.") from exc
+        timeout = float(timeout_seconds)
+        if timeout <= 0:
+            raise ValueError("NWC timeout must be a positive number of seconds.")
+        self._timeout_seconds = timeout
         self._sdk = sdk
         try:
             uri = sdk.NostrWalletConnectUri.parse(nwc_url)
             self._nwc = sdk.NostrWalletConnectBuilder(uri).build()
         except Exception as exc:
             raise ValueError("ALBY_NWC_URL is not a valid Nostr Wallet Connect connection string.") from exc
+
+    async def _shutdown_client(self) -> None:
+        """Close open Nostr WebSocket connections without blocking the caller."""
+        try:
+            client = self._nwc.client()
+            await asyncio.wait_for(client.shutdown(), timeout=2.0)
+        except Exception:  # pragma: no cover - best-effort shutdown of relay connections
+            logger.debug("NWC client shutdown raised an exception.", exc_info=True)
 
     async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
         request = self._sdk.MakeInvoiceRequest(
@@ -203,7 +216,11 @@ class AlbyNwcBackend:
             expiry=int(expiry_seconds),
         )
         try:
-            result = await self._nwc.make_invoice(request)
+            result = await asyncio.wait_for(self._nwc.make_invoice(request), timeout=self._timeout_seconds)
+        except asyncio.TimeoutError as exc:
+            await self._shutdown_client()
+            logger.warning("NWC make_invoice timed out after %.1f seconds.", self._timeout_seconds)
+            raise LightningTimeoutError("The Lightning wallet did not answer in time.") from exc
         except Exception as exc:
             raise LightningError(f"NWC make_invoice failed: {type(exc).__name__}.") from exc
         payment_hash = _require_hash(getattr(result, "payment_hash", None), "NWC wallet")
@@ -223,7 +240,11 @@ class AlbyNwcBackend:
         normalized = _require_hash(payment_hash, "NWC wallet")
         request = self._sdk.LookupInvoiceRequest(payment_hash=normalized, invoice=None)
         try:
-            result = await self._nwc.lookup_invoice(request)
+            result = await asyncio.wait_for(self._nwc.lookup_invoice(request), timeout=self._timeout_seconds)
+        except asyncio.TimeoutError as exc:
+            await self._shutdown_client()
+            logger.warning("NWC lookup_invoice timed out after %.1f seconds.", self._timeout_seconds)
+            raise LightningTimeoutError("The Lightning wallet did not answer in time.") from exc
         except Exception as exc:
             raise LightningError(f"NWC lookup_invoice failed: {type(exc).__name__}.") from exc
         state = getattr(result, "state", None)
@@ -233,10 +254,7 @@ class AlbyNwcBackend:
         return PaymentStatus(paid=paid, preimage=preimage)
 
     async def close(self) -> None:
-        try:
-            await self._nwc.client().shutdown()
-        except Exception:  # pragma: no cover - best-effort shutdown of relay connections
-            logger.debug("NWC client shutdown raised an exception.", exc_info=True)
+        await self._shutdown_client()
 
 
 def create_lightning_backend(settings: Settings) -> LightningBackend:
@@ -249,5 +267,8 @@ def create_lightning_backend(settings: Settings) -> LightningBackend:
             settings.lnbits_invoice_key.get_secret_value().strip(),
         )
     if settings.lightning_provider == "alby_nwc":
-        return AlbyNwcBackend(settings.alby_nwc_url.get_secret_value().strip())
+        return AlbyNwcBackend(
+            settings.alby_nwc_url.get_secret_value().strip(),
+            timeout_seconds=settings.nwc_timeout_seconds,
+        )
     raise ValueError(f"Unsupported LIGHTNING_PROVIDER: {settings.lightning_provider!r}")

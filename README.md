@@ -2,14 +2,15 @@
 
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via **L402** (HTTP 402).
 
-Every client IP gets **5 free calls per rolling 24 hours**. After that, each call costs a few satoshis, paid with a single-use L402 token or from a prepaid balance. No account, no API key, no monthly subscription.
+**Official live deployment: `https://satsforge.tail55ceab.ts.net`** (permanent Tailscale Funnel URL).
+The public base URL is set with `PUBLIC_BASE_URL` in `.env`; every discovery document, agent card and HTTP 402 challenge uses that value.
 
-The public base URL is set with `PUBLIC_BASE_URL`; every discovery document and HTTP 402 challenge uses that value.
+Every client IP gets **5 free calls per rolling 24 hours** (IPv4 per address, IPv6 grouped by `/64` network prefix). After that, each call costs a few satoshis, paid with a single-use L402 token or from a prepaid balance. No account, no API key, no monthly subscription.
 
 ## The AI-agent workflow
 
-1. **Search** the live web with `POST /v1/web-search` (20 sats).
-2. **Render** JavaScript pages (React, Next.js, SPAs) in sandboxed headless Chromium with `POST /v1/render-extract` (35 sats). Pass an optional `selectors` map to get validated structured JSON.
+1. **Search** the live web with `POST /v1/web-search` (20 sats). Automatic provider fallback: Brave Search (when configured), Tavily (when configured), DuckDuckGo Lite, DuckDuckGo HTML.
+2. **Render** JavaScript pages (React, Next.js, SPAs) in a pooled, sandboxed headless Chromium with `POST /v1/render-extract` (35 sats). Pass an optional `selectors` map to get validated structured JSON.
 3. **Extract** clean Markdown (`POST /v1/clean-markdown`, 10 sats) or OpenGraph / JSON-LD metadata (`POST /v1/extract-metadata`, 5 sats) from static pages.
 4. **Audit** DNS, SPF, DMARC and TLS for a domain with `POST /v1/dns-ssl-audit` (15 sats).
 
@@ -23,16 +24,31 @@ The public base URL is set with `PUBLIC_BASE_URL`; every discovery document and 
 | `POST /v1/web-search` | 20 sats | Ranked live search results: `title`, `url`, `snippet`, `rank` |
 | `POST /v1/render-extract` | 35 sats | Rendered Markdown, metadata and optional structured JSON from `selectors` |
 
-Free, no payment: `GET /`, `GET /healthz`, `GET /llms.txt`, `GET /openapi.json`, `GET /.well-known/ai-plugin.json`, `GET /.well-known/mcp.json`, `GET /docs`.
+Free, no payment and no free-tier usage:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /` and `HEAD /` | Service index and price list (`HEAD` returns the same headers with an empty body) |
+| `GET /healthz` | Health check |
+| `GET /llms.txt` | Compact instructions for LLMs and AI agents |
+| `GET /robots.txt` | Crawler policy that welcomes all AI crawlers and agents |
+| `GET /openapi.json` | OpenAPI 3.1 schema with `x-price-sats` and the `L402` security scheme |
+| `GET /.well-known/ai-plugin.json` | AI plugin manifest |
+| `GET /.well-known/mcp.json` | MCP server and tool manifest |
+| `GET /.well-known/agent.json` and `GET /.well-known/agent-card.json` | A2A (Agent2Agent) Agent Card with skills, schemas and prices |
+| `GET /pricing` and `GET /api/pricing` | Live satoshi and euro price sheet (endpoints, free tier, top-up tiers) |
+| `GET /v1/models` and `GET /api/models` | OpenAI-compatible capability catalog for the five web tools |
+| `GET /docs`, `GET /redoc` | Interactive API documentation |
 
 ## Quick start (local, demo mode)
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python -m playwright install chromium  # only needed for /v1/render-extract
 cp .env.example .env                 # DEMO_MODE=true works out of the box
+# For local development set PUBLIC_BASE_URL=http://localhost:8000 in .env
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -41,14 +57,16 @@ In demo mode, each HTTP 402 JSON body includes `demo_preimage`. Use it as `<prei
 ### Example: single-use L402 call
 
 ```bash
+BASE_URL=https://satsforge.tail55ceab.ts.net
+
 # 1. Call without Authorization. On a fresh IP the first 5 calls are free.
-curl -s -X POST http://127.0.0.1:8000/v1/clean-markdown \
+curl -s -X POST "$BASE_URL/v1/clean-markdown" \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com/article"}'
 
 # 2. When the free tier is used up you receive HTTP 402 with macaroon, invoice and
 #    payment_hash. Pay the BOLT-11 invoice and keep the 64-hex preimage, then:
-curl -s -X POST http://127.0.0.1:8000/v1/clean-markdown \
+curl -s -X POST "$BASE_URL/v1/clean-markdown" \
   -H 'Content-Type: application/json' \
   -H 'Authorization: L402 <macaroon>:<preimage>' \
   -d '{"url":"https://example.com/article"}'
@@ -57,11 +75,11 @@ curl -s -X POST http://127.0.0.1:8000/v1/clean-markdown \
 ### Example: web search and rendered extraction
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/v1/web-search \
+curl -s -X POST "$BASE_URL/v1/web-search" \
   -H 'Content-Type: application/json' \
   -d '{"query":"bitcoin lightning l402 api","max_results":5}'
 
-curl -s -X POST http://127.0.0.1:8000/v1/render-extract \
+curl -s -X POST "$BASE_URL/v1/render-extract" \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com/app","selectors":{"price":".price","titles":["h2.title"]}}'
 ```
@@ -72,25 +90,37 @@ curl -s -X POST http://127.0.0.1:8000/v1/render-extract \
 
 ```bash
 # 1. Request a top-up invoice (100, 500 or 5000 sats)
-curl -s -X POST http://127.0.0.1:8000/v1/topup \
+curl -s -X POST "$BASE_URL/v1/topup" \
   -H 'Content-Type: application/json' \
   -d '{"amount_sats":100}'
 
 # 2. Pay the invoice and activate the balance with the top-up macaroon
-curl -s -X POST http://127.0.0.1:8000/v1/topup \
+curl -s -X POST "$BASE_URL/v1/topup" \
   -H 'Content-Type: application/json' \
   -H 'Authorization: L402 <topup-macaroon>:<preimage>' \
   -d '{"amount_sats":100}'
 
 # 3. Use the same Authorization header on any paid endpoint.
 #    Each successful call deducts the endpoint price.
-curl -s -X POST http://127.0.0.1:8000/v1/web-search \
+curl -s -X POST "$BASE_URL/v1/web-search" \
   -H 'Content-Type: application/json' \
   -H 'Authorization: L402 <topup-macaroon>:<preimage>' \
   -d '{"query":"l402 protocol"}'
 ```
 
+Every HTTP 402 response includes `WWW-Authenticate`, `X-L402-Price-Sats` (challenge price in sats) and `X-L402-Topup-Url` (top-up endpoint) headers, plus a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.
+
 Responses that spend prepaid credit include `X-L402-Balance-Remaining`. A top-up response includes `X-L402-Balance-Remaining` and, when the invoice was just activated, `X-L402-Paid-Sats`.
+
+## AI crawler and agent discovery
+
+- `HEAD /` returns HTTP 200 with the same `Content-Type: application/json` and security headers as `GET /`, and an empty body.
+- `GET /robots.txt` returns `text/plain; charset=utf-8` with `User-agent: *`, `Allow: /` and discovery comments for `/llms.txt`, `/openapi.json`, `/.well-known/mcp.json` and `/.well-known/agent.json`.
+- `GET /.well-known/agent.json` (alias `/.well-known/agent-card.json`) returns an A2A Agent Card: name `SatsForge L402 Web Tools API`, version `1.1.1`, the live base URL, provider `SatsForge Labs`, capabilities (`streaming: false`, `pushNotifications: false`, `stateTransitionHistory: false`), authentication details (5-call/24h IP free tier, L402 HTTP 402 Lightning challenges, prepaid multi-use macaroons via `/v1/topup`), `application/json` input/output modes, and all five skills with descriptions, JSON schemas, examples and satoshi prices.
+- `GET /pricing` and `GET /api/pricing` return `currency: "sat"`, the live or cached `btc_eur_rate`, all five endpoints with `price_sats` and computed `estimated_eur`, the free tier allowance and the 100 / 500 / 5000 sat top-up tiers.
+- `GET /v1/models` and `GET /api/models` return an OpenAI-compatible `{"object": "list", "data": [...]}` catalog with one `model` entry per web tool (`id`, `owned_by: "satsforge-labs"`, `endpoint`, `price_sats`).
+
+All discovery endpoints are free and never consume free-tier quota.
 
 ## Quick Integration Examples
 
@@ -99,11 +129,12 @@ Ready-to-use examples are in [`examples/`](examples/):
 - [`examples/python_prepaid_agent.py`](examples/python_prepaid_agent.py): a compact standard-library Python agent that calls `POST /v1/web-search` and `POST /v1/render-extract` using the free tier first, then handles HTTP 402 automatically: it buys prepaid credit with `POST /v1/topup`, activates the macaroon and retries with `Authorization: L402 <macaroon>:<preimage>`. In demo mode it uses `demo_preimage`; for real sats set `L402_NWC_URL` to a Nostr Wallet Connect string (optional NWC support uses `nostr-sdk` from `requirements.txt`).
 
   ```bash
-  L402_API_BASE_URL=http://127.0.0.1:8000 python examples/python_prepaid_agent.py
+  python examples/python_prepaid_agent.py                      # defaults to https://satsforge.tail55ceab.ts.net
+  L402_API_BASE_URL=http://127.0.0.1:8000 python examples/python_prepaid_agent.py  # local server
   L402_SKIP_FREE_TIER=1 python examples/python_prepaid_agent.py  # exercise the top-up path now
   ```
 
-- [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json): a ready-to-paste stdio MCP configuration (`type: "stdio"` in the `mcpServers` shape) for Claude Desktop (`claude_desktop_config.json`), the MCP client (`.mcp.json`) and Cursor (`.cursor/mcp.json`). Replace `/absolute/path/to/satsforge-l402-api` with your clone path and set `L402_API_BASE_URL` to your API URL. In demo mode the MCP server uses `demo_preimage`; for live payments set `L402_MCP_NWC_URL` to your NWC connection string.
+- [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json): a ready-to-paste stdio MCP configuration (`type: "stdio"` in the `mcpServers` shape) for Claude Desktop (`claude_desktop_config.json`), the MCP client (`.mcp.json`) and Cursor (`.cursor/mcp.json`). Replace `/absolute/path/to/satsforge-l402-api` with your clone path. It points at the official API URL; change `L402_API_BASE_URL` to `http://127.0.0.1:8000` for a local API. In demo mode the MCP server uses `demo_preimage`; for live payments set `L402_MCP_NWC_URL` to your NWC connection string.
 
 ## Free tier
 
@@ -111,7 +142,8 @@ Ready-to-use examples are in [`examples/`](examples/):
 - Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until a slot frees up).
 - Invalid input, blocked URLs and failed upstream calls do **not** use a free call.
 - When the quota is used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.
-- Proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are trusted **only** when `TRUST_PROXY_HEADERS=true`. IPv6 addresses are canonicalized, so `2001:db8::1` and `2001:0db8:0:0:0:0:0:1` share one quota.
+- Proxy headers are trusted **only** when `TRUST_PROXY_HEADERS=true`. The rightmost valid `X-Forwarded-For` hop (the address added by the local proxy) is used first, so spoofed leftmost entries or a client-supplied `CF-Connecting-IP` cannot select a fresh bucket; `CF-Connecting-IP` and `X-Real-IP` are fallbacks when no valid `X-Forwarded-For` hop exists. Bracketed IPv6 addresses and `ip:port` values are parsed safely.
+- IPv4 addresses stay `/32`. IPv6 addresses are normalized to their canonical `/64` network prefix (`2001:db8:abcd:12::/64`), so every address inside one `/64` shares one free-tier quota and one rate-limit bucket. Both the SQLite free-tier store and the in-memory rate limiter use the normalized value.
 
 ## Fair billing
 
@@ -119,6 +151,7 @@ Ready-to-use examples are in [`examples/`](examples/):
 - **Prepaid macaroon:** the endpoint price is held during the request and deducted only on HTTP 200. A failed call leaves the balance untouched.
 - **Free tier:** a slot is reserved during the request and committed only on HTTP 200.
 - Input validation (JSON schema, URL policy, SSRF blocklist, selector syntax) runs before any token or balance is touched.
+- OOM protection, the 15 MB per-session proxy byte cap and search-provider failures return clean upstream errors (HTTP 502/503) and never charge.
 
 ## EUR 15.00 Level 1 milestone
 
@@ -142,25 +175,24 @@ python -m app.revenue   # or: python -m app.cli
 
 ```text
 app/
-  main.py            FastAPI app factory, routes, OpenAPI customisation
+  main.py            FastAPI app factory, routes, discovery endpoints, OpenAPI customisation
   config.py          Settings (environment variables)
   catalog.py         Endpoint catalog, prices and MCP tool names
   models.py          Pydantic request/response models
   request_validation.py  Shared pre-payment request validation
-  security.py        validate_target(), SafeResolver, pinned SafeFetcher
-  search_service.py  DuckDuckGo HTML/Lite search over the SSRF-safe fetcher
+  security.py        validate_target(), SafeResolver, pinned SafeFetcher, request_json()
+  search_service.py  Multi-provider search: Brave, Tavily, DuckDuckGo Lite/HTML
   browser_proxy.py   BrowserRequestGuard and local pinning SafeBrowserProxy
-  renderer.py        Sandboxed PlaywrightRenderer and structured DOM extraction
+  renderer.py        Pooled PlaywrightRenderer, isolated BrowserContexts, media aborts
   render_service.py  Backward-compatible re-exports
   l402.py            Macaroon challenges, parsing and settlement checks
   billing.py         Settle-on-HTTP-200 / release-otherwise finalizer
   middleware.py      L402 paywall middleware and 402 challenge bodies
-  http_guards.py     Security headers, rate limiting and body size limits
+  http_guards.py     Security headers, rate limiting, IPv6 /64 normalization, body limits
   eur.py             Live BTC/EUR converter (Kraken, CoinGecko, fallback)
-  state_store.py     SQLite StateStore (WAL, BEGIN IMMEDIATE)
+  state_store.py     SQLite StateStore (WAL, BEGIN IMMEDIATE, quick_check)
   cli.py             Revenue CLI report
-  revenue.py         Backward-compatible re-exports
-  discovery.py       llms.txt, OpenAPI description, ai-plugin and MCP manifests
+  discovery.py       llms.txt, robots.txt, Agent Card, pricing, models, manifests
   markdown_service.py, metadata_service.py, dns_ssl_service.py, lightning.py
 mcp_server.py        MCP stdio server and L402 client (five tools)
 seccomp-chrome.json  Seccomp profile for the Docker deployment
@@ -172,42 +204,55 @@ All durable state lives in one SQLite database (`STATE_DB_PATH`, default `data/a
 
 - `tokens`: single-use token reservations and spent tokens
 - `prepaid_macaroons`, `prepaid_locks`, `prepaid_holds`, `prepaid_charges`: prepaid balances, activation locks, in-flight holds and charges
-- `free_calls`: rolling-window free-tier usage per client IP
+- `free_calls`: rolling-window free-tier usage per normalized client IP (`/64` for IPv6)
 - `payments`: settled revenue for single-use and top-up payments
 - `meta`: the milestone flag
 
 The database uses **WAL mode** (`PRAGMA journal_mode=WAL`) and every write runs in a `BEGIN IMMEDIATE` transaction, so the write lock is taken before any read. Two workers cannot spend the same token or overdraft the same prepaid balance. All SQL uses `?` placeholders.
 
+On startup, `StateStore.initialize()` runs `PRAGMA quick_check` before any schema work. A corrupt database is logged clearly and fails startup fast with a `StateStoreError` instead of serving broken payment state. On clean shutdown the app runs `PRAGMA wal_checkpoint(PASSIVE)` to coalesce the WAL into the main database file.
+
 Preimages, secrets and raw request headers are never stored or logged. Only payment hashes, amounts, endpoints and timestamps go to the database.
 
 ## Security model
 
-- **SSRF protection:** only public `http`/`https` URLs on ports 80 and 443. Localhost, loopback, private, link-local, multicast and reserved IPs are blocked, including cloud metadata (`169.254.169.254`). Every redirect is re-validated and DNS answers are pinned to the validated IP.
-- **Browser isolation (`render-extract`):** each request starts a fresh sandboxed headless Chromium (`chromium_sandbox=True`) with a 256 MB V8 heap cap and a 20 s timeout. **All** browser traffic goes through a local validating proxy that re-resolves each host and connects only to validated public IPs on 80/443. A Playwright route guard checks every document, sub-resource, XHR/fetch and redirect; WebSockets, WebRTC (UDP) and `file://` are blocked. The final URL is validated again before extraction.
-- **Web search:** queries are sent to DuckDuckGo HTML/Lite through the SSRF-safe fetcher. Control characters are rejected, `uddg` redirect links are decoded, and every result URL is validated and dropped if private or non-http(s).
+- **SSRF protection:** only public `http`/`https` URLs on ports 80 and 443. Localhost, loopback, private, link-local, multicast, reserved, IPv4-mapped IPv6 (`::ffff:127.0.0.1`), 6to4 and Teredo addresses are blocked, including cloud metadata (`169.254.169.254`). Every redirect is re-validated and DNS answers are pinned to the validated IP.
+- **Browser isolation (`render-extract`):** one warm sandboxed headless Chromium (`chromium_sandbox=True`, `--js-flags=--max-old-space-size=256`, `--disable-dev-shm-usage`, WebRTC/UDP disabled) serves a bounded pool. Each request gets a fresh, isolated `BrowserContext` (zero shared cookies, localStorage, sessionStorage, cache or permissions), which is always closed in `finally`. The browser is recycled after `RENDER_MAX_USES` contexts (default 25) or immediately when it disconnects or crashes, and closed cleanly during FastAPI lifespan shutdown. Concurrency is limited with `asyncio.Semaphore(RENDER_MAX_CONCURRENCY)` (default 2).
+- **Per-session browser proxy:** every `BrowserContext` is wired to its own local `SafeBrowserProxy` that re-resolves each host, connects only to validated public IPs on 80/443, and pins the connection. **Plain HTTP (port 80)** strips client `Connection` and `Proxy-Connection` headers (and headers named by `Connection`), rebuilds `Host` from the validated URL, forces `Connection: close` upstream and closes the upstream socket as soon as the first response is forwarded, so a page script cannot pipeline a second request with a spoofed `Host` header.
+- **Chromium OOM protection:** the Playwright route guard aborts media streams (`resource_type == "media"`) and obvious streaming audio/video extensions (`.m3u8`, `.mpd`, `.mp4`, `.webm`, `.mp3`, ...). The proxy also counts every proxied byte per render session and aborts the session as soon as `RENDER_MAX_SESSION_BYTES` (default 15,000,000 = 15 MB) is exceeded, returning a clean upstream error without charging.
+- **Web search:** providers are called through the SSRF-safe DNS-pinned client (`request_json`). Brave uses `X-Subscription-Token`; Tavily uses its API key. In `auto` mode an HTTP 429/5xx, timeout or malformed provider answer automatically falls back to the next provider. DuckDuckGo CAPTCHA / bot-challenge pages are detected and raise a clean 502 `search_upstream_failed` error with Fair Billing preserved. Control characters are rejected, `uddg` redirect links are decoded, and every result URL from every provider is validated and dropped if private or non-http(s).
+- **NWC hard timeouts:** every Alby/NWC `make_invoice` and `lookup_invoice` call is wrapped in `asyncio.wait_for(..., timeout=NWC_TIMEOUT_SECONDS)` (default 10 s, valid 1-60 s). On a timeout the Nostr WebSocket client is shut down and the API returns HTTP 503 with `reason: lightning_backend_timeout`; no part of `ALBY_NWC_URL` is logged or returned.
+- **HTTP hardening headers:** every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Permissions-Policy`. Every `/v1/*` response and every HTTP 402 response carries `Cache-Control: no-store`.
 - **Macaroons:** HMAC-signed, bound to one endpoint, price and expiry. Prepaid macaroons bind `kind=prepaid`, payment id and hash, amount, `resource=prepaid` and both token and invoice expiry. Forged caveats fail signature verification.
 - **Request limits:** 1 MiB body limit, 60 requests / 60 s per IP rate limit, strict JSON schemas with `additionalProperties: false`.
-- **Docker:** non-root user, read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, no published host ports, explicit environment allowlist.
+- **Docker:** non-root user, read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, loopback-only published port (`127.0.0.1:8000:8000`), explicit environment allowlist.
 
 ## MCP server
 
-`mcp_server.py` exposes five tools over stdio: `web_search`, `render_extract`, `clean_markdown`, `extract_metadata` and `dns_ssl_audit`. It validates tool input locally, handles HTTP 402 automatically and never pays above `L402_MCP_MAX_PRICE_SATS`.
+`mcp_server.py` exposes five tools over stdio: `web_search`, `render_extract`, `clean_markdown`, `extract_metadata` and `dns_ssl_audit`. It validates tool input locally, handles HTTP 402 automatically and never pays above `L402_MCP_MAX_PRICE_SATS`. Its default API base URL is the official deployment (`https://satsforge.tail55ceab.ts.net`).
 
 Ready-to-paste MCP client configuration for Claude Desktop (`claude_desktop_config.json`), the MCP client (`.mcp.json`) and Cursor (`.cursor/mcp.json`): [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json).
 
 In demo mode the client uses `demo_preimage` from the 402 response. For real payments set `L402_MCP_NWC_URL` to a Nostr Wallet Connect string.
 
-## Docker
+## Docker (production topology)
 
 ```bash
 cp .env.example .env
-# Edit .env: set PUBLIC_BASE_URL, CLOUDFLARED_TUNNEL_TOKEN, and wallet settings for production.
+# Edit .env: PUBLIC_BASE_URL defaults to https://satsforge.tail55ceab.ts.net.
+# Set real wallet settings when DEMO_MODE=false.
 docker compose up -d --build
 ```
 
-The image installs Playwright and Chromium with its system libraries. The Compose stack runs the API behind a remotely managed Cloudflare Tunnel with no published ports, `mem_limit: 768m`, `pids_limit: 256` and a read-only filesystem. SQLite data lives in the `api_data` volume.
+The production topology runs the API behind **Tailscale Funnel**:
 
-Chromium's sandbox uses unprivileged user namespaces. Docker's default seccomp profile blocks `clone(CLONE_NEWUSER)`, so the repository ships `seccomp-chrome.json`: a minimal hardening profile for x86_64 and aarch64 hosts that allows user namespaces for the sandbox and denies high-risk syscalls (ptrace, bpf, kernel module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, ...). `chroot`, `mount` and `pivot_root` stay allowed because Chromium's namespace sandbox needs them inside its own user namespace; `cap_drop: ALL` and `no-new-privileges` still deny them to the container itself. The stack keeps `cap_drop: ALL`, `no-new-privileges`, a read-only root filesystem and non-root uid 10001. The host kernel must allow unprivileged user namespaces (`kernel.unprivileged_userns_clone=1` on Debian/Ubuntu, usually the default). If the browser cannot start, `/v1/render-extract` returns HTTP 503 `render_unavailable`; the other endpoints keep working. The container health check comes from the image `HEALTHCHECK` in the `Dockerfile`.
+- `https://satsforge.tail55ceab.ts.net` (TLS by Tailscale) -> `http://127.0.0.1:8000`.
+- `docker-compose.yml` publishes the API **only on loopback** (`127.0.0.1:8000:8000`), never on `0.0.0.0`.
+- There is no `cloudflared` service and no tunnel token. `TRUST_PROXY_HEADERS=true` is safe because only the local Tailscale Funnel can reach the loopback port; Funnel writes `X-Forwarded-For`, which takes precedence over client-supplied headers.
+
+The image installs Playwright and Chromium with its system libraries. The Compose stack runs with `mem_limit: 768m`, `pids_limit: 256`, a read-only filesystem and a `tmpfs` `/tmp`. SQLite data lives in the `api_data` volume.
+
+Chromium's sandbox uses unprivileged user namespaces. Docker's default seccomp profile blocks `clone(CLONE_NEWUSER)`, so the repository ships `seccomp-chrome.json`: a minimal hardening profile for x86_64 and aarch64 hosts that allows user namespaces for the sandbox and denies high-risk syscalls (ptrace, bpf, kernel module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, ...). `chroot`, `mount` and `pivot_root` stay allowed because Chromium's namespace sandbox needs them inside its own user namespace; `cap_drop: ALL` and `no-new-privileges` still deny them to the container itself. The host kernel must allow unprivileged user namespaces (`kernel.unprivileged_userns_clone=1` on Debian/Ubuntu, usually the default). If the browser cannot start, `/v1/render-extract` returns HTTP 503 `render_unavailable`; the other endpoints keep working. The container health check comes from the image `HEALTHCHECK` in the `Dockerfile`.
 
 ## Configuration
 
@@ -216,19 +261,27 @@ See `.env.example` for every variable. Key settings:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DEMO_MODE` | `true` | Simulated payments with a fixed demo preimage |
-| `PUBLIC_BASE_URL` | `http://localhost:8000` | Public URL used in discovery documents and challenges |
+| `PUBLIC_BASE_URL` | `https://satsforge.tail55ceab.ts.net` | Public URL used in discovery documents, challenges and agent card |
 | `STATE_DB_PATH` | `data/api_state.db` | SQLite state database |
-| `FREE_CALLS_PER_WINDOW` | `5` | Free calls per IP per rolling window (`0` disables the free tier) |
+| `FREE_CALLS_PER_WINDOW` | `5` | Free calls per IP (IPv4 `/32`, IPv6 `/64`) per rolling window (`0` disables the free tier) |
 | `FREE_TIER_WINDOW_SECONDS` | `86400` | Free-tier window length |
 | `PREPAID_MACAROON_EXPIRY_SECONDS` | `2592000` | Prepaid macaroon lifetime (30 days) |
 | `REVENUE_GOAL_EUR` | `15.00` | Level 1 revenue goal in euro |
 | `FALLBACK_BTC_EUR_RATE` | `75000` | Offline BTC/EUR rate |
 | `BTC_EUR_CACHE_SECONDS` | `900` | Ticker cache lifetime |
-| `TRUST_PROXY_HEADERS` | `false` | Trust proxy IP headers (enable only behind a trusted proxy) |
-| `RENDER_TIMEOUT_SECONDS` | `20` | Max render time (3–60) |
+| `TRUST_PROXY_HEADERS` | `false` | Trust proxy IP headers (enable only behind a trusted proxy; Compose sets `true` for Tailscale Funnel) |
+| `NWC_TIMEOUT_SECONDS` | `10` | Hard timeout for Alby/NWC calls (1.0-60.0) |
+| `RENDER_TIMEOUT_SECONDS` | `20` | Max render time (3-60) |
 | `RENDER_WAIT_UNTIL` | `networkidle` | `domcontentloaded`, `load` or `networkidle` |
 | `RENDER_MAX_HTML_BYTES` | `2000000` | Max rendered HTML size |
-| `SEARCH_BACKEND` | `duckduckgo_lite` | Primary DuckDuckGo endpoint (`duckduckgo_lite` or `duckduckgo_html`); the other endpoint is tried when the primary page is not recognized |
+| `RENDER_MAX_SESSION_BYTES` | `15000000` | Hard cap on bytes relayed by the per-render proxy (15 MB) |
+| `RENDER_MAX_CONCURRENCY` | `2` | Max concurrent render sessions on the warm Chromium pool |
+| `RENDER_MAX_USES` | `25` | Recycle the Chromium process after this many contexts |
+| `SEARCH_BACKEND` | `auto` | `auto` (Brave -> Tavily -> DuckDuckGo Lite -> DuckDuckGo HTML), `duckduckgo_lite` or `duckduckgo_html` |
+| `BRAVE_SEARCH_API_KEY` | empty | Optional Brave Search API key (sent as `X-Subscription-Token`) |
+| `TAVILY_API_KEY` | empty | Optional Tavily Search API key |
+
+All keys and wallet secrets are masked in logs and never returned in API responses.
 
 ## Tests
 
@@ -237,13 +290,13 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-The test suite covers the payment flow, free tier, prepaid credit, fair billing, EUR converter, milestone, render/search services and a Red Team section: browser SSRF and sandbox checks, search injection fuzzing, concurrent double-spend attempts, free-tier bypass attempts, macaroon and top-up tampering, SQL injection and secret leakage.
+The test suite covers the payment flow, free tier, prepaid credit, fair billing, EUR converter, milestone, render/search services and a Red Team section: browser SSRF and sandbox checks, port-80 header smuggling, IPv6-mapped IPv4 and redirect chains, browser context isolation and pool recycling, memory exhaustion, search injection and provider fallback, NWC timeout secret leakage, concurrent double-spend attempts, free-tier bypass attempts, macaroon and top-up tampering, SQL injection and secret leakage.
 
-Tests use fakes for the Lightning backend, fetcher, renderer and price tickers, so they run fully offline. Real Chromium rendering, live DuckDuckGo responses and live Kraken/CoinGecko ticker calls are not exercised by the tests; verify them on the target host with a manual smoke check before deploying.
+Tests use fakes for the Lightning backend, fetcher, renderer, Playwright and price tickers, so they run fully offline. Real Chromium rendering, live DuckDuckGo/Brave/Tavily responses and live Kraken/CoinGecko ticker calls are not exercised by the tests; verify them on the target host with a manual smoke check before deploying.
 
 ## Limitations
 
 - `/v1/clean-markdown`, `/v1/extract-metadata` and `/v1/web-search` do not execute JavaScript; use `/v1/render-extract` for client-side rendered pages.
-- Web search depends on DuckDuckGo. The default backend is Lite because the HTML endpoint often answers with a bot challenge. When a result page is not recognized, the service tries the other DuckDuckGo endpoint. If both fail or change their markup, `/v1/web-search` returns HTTP 502 `search_upstream_failed` and does not charge.
-- Each render starts a fresh browser process. Throughput is bounded by CPU and memory, not by concurrency tricks.
+- Search in `auto` mode with no API keys depends on DuckDuckGo. When a result page is not recognized (bot challenge), the service tries the other DuckDuckGo endpoint. If all configured providers fail, `/v1/web-search` returns HTTP 502 `search_upstream_failed` and does not charge. Set `BRAVE_SEARCH_API_KEY` and/or `TAVILY_API_KEY` for datacenter-resilient search.
+- `/v1/render-extract` uses one pooled warm Chromium process; throughput is bounded by `RENDER_MAX_CONCURRENCY`, CPU and the 768 MB container memory cap.
 - The in-memory rate limiter is per process; the Docker command uses one worker. Token, prepaid, free-tier and revenue state is in SQLite and safe across workers.
