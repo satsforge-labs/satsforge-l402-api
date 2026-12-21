@@ -569,11 +569,17 @@ def create_app(
                 "demo_mode": {"type": "boolean"},
                 "discovery": {
                     "type": "object",
+                    "description": "Canonical discovery links shared by GET /, the payment discovery document and HTTP 402 responses.",
                     "properties": {
                         "llms_txt": {"type": "string"},
                         "openapi": {"type": "string"},
+                        "ai_plugin": {"type": "string"},
                         "mcp_manifest": {"type": "string"},
                         "agent_card": {"type": "string"},
+                        "pricing": {"type": "string"},
+                        "l402_discovery": {"type": "string"},
+                        "x402_discovery": {"type": "string"},
+                        "health": {"type": "string"},
                     },
                 },
                 "topup": {
