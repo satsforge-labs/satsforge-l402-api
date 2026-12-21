@@ -77,12 +77,7 @@ def build_payment_required_body(
         "expires_at": _iso_epoch(challenge.expires_at),
         "expires_in_seconds": challenge.expires_in_seconds,
         "demo_mode": settings.demo_mode,
-        "discovery": {
-            "llms_txt": discovery_links["llms_txt"],
-            "openapi": discovery_links["openapi"],
-            "mcp_manifest": discovery_links["mcp_manifest"],
-            "agent_card": discovery_links["agent_card"],
-        },
+        "discovery": discovery_links,
         "topup": {
             "endpoint": f"{base}{TOPUP_PATH}",
             "amounts_sats": list(TOPUP_AMOUNTS),

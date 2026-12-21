@@ -16,7 +16,7 @@ All notable changes to the L402 Web Tools API are documented in this file.
 
 ### Payment discovery
 
-- Added free HTTP 402 payment discovery endpoints `GET /.well-known/x402`, `GET /.well-known/x402.json` and `GET /.well-known/l402.json` (L402 over Bitcoin Lightning, 5-call/24h IP free tier, prepaid top-ups, live/cached BTC/EUR rate, all five endpoint prices in sats and euro, and links to the OpenAPI schema, Agent Card, MCP manifest, pricing and `llms.txt`), and exposed `l402_discovery` and `x402_discovery` in the `GET /` discovery object, `/llms.txt`, `/robots.txt` and the OpenAPI description.
+- Added free HTTP 402 payment discovery endpoints `GET /.well-known/x402`, `GET /.well-known/x402.json` and `GET /.well-known/l402.json` (L402 over Bitcoin Lightning, 5-call/24h IP free tier, prepaid top-ups, live/cached BTC/EUR rate, all five endpoint prices in sats and euro, and links to the OpenAPI schema, Agent Card, MCP manifest, pricing and `llms.txt`), built from the shared pricing sheet with one canonical `discovery` link map exposed by `GET /`, those documents and HTTP 402 responses (including `l402_discovery`, `x402_discovery` and `pricing`), and referenced in `/llms.txt`, `/robots.txt` and the OpenAPI description.
 
 ## [1.1.1] - 2026-12-21
 

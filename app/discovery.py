@@ -64,6 +64,7 @@ def _free_tier_summary(settings: Settings) -> dict[str, Any]:
     return {
         "calls_per_window": settings.free_calls_per_window,
         "window_seconds": settings.free_tier_window_seconds,
+        "scope": "per client IP (IPv4 /32, IPv6 /64)",
         "header_remaining": "X-Free-Calls-Remaining",
         "header_limit": "X-Free-Calls-Limit",
         "header_reset": "X-Free-Calls-Reset",
@@ -629,6 +630,7 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
                 "estimated_eur": round(sats_to_eur(spec.price_sats, rate), 8),
             }
         )
+    prepaid = _prepaid_summary(settings)
     return {
         "currency": "sat",
         "btc_eur_rate": rate,
@@ -637,11 +639,15 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
         "free_tier": _free_tier_summary(settings),
         "endpoints": endpoints,
         "prepaid_topup": {
-            "endpoint": f"{base}{TOPUP_PATH}",
+            "endpoint": prepaid["topup_endpoint"],
             "method": TOPUP_SPEC.method,
-            "amounts_sats": list(TOPUP_AMOUNTS),
+            "amounts_sats": prepaid["amounts_sats"],
             "tiers": _topup_tiers(rate),
-            "balance_header": "X-L402-Balance-Remaining",
+            "balance_header": prepaid["balance_header"],
+            "multi_use": prepaid["multi_use"],
+            "macaroon_expiry_seconds": prepaid["macaroon_expiry_seconds"],
+            "invoice_expiry_seconds": prepaid["invoice_expiry_seconds"],
+            "description": TOPUP_SPEC.summary,
         },
     }
 
@@ -649,91 +655,53 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
 def build_payment_discovery(
     settings: Settings, btc_eur_rate: float, rate_source: str = "fallback"
 ) -> dict[str, Any]:
-    """Build the free HTTP 402 (L402/x402) payment discovery document."""
-    base = settings.public_base_url
-    rate = float(btc_eur_rate)
-    window = _window_label(settings.free_tier_window_seconds)
-    pricing = build_pricing(settings, rate, rate_source)
-    discovery_links = _discovery_links(settings)
+    """Build the free HTTP 402 payment discovery document from the pricing sheet."""
+    pricing = build_pricing(settings, btc_eur_rate, rate_source)
     descriptions = {spec.path: spec.description for spec in ENDPOINTS}
     endpoints = [
         {**entry, "description": descriptions[entry["path"]]}
         for entry in pricing["endpoints"]
     ]
-    free_tier = {
-        **pricing["free_tier"],
-        "scope": "per client IP (IPv4 /32, IPv6 /64)",
-        "window": window,
-    }
-    prepaid_summary = _prepaid_summary(settings)
-    prepaid = {
-        **pricing["prepaid_topup"],
-        "topup_endpoint": prepaid_summary["topup_endpoint"],
-        "multi_use": prepaid_summary["multi_use"],
-        "macaroon_expiry_seconds": prepaid_summary["macaroon_expiry_seconds"],
-        "invoice_expiry_seconds": prepaid_summary["invoice_expiry_seconds"],
-        "summary": TOPUP_SPEC.summary,
-    }
-    links = {
-        "openapi": discovery_links["openapi"],
-        "agent_json": discovery_links["agent_card"],
-        "agent_card": discovery_links["agent_card"],
-        "mcp_json": discovery_links["mcp_manifest"],
-        "mcp_manifest": discovery_links["mcp_manifest"],
-        "pricing": discovery_links["pricing"],
-        "llms_txt": discovery_links["llms_txt"],
-    }
-    payment = {
-        "protocol": "L402",
-        "http_status": 402,
-        "payment_method": "Bitcoin Lightning",
-        "network": "Bitcoin Lightning",
-        "currency": "sat",
-        "invoice_format": "BOLT-11",
-        "challenge": {
-            "status": 402,
-            "header": "WWW-Authenticate",
-            "format": 'L402 macaroon="...", invoice="..."',
-            "json_fields": [
-                "macaroon",
-                "invoice",
-                "payment_hash",
-                "price_sats",
-                "expires_at",
-                "instructions",
-            ],
-        },
-        "authorization": {
-            "header": "Authorization",
-            "format": "L402 <macaroon>:<preimage>",
-        },
-        "single_use": True,
-        "fair_billing": True,
-        "invoice_expiry_seconds": settings.invoice_expiry_seconds,
-        "demo_mode": settings.demo_mode,
-        "free_tier": free_tier,
-        "prepaid": prepaid,
-    }
     return {
         "schema_version": "1.0",
         "name": settings.app_name,
         "version": settings.api_version,
         "description": SERVICE_TAGLINE,
-        "base_url": base,
-        "currency": "sat",
-        "btc_eur_rate": rate,
-        "btc_eur_rate_source": rate_source,
-        "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "base_url": settings.public_base_url,
+        "currency": pricing["currency"],
+        "btc_eur_rate": pricing["btc_eur_rate"],
+        "btc_eur_rate_source": pricing["btc_eur_rate_source"],
+        "btc_eur_cache_seconds": pricing["btc_eur_cache_seconds"],
         "demo_mode": settings.demo_mode,
-        "protocol": "L402",
-        "http_status": 402,
-        "payment_method": "Bitcoin Lightning",
-        "payment": payment,
-        "free_tier": free_tier,
-        "prepaid_topup": prepaid,
+        "payment": {
+            "protocol": "L402",
+            "payment_method": "Bitcoin Lightning",
+            "http_status": 402,
+            "invoice_format": "BOLT-11",
+            "challenge": {
+                "header": "WWW-Authenticate",
+                "format": 'L402 macaroon="...", invoice="..."',
+                "json_fields": [
+                    "macaroon",
+                    "invoice",
+                    "payment_hash",
+                    "price_sats",
+                    "expires_at",
+                    "instructions",
+                ],
+            },
+            "authorization": {
+                "header": "Authorization",
+                "format": "L402 <macaroon>:<preimage>",
+            },
+            "single_use": True,
+            "fair_billing": True,
+            "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+        },
+        "free_tier": pricing["free_tier"],
+        "prepaid_topup": pricing["prepaid_topup"],
         "endpoints": endpoints,
-        "links": links,
-        "discovery": discovery_links,
+        "discovery": _discovery_links(settings),
     }
 
 

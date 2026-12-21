@@ -43,7 +43,7 @@ import app.l402 as l402_module
 import app.lightning as lightning_module
 import app.markdown_service as markdown_module
 import mcp_server
-from app.catalog import ENDPOINTS_BY_PATH
+from app.catalog import ENDPOINTS, ENDPOINTS_BY_PATH, SERVICE_TAGLINE, TOPUP_AMOUNTS, TOPUP_PATH
 from app.config import Settings
 from app.dns_ssl_service import (
     DnsQueryResult,
@@ -125,6 +125,146 @@ TEST_PREIMAGE = "0123456789abcdef" * 4
 OTHER_PREIMAGE = "fedcba9876543210" * 4
 TEST_SECRET = "3f9a1c7e5b2d4f6a8c0e1d3b5a7c9e2f4d6b8a0c1e3f5a7b9d1c3e5f7a9b0d2c"
 TEST_PAYMENT_HASH = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+
+PAYMENT_DISCOVERY_PATHS = ("/.well-known/x402", "/.well-known/x402.json", "/.well-known/l402.json")
+PAYMENT_DISCOVERY_SECURITY_HEADERS = {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "camera=(), microphone=(), geolocation=()",
+}
+
+
+def _expected_discovery_links() -> dict[str, str]:
+    return {
+        "llms_txt": f"{PUBLIC_BASE}/llms.txt",
+        "openapi": f"{PUBLIC_BASE}/openapi.json",
+        "ai_plugin": f"{PUBLIC_BASE}/.well-known/ai-plugin.json",
+        "mcp_manifest": f"{PUBLIC_BASE}/.well-known/mcp.json",
+        "agent_card": f"{PUBLIC_BASE}/.well-known/agent.json",
+        "pricing": f"{PUBLIC_BASE}/pricing",
+        "l402_discovery": f"{PUBLIC_BASE}/.well-known/l402.json",
+        "x402_discovery": f"{PUBLIC_BASE}/.well-known/x402",
+        "health": f"{PUBLIC_BASE}/healthz",
+    }
+
+
+def _assert_payment_discovery_document(
+    data: dict[str, Any],
+    settings: Settings,
+    *,
+    rate: float,
+    source: str,
+) -> None:
+    assert set(data) == {
+        "schema_version",
+        "name",
+        "version",
+        "description",
+        "base_url",
+        "currency",
+        "btc_eur_rate",
+        "btc_eur_rate_source",
+        "btc_eur_cache_seconds",
+        "demo_mode",
+        "payment",
+        "free_tier",
+        "prepaid_topup",
+        "endpoints",
+        "discovery",
+    }
+    assert data["schema_version"] == "1.0"
+    assert (data["name"], data["version"], data["description"]) == (
+        settings.app_name,
+        settings.api_version,
+        SERVICE_TAGLINE,
+    )
+    assert data["base_url"] == PUBLIC_BASE
+    assert data["currency"] == "sat"
+    assert data["btc_eur_rate"] == rate
+    assert data["btc_eur_rate_source"] == source
+    assert data["btc_eur_cache_seconds"] == settings.btc_eur_cache_seconds
+    assert data["demo_mode"] is settings.demo_mode
+    assert "demo_preimage" not in json.dumps(data)
+    payment = data["payment"]
+    assert set(payment) == {
+        "protocol",
+        "payment_method",
+        "http_status",
+        "invoice_format",
+        "challenge",
+        "authorization",
+        "single_use",
+        "fair_billing",
+        "invoice_expiry_seconds",
+    }
+    assert payment["protocol"] == "L402"
+    assert payment["payment_method"] == "Bitcoin Lightning"
+    assert payment["http_status"] == 402
+    assert payment["invoice_format"] == "BOLT-11"
+    assert payment["challenge"] == {
+        "header": "WWW-Authenticate",
+        "format": 'L402 macaroon="...", invoice="..."',
+        "json_fields": [
+            "macaroon",
+            "invoice",
+            "payment_hash",
+            "price_sats",
+            "expires_at",
+            "instructions",
+        ],
+    }
+    assert payment["authorization"] == {
+        "header": "Authorization",
+        "format": "L402 <macaroon>:<preimage>",
+    }
+    assert payment["single_use"] is True
+    assert payment["fair_billing"] is True
+    assert payment["invoice_expiry_seconds"] == settings.invoice_expiry_seconds
+    assert data["free_tier"] == {
+        "calls_per_window": settings.free_calls_per_window,
+        "window_seconds": settings.free_tier_window_seconds,
+        "scope": "per client IP (IPv4 /32, IPv6 /64)",
+        "header_remaining": "X-Free-Calls-Remaining",
+        "header_limit": "X-Free-Calls-Limit",
+        "header_reset": "X-Free-Calls-Reset",
+    }
+    prepaid = data["prepaid_topup"]
+    assert set(prepaid) == {
+        "endpoint",
+        "method",
+        "amounts_sats",
+        "tiers",
+        "balance_header",
+        "multi_use",
+        "macaroon_expiry_seconds",
+        "invoice_expiry_seconds",
+        "description",
+    }
+    assert prepaid["endpoint"] == f"{PUBLIC_BASE}{TOPUP_PATH}"
+    assert prepaid["method"] == "POST"
+    assert prepaid["amounts_sats"] == list(TOPUP_AMOUNTS)
+    assert prepaid["balance_header"] == "X-L402-Balance-Remaining"
+    assert prepaid["multi_use"] is True
+    assert prepaid["macaroon_expiry_seconds"] == settings.prepaid_macaroon_expiry_seconds
+    assert prepaid["invoice_expiry_seconds"] == settings.invoice_expiry_seconds
+    assert isinstance(prepaid["description"], str) and prepaid["description"]
+    assert [tier["amount_sats"] for tier in prepaid["tiers"]] == list(TOPUP_AMOUNTS)
+    for tier in prepaid["tiers"]:
+        assert set(tier) == {"amount_sats", "estimated_eur"}
+        assert tier["estimated_eur"] == pytest.approx(round(sats_to_eur(tier["amount_sats"], rate), 8))
+    assert len(data["endpoints"]) == len(ENDPOINTS)
+    for entry, spec in zip(data["endpoints"], ENDPOINTS):
+        assert set(entry) == {"method", "path", "endpoint", "id", "name", "price_sats", "estimated_eur", "description"}
+        assert entry["method"] == spec.method
+        assert entry["path"] == spec.path
+        assert entry["endpoint"] == f"{PUBLIC_BASE}{spec.path}"
+        assert entry["id"] == spec.id
+        assert entry["name"] == spec.name
+        assert entry["price_sats"] == spec.price_sats
+        assert entry["description"] == spec.description
+        assert entry["estimated_eur"] == pytest.approx(round(sats_to_eur(spec.price_sats, rate), 8))
+    assert data["discovery"] == _expected_discovery_links()
 
 
 # ---------------------------------------------------------------------------
@@ -1425,7 +1565,13 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             assert "402" in operation["responses"]
             assert "503" in operation["responses"]
             assert "requestBody" in operation
-        for free_path in ("/llms.txt", "/.well-known/ai-plugin.json", "/.well-known/mcp.json", "/healthz"):
+        for free_path in (
+            "/llms.txt",
+            "/.well-known/ai-plugin.json",
+            "/.well-known/mcp.json",
+            "/healthz",
+            *PAYMENT_DISCOVERY_PATHS,
+        ):
             assert free_path in schema["paths"]
         for path in ("/v1/clean-markdown", "/v1/extract-metadata", "/v1/render-extract", "/v1/web-search", "/v1/dns-ssl-audit"):
             schema_402 = schema["paths"][path]["post"]["responses"]["402"]["content"]["application/json"]["schema"]
@@ -1468,10 +1614,10 @@ def test_discovery_production_mode_hides_demo_details(tmp_path: Path) -> None:
         mcp_manifest = client.get("/.well-known/mcp.json").json()
         assert mcp_manifest["payment"]["demo_mode"] is False
         assert "demo_preimage" not in mcp_manifest["payment"]["automatic_payment"]
-        payment_discovery = client.get("/.well-known/l402.json").json()
-        assert payment_discovery["demo_mode"] is False
-        assert payment_discovery["payment"]["demo_mode"] is False
-        assert "demo_preimage" not in json.dumps(payment_discovery)
+        for path in PAYMENT_DISCOVERY_PATHS:
+            payment_discovery = client.get(path).json()
+            assert payment_discovery["demo_mode"] is False
+            assert "demo_preimage" not in json.dumps(payment_discovery)
         schema = client.get("/openapi.json").json()
         assert "DEMO_MODE=true" not in schema["info"]["description"]
 
@@ -1511,12 +1657,7 @@ def test_paid_endpoints_return_402_with_clear_l402_challenge(tmp_path: Path, pat
         assert 0 < data["expires_in_seconds"] <= 600
         assert isinstance(data["instructions"], list) and len(data["instructions"]) == 3
         assert f"Authorization: L402 {data['macaroon']}:{TEST_PREIMAGE}" in " ".join(data["instructions"])
-        assert data["discovery"] == {
-            "llms_txt": f"{PUBLIC_BASE}/llms.txt",
-            "openapi": f"{PUBLIC_BASE}/openapi.json",
-            "mcp_manifest": f"{PUBLIC_BASE}/.well-known/mcp.json",
-            "agent_card": f"{PUBLIC_BASE}/.well-known/agent.json",
-        }
+        assert data["discovery"] == _expected_discovery_links()
         combined = response.text + www
         assert TEST_SECRET not in combined
         macaroon = Macaroon.deserialize(data["macaroon"])
@@ -5384,112 +5525,51 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         assert tier["estimated_eur"] == pytest.approx(tier["amount_sats"] * 80_000.0 / 100_000_000.0)
 
 
-def test_payment_discovery_well_known_routes_return_http_402_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", PAYMENT_DISCOVERY_PATHS)
+def test_payment_discovery_well_known_routes_return_http_402_metadata(tmp_path: Path, path: str) -> None:
     settings = make_free_settings(tmp_path)
     converter = SatsEurConverter(80_000.0, tickers=())
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter)
-    paths = ("/.well-known/x402", "/.well-known/x402.json", "/.well-known/l402.json")
     with TestClient(app) as client:
-        responses = [client.get(path) for path in paths]
+        response = client.get(path)
         index = client.get("/").json()
         llms = client.get("/llms.txt").text
         robots = client.get("/robots.txt").text
         schema = client.get("/openapi.json").json()
 
-    expected_endpoints = {
-        "/v1/clean-markdown": 10,
-        "/v1/extract-metadata": 5,
-        "/v1/render-extract": 35,
-        "/v1/web-search": 20,
-        "/v1/dns-ssl-audit": 15,
-    }
-    expected_security_headers = {
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "referrer-policy": "no-referrer",
-        "permissions-policy": "camera=(), microphone=(), geolocation=()",
-    }
-    baseline = responses[0].json()
-    for path, response in zip(paths, responses):
-        assert response.status_code == 200, path
-        assert response.headers["content-type"].startswith("application/json")
-        for header, value in expected_security_headers.items():
-            assert response.headers[header] == value, (path, header)
-        assert response.headers.get("www-authenticate") is None
-        assert response.headers.get("x-free-calls-remaining") is None
-        data = json.loads(response.text)
-        assert data == baseline
-        assert data["base_url"] == PUBLIC_BASE
-        assert data["currency"] == "sat"
-        assert data["btc_eur_rate"] == 80_000.0
-        assert data["btc_eur_rate_source"] == "fallback"
-        assert data["btc_eur_cache_seconds"] == 900
-        assert data["protocol"] == "L402"
-        assert data["http_status"] == 402
-        assert data["payment_method"] == "Bitcoin Lightning"
-        payment = data["payment"]
-        assert payment["protocol"] == "L402"
-        assert payment["http_status"] == 402
-        assert payment["payment_method"] == "Bitcoin Lightning"
-        assert payment["network"] == "Bitcoin Lightning"
-        assert payment["invoice_format"] == "BOLT-11"
-        assert payment["challenge"]["status"] == 402
-        assert payment["challenge"]["header"] == "WWW-Authenticate"
-        assert payment["authorization"]["format"] == "L402 <macaroon>:<preimage>"
-        assert payment["single_use"] is True
-        assert payment["fair_billing"] is True
-        free_tier = data["free_tier"]
-        assert free_tier["calls_per_window"] == 5
-        assert free_tier["window_seconds"] == 86_400
-        assert free_tier["scope"] == "per client IP (IPv4 /32, IPv6 /64)"
-        assert free_tier["header_remaining"] == "X-Free-Calls-Remaining"
-        assert data["payment"]["free_tier"]["calls_per_window"] == 5
-        prepaid = data["prepaid_topup"]
-        assert prepaid["endpoint"] == f"{PUBLIC_BASE}/v1/topup"
-        assert prepaid["topup_endpoint"] == f"{PUBLIC_BASE}/v1/topup"
-        assert prepaid["method"] == "POST"
-        assert prepaid["amounts_sats"] == [100, 500, 5000]
-        assert prepaid["multi_use"] is True
-        assert prepaid["balance_header"] == "X-L402-Balance-Remaining"
-        assert [tier["amount_sats"] for tier in prepaid["tiers"]] == [100, 500, 5000]
-        for tier in prepaid["tiers"]:
-            assert tier["estimated_eur"] == pytest.approx(tier["amount_sats"] * 80_000.0 / 100_000_000.0)
-        endpoints = {item["path"]: item for item in data["endpoints"]}
-        assert set(endpoints) == set(expected_endpoints)
-        for endpoint_path, price in expected_endpoints.items():
-            item = endpoints[endpoint_path]
-            assert item["method"] == "POST"
-            assert item["path"] == endpoint_path
-            assert item["endpoint"] == f"{PUBLIC_BASE}{endpoint_path}"
-            assert item["price_sats"] == price
-            assert item["estimated_eur"] == pytest.approx(price * 80_000.0 / 100_000_000.0)
-            assert isinstance(item["description"], str) and item["description"]
-        links = data["links"]
-        assert links["openapi"] == f"{PUBLIC_BASE}/openapi.json"
-        assert links["agent_json"] == f"{PUBLIC_BASE}/.well-known/agent.json"
-        assert links["agent_card"] == f"{PUBLIC_BASE}/.well-known/agent.json"
-        assert links["mcp_json"] == f"{PUBLIC_BASE}/.well-known/mcp.json"
-        assert links["mcp_manifest"] == f"{PUBLIC_BASE}/.well-known/mcp.json"
-        assert links["pricing"] == f"{PUBLIC_BASE}/pricing"
-        assert links["llms_txt"] == f"{PUBLIC_BASE}/llms.txt"
-        assert data["discovery"]["l402_discovery"] == f"{PUBLIC_BASE}/.well-known/l402.json"
-        assert data["discovery"]["x402_discovery"] == f"{PUBLIC_BASE}/.well-known/x402"
-        assert path in schema["paths"]
-
-    assert index["discovery"]["l402_discovery"] == f"{PUBLIC_BASE}/.well-known/l402.json"
-    assert index["discovery"]["x402_discovery"] == f"{PUBLIC_BASE}/.well-known/x402"
-    assert index["discovery"]["pricing"] == f"{PUBLIC_BASE}/pricing"
-    for path in paths:
-        assert f"{PUBLIC_BASE}{path}" in llms, path
-        assert f"{PUBLIC_BASE}{path}" in robots, path
+    assert response.status_code == 200, path
+    assert response.headers["content-type"].startswith("application/json")
+    for header, value in PAYMENT_DISCOVERY_SECURITY_HEADERS.items():
+        assert response.headers[header] == value, (path, header)
+    assert "www-authenticate" not in response.headers
+    assert "x-free-calls-remaining" not in response.headers
+    data = json.loads(response.text)
+    _assert_payment_discovery_document(data, settings, rate=80_000.0, source="fallback")
+    assert index["discovery"] == data["discovery"]
+    for key in ("l402_discovery", "x402_discovery", "pricing"):
+        assert key in index["discovery"]
+    for candidate in PAYMENT_DISCOVERY_PATHS:
+        assert f"{PUBLIC_BASE}{candidate}" in llms, candidate
+        assert f"{PUBLIC_BASE}{candidate}" in robots, candidate
+        assert candidate in schema["paths"]
     changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = changelog.split("## [1.1.2]", 1)[1].split("## [1.1.1]", 1)[0]
     assert "/.well-known/x402" in section
     assert "/.well-known/l402.json" in section
 
 
-def test_payment_discovery_routes_use_live_cached_btc_eur_rate(tmp_path: Path) -> None:
+def test_payment_discovery_aliases_return_identical_document(tmp_path: Path) -> None:
     settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        responses = [client.get(path) for path in PAYMENT_DISCOVERY_PATHS]
+    assert all(response.status_code == 200 for response in responses)
+    payloads = [response.json() for response in responses]
+    assert payloads[0] == payloads[1] == payloads[2]
+
+
+def test_payment_discovery_production_mode_and_cached_live_rate_across_routes(tmp_path: Path) -> None:
+    settings = make_prod_settings(tmp_path, free_calls_per_window=5)
     converter = SatsEurConverter(
         75_000.0,
         tickers=(("kraken", "https://ticker.example.test/xbteur"),),
@@ -5502,30 +5582,56 @@ def test_payment_discovery_routes_use_live_cached_btc_eur_rate(tmp_path: Path) -
         return 81_234.0
 
     converter._fetch_one = fake_fetch_one  # type: ignore[method-assign]
-    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter)
+    app = make_app(
+        settings,
+        lightning_backend=FakeLightningBackend(),
+        fetcher=FakeFetcher(),
+        auditor=FakeAuditor(),
+        eur_converter=converter,
+    )
     with TestClient(app) as client:
-        responses = [
-            client.get(path)
-            for path in ("/.well-known/x402", "/.well-known/x402.json", "/.well-known/l402.json")
-        ]
-        cached = client.get("/.well-known/l402.json")
+        responses = [client.get(path) for path in PAYMENT_DISCOVERY_PATHS]
+        cached = client.get(PAYMENT_DISCOVERY_PATHS[-1])
+    assert all(response.status_code == 200 for response in [*responses, cached])
     assert fetches == [("kraken", "https://ticker.example.test/xbteur")]
-    for response in [*responses, cached]:
-        assert response.status_code == 200
-        data = response.json()
-        assert data["btc_eur_rate"] == 81_234.0
-        assert data["btc_eur_rate_source"] == "kraken"
-        endpoints = {item["path"]: item for item in data["endpoints"]}
-        assert endpoints["/v1/render-extract"]["estimated_eur"] == pytest.approx(35 * 81_234.0 / 100_000_000.0)
+    payloads = [response.json() for response in [*responses, cached]]
+    assert payloads[0] == payloads[1] == payloads[2] == payloads[3]
+    assert settings.demo_mode is False
+    _assert_payment_discovery_document(payloads[0], settings, rate=81_234.0, source="kraken")
+
+
+def test_payment_discovery_routes_survive_free_tier_exhaustion_without_sqlite_mutation(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        for index in range(5):
+            paid = client.post("/v1/extract-metadata", json=payload)
+            assert paid.status_code == 200, paid.text
+            assert paid.headers["x-free-calls-remaining"] == str(4 - index)
+        exhausted = client.post("/v1/extract-metadata", json=payload)
+        assert exhausted.status_code == 402
+        assert exhausted.json()["reason"] == "free_tier_exhausted"
+        rows_before = db_rows(tmp_path, "SELECT * FROM free_calls ORDER BY 1")
+        assert len(rows_before) == 5
+        for path in PAYMENT_DISCOVERY_PATHS:
+            response = client.get(path)
+            assert response.status_code == 200
+            assert "www-authenticate" not in response.headers
+            assert "x-free-calls-remaining" not in response.headers
+            assert response.headers["x-content-type-options"] == "nosniff"
+        assert db_rows(tmp_path, "SELECT * FROM free_calls ORDER BY 1") == rows_before
+        still_blocked = client.post("/v1/extract-metadata", json=payload)
+        assert still_blocked.status_code == 402
+        assert still_blocked.json()["reason"] == "free_tier_exhausted"
 
 
 def test_red_team_payment_discovery_routes_never_consume_free_tier_or_require_payment(tmp_path: Path) -> None:
     settings = make_free_settings(tmp_path)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
-    paths = ("/.well-known/x402", "/.well-known/x402.json", "/.well-known/l402.json")
     with TestClient(app) as client:
         for _ in range(4):
-            for path in paths:
+            for path in PAYMENT_DISCOVERY_PATHS:
                 response = client.get(
                     path,
                     params={"authorization": "free", "callback": "https://evil.example"},
@@ -5535,11 +5641,10 @@ def test_red_team_payment_discovery_routes_never_consume_free_tier_or_require_pa
                 assert response.json()["base_url"] == PUBLIC_BASE
                 assert "www-authenticate" not in response.headers
                 assert "x-l402-price-sats" not in response.headers
-                assert "x-free-calls-remaining" not in response.headers
-                assert "x-free-calls-limit" not in response.headers
-                assert "x-free-calls-reset" not in response.headers
+                for header in ("x-free-calls-remaining", "x-free-calls-limit", "x-free-calls-reset"):
+                    assert header not in response.headers
                 assert response.headers["x-content-type-options"] == "nosniff"
-        for path in paths:
+        for path in PAYMENT_DISCOVERY_PATHS:
             rejected = client.post(
                 path,
                 json={"url": "https://example.com/article"},
@@ -5552,22 +5657,27 @@ def test_red_team_payment_discovery_routes_never_consume_free_tier_or_require_pa
         paid = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"})
         assert paid.status_code == 200, paid.text
         assert paid.headers["x-free-calls-remaining"] == "4"
-        for expected_remaining in ("3", "2", "1", "0"):
-            paid = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"})
-            assert paid.status_code == 200, paid.text
-            assert paid.headers["x-free-calls-remaining"] == expected_remaining
-        exhausted = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"})
-        assert exhausted.status_code == 402
-        assert exhausted.json()["reason"] == "free_tier_exhausted"
-        rows_before = db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM free_calls GROUP BY status")
-        assert rows_before == [{"status": "used", "n": 5}]
-        for path in paths:
-            response = client.get(path)
-            assert response.status_code == 200
-            assert "www-authenticate" not in response.headers
-            assert "x-free-calls-remaining" not in response.headers
-            assert response.headers["x-content-type-options"] == "nosniff"
-        assert db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM free_calls GROUP BY status") == rows_before
+
+
+def test_http_402_responses_include_canonical_discovery_links(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        paid = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"})
+        topup = client.post("/v1/topup", json={"amount_sats": 100})
+        schema = client.get("/openapi.json").json()
+    expected = _expected_discovery_links()
+    for response in (paid, topup):
+        assert response.status_code == 402
+        discovery = response.json()["discovery"]
+        assert discovery == expected
+        for key in ("l402_discovery", "x402_discovery", "pricing"):
+            assert discovery[key] == expected[key]
+    discovery_properties = (
+        schema["paths"]["/v1/extract-metadata"]["post"]["responses"]["402"]["content"]["application/json"]
+        ["schema"]["properties"]["discovery"]["properties"]
+    )
+    assert set(discovery_properties) == set(expected)
 
 
 def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Path) -> None:
