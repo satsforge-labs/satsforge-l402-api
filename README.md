@@ -2,6 +2,51 @@
 
 [![Version 1.1.1](https://img.shields.io/badge/version-1.1.1-f7931a.svg)](CHANGELOG.md)
 
+## Try It Live (No API Key or Wallet Needed)
+
+Call the live API now. Every client IP gets **5 free calls per rolling 24 hours**. No API key, account or wallet is needed for these calls. Copy this command:
+
+```bash
+curl -s -X POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com"}'
+```
+
+You get an immediate HTTP 200 JSON response with page metadata fields: `requested_url`, `url`, `title`, `language`, `canonical_url`, `open_graph`, `json_ld` and `external_links`. The response includes `X-Free-Calls-Remaining` so you can see how many free calls are left.
+
+After the 5 free calls are used, the same request returns HTTP 402 with an L402 Lightning challenge instead of the metadata. Add `-i` to see the headers:
+
+```bash
+curl -s -i -X POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com"}'
+```
+
+Example HTTP 402 response (headers and fields are shortened; some fields are omitted):
+
+```http
+HTTP/1.1 402 Payment Required
+WWW-Authenticate: L402 macaroon="...", invoice="lnbc..."
+X-L402-Price-Sats: 5
+X-L402-Topup-Url: https://satsforge.tail55ceab.ts.net/v1/topup
+Cache-Control: no-store
+
+{
+  "error": "payment_required",
+  "reason": "free_tier_exhausted",
+  "endpoint": "/v1/extract-metadata",
+  "price_sats": 5,
+  "currency": "sat",
+  "payment_hash": "...",
+  "invoice": "lnbc...",
+  "macaroon": "...",
+  "expires_at": "...",
+  "instructions": ["..."]
+}
+```
+
+Pay the BOLT-11 invoice with any Lightning wallet, then retry with `Authorization: L402 <macaroon>:<preimage>`. You can also buy prepaid credit with `POST /v1/topup`; see the examples below.
+
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via **L402** (HTTP 402).
 
 **Official live deployment: `https://satsforge.tail55ceab.ts.net`** (permanent Tailscale Funnel URL).
