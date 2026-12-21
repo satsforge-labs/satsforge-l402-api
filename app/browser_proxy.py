@@ -288,6 +288,11 @@ class SafeBrowserProxy:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _has_control_chars(value: str) -> bool:
+        """Reject CR, LF, NUL and other control characters (tab is allowed)."""
+        return any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in value)
+
+    @staticmethod
     def _host_header_value(host: str) -> str:
         return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
@@ -347,6 +352,48 @@ class SafeBrowserProxy:
         head = ("\r\n".join(forwarded) + "\r\n\r\n").encode("latin-1")
         return head, ("chunked" if chunked else None), content_length
 
+    async def _read_chunked_body(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        size_error: str,
+        incomplete_error: str,
+    ) -> bool:
+        """Relay one chunked HTTP body (request or response). False when over budget."""
+        while True:
+            line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
+            if not self._account(len(line)):
+                return False
+            writer.write(line)
+            await writer.drain()
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError as exc:
+                raise _PlainHttpError(size_error) from exc
+            if size < 0:
+                raise _PlainHttpError(size_error)
+            if size == 0:
+                while True:
+                    trailer = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
+                    if not self._account(len(trailer)):
+                        return False
+                    writer.write(trailer)
+                    await writer.drain()
+                    if trailer == b"\r\n":
+                        return True
+            remaining = size + 2
+            while remaining > 0:
+                chunk = await asyncio.wait_for(reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT)
+                if not chunk:
+                    raise _PlainHttpError(incomplete_error)
+                if not self._account(len(chunk)):
+                    return False
+                writer.write(chunk)
+                await writer.drain()
+                remaining -= len(chunk)
+
     async def _forward_request_body(
         self,
         client_reader: asyncio.StreamReader,
@@ -357,42 +404,12 @@ class SafeBrowserProxy:
     ) -> bool:
         """Forward a bounded request body. Returns False when the session is over budget."""
         if chunked:
-            while True:
-                line = await asyncio.wait_for(client_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
-                if not self._account(len(line)):
-                    return False
-                upstream_writer.write(line)
-                await upstream_writer.drain()
-                size_text = line.split(b";", 1)[0].strip()
-                try:
-                    size = int(size_text, 16)
-                except ValueError as exc:
-                    raise _PlainHttpError("Invalid chunk size.") from exc
-                if size < 0:
-                    raise _PlainHttpError("Invalid chunk size.")
-                if size == 0:
-                    while True:
-                        trailer = await asyncio.wait_for(
-                            client_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
-                        )
-                        if not self._account(len(trailer)):
-                            return False
-                        upstream_writer.write(trailer)
-                        await upstream_writer.drain()
-                        if trailer == b"\r\n":
-                            return True
-                remaining = size + 2
-                while remaining > 0:
-                    chunk = await asyncio.wait_for(
-                        client_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
-                    )
-                    if not chunk:
-                        raise _PlainHttpError("Incomplete request body.")
-                    if not self._account(len(chunk)):
-                        return False
-                    upstream_writer.write(chunk)
-                    await upstream_writer.drain()
-                    remaining -= len(chunk)
+            return await self._read_chunked_body(
+                client_reader,
+                upstream_writer,
+                size_error="Invalid chunk size.",
+                incomplete_error="Incomplete request body.",
+            )
         if content_length is not None and content_length > 0:
             remaining = content_length
             while remaining > 0:
@@ -427,6 +444,8 @@ class SafeBrowserProxy:
         parts = status_line.split(" ", 2)
         # Parse and validate framing before a single byte of the response is forwarded.
         try:
+            if self._has_control_chars(status_line):
+                raise _PlainHttpError("Invalid upstream status line.")
             if len(parts) < 2 or not parts[0].upper().startswith("HTTP/"):
                 raise _PlainHttpError("Invalid upstream status line.")
             try:
@@ -438,12 +457,25 @@ class SafeBrowserProxy:
             forwarded_lines = [status_line]
             content_lengths: list[int] = []
             transfer_encodings: list[str] = []
+            connection_tokens: set[str] = set()
+            for line in lines[1:]:
+                if not line or ":" not in line:
+                    continue
+                if self._has_control_chars(line):
+                    raise _PlainHttpError("Invalid upstream response header.")
+                name, value = line.split(":", 1)
+                if name.strip().lower() == "connection":
+                    connection_tokens.update(
+                        token.strip().lower() for token in value.split(",") if token.strip()
+                    )
             for line in lines[1:]:
                 if not line or ":" not in line:
                     continue
                 name, value = line.split(":", 1)
                 normalized = name.strip().lower()
-                if normalized == "connection" or normalized in _HOP_BY_HOP_HEADERS:
+                if not normalized:
+                    continue
+                if normalized in _HOP_BY_HOP_HEADERS or normalized in connection_tokens:
                     continue
                 if normalized == "content-length":
                     for token in value.split(","):
@@ -487,43 +519,13 @@ class SafeBrowserProxy:
             return
 
         transfer_encoding = response_headers.get("transfer-encoding", "")
-        if "chunked" in transfer_encoding:
-            while True:
-                size_line = await asyncio.wait_for(
-                    upstream_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
-                )
-                if not self._account(len(size_line)):
-                    return
-                client_writer.write(size_line)
-                await client_writer.drain()
-                size_text = size_line.split(b";", 1)[0].strip()
-                try:
-                    size = int(size_text, 16)
-                except ValueError as exc:
-                    raise _PlainHttpError("Invalid upstream chunk size.") from exc
-                if size == 0:
-                    while True:
-                        trailer = await asyncio.wait_for(
-                            upstream_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
-                        )
-                        if not self._account(len(trailer)):
-                            return
-                        client_writer.write(trailer)
-                        await client_writer.drain()
-                        if trailer == b"\r\n":
-                            return
-                remaining = size + 2
-                while remaining > 0:
-                    chunk = await asyncio.wait_for(
-                        upstream_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
-                    )
-                    if not chunk:
-                        raise _PlainHttpError("Incomplete upstream chunk.")
-                    if not self._account(len(chunk)):
-                        return
-                    client_writer.write(chunk)
-                    await client_writer.drain()
-                    remaining -= len(chunk)
+        if transfer_encoding == "chunked":
+            await self._read_chunked_body(
+                upstream_reader,
+                client_writer,
+                size_error="Invalid upstream chunk size.",
+                incomplete_error="Incomplete upstream chunk.",
+            )
             return
 
         raw_length = response_headers.get("content-length", "")

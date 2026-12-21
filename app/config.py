@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
     max_payload_bytes: int = Field(default=MAX_PAYLOAD_LIMIT_BYTES, ge=1024, le=MAX_PAYLOAD_LIMIT_BYTES)
     trust_proxy_headers: bool = False
+    # When TRUST_PROXY_HEADERS=true: read only this single header from a loopback/private
+    # proxy peer. "X-Forwarded-For" is the Tailscale Funnel default; the hop count selects
+    # the entry counted from the right (1 = the hop appended by the local proxy).
+    trusted_proxy_header: Literal["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"] = "X-Forwarded-For"
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=20)
 
     # Outbound fetching and auditing
     fetch_timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)

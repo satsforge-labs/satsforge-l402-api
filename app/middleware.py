@@ -317,7 +317,12 @@ class L402Middleware:
             )
             return
         body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
-        client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+        client_ip = get_client_ip(
+            scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+        )
         logger.info(
             "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s ip=%s",
             spec.path,
@@ -585,7 +590,12 @@ class L402Middleware:
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
 
-        client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+        client_ip = get_client_ip(
+            scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+        )
         try:
             quota = self._store.free_quota(client_ip)
         except StateStoreError as exc:
@@ -750,7 +760,12 @@ class L402Middleware:
         rejection = _prevalidation_error(spec, body)
         if rejection is not None:
             status_code, payload, extra_headers = rejection
-            client_ip = get_client_ip(scope, settings.trust_proxy_headers)
+            client_ip = get_client_ip(
+            scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+        )
             logger.info(
                 "Paid request rejected before redemption: endpoint=%s status=%d ip=%s",
                 spec.path,

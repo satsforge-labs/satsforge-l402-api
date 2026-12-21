@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -38,6 +37,7 @@ from .discovery import (
     build_pricing,
     build_robots_txt,
     build_root_index,
+    build_topup_info,
     openapi_description,
 )
 from .dns_ssl_service import DnsSslAuditor, SystemDnsClient
@@ -290,19 +290,28 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/", tags=["discovery"], summary="Service index and price list")
-    @app.head("/", tags=["discovery"], summary="Service index headers only", include_in_schema=False)
-    async def root(request: Request) -> Any:
-        payload = build_root_index(settings)
-        if request.method.upper() == "HEAD":
-            # Same Content-Type and security headers as GET /, with an empty body.
-            body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-            return Response(
-                status_code=200,
-                content=b"",
-                media_type="application/json",
-                headers={"Content-Length": str(len(body))},
-            )
-        return JSONResponse(content=payload)
+    async def root() -> dict[str, Any]:
+        return build_root_index(settings)
+
+    # HEAD returns the same headers as GET with an empty body (Starlette suppresses the body).
+    @app.api_route("/", methods=["HEAD"], include_in_schema=False)
+    async def root_head() -> dict[str, Any]:
+        return build_root_index(settings)
+
+    favicon_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+        '<rect width="64" height="64" rx="14" fill="#121212"/>'
+        '<path d="M36 6 14 36h14l-4 22 26-32H35z" fill="#f7931a"/>'
+        "</svg>"
+    )
+
+    @app.get("/favicon.ico", tags=["discovery"], summary="Service icon", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(
+            content=favicon_svg,
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/healthz", tags=["discovery"], summary="Health check")
     async def healthz() -> dict[str, Any]:
@@ -347,6 +356,11 @@ def create_app(
     @app.get("/api/models", tags=["discovery"], summary="OpenAI-compatible capability catalog (alias)")
     async def models_catalog() -> dict[str, Any]:
         return build_models_catalog(settings)
+
+    @app.get(TOPUP_PATH, tags=["discovery"], summary="Prepaid credit top-up information")
+    async def topup_info() -> dict[str, Any]:
+        snapshot = await converter.refresh()
+        return build_topup_info(settings, snapshot.rate, snapshot.source)
 
     # ------------------------------------------------------------------
     # Paid endpoints (protected by L402Middleware)
@@ -639,7 +653,13 @@ def create_app(
     # SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
     app.add_middleware(L402Middleware, service=l402_service, store=store, converter=converter)
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_payload_bytes)
-    app.add_middleware(RateLimitMiddleware, limiter=limiter, trust_proxy_headers=settings.trust_proxy_headers)
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=limiter,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_header=settings.trusted_proxy_header,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
+    )
     app.add_middleware(SecurityHeadersMiddleware)
 
     return app

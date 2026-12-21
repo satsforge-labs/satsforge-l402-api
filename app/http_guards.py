@@ -104,29 +104,75 @@ def _canonical_ip(value: str | None) -> str | None:
     return normalize_client_ip(value)
 
 
-def get_client_ip(scope: dict[str, Any], trust_proxy_headers: bool) -> str:
-    """Return the client IP. Proxy headers are used only when explicitly trusted."""
-    if trust_proxy_headers:
-        headers = Headers(scope=scope)
-        # X-Forwarded-For is set (or appended) by the trusted local proxy. Use the
-        # rightmost valid hop, which is the address the proxy saw; leftmost entries and
-        # a client-supplied CF-Connecting-IP cannot be used to pick a fresh bucket.
-        x_forwarded_for = headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            for entry in reversed(x_forwarded_for.split(",")):
-                last = _canonical_ip(entry)
-                if last:
-                    return last
-        forwarded = _canonical_ip(headers.get("cf-connecting-ip"))
-        if forwarded:
-            return forwarded
-        real_ip = _canonical_ip(headers.get("x-real-ip"))
-        if real_ip:
-            return real_ip
+_TRUSTED_PROXY_HEADERS = frozenset({"x-forwarded-for", "cf-connecting-ip", "x-real-ip"})
+
+
+_TRUSTED_PROXY_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy_peer(peer_host: str) -> bool:
+    """Return True when the socket peer is a loopback/private proxy process."""
+    text = (peer_host or "").strip()
+    if not text:
+        return False
+    ip = parse_ip_literal(text)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == network.version and ip in network for network in _TRUSTED_PROXY_NETWORKS)
+
+
+def get_client_ip(
+    scope: dict[str, Any],
+    trust_proxy_headers: bool,
+    *,
+    trusted_proxy_header: str = "X-Forwarded-For",
+    trusted_proxy_hops: int = 1,
+) -> str:
+    """Return the client IP. Proxy headers are used only when explicitly trusted.
+
+    When enabled, only the single configured proxy header is read, and only when the
+    socket peer is a loopback/private proxy. For X-Forwarded-For the hop counted from
+    the right (TRUSTED_PROXY_HOPS) is used; leftmost client-controlled entries and all
+    other proxy headers are ignored. Invalid or missing values fall back to the peer.
+    """
     client = scope.get("client")
-    if client and client[0]:
-        return _canonical_ip(str(client[0])) or str(client[0])
-    return "unknown"
+    peer_host = str(client[0]) if client and client[0] else "unknown"
+    peer_ip = _canonical_ip(peer_host) or peer_host
+    if trust_proxy_headers and _is_trusted_proxy_peer(peer_host):
+        headers = Headers(scope=scope)
+        header_name = (trusted_proxy_header or "").strip().lower()
+        if header_name not in _TRUSTED_PROXY_HEADERS:
+            return peer_ip
+        if header_name == "x-forwarded-for":
+            # Combine every header line in wire order; the proxy-appended entries are
+            # at the right, so a duplicate header line cannot move the spoofed left value.
+            parts: list[str] = []
+            for raw_value in headers.getlist("x-forwarded-for"):
+                parts.extend(part.strip() for part in raw_value.split(","))
+            hops = max(1, int(trusted_proxy_hops))
+            if len(parts) >= hops:
+                candidate = _canonical_ip(parts[-hops])
+                if candidate:
+                    return candidate
+            return peer_ip
+        # Single-value headers: use the last non-empty header line, never the first.
+        values = headers.getlist(header_name)
+        for raw_value in reversed(values):
+            candidate = _canonical_ip(str(raw_value))
+            if candidate:
+                return candidate
+            if str(raw_value).strip():
+                break
+    return peer_ip
 
 
 @dataclass(frozen=True)
@@ -220,16 +266,25 @@ class RateLimitMiddleware:
         *,
         limiter: SlidingWindowRateLimiter,
         trust_proxy_headers: bool = False,
+        trusted_proxy_header: str = "X-Forwarded-For",
+        trusted_proxy_hops: int = 1,
     ) -> None:
         self.app = app
         self._limiter = limiter
         self._trust_proxy_headers = trust_proxy_headers
+        self._trusted_proxy_header = trusted_proxy_header
+        self._trusted_proxy_hops = trusted_proxy_hops
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        client_ip = get_client_ip(scope, self._trust_proxy_headers)
+        client_ip = get_client_ip(
+            scope,
+            self._trust_proxy_headers,
+            trusted_proxy_header=self._trusted_proxy_header,
+            trusted_proxy_hops=self._trusted_proxy_hops,
+        )
         result = await self._limiter.check(client_ip)
         rate_headers = {
             "X-RateLimit-Limit": str(result.limit),

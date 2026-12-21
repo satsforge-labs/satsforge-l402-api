@@ -1,5 +1,7 @@
 # L402 Web Tools API
 
+[![Version 1.1.1](https://img.shields.io/badge/version-1.1.1-f7931a.svg)](CHANGELOG.md)
+
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via **L402** (HTTP 402).
 
 **Official live deployment: `https://satsforge.tail55ceab.ts.net`** (permanent Tailscale Funnel URL).
@@ -38,6 +40,8 @@ Free, no payment and no free-tier usage:
 | `GET /.well-known/agent.json` and `GET /.well-known/agent-card.json` | A2A (Agent2Agent) Agent Card with skills, schemas and prices |
 | `GET /pricing` and `GET /api/pricing` | Live satoshi and euro price sheet (endpoints, free tier, top-up tiers) |
 | `GET /v1/models` and `GET /api/models` | OpenAI-compatible capability catalog for the five web tools |
+| `GET /v1/topup` | Free prepaid top-up information: tiers, EUR estimates, macaroon validity and instructions |
+| `GET /favicon.ico` | Lightning-bolt SVG icon (cached for 24 hours) |
 | `GET /docs`, `GET /redoc` | Interactive API documentation |
 
 ## Quick start (local, demo mode)
@@ -48,7 +52,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 python -m playwright install chromium  # only needed for /v1/render-extract
 cp .env.example .env                 # DEMO_MODE=true works out of the box
-# For local development set PUBLIC_BASE_URL=http://localhost:8000 in .env
+# PUBLIC_BASE_URL defaults to https://satsforge.tail55ceab.ts.net in .env.example
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -119,6 +123,8 @@ Responses that spend prepaid credit include `X-L402-Balance-Remaining`. A top-up
 - `GET /.well-known/agent.json` (alias `/.well-known/agent-card.json`) returns an A2A Agent Card: name `SatsForge L402 Web Tools API`, version `1.1.1`, the live base URL, provider `SatsForge Labs`, capabilities (`streaming: false`, `pushNotifications: false`, `stateTransitionHistory: false`), authentication details (5-call/24h IP free tier, L402 HTTP 402 Lightning challenges, prepaid multi-use macaroons via `/v1/topup`), `application/json` input/output modes, and all five skills with descriptions, JSON schemas, examples and satoshi prices.
 - `GET /pricing` and `GET /api/pricing` return `currency: "sat"`, the live or cached `btc_eur_rate`, all five endpoints with `price_sats` and computed `estimated_eur`, the free tier allowance and the 100 / 500 / 5000 sat top-up tiers.
 - `GET /v1/models` and `GET /api/models` return an OpenAI-compatible `{"object": "list", "data": [...]}` catalog with one `model` entry per web tool (`id`, `owned_by: "satsforge-labs"`, `endpoint`, `price_sats`).
+- `GET /v1/topup` returns free prepaid top-up information: the 100 / 500 / 5000 sat tiers, live or cached EUR estimates, macaroon validity, the `X-L402-Balance-Remaining` balance header and the steps to start a top-up with `POST /v1/topup`.
+- `GET /favicon.ico` returns a small lightning-bolt SVG icon (`image/svg+xml`) cached for 24 hours.
 
 All discovery endpoints are free and never consume free-tier quota.
 
@@ -130,11 +136,10 @@ Ready-to-use examples are in [`examples/`](examples/):
 
   ```bash
   python examples/python_prepaid_agent.py                      # defaults to https://satsforge.tail55ceab.ts.net
-  L402_API_BASE_URL=http://127.0.0.1:8000 python examples/python_prepaid_agent.py  # local server
   L402_SKIP_FREE_TIER=1 python examples/python_prepaid_agent.py  # exercise the top-up path now
   ```
 
-- [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json): a ready-to-paste stdio MCP configuration (`type: "stdio"` in the `mcpServers` shape) for Claude Desktop (`claude_desktop_config.json`), the MCP client (`.mcp.json`) and Cursor (`.cursor/mcp.json`). Replace `/absolute/path/to/satsforge-l402-api` with your clone path. It points at the official API URL; change `L402_API_BASE_URL` to `http://127.0.0.1:8000` for a local API. In demo mode the MCP server uses `demo_preimage`; for live payments set `L402_MCP_NWC_URL` to your NWC connection string.
+- [`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json): a ready-to-paste stdio MCP configuration (`type: "stdio"` in the `mcpServers` shape) for Claude Desktop (`claude_desktop_config.json`), the MCP client (`.mcp.json`) and Cursor (`.cursor/mcp.json`). Replace `/absolute/path/to/satsforge-l402-api` with your clone path. It points at the official API URL (`https://satsforge.tail55ceab.ts.net`). In demo mode the MCP server uses `demo_preimage`; for live payments set `L402_MCP_NWC_URL` to your NWC connection string.
 
 ## Free tier
 
@@ -142,7 +147,7 @@ Ready-to-use examples are in [`examples/`](examples/):
 - Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until a slot frees up).
 - Invalid input, blocked URLs and failed upstream calls do **not** use a free call.
 - When the quota is used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.
-- Proxy headers are trusted **only** when `TRUST_PROXY_HEADERS=true`. The rightmost valid `X-Forwarded-For` hop (the address added by the local proxy) is used first, so spoofed leftmost entries or a client-supplied `CF-Connecting-IP` cannot select a fresh bucket; `CF-Connecting-IP` and `X-Real-IP` are fallbacks when no valid `X-Forwarded-For` hop exists. Bracketed IPv6 addresses and `ip:port` values are parsed safely.
+- Proxy headers are trusted **only** when `TRUST_PROXY_HEADERS=true` and the socket peer is a loopback/private proxy. Only the single configured `TRUSTED_PROXY_HEADER` is read (default `X-Forwarded-For` for Tailscale Funnel), so client-supplied `CF-Connecting-IP`, `X-Real-IP` or other headers are ignored. For `X-Forwarded-For`, the hop counted from the right (`TRUSTED_PROXY_HOPS`, default 1) is used; leftmost client-controlled entries are never trusted. Invalid or missing values fall back to the socket peer. Bracketed IPv6 addresses and `ip:port` values are parsed safely.
 - IPv4 addresses stay `/32`. IPv6 addresses are normalized to their canonical `/64` network prefix (`2001:db8:abcd:12::/64`), so every address inside one `/64` shares one free-tier quota and one rate-limit bucket. Both the SQLite free-tier store and the in-memory rate limiter use the normalized value.
 
 ## Fair billing
@@ -217,9 +222,9 @@ Preimages, secrets and raw request headers are never stored or logged. Only paym
 ## Security model
 
 - **SSRF protection:** only public `http`/`https` URLs on ports 80 and 443. Localhost, loopback, private, link-local, multicast, reserved, IPv4-mapped IPv6 (`::ffff:127.0.0.1`), 6to4 and Teredo addresses are blocked, including cloud metadata (`169.254.169.254`). Every redirect is re-validated and DNS answers are pinned to the validated IP.
-- **Browser isolation (`render-extract`):** one warm sandboxed headless Chromium (`chromium_sandbox=True`, `--js-flags=--max-old-space-size=256`, `--disable-dev-shm-usage`, WebRTC/UDP disabled) serves a bounded pool. Each request gets a fresh, isolated `BrowserContext` (zero shared cookies, localStorage, sessionStorage, cache or permissions), which is always closed in `finally`. The browser is recycled after `RENDER_MAX_USES` contexts (default 25) or immediately when it disconnects or crashes, and closed cleanly during FastAPI lifespan shutdown. Concurrency is limited with `asyncio.Semaphore(RENDER_MAX_CONCURRENCY)` (default 2).
-- **Per-session browser proxy:** every `BrowserContext` is wired to its own local `SafeBrowserProxy` that re-resolves each host, connects only to validated public IPs on 80/443, and pins the connection. **Plain HTTP (port 80)** strips client `Connection` and `Proxy-Connection` headers (and headers named by `Connection`), rebuilds `Host` from the validated URL, forces `Connection: close` upstream and closes the upstream socket as soon as the first response is forwarded, so a page script cannot pipeline a second request with a spoofed `Host` header.
-- **Chromium OOM protection:** the Playwright route guard aborts media streams (`resource_type == "media"`) and obvious streaming audio/video extensions (`.m3u8`, `.mpd`, `.mp4`, `.webm`, `.mp3`, ...). The proxy also counts every proxied byte per render session and aborts the session as soon as `RENDER_MAX_SESSION_BYTES` (default 15,000,000 = 15 MB) is exceeded, returning a clean upstream error without charging.
+- **Browser isolation (`render-extract`):** one warm sandboxed headless Chromium (`chromium_sandbox=True`, `--js-flags=--max-old-space-size=256`, `--disable-dev-shm-usage`, WebRTC/UDP disabled) serves a bounded pool. Each request gets a fresh, isolated `BrowserContext` (zero shared cookies, localStorage, sessionStorage, cache or permissions), which is always closed in `finally`. The browser is recycled after `RENDER_MAX_USES` contexts (default 25) or immediately when it disconnects or crashes, and closed cleanly during FastAPI lifespan shutdown. Concurrency is limited with `asyncio.Semaphore(RENDER_MAX_CONCURRENCY)` (default 2). The semaphore wait and the render share the `RENDER_TIMEOUT_SECONDS` deadline, so a queued request fails fast and does not outlive the in-flight reservation TTL.
+- **Per-session browser proxy:** every `BrowserContext` is wired to its own local `SafeBrowserProxy` that re-resolves each host, connects only to validated public IPs on 80/443, and pins the connection. **Plain HTTP (port 80)** strips client `Connection` and `Proxy-Connection` headers (and headers named by `Connection`), rebuilds `Host` from the validated URL, forces `Connection: close` upstream and closes the upstream socket as soon as the first response is forwarded, so a page script cannot pipeline a second request with a spoofed `Host` header. Upstream responses with conflicting framing (`Transfer-Encoding` together with `Content-Length`, conflicting `Content-Length` headers, or invalid values) are rejected with HTTP 502, and at most one canonical framing header is forwarded.
+- **Chromium OOM protection:** the Playwright route guard always aborts requests with `resource_type == "media"`. For `fetch`, `xhr` and `other` requests it also aborts unambiguous streaming audio/video extensions (`.mp4`, `.webm`, `.mkv`, `.avi`, `.mov`, `.m3u8`, `.mpd`, `.mp3`, `.aac`, `.ogg`, `.flac`, `.wav`). Documents and scripts are never aborted by extension, so legitimate `.ts` TypeScript pages and files still load. The proxy counts every proxied byte per render session and aborts the session as soon as `RENDER_MAX_SESSION_BYTES` (default 15,000,000 = 15 MB) is exceeded, returning a clean upstream error without charging.
 - **Web search:** providers are called through the SSRF-safe DNS-pinned client (`request_json`). Brave uses `X-Subscription-Token`; Tavily uses its API key. In `auto` mode an HTTP 429/5xx, timeout or malformed provider answer automatically falls back to the next provider. DuckDuckGo CAPTCHA / bot-challenge pages are detected and raise a clean 502 `search_upstream_failed` error with Fair Billing preserved. Control characters are rejected, `uddg` redirect links are decoded, and every result URL from every provider is validated and dropped if private or non-http(s).
 - **NWC hard timeouts:** every Alby/NWC `make_invoice` and `lookup_invoice` call is wrapped in `asyncio.wait_for(..., timeout=NWC_TIMEOUT_SECONDS)` (default 10 s, valid 1-60 s). On a timeout the Nostr WebSocket client is shut down and the API returns HTTP 503 with `reason: lightning_backend_timeout`; no part of `ALBY_NWC_URL` is logged or returned.
 - **HTTP hardening headers:** every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Permissions-Policy`. Every `/v1/*` response and every HTTP 402 response carries `Cache-Control: no-store`.
@@ -246,9 +251,9 @@ docker compose up -d --build
 
 The production topology runs the API behind **Tailscale Funnel**:
 
-- `https://satsforge.tail55ceab.ts.net` (TLS by Tailscale) -> `http://127.0.0.1:8000`.
+- Tailscale Funnel terminates TLS for `https://satsforge.tail55ceab.ts.net` and forwards to the loopback listener on `127.0.0.1:8000`.
 - `docker-compose.yml` publishes the API **only on loopback** (`127.0.0.1:8000:8000`), never on `0.0.0.0`.
-- There is no `cloudflared` service and no tunnel token. `TRUST_PROXY_HEADERS=true` is safe because only the local Tailscale Funnel can reach the loopback port; Funnel writes `X-Forwarded-For`, which takes precedence over client-supplied headers.
+- There is no `cloudflared` service and no tunnel token. Compose sets `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_HEADER=X-Forwarded-For` and `TRUSTED_PROXY_HOPS=1` for Tailscale Funnel. Only the configured header is read, only from a loopback/private proxy peer, and only the rightmost proxy-appended hop is trusted.
 
 The image installs Playwright and Chromium with its system libraries. The Compose stack runs with `mem_limit: 768m`, `pids_limit: 256`, a read-only filesystem and a `tmpfs` `/tmp`. SQLite data lives in the `api_data` volume.
 
@@ -269,7 +274,9 @@ See `.env.example` for every variable. Key settings:
 | `REVENUE_GOAL_EUR` | `15.00` | Level 1 revenue goal in euro |
 | `FALLBACK_BTC_EUR_RATE` | `75000` | Offline BTC/EUR rate |
 | `BTC_EUR_CACHE_SECONDS` | `900` | Ticker cache lifetime |
-| `TRUST_PROXY_HEADERS` | `false` | Trust proxy IP headers (enable only behind a trusted proxy; Compose sets `true` for Tailscale Funnel) |
+| `TRUST_PROXY_HEADERS` | `false` | Trust proxy IP headers from a loopback/private proxy peer (Compose sets `true` for Tailscale Funnel) |
+| `TRUSTED_PROXY_HEADER` | `X-Forwarded-For` | Single header read when proxy headers are trusted: `X-Forwarded-For`, `CF-Connecting-IP` or `X-Real-IP` |
+| `TRUSTED_PROXY_HOPS` | `1` | For `X-Forwarded-For`, the hop counted from the right (1 = the hop appended by the local proxy) |
 | `NWC_TIMEOUT_SECONDS` | `10` | Hard timeout for Alby/NWC calls (1.0-60.0) |
 | `RENDER_TIMEOUT_SECONDS` | `20` | Max render time (3-60) |
 | `RENDER_WAIT_UNTIL` | `networkidle` | `domcontentloaded`, `load` or `networkidle` |
