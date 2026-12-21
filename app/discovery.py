@@ -407,14 +407,18 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             "mcp_server.py handles 402 automatically. "
             + free_line
             + "In demo mode it uses the demo_preimage from the 402 response. For real payments set "
-            "L402_MCP_NWC_URL to a Nostr Wallet Connect connection string; L402_MCP_MAX_PRICE_SATS caps the price per call."
+            "L402_MCP_NWC_URL to a Nostr Wallet Connect connection string; L402_MCP_MAX_PRICE_SATS caps the price per call "
+            "and L402_MCP_MAX_SESSION_SATS caps cumulative spend per session. Before paying, the client decodes "
+            "the BOLT-11 invoice and verifies its amount is positive, matches the advertised endpoint price and obeys both caps."
         )
     else:
         automatic_payment = (
             "mcp_server.py handles 402 automatically. "
             + free_line
             + "For real payments set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string; "
-            "L402_MCP_MAX_PRICE_SATS caps the price per call. The client validates tool input before it requests an invoice."
+            "L402_MCP_MAX_PRICE_SATS caps the price per call and L402_MCP_MAX_SESSION_SATS caps cumulative spend "
+            "per session. Before paying, the client decodes the BOLT-11 invoice and verifies its amount is positive, "
+            "matches the advertised endpoint price and obeys both caps. The client validates tool input before it requests an invoice."
         )
     return {
         "schema_version": "1.0",
@@ -431,9 +435,10 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
                 "L402_API_BASE_URL": base,
                 "L402_MCP_NWC_URL": "",
                 "L402_MCP_MAX_PRICE_SATS": "100",
+                "L402_MCP_MAX_SESSION_SATS": "500",
             },
             "required_env": ["L402_API_BASE_URL"],
-            "optional_env": ["L402_MCP_NWC_URL", "L402_MCP_MAX_PRICE_SATS"],
+            "optional_env": ["L402_MCP_NWC_URL", "L402_MCP_MAX_PRICE_SATS", "L402_MCP_MAX_SESSION_SATS"],
         },
         "mcpServers": {
             "l402-web-tools": {

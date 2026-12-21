@@ -3,10 +3,35 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "L402 tools for AI agents: web-search, render-extract, Markdown, metadata and DNS/TLS audits.",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
   },
-  "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt"
+  "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt",
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "environmentVariables": [
+        {
+          "name": "L402_API_BASE_URL",
+          "description": "Base URL of the deployed L402 Web Tools API.",
+          "default": "https://satsforge.tail55ceab.ts.net"
+        },
+        {
+          "name": "L402_MCP_NWC_URL",
+          "description": "Optional Nostr Wallet Connect (NIP-47) connection string for automatic Lightning payments."
+        },
+        {
+          "name": "L402_MCP_MAX_PRICE_SATS",
+          "description": "Maximum price per tool call in sats (integer >= 0).",
+          "default": "100"
+        },
+        {
+          "name": "L402_MCP_MAX_SESSION_SATS",
+          "description": "Cumulative Lightning spend cap per running MCP server session in sats (integer >= 0). Checked against the decoded BOLT-11 invoice amount before any payment.",
+          "default": "500"
+        }
+      ]
+    }
+  }
 }

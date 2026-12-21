@@ -1,6 +1,7 @@
 {
-  "comment": "Minimal hardening profile for the L402 Web Tools API container (x86_64 and aarch64 hosts). Unlike Docker's default seccomp profile it permits clone(CLONE_NEWUSER) / unshare so Chromium can start its user-namespace sandbox as non-root uid 10001, while denying high-risk syscalls (ptrace, bpf, kernel module loading, swap, reboot, clock changes, keyrings, io_uring, userfaultfd, perf events, ...). chroot, mount and pivot_root stay allowed because Chromium's namespace sandbox needs them inside its user namespace; cap_drop: ALL and no-new-privileges still deny them to the container itself. Verify it with a render-extract call on the target host before deploying.",
-  "defaultAction": "SCMP_ACT_ALLOW",
+  "comment": "Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall that is not explicitly allowlisted below. High-risk syscalls are deliberately NOT allowlisted and therefore fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, clock_settime, clock_adjtime, adjtimex, settimeofday, sethostname, setdomainname, syslog, acct, quotactl. clone, unshare and setns are allowed only with masked namespace flags for Chromium's user/PID/net namespaces. clone3 returns ENOSYS (38) because its flags live in a user-memory struct that seccomp cannot inspect, so glibc and Chromium fall back to the argument-filtered clone rules. chroot stays allowed for Chromium's namespace sandbox inside its own user namespace; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled. Verify with a render-extract call on the target host before deploying.",
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
   "archMap": [
     {
       "architecture": "SCMP_ARCH_X86_64",
@@ -12,47 +13,427 @@
   ],
   "syscalls": [
     {
+      "comment": "Core file, directory and extended-attribute syscalls.",
       "names": [
-        "acct",
-        "add_key",
-        "adjtimex",
-        "bpf",
-        "clock_adjtime",
-        "clock_settime",
-        "delete_module",
-        "finit_module",
-        "init_module",
-        "io_uring_enter",
-        "io_uring_register",
-        "io_uring_setup",
-        "kexec_file_load",
-        "kexec_load",
-        "keyctl",
-        "open_by_handle_at",
-        "perf_event_open",
-        "ptrace",
-        "quotactl",
-        "reboot",
-        "request_key",
-        "setdomainname",
-        "sethostname",
-        "settimeofday",
-        "swapoff",
-        "swapon",
-        "syslog",
-        "umount2",
-        "userfaultfd"
+        "read",
+        "write",
+        "close",
+        "close_range",
+        "fstat",
+        "newfstatat",
+        "statx",
+        "lseek",
+        "pread64",
+        "pwrite64",
+        "readv",
+        "writev",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2",
+        "openat",
+        "openat2",
+        "access",
+        "faccessat",
+        "faccessat2",
+        "pipe2",
+        "dup",
+        "dup3",
+        "fcntl",
+        "flock",
+        "fsync",
+        "fdatasync",
+        "sync",
+        "syncfs",
+        "truncate",
+        "ftruncate",
+        "fallocate",
+        "copy_file_range",
+        "sendfile",
+        "splice",
+        "getdents64",
+        "getcwd",
+        "chdir",
+        "fchdir",
+        "rename",
+        "renameat",
+        "renameat2",
+        "mkdir",
+        "mkdirat",
+        "rmdir",
+        "unlink",
+        "unlinkat",
+        "link",
+        "linkat",
+        "symlink",
+        "symlinkat",
+        "readlink",
+        "readlinkat",
+        "fchmod",
+        "fchmodat",
+        "fchown",
+        "fchownat",
+        "umask",
+        "utimensat",
+        "statfs",
+        "fstatfs",
+        "getxattr",
+        "lgetxattr",
+        "fgetxattr",
+        "setxattr",
+        "lsetxattr",
+        "fsetxattr",
+        "listxattr",
+        "llistxattr",
+        "flistxattr",
+        "removexattr",
+        "lremovexattr",
+        "fremovexattr",
+        "ioctl",
+        "chroot"
       ],
-      "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1
+      "action": "SCMP_ACT_ALLOW"
     },
     {
-      "names": ["ioperm", "iopl", "modify_ldt", "uselib"],
-      "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1,
+      "comment": "Memory management and anonymous shared memory.",
+      "names": [
+        "brk",
+        "mmap",
+        "munmap",
+        "mprotect",
+        "mremap",
+        "madvise",
+        "msync",
+        "mincore",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "membarrier",
+        "memfd_create"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Process, thread, signal, scheduling, clock and randomness syscalls.",
+      "names": [
+        "execve",
+        "execveat",
+        "exit",
+        "exit_group",
+        "wait4",
+        "waitid",
+        "kill",
+        "tkill",
+        "tgkill",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "rt_sigsuspend",
+        "rt_sigpending",
+        "rt_sigtimedwait",
+        "rt_sigqueueinfo",
+        "rt_tgsigqueueinfo",
+        "sigaltstack",
+        "pause",
+        "prctl",
+        "set_tid_address",
+        "set_robust_list",
+        "get_robust_list",
+        "getpid",
+        "getppid",
+        "gettid",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid",
+        "getgroups",
+        "setgroups",
+        "setuid",
+        "setgid",
+        "setreuid",
+        "setregid",
+        "setresuid",
+        "setresgid",
+        "getresuid",
+        "getresgid",
+        "setpgid",
+        "getpgid",
+        "getpgrp",
+        "setsid",
+        "getsid",
+        "times",
+        "getrlimit",
+        "setrlimit",
+        "prlimit64",
+        "getrusage",
+        "sched_getaffinity",
+        "sched_setaffinity",
+        "sched_yield",
+        "sched_getparam",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_get_priority_max",
+        "sched_get_priority_min",
+        "sysinfo",
+        "uname",
+        "getrandom",
+        "getcpu",
+        "rseq",
+        "restart_syscall",
+        "seccomp",
+        "capget",
+        "futex",
+        "nanosleep",
+        "clock_nanosleep",
+        "clock_gettime",
+        "clock_getres",
+        "getitimer",
+        "setitimer",
+        "timerfd_create",
+        "timerfd_settime",
+        "timerfd_gettime"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Sockets, epoll, eventfd, signalfd, inotify and poll families.",
+      "names": [
+        "socket",
+        "socketpair",
+        "bind",
+        "listen",
+        "accept4",
+        "connect",
+        "getsockname",
+        "getpeername",
+        "sendto",
+        "recvfrom",
+        "sendmsg",
+        "recvmsg",
+        "sendmmsg",
+        "recvmmsg",
+        "shutdown",
+        "setsockopt",
+        "getsockopt",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_wait",
+        "epoll_pwait",
+        "eventfd2",
+        "signalfd4",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch",
+        "ppoll",
+        "pselect6"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Legacy x86_64/x86/x32 file, process and event syscalls (aarch64 uses the *at and *4 variants above).",
+      "names": [
+        "open",
+        "stat",
+        "lstat",
+        "poll",
+        "select",
+        "dup2",
+        "fork",
+        "vfork",
+        "chmod",
+        "chown",
+        "lchown",
+        "utime",
+        "utimes",
+        "futimesat",
+        "getdents",
+        "gettimeofday",
+        "time",
+        "alarm",
+        "epoll_create",
+        "eventfd",
+        "signalfd",
+        "pipe",
+        "accept"
+      ],
+      "action": "SCMP_ACT_ALLOW",
       "includes": {
         "arches": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"]
       }
+    },
+    {
+      "comment": "x86_64/x32 thread-local storage setup; not present on aarch64.",
+      "names": ["arch_prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "includes": {
+        "arches": ["SCMP_ARCH_X86_64", "SCMP_ARCH_X32"]
+      }
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with no namespace flags (normal threads and processes).",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWUSER only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWPID only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWNET only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWUSER | CLONE_NEWPID.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWUSER | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWPID | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with no namespace flags.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWUSER only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWPID only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWNET only.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWUSER | CLONE_NEWPID.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWUSER | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWPID | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["unshare"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "unshare with CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET.",
+      "args": [
+        {"index": 0, "value": 2114060288, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["setns"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns with nstype 0 (kernel checks the descriptor type).",
+      "args": [
+        {"index": 1, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["setns"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns into a CLONE_NEWUSER namespace.",
+      "args": [
+        {"index": 1, "value": 2114060288, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["setns"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns into a CLONE_NEWPID namespace.",
+      "args": [
+        {"index": 1, "value": 2114060288, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["setns"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns into a CLONE_NEWNET namespace.",
+      "args": [
+        {"index": 1, "value": 2114060288, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
+      ]
+    },
+    {
+      "names": ["clone3"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "comment": "clone3 flags are stored in a user-memory struct that seccomp cannot inspect. Return ENOSYS so glibc and Chromium fall back to the argument-filtered clone rules."
     }
   ]
 }

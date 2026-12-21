@@ -9,8 +9,9 @@ Security layers
    ``BrowserContext`` with zero shared cookies, storage, cache or permissions. The context
    is always closed in ``finally``. The browser is recycled after ``RENDER_MAX_USES``
    contexts, or immediately when it disconnects or crashes.
-3. Chromium runs with its own sandbox enabled, a 256 MB V8 heap cap, disabled WebRTC/UDP
-   and strict wall-clock limits.
+3. Chromium runs with its own sandbox enabled, a 256 MB V8 heap cap, strict wall-clock
+   limits, no local DNS resolution, no QUIC/HTTP3, no DNS prefetch, no background
+   networking and no non-proxied WebRTC UDP traffic.
 4. Every render session gets its own local validating proxy (``SafeBrowserProxy``) wired
    to its ``BrowserContext``: it re-resolves each CONNECT/HTTP target, connects only to a
    validated public IP on port 80 or 443, forces ``Connection: close`` for plain HTTP and
@@ -19,13 +20,16 @@ Security layers
    against the same blocklist before it leaves the browser. Media streams and obvious
    streaming audio/video extensions are aborted immediately to protect the 768 MB
    container memory budget. WebSockets and WebRTC are blocked during rendering.
-6. The final URL after redirects is validated again before content is extracted.
+6. The final URL after redirects is validated again before content is extracted. Before
+   calling ``page.content()``, a lightweight DOM size check rejects DOM bombs so a huge
+   serialized document cannot exhaust the 768 MB container.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -51,22 +55,45 @@ logger = logging.getLogger("app.render")
 MAX_MATCHES_PER_SELECTOR = 20
 MAX_VALUES_PER_KEY = 50
 MAX_VALUE_LENGTH = 2000
+_DOM_OUTER_HTML_LENGTH_JS = "document.documentElement ? document.documentElement.outerHTML.length : 0"
+# Runs in a fresh CDP isolated world with pristine DOM prototypes, so hostile page JS
+# cannot shadow outerHTML/document.documentElement to spoof the guard. It returns the
+# exact UTF-8 byte length without allocating a second encoded buffer.
+_DOM_UTF8_BYTE_LENGTH_JS = (
+    "(() => { const root = document.documentElement; if (!root) return 0; "
+    "const html = root.outerHTML; let bytes = 0; "
+    "for (let i = 0; i < html.length; i++) { "
+    "const code = html.charCodeAt(i); "
+    "if (code < 0x80) { bytes += 1; } "
+    "else if (code < 0x800) { bytes += 2; } "
+    "else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < html.length) { "
+    "const next = html.charCodeAt(i + 1); "
+    "if (next >= 0xDC00 && next <= 0xDFFF) { bytes += 4; i += 1; } else { bytes += 3; } "
+    "} else { bytes += 3; } } return bytes; })()"
+)
 _BROWSER_ARGS_TAIL = (
     "--proxy-bypass-list=<-loopback>",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-extensions",
+    # Force all hostname resolution through the validating proxy; never use local DNS.
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    # No QUIC/HTTP3 or UDP bypasses of the HTTP proxy.
+    "--disable-quic",
+    "--disable-dns-prefetch",
+    "--dns-prefetch-disable",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-background-networking",
     "--disable-component-update",
+    "--no-pings",
     "--disable-default-apps",
     "--disable-sync",
     "--metrics-recording-only",
     "--mute-audio",
     "--no-first-run",
     "--js-flags=--max-old-space-size=256",
-    # WebRTC uses UDP and does not pass through the HTTP proxy, so it is disabled completely.
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 )
 
 # Unambiguous streaming audio/video extensions aborted only for fetch/xhr/other requests.
@@ -386,6 +413,60 @@ class PlaywrightRenderer:
     def _session_limit_message(self) -> str:
         return f"The render session exceeded the {self._settings.render_max_session_bytes} byte limit."
 
+    async def _measure_dom_utf8_bytes_isolated(self, page: Any) -> int | None:
+        """Measure the real DOM in UTF-8 bytes from a CDP isolated world.
+
+        Returns None only when the page object has no CDP session support (for
+        example a lightweight test double). When CDP is available, a failure is
+        fail-closed instead of falling back to page-world JavaScript.
+        """
+        context = getattr(page, "context", None)
+        new_cdp_session = getattr(context, "new_cdp_session", None)
+        if not callable(new_cdp_session):
+            return None
+        session: Any = None
+        try:
+            session = await new_cdp_session(page)
+            frame_tree = await session.send("Page.getFrameTree")
+            frame_id = str(frame_tree["frameTree"]["frame"]["id"])
+            world = await session.send(
+                "Page.createIsolatedWorld",
+                {"frameId": frame_id, "worldName": "l402-dom-size-guard"},
+            )
+            world_id = world["executionContextId"]
+            evaluation = await session.send(
+                "Runtime.evaluate",
+                {
+                    "expression": _DOM_UTF8_BYTE_LENGTH_JS,
+                    "contextId": world_id,
+                    "returnByValue": True,
+                },
+            )
+            if evaluation.get("exceptionDetails"):
+                raise RenderError("Could not measure the rendered page.")
+            value = (evaluation.get("result") or {}).get("value")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or value < 0
+            ):
+                raise RenderError("The browser returned an invalid rendered page size.")
+            return int(value)
+        except RenderError:
+            raise
+        except Exception as exc:
+            logger.warning("Isolated-world DOM measurement failed: %s", type(exc).__name__)
+            raise RenderError("Could not measure the rendered page.") from exc
+        finally:
+            if session is not None:
+                detach = getattr(session, "detach", None)
+                if callable(detach):
+                    try:
+                        await detach()
+                    except Exception:
+                        pass
+
     async def render(
         self,
         url: str,
@@ -511,6 +592,39 @@ class PlaywrightRenderer:
                     raise SSRFBlockedError("The page ended on a blocked URL.") from exc
                 except HostResolutionError as exc:
                     raise FetchError("Could not resolve the upstream hostname.") from exc
+                # Measure the DOM before serializing it. A JS DOM bomb must not reach
+                # page.content(), which would allocate a huge string inside the container.
+                try:
+                    dom_length = await page.evaluate(_DOM_OUTER_HTML_LENGTH_JS)
+                except Exception as exc:
+                    if proxy.exceeded:
+                        raise UpstreamTooLargeError(self._session_limit_message()) from exc
+                    logger.warning("Measuring the rendered DOM failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
+                    raise RenderError("Could not measure the rendered page.") from exc
+                if (
+                    isinstance(dom_length, bool)
+                    or not isinstance(dom_length, (int, float))
+                    or not math.isfinite(float(dom_length))
+                    or dom_length < 0
+                ):
+                    raise RenderError("The browser returned an invalid rendered page size.")
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
+                if dom_length > self._settings.render_max_html_bytes:
+                    raise UpstreamTooLargeError(
+                        f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
+                    )
+                # Trusted byte-aware check: page JS can spoof outerHTML in its own world,
+                # and UTF-16 .length undercounts multibyte DOMs. In Chromium this measures
+                # real UTF-8 bytes in an isolated CDP world before page.content() can run.
+                trusted_bytes = await self._measure_dom_utf8_bytes_isolated(page)
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
+                if trusted_bytes is not None and trusted_bytes > self._settings.render_max_html_bytes:
+                    raise UpstreamTooLargeError(
+                        f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
+                    )
                 try:
                     html = await page.content()
                 except Exception as exc:

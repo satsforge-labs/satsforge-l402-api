@@ -5,9 +5,9 @@ Every browser network request is checked twice:
 1. ``BrowserRequestGuard`` runs inside a Playwright route handler and validates the
    request URL and its DNS answers before the request can leave the browser.
 2. ``SafeBrowserProxy`` is the local HTTP/CONNECT proxy a browser context is pointed
-   at. It re-resolves every target and connects only to a validated public IP on port
-   80 or 443, which closes the DNS rebinding window for the document, sub-resources,
-   XHR/fetch and WebSocket tunnels.
+   at. It re-resolves every target and connects only to a validated public IP. Plain
+   HTTP port 80 is forwarded only through the inspecting HTTP handler. CONNECT tunnels
+   are allowed only to port 443 (HTTPS), never to port 80 or any other port.
 
 Hardening added in v1.1.1:
 
@@ -20,6 +20,11 @@ Hardening added in v1.1.1:
 - Every byte relayed for one render session (both directions) is counted. When the
   cumulative total exceeds ``max_session_bytes`` (``RENDER_MAX_SESSION_BYTES``) the
   proxy marks the session as exceeded and closes the sockets immediately.
+
+Hardening added in v1.1.2:
+
+- CONNECT is permitted only for port 443. CONNECT to port 80 or any other port is
+  rejected with HTTP 403 before DNS resolution or any upstream TCP socket is opened.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ logger = logging.getLogger("app.render")
 _PROXY_HEADER_LIMIT = 16_384
 _PROXY_IO_TIMEOUT = 10.0
 _PROXY_ALLOWED_PORTS = frozenset({80, 443})
+_CONNECT_ALLOWED_PORTS = frozenset({443})
 _STREAM_CHUNK = 65_536
 DEFAULT_MAX_SESSION_BYTES = 15_000_000
 
@@ -204,7 +210,11 @@ class SafeBrowserProxy:
 
     @staticmethod
     def _parse_connect_host(target: str) -> tuple[str, int] | None:
-        if not target or any(ch in target for ch in ("/", "@", "?", "#", "\\", " ")):
+        if not target:
+            return None
+        if any(ch.isspace() or ord(ch) < 0x21 or ord(ch) > 0x7E for ch in target):
+            return None
+        if any(ch in target for ch in ("/", "@", "?", "#", "\\")):
             return None
         if target.startswith("["):
             end = target.find("]")
@@ -214,12 +224,13 @@ class SafeBrowserProxy:
             port_text = target[end + 2 :]
         else:
             host, separator, port_text = target.rpartition(":")
-            if not separator:
+            if not separator or ":" in host:
                 return None
-        if not host or not port_text.isdigit():
+        # Reject control characters, leading zeros and anything except a canonical port 443.
+        if not host or not port_text.isdigit() or (len(port_text) > 1 and port_text.startswith("0")):
             return None
         port = int(port_text)
-        if port not in _PROXY_ALLOWED_PORTS:
+        if port not in _CONNECT_ALLOWED_PORTS:
             return None
         return host, port
 
@@ -648,11 +659,20 @@ class SafeBrowserProxy:
         method, target, version = parts[0].upper(), parts[1], parts[2]
 
         if method == "CONNECT":
+            # Validate the tunnel target before the version so every port-80 or
+            # other non-443 target is always rejected with 403, never resolved or opened.
             parsed_host = self._parse_connect_host(target)
             if parsed_host is None:
                 await self._send_error(writer, 403, "Forbidden")
                 return
             host, port = parsed_host
+            # Defense in depth: only HTTPS TLS tunnels are allowed. Never port 80.
+            if port not in _CONNECT_ALLOWED_PORTS:
+                await self._send_error(writer, 403, "Forbidden")
+                return
+            if version not in ("HTTP/1.0", "HTTP/1.1"):
+                await self._send_error(writer, 400, "Bad Request")
+                return
             ip = await self._resolve_public(host, port)
             if ip is None:
                 await self._send_error(writer, 403, "Forbidden")
