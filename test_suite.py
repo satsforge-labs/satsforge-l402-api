@@ -3550,38 +3550,129 @@ def test_seccomp_profile_is_strict_default_deny_allowlist() -> None:
     arches = {entry["architecture"] for entry in profile["archMap"]}
     assert {"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"} <= arches
 
+    # Docker's includes.arches filter uses Go arch names (amd64, x32, ...). SCMP_ARCH_*
+    # strings are silently ignored there, which previously dropped arch_prctl and made
+    # glibc abort with "cannot set %fs base address for thread-local storage".
+    valid_filter_arches = {"amd64", "x86", "x32", "arm64", "arm"}
     allowed: set[str] = set()
+    allowed_all: set[str] = set()
+    conditional: dict[str, list[dict[str, Any]]] = {}
     for rule in profile["syscalls"]:
         assert rule["action"] in ("SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO")
         assert rule["names"] and all(isinstance(name, str) and name for name in rule["names"])
+        includes = rule.get("includes") or {}
+        if "arches" in includes:
+            assert includes["arches"], rule
+            assert set(includes["arches"]) <= valid_filter_arches, includes["arches"]
+            assert not any(str(arch).startswith("SCMP_ARCH_") for arch in includes["arches"])
         if rule["action"] == "SCMP_ACT_ALLOW":
-            if "args" not in rule:
+            allowed_all.update(rule["names"])
+            if "args" in rule:
+                for name in rule["names"]:
+                    conditional.setdefault(name, []).append(rule)
+            else:
                 allowed.update(rule["names"])
 
-    # Core Python 3.14 / Uvicorn / SQLite WAL / Playwright / Chromium syscalls.
+    # Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless
+    # Chromium (chromium_sandbox=True) runtime syscalls on x86_64 and aarch64.
     required = {
-        "read", "write", "openat", "close", "fstat", "newfstatat", "statx", "lseek",
-        "pread64", "pwrite64", "fsync", "fdatasync", "fcntl", "flock", "ioctl", "mmap",
-        "mprotect", "munmap", "brk", "mremap", "madvise", "futex", "epoll_create1",
-        "epoll_ctl", "epoll_wait", "epoll_pwait", "eventfd2", "socket", "socketpair",
-        "connect", "accept4", "sendmsg", "recvmsg", "setsockopt", "getsockopt",
-        "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "execve", "exit_group",
-        "wait4", "prctl", "set_tid_address", "set_robust_list", "getrandom", "clock_gettime",
-        "nanosleep", "memfd_create", "chroot", "seccomp",
+        # Thread/process/TLS.
+        "arch_prctl", "rseq", "set_tid_address", "set_robust_list", "get_robust_list",
+        "gettid", "getpid", "getppid", "getpgid", "setpgid", "getpgrp", "setsid", "getsid",
+        "prlimit64", "getrlimit", "setrlimit", "getrusage", "sched_yield", "sched_getaffinity",
+        "sched_setaffinity", "sched_getparam", "sched_setparam", "sched_getscheduler",
+        "sched_setscheduler", "sched_get_priority_max", "sched_get_priority_min", "uname",
+        "sysinfo", "times", "capget", "capset", "prctl",
+        # Memory and Chromium IPC/shared memory.
+        "brk", "mmap", "mmap2", "munmap", "mprotect", "mremap", "madvise", "mincore",
+        "mlock", "munlock", "memfd_create", "membarrier", "shmget", "shmat", "shmdt",
+        "shmctl", "futex", "futex_waitv",
+        # Filesystem, metadata and polling.
+        "open", "openat", "openat2", "creat", "close", "close_range", "read", "write",
+        "pread64", "pwrite64", "readv", "writev", "preadv", "pwritev", "lseek", "_llseek",
+        "stat", "fstat", "lstat", "newfstatat", "fstatfs", "statfs", "statx", "access",
+        "faccessat", "faccessat2", "chmod", "fchmod", "fchmodat", "chown", "fchown",
+        "fchownat", "lchown", "umask", "utime", "utimes", "utimensat", "futimesat", "mkdir",
+        "mkdirat", "rmdir", "unlink", "unlinkat", "rename", "renameat", "renameat2", "link",
+        "linkat", "symlink", "symlinkat", "readlink", "readlinkat", "truncate", "ftruncate",
+        "fallocate", "fsync", "fdatasync", "sync", "syncfs", "msync", "flock", "fcntl",
+        "ioctl", "dup", "dup2", "dup3", "pipe", "pipe2", "getdents", "getdents64",
+        "getcwd", "chdir", "fchdir", "chroot", "splice", "tee", "sendfile", "copy_file_range",
+        # Event loops, timers, signals, credentials and sockets.
+        "select", "pselect6", "poll", "ppoll", "epoll_create", "epoll_create1", "epoll_ctl",
+        "epoll_wait", "epoll_pwait", "epoll_pwait2", "eventfd", "eventfd2", "timerfd_create",
+        "timerfd_settime", "timerfd_gettime", "signalfd", "signalfd4", "inotify_init",
+        "inotify_init1", "inotify_add_watch", "inotify_rm_watch", "rt_sigaction",
+        "rt_sigprocmask", "rt_sigreturn", "rt_sigpending", "rt_sigtimedwait", "rt_sigqueueinfo",
+        "rt_sigsuspend", "sigaltstack", "kill", "tgkill", "tkill", "wait4", "waitid", "exit",
+        "exit_group", "execve", "execveat", "fork", "vfork", "nanosleep", "clock_nanosleep",
+        "clock_gettime", "clock_getres", "gettimeofday", "time", "socket", "socketpair",
+        "bind", "listen", "accept", "accept4", "connect", "getsockname", "getpeername",
+        "sendto", "recvfrom", "sendmsg", "recvmsg", "sendmmsg", "recvmmsg", "shutdown",
+        "setsockopt", "getsockopt", "getuid", "geteuid", "getgid", "getegid", "getresuid",
+        "getresgid", "getgroups", "setuid", "setgid", "setresuid", "setresgid", "setgroups",
+        "setfsuid", "setfsgid", "getrandom", "seccomp",
     }
-    assert required <= allowed, sorted(required - allowed)
+    assert required <= allowed_all, sorted(required - allowed_all)
 
-    # High-risk syscalls must never be in the unconditional allowlist (default ERRNO denies them).
+    # arch_prctl must be present with Docker Go arch labels so x86_64 glibc TLS setup works.
+    arch_rules = [
+        r for r in profile["syscalls"]
+        if r["action"] == "SCMP_ACT_ALLOW" and r["names"] == ["arch_prctl"]
+    ]
+    assert len(arch_rules) == 1
+    assert arch_rules[0].get("includes") == {"arches": ["amd64", "x32"]}
+    assert "args" not in arch_rules[0]
+    for legacy in ("mmap2", "_llseek", "creat"):
+        assert legacy in allowed_all, legacy
+
+    # High-risk container-escape and kernel-exploit syscalls must never be allowlisted
+    # (neither unconditional nor behind argument constraints).
     high_risk = {
         "ptrace", "bpf", "io_uring_setup", "io_uring_enter", "io_uring_register",
         "userfaultfd", "keyctl", "add_key", "request_key", "perf_event_open",
         "kexec_load", "kexec_file_load", "init_module", "finit_module", "delete_module",
         "mount", "umount", "umount2", "pivot_root", "swapon", "swapoff", "reboot",
-        "process_vm_readv", "process_vm_writev", "open_by_handle_at", "clock_settime",
-        "clock_adjtime", "adjtimex", "settimeofday", "sethostname", "setdomainname", "syslog",
+        "process_vm_readv", "process_vm_writev", "open_by_handle_at", "name_to_handle_at",
+        "acct", "quotactl", "settimeofday", "clock_settime", "adjtimex", "clock_adjtime",
+        "syslog", "uselib", "personality", "sethostname", "setdomainname",
+        "kcmp", "pidfd_getfd", "process_madvise", "open_tree", "move_mount", "fsopen",
+        "fsconfig", "fsmount", "fspick", "mount_setattr",
     }
-    assert not high_risk & allowed, sorted(high_risk & allowed)
-    assert "clone3" not in allowed
+    assert not high_risk & allowed_all, sorted(high_risk & allowed_all)
+    errno_rules = [r for r in profile["syscalls"] if r["action"] == "SCMP_ACT_ERRNO"]
+    assert len(errno_rules) == 1 and errno_rules[0]["names"] == ["clone3"]
+    assert errno_rules[0]["errnoRet"] == 38
+    assert "clone3" not in allowed_all
+
+    # Socket creation is restricted by domain and type: AF_UNIX, AF_INET and AF_INET6
+    # only; AF_PACKET (17), AF_NETLINK (16) and raw INET sockets are denied.
+    assert "socket" not in allowed
+    socket_rules = conditional.get("socket", [])
+    assert socket_rules
+    socket_domains: set[int] = set()
+    for rule in socket_rules:
+        args = rule["args"]
+        domain_args = [arg for arg in args if arg["index"] == 0]
+        assert len(domain_args) == 1 and domain_args[0]["op"] == "SCMP_CMP_EQ"
+        domain = int(domain_args[0]["value"])
+        socket_domains.add(domain)
+        if domain in (2, 10):  # AF_INET, AF_INET6
+            type_args = [arg for arg in args if arg["index"] == 1]
+            assert len(type_args) == 1
+            type_arg = type_args[0]
+            assert type_arg["op"] == "SCMP_CMP_MASKED_EQ"
+            assert type_arg["value"] == 15  # SOCK_TYPE_MASK
+            assert type_arg["valueTwo"] in (1, 2)  # SOCK_STREAM, SOCK_DGRAM only
+    assert socket_domains == {1, 2, 10}, sorted(socket_domains)
+    assert 17 not in socket_domains and 16 not in socket_domains
+    assert "socketpair" not in allowed
+    socketpair_rules = conditional.get("socketpair", [])
+    assert socketpair_rules
+    for rule in socketpair_rules:
+        assert len(rule["args"]) == 1
+        arg = rule["args"][0]
+        assert arg["index"] == 0 and arg["op"] == "SCMP_CMP_EQ" and arg["value"] == 1
 
     # clone / unshare / setns are allowed only with masked user/PID/net namespace flags.
     ns_mask = 0x7E020000
@@ -3606,8 +3697,6 @@ def test_seccomp_profile_is_strict_default_deny_allowlist() -> None:
         arg = rule["args"][0]
         assert arg["index"] == 1 and arg["op"] == "SCMP_CMP_MASKED_EQ" and arg["value"] == ns_mask
         assert arg["valueTwo"] in {0, user, pid, net}
-    clone3 = [r for r in profile["syscalls"] if r["names"] == ["clone3"]]
-    assert len(clone3) == 1 and clone3[0]["action"] == "SCMP_ACT_ERRNO" and clone3[0]["errnoRet"] == 38
 
 
 def test_search_html_and_lite_parsers_skip_ads_dedupe_and_drop_unsafe_urls() -> None:

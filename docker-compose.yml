@@ -91,8 +91,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      # Strict default-deny seccomp allowlist: clone/unshare/setns allow only user/PID/net
-      # namespaces for Chromium's sandbox; every unlisted syscall returns EPERM.
+      # Strict default-deny seccomp allowlist: full Python/Chromium runtime syscalls are
+      # allowed, socket() is limited to AF_UNIX/AF_INET/AF_INET6, clone/unshare/setns allow
+      # only user/PID/net namespaces for Chromium's sandbox, and every other syscall returns EPERM.
       - seccomp=./seccomp-chrome.json
     # The container health check is inherited from the image HEALTHCHECK in the Dockerfile.
     networks:
