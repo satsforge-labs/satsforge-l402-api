@@ -62,6 +62,7 @@ from app.errors import (
     InvalidDomainError,
     InvalidURLError,
     LightningError,
+    LightningTimeoutError,
     RenderError,
     RenderUnavailableError,
     SearchError,
@@ -72,6 +73,7 @@ from app.errors import (
     UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
+from app.http_guards import SlidingWindowRateLimiter, get_client_ip, normalize_client_ip
 from app.l402 import L402Service
 from app.lightning import (
     AlbyNwcBackend,
@@ -478,16 +480,22 @@ def db_dump(tmp_path: Path) -> str:
 def test_env_example_is_valid_demo_configuration() -> None:
     settings = Settings(_env_file=str(PROJECT_ROOT / ".env.example"))
     assert settings.demo_mode is True
-    assert settings.public_base_url == "http://localhost:8000"
+    assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
     assert settings.revenue_goal_eur == 15.0
     assert settings.fallback_btc_eur_rate == 75_000.0
     assert settings.btc_eur_cache_seconds == 900
     assert settings.render_wait_until == "networkidle"
-    assert settings.search_backend == "duckduckgo_lite"
+    assert settings.search_backend == "auto"
     assert settings.state_db_path == Path("data/api_state.db")
     assert settings.trust_proxy_headers is False
     assert settings.demo_preimage.get_secret_value() == TEST_PREIMAGE
     assert settings.lnbits_invoice_key.get_secret_value().startswith("fake-")
+    assert settings.nwc_timeout_seconds == 10.0
+    assert settings.render_max_session_bytes == 15_000_000
+    assert settings.render_max_concurrency == 2
+    assert settings.render_max_uses == 25
+    assert settings.brave_search_api_key.get_secret_value() == ""
+    assert settings.tavily_api_key.get_secret_value() == ""
 
 
 def test_public_base_url_is_normalized_and_validated(tmp_path: Path) -> None:
@@ -530,9 +538,21 @@ def test_valid_production_settings_and_backend_factory(tmp_path: Path, monkeypat
     assert isinstance(demo, DemoBackend)
 
     nwc_url = "nostr+walletconnect://" + "a" * 64 + "?relay=wss%3A%2F%2Frelay.example&secret=" + "b" * 64
-    nwc_settings = make_prod_settings(tmp_path, lightning_provider="alby_nwc", alby_nwc_url=SecretStr(nwc_url))
-    monkeypatch.setattr(lightning_module, "AlbyNwcBackend", lambda url: ("nwc-backend", url))
+    nwc_settings = make_prod_settings(
+        tmp_path,
+        lightning_provider="alby_nwc",
+        alby_nwc_url=SecretStr(nwc_url),
+        nwc_timeout_seconds=7.5,
+    )
+    seen_kwargs: dict[str, Any] = {}
+
+    def fake_nwc(url: str, **kwargs: Any) -> tuple[str, str]:
+        seen_kwargs.update(kwargs)
+        return ("nwc-backend", url)
+
+    monkeypatch.setattr(lightning_module, "AlbyNwcBackend", fake_nwc)
     assert create_lightning_backend(nwc_settings) == ("nwc-backend", nwc_url)
+    assert seen_kwargs == {"timeout_seconds": 7.5}
 
 
 # ---------------------------------------------------------------------------
@@ -1489,6 +1509,7 @@ def test_paid_endpoints_return_402_with_clear_l402_challenge(tmp_path: Path, pat
             "llms_txt": f"{PUBLIC_BASE}/llms.txt",
             "openapi": f"{PUBLIC_BASE}/openapi.json",
             "mcp_manifest": f"{PUBLIC_BASE}/.well-known/mcp.json",
+            "agent_card": f"{PUBLIC_BASE}/.well-known/agent.json",
         }
         combined = response.text + www
         assert TEST_SECRET not in combined
@@ -2721,13 +2742,21 @@ def test_free_tier_trusted_proxy_ipv6_normalization_and_window_boundary(tmp_path
         assert sixth.status_code == 402 and sixth.json()["reason"] == "free_tier_exhausted"
 
         # The same IPv6 address written in expanded form shares the same quota.
-        expanded = {"X-Forwarded-For": "2001:0db8:0:0:0:0:0:1, 10.0.0.1"}
+        # The trusted proxy appends the real client on the right; the left entry is a spoof.
+        expanded = {"X-Forwarded-For": "10.0.0.1, 2001:0db8:0:0:0:0:0:1"}
         same_ip = client.post("/v1/clean-markdown", json=payload, headers=expanded)
         assert same_ip.status_code == 402 and same_ip.json()["reason"] == "free_tier_exhausted"
 
-        # A different IPv6 client has its own quota.
-        other = {"CF-Connecting-IP": "2001:db8::2"}
-        assert client.post("/v1/clean-markdown", json=payload, headers=other).status_code == 200
+        # A different host inside the same /64 shares the free-tier bucket.
+        same_prefix = {"CF-Connecting-IP": "2001:db8::2"}
+        shared = client.post("/v1/clean-markdown", json=payload, headers=same_prefix)
+        assert shared.status_code == 402 and shared.json()["reason"] == "free_tier_exhausted"
+
+        # A client in a different /64 prefix has its own quota.
+        other = {"CF-Connecting-IP": "2001:db8:0:1::1"}
+        other_response = client.post("/v1/clean-markdown", json=payload, headers=other)
+        assert other_response.status_code == 200
+        assert other_response.headers["x-free-calls-remaining"] == "4"
 
         # One second before the 24-hour boundary the quota is still exhausted ...
         clock[0] += 86_399
@@ -3482,10 +3511,12 @@ def test_search_falls_back_to_the_other_backend_on_bot_challenge(tmp_path: Path)
     ]
 
 
-def test_default_search_backend_is_lite_and_server_metadata_lists_tools() -> None:
+def test_default_search_backend_is_auto_and_server_metadata_lists_tools() -> None:
     settings = Settings(_env_file=None)
-    assert settings.search_backend == "duckduckgo_lite"
+    assert settings.search_backend == "auto"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
+    assert server["version"] == "1.1.1"
+    assert server["websiteUrl"].startswith("https://satsforge.tail55ceab.ts.net")
     assert "web-search" in server["description"] and "render-extract" in server["description"]
     # The MCP Registry schema rejects descriptions longer than 100 characters.
     assert len(server["description"]) <= 100
@@ -3918,7 +3949,7 @@ async def test_safe_browser_proxy_blocks_private_and_forwards_pinned_public_targ
             return reader, upstream_writer
 
         proxy._open_upstream = fake_upstream_http  # type: ignore[method-assign]
-        raw_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        raw_response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
         response = await raw_read_exact(
             (
                 "GET http://public.test/path?x=1 HTTP/1.1\r\n"
@@ -3935,6 +3966,9 @@ async def test_safe_browser_proxy_blocks_private_and_forwards_pinned_public_targ
         assert forwarded.startswith(b"GET /path?x=1 HTTP/1.1\r\n")
         assert b"X-Test: 1" in forwarded
         assert b"Proxy-Connection" not in forwarded and b"Proxy-Authorization" not in forwarded
+        assert b"Connection: close\r\n" in forwarded
+        # The upstream port-80 socket is closed as soon as the first response is forwarded.
+        assert upstream_writer.closed is True
         await asyncio.sleep(0.02)
 
         # DNS rebinding: the hostname was public when checked above, then flipped to 127.0.0.1.
@@ -3947,8 +3981,8 @@ async def test_safe_browser_proxy_blocks_private_and_forwards_pinned_public_targ
 
 
 class FakePlaywrightRoute:
-    def __init__(self, url: str) -> None:
-        self.request = SimpleNamespace(url=url)
+    def __init__(self, url: str, resource_type: str = "fetch") -> None:
+        self.request = SimpleNamespace(url=url, resource_type=resource_type)
         self.continued = False
         self.aborted: str | None = None
 
@@ -3979,6 +4013,8 @@ class FakePlaywrightHarness:
         self.config: dict[str, Any] = dict(config or {})
         self.entered = False
         self.exited = False
+        self.enter_count = 0
+        self.exit_count = 0
         self.launch_kwargs: dict[str, Any] = {}
         self.context_kwargs: dict[str, Any] = {}
         self.routes: dict[str, Any] = {}
@@ -3989,6 +4025,12 @@ class FakePlaywrightHarness:
         self.closed_browser = False
         self.closed_context = False
         self.page: Any = None
+        self.launches: list[Any] = []
+        self.contexts: list[Any] = []
+        self.browser_closes = 0
+        self.context_closes = 0
+        self.active_gotos = 0
+        self.max_active_gotos = 0
 
     def factory(self) -> "FakePlaywrightHarness":
         return self
@@ -3997,14 +4039,30 @@ class FakePlaywrightHarness:
         if self.config.get("enter_error") is not None:
             raise self.config["enter_error"]
         self.entered = True
+        self.enter_count += 1
         harness = self
 
         class _Page:
-            def __init__(self) -> None:
+            def __init__(self, context: Any) -> None:
                 self.url = ""
+                self.context = context
 
             async def goto(self, url: str, **goto_kwargs: Any) -> Any:
                 harness.goto_calls.append({"url": url, **goto_kwargs})
+                delay = harness.config.get("goto_delay")
+                if delay:
+                    harness.active_gotos += 1
+                    harness.max_active_gotos = max(harness.max_active_gotos, harness.active_gotos)
+                    try:
+                        await asyncio.sleep(float(delay))
+                    finally:
+                        harness.active_gotos -= 1
+                wait_event = harness.config.get("goto_wait_event")
+                if wait_event is not None:
+                    await wait_event.wait()
+                hook = harness.config.get("on_goto")
+                if callable(hook):
+                    hook(self, harness)
                 if harness.config.get("goto_error") is not None:
                     raise harness.config["goto_error"]
                 self.url = harness.config.get("final_url") or url
@@ -4019,6 +4077,13 @@ class FakePlaywrightHarness:
                 return harness.config.get("html", JS_RENDERED_HTML)
 
         class _Context:
+            def __init__(self, browser: Any) -> None:
+                self.browser = browser
+                self.cookies: dict[str, str] = {}
+                self.storage: dict[str, str] = {}
+                self.closed = False
+                self.pages: list[Any] = []
+
             async def route(self, pattern: str, handler: Any) -> None:
                 harness.routes[pattern] = handler
 
@@ -4029,33 +4094,63 @@ class FakePlaywrightHarness:
                 harness.init_scripts.append(script)
 
             async def new_page(self) -> Any:
-                harness.page = _Page()
-                return harness.page
+                page = _Page(self)
+                self.pages.append(page)
+                harness.page = page
+                return page
 
             async def close(self) -> None:
+                self.closed = True
                 harness.closed_context = True
+                harness.context_closes += 1
 
         class _Browser:
+            def __init__(self) -> None:
+                self.connected = True
+                self.closed = False
+                self.handlers: dict[str, list[Any]] = {}
+                self.contexts: list[Any] = []
+
+            def is_connected(self) -> bool:
+                return self.connected and not self.closed
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers.setdefault(event, []).append(handler)
+
+            def disconnect(self) -> None:
+                self.connected = False
+                for handler in self.handlers.get("disconnected", []):
+                    handler(self)
+
             async def new_context(self, **kwargs: Any) -> Any:
                 harness.context_kwargs = kwargs
                 if harness.config.get("context_error") is not None:
                     raise harness.config["context_error"]
-                return _Context()
+                context = _Context(self)
+                self.contexts.append(context)
+                harness.contexts.append(context)
+                return context
 
             async def close(self) -> None:
+                self.closed = True
+                self.connected = False
                 harness.closed_browser = True
+                harness.browser_closes += 1
 
         class _Chromium:
             async def launch(self, **kwargs: Any) -> Any:
                 harness.launch_kwargs = kwargs
                 if harness.config.get("launch_error") is not None:
                     raise harness.config["launch_error"]
-                return _Browser()
+                browser = _Browser()
+                harness.launches.append(browser)
+                return browser
 
         return SimpleNamespace(chromium=_Chromium())
 
     async def __aexit__(self, *args: Any) -> None:
         self.exited = True
+        self.exit_count += 1
 
 
 async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(tmp_path: Path) -> None:
@@ -4085,16 +4180,17 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     assert rendered.structured == {"price": "€19.99", "missing": None}
     assert rendered.render_time_ms >= 0
 
-    # Lifecycle: Playwright entered and exited, browser and context closed, proxy closed.
-    assert harness.entered is True and harness.exited is True
-    assert harness.closed_browser is True and harness.closed_context is True
+    # Pooled lifecycle: the per-request context and proxy are closed, while the warm
+    # browser stays open until the renderer (or FastAPI lifespan shutdown) closes it.
+    assert harness.entered is True and harness.exited is False
+    assert harness.closed_browser is False and harness.closed_context is True
     assert len(created_proxies) == 1 and created_proxies[0]._server is None
 
     launch_kwargs = harness.launch_kwargs
     assert launch_kwargs["headless"] is True
     assert launch_kwargs["chromium_sandbox"] is True
     args = launch_kwargs["args"]
-    assert f"--proxy-server=http://127.0.0.1:{created_proxies[0].port}" in args
+    assert "--proxy-server" not in " ".join(args)  # each context gets its own session proxy
     assert "--proxy-bypass-list=<-loopback>" in args
     assert "--js-flags=--max-old-space-size=256" in args
     assert "--disable-dev-shm-usage" in args
@@ -4110,6 +4206,10 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     assert harness.context_kwargs["java_script_enabled"] is True
     assert harness.context_kwargs["permissions"] == []
     assert harness.context_kwargs["timezone_id"] == "UTC"
+    assert harness.context_kwargs["proxy"] == {
+        "server": f"http://127.0.0.1:{created_proxies[0].port}",
+        "bypass": "<-loopback>",
+    }
     goto_call = harness.goto_calls[0]
     assert goto_call["url"] == "https://public.test/app"
     assert goto_call["wait_until"] == "networkidle"
@@ -4150,6 +4250,9 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     await harness.websocket_handlers["**"](websocket)
     assert websocket.closed is True
 
+    await renderer.close()
+    assert harness.exited is True and harness.closed_browser is True
+
 
 async def test_playwright_renderer_blocks_final_redirects_and_maps_errors(tmp_path: Path) -> None:
     table = {"public.test": ["93.184.216.34"], "evil.test": ["127.0.0.1"]}
@@ -4158,7 +4261,10 @@ async def test_playwright_renderer_blocks_final_redirects_and_maps_errors(tmp_pa
         harness = FakePlaywrightHarness(cfg)
         settings = make_settings(tmp_path, render_max_html_bytes=65_536)
         renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
-        return await renderer.render("https://public.test/app", selectors)
+        try:
+            return await renderer.render("https://public.test/app", selectors)
+        finally:
+            await renderer.close()
 
     # The page ends on a blocked URL after a redirect or script navigation.
     with pytest.raises(SSRFBlockedError):
@@ -4756,3 +4862,1526 @@ def test_discovery_and_error_messages_are_english(tmp_path: Path) -> None:
         missing = client.get("/does-not-exist")
         assert missing.status_code == 404
         assert missing.json()["message"] == "Not Found"
+
+
+# ---------------------------------------------------------------------------
+# v1.1.1: version, official public URL, discovery endpoints and hardening
+# ---------------------------------------------------------------------------
+
+
+class ProviderFetcher(FakeFetcher):
+    """FakeFetcher with a scripted JSON API client for search-provider tests."""
+
+    def __init__(self, *, api_handler: Any = None, fetch_handler: Any = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.api_calls: list[dict[str, Any]] = []
+        self._api_handler = api_handler
+        self._fetch_handler = fetch_handler
+
+    async def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> RawResponse:
+        self.api_calls.append(
+            {"method": method, "url": url, "headers": dict(headers or {}), "payload": payload}
+        )
+        if self._api_handler is None:
+            raise AssertionError("Unexpected provider API call")
+        result = self._api_handler(method, url, headers or {}, payload)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+        if self._fetch_handler is not None:
+            self.calls.append({"url": url, "require_html": require_html})
+            result = self._fetch_handler(url)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        return await super().fetch(url, require_html=require_html)
+
+
+def _search_json(status: int, payload: Any) -> RawResponse:
+    return RawResponse(
+        status=status,
+        headers={"content-type": "application/json"},
+        body=json.dumps(payload).encode("utf-8"),
+    )
+
+
+def test_release_version_official_url_and_production_topology_are_documented() -> None:
+    import app as app_package
+
+    assert app_package.__version__ == "1.1.1"
+    settings = Settings(_env_file=None)
+    assert settings.api_version == "1.1.1"
+    assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
+    root = PROJECT_ROOT
+    server = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    assert server["version"] == "1.1.1"
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "https://satsforge.tail55ceab.ts.net" in readme
+    assert "1.1.1" in readme
+    for stale in ("trycloudflare.com", "CLOUDFLARED_TUNNEL_TOKEN", "dakota-uncertainty"):
+        assert stale not in readme, stale
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    for needle in (
+        "PUBLIC_BASE_URL=https://satsforge.tail55ceab.ts.net",
+        "SEARCH_BACKEND=auto",
+        "BRAVE_SEARCH_API_KEY=",
+        "TAVILY_API_KEY=",
+        "RENDER_MAX_SESSION_BYTES=15000000",
+        "RENDER_MAX_CONCURRENCY=2",
+        "RENDER_MAX_USES=25",
+        "NWC_TIMEOUT_SECONDS=10",
+    ):
+        assert needle in env_example, needle
+    assert "CLOUDFLARED_TUNNEL_TOKEN" not in env_example
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '127.0.0.1:8000:8000' in compose
+    assert "0.0.0.0" not in compose
+    assert "\n  cloudflared:" not in compose and "cloudflare/cloudflared" not in compose
+    assert "CLOUDFLARED_TUNNEL_TOKEN" not in compose
+    for needle in (
+        "RENDER_MAX_SESSION_BYTES",
+        "RENDER_MAX_CONCURRENCY",
+        "RENDER_MAX_USES",
+        "NWC_TIMEOUT_SECONDS",
+        "BRAVE_SEARCH_API_KEY",
+        "TAVILY_API_KEY",
+        "SEARCH_BACKEND",
+        "mem_limit: 768m",
+        'TRUST_PROXY_HEADERS: "true"',
+    ):
+        assert needle in compose, needle
+    mcp_example = json.loads((root / "examples" / "claude_cursor_mcp.json").read_text(encoding="utf-8"))
+    assert (
+        mcp_example["mcpServers"]["l402-web-tools"]["env"]["L402_API_BASE_URL"]
+        == "https://satsforge.tail55ceab.ts.net"
+    )
+    agent_example = (root / "examples" / "python_prepaid_agent.py").read_text(encoding="utf-8")
+    assert "https://satsforge.tail55ceab.ts.net" in agent_example
+    assert mcp_server.DEFAULT_API_BASE_URL == "https://satsforge.tail55ceab.ts.net"
+
+
+def test_v111_settings_validation(tmp_path: Path) -> None:
+    for bad in (0.9, 60.1, 0.0, -1):
+        with pytest.raises(ValidationError):
+            make_settings(tmp_path, nwc_timeout_seconds=bad)
+    assert make_settings(tmp_path, nwc_timeout_seconds=1.0).nwc_timeout_seconds == 1.0
+    assert make_settings(tmp_path, nwc_timeout_seconds=60.0).nwc_timeout_seconds == 60.0
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, render_max_concurrency=0)
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, render_max_uses=0)
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, render_max_session_bytes=0)
+    with pytest.raises(ValidationError):
+        make_settings(tmp_path, search_backend="bing")
+    for backend in ("auto", "duckduckgo_lite", "duckduckgo_html"):
+        assert make_settings(tmp_path, search_backend=backend).search_backend == backend
+    stripped = make_settings(
+        tmp_path,
+        brave_search_api_key=SecretStr("  brave-secret  "),
+        tavily_api_key=SecretStr(" tv "),
+    )
+    assert stripped.brave_search_api_key.get_secret_value() == "brave-secret"
+    assert stripped.tavily_api_key.get_secret_value() == "tv"
+
+
+def test_head_root_has_same_headers_empty_body_and_discovery_is_free(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        get_response = client.get("/")
+        head_response = client.head("/")
+        assert get_response.status_code == 200 and head_response.status_code == 200
+        assert head_response.content == b""
+        assert head_response.headers["content-type"].startswith("application/json")
+        for name in (
+            "content-type",
+            "content-length",
+            "x-content-type-options",
+            "x-frame-options",
+            "referrer-policy",
+            "permissions-policy",
+        ):
+            assert head_response.headers.get(name) == get_response.headers.get(name), name
+        free_paths = [
+            "/",
+            "/robots.txt",
+            "/.well-known/agent.json",
+            "/.well-known/agent-card.json",
+            "/pricing",
+            "/api/pricing",
+            "/v1/models",
+            "/api/models",
+            "/llms.txt",
+            "/.well-known/mcp.json",
+        ]
+        for path in free_paths:
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.status_code)
+            assert "www-authenticate" not in response.headers
+        assert db_rows(tmp_path, "SELECT * FROM free_calls") == []
+        # A paid endpoint still has its full free allowance after all discovery traffic.
+        paid = client.post("/v1/extract-metadata", json={"url": "https://example.com/article"})
+        assert paid.status_code == 200, paid.text
+        assert paid.headers["x-free-calls-remaining"] == "4"
+
+
+def test_robots_txt_guides_ai_crawlers_to_discovery_documents(tmp_path: Path) -> None:
+    app = make_app(make_settings(tmp_path), fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        response = client.get("/robots.txt")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "charset=utf-8" in response.headers["content-type"].lower()
+    text = response.text
+    assert "User-agent: *" in text
+    assert "Allow: /" in text
+    for url in (
+        f"{PUBLIC_BASE}/llms.txt",
+        f"{PUBLIC_BASE}/openapi.json",
+        f"{PUBLIC_BASE}/.well-known/mcp.json",
+        f"{PUBLIC_BASE}/.well-known/agent.json",
+        f"{PUBLIC_BASE}/.well-known/agent-card.json",
+    ):
+        assert url in text, url
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        card = client.get("/.well-known/agent.json")
+        alias = client.get("/.well-known/agent-card.json")
+        index = client.get("/").json()
+        llms = client.get("/llms.txt").text
+        schema = client.get("/openapi.json").json()
+    assert card.status_code == 200 and alias.status_code == 200
+    assert card.json() == alias.json()
+    data = card.json()
+    assert card.headers["content-type"].startswith("application/json")
+    assert data["name"] == "SatsForge L402 Web Tools API"
+    assert data["version"] == "1.1.1"
+    assert data["url"] == PUBLIC_BASE
+    assert data["provider"] == {
+        "organization": "SatsForge Labs",
+        "url": "https://github.com/satsforge-labs/satsforge-l402-api",
+    }
+    assert data["capabilities"] == {
+        "streaming": False,
+        "pushNotifications": False,
+        "stateTransitionHistory": False,
+    }
+    assert data["defaultInputModes"] == ["application/json"]
+    assert data["defaultOutputModes"] == ["application/json"]
+    auth = data["authentication"]
+    assert auth["free_tier"]["calls_per_window"] == 5
+    assert auth["free_tier"]["window_seconds"] == 86_400
+    assert auth["l402"]["challenge_status"] == 402
+    assert auth["l402"]["single_use"] is True
+    assert auth["l402"]["authorization_header"] == "Authorization: L402 <macaroon>:<preimage>"
+    assert auth["prepaid"]["endpoint"] == f"{PUBLIC_BASE}/v1/topup"
+    assert auth["prepaid"]["amounts_sats"] == [100, 500, 5000]
+    assert auth["prepaid"]["multi_use"] is True
+    expected_skills = {
+        "clean_markdown": ("/v1/clean-markdown", 10),
+        "extract_metadata": ("/v1/extract-metadata", 5),
+        "render_extract": ("/v1/render-extract", 35),
+        "web_search": ("/v1/web-search", 20),
+        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+    }
+    skills = {skill["id"]: skill for skill in data["skills"]}
+    assert list(skills) == list(expected_skills)
+    for skill_id, (path, price) in expected_skills.items():
+        skill = skills[skill_id]
+        assert skill["endpoint"] == f"{PUBLIC_BASE}{path}"
+        assert skill["method"] == "POST"
+        assert skill["price_sats"] == price
+        assert isinstance(skill["description"], str) and skill["description"]
+        assert skill["inputSchema"]["type"] == "object"
+        assert skill["examples"] and isinstance(skill["examples"][0], str)
+        assert isinstance(skill["input_example"], dict) and skill["input_example"]
+    assert index["discovery"]["agent_card"] == f"{PUBLIC_BASE}/.well-known/agent.json"
+    assert f"{PUBLIC_BASE}/.well-known/agent.json" in llms
+    assert f"{PUBLIC_BASE}/.well-known/agent-card.json" in llms
+    assert "/.well-known/agent.json" in schema["paths"]
+    assert "/.well-known/agent-card.json" in schema["paths"]
+    assert "/robots.txt" in schema["paths"]
+    assert "/pricing" in schema["paths"]
+    assert "/v1/models" in schema["paths"]
+
+
+def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> None:
+    settings = make_free_settings(tmp_path)
+    converter = SatsEurConverter(80_000.0, tickers=())
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter)
+    with TestClient(app) as client:
+        primary = client.get("/pricing")
+        alias = client.get("/api/pricing")
+    assert primary.status_code == 200 and alias.status_code == 200
+    assert primary.json() == alias.json()
+    data = primary.json()
+    assert data["currency"] == "sat"
+    assert data["btc_eur_rate"] == 80_000.0
+    assert data["btc_eur_rate_source"] == "fallback"
+    assert data["free_tier"]["calls_per_window"] == 5
+    assert data["free_tier"]["window_seconds"] == 86_400
+    endpoints = {item["path"]: item for item in data["endpoints"]}
+    expected = {
+        "/v1/clean-markdown": 10,
+        "/v1/extract-metadata": 5,
+        "/v1/render-extract": 35,
+        "/v1/web-search": 20,
+        "/v1/dns-ssl-audit": 15,
+    }
+    assert set(endpoints) == set(expected)
+    for path, price in expected.items():
+        item = endpoints[path]
+        assert item["price_sats"] == price
+        assert item["estimated_eur"] == pytest.approx(price * 80_000.0 / 100_000_000.0)
+        assert item["endpoint"] == f"{PUBLIC_BASE}{path}"
+    topup = data["prepaid_topup"]
+    assert topup["endpoint"] == f"{PUBLIC_BASE}/v1/topup"
+    assert topup["amounts_sats"] == [100, 500, 5000]
+    assert [tier["amount_sats"] for tier in topup["tiers"]] == [100, 500, 5000]
+    for tier in topup["tiers"]:
+        assert tier["estimated_eur"] == pytest.approx(tier["amount_sats"] * 80_000.0 / 100_000_000.0)
+
+
+def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        models = client.get("/v1/models")
+        alias = client.get("/api/models")
+    assert models.status_code == 200 and alias.status_code == 200
+    assert models.json() == alias.json()
+    assert models.headers["cache-control"] == "no-store"
+    data = models.json()
+    assert data["object"] == "list"
+    entries = data["data"]
+    assert len(entries) == 5
+    by_id = {entry["id"]: entry for entry in entries}
+    expected = {
+        "clean_markdown": ("/v1/clean-markdown", 10),
+        "extract_metadata": ("/v1/extract-metadata", 5),
+        "render_extract": ("/v1/render-extract", 35),
+        "web_search": ("/v1/web-search", 20),
+        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+    }
+    assert list(by_id) == list(expected)
+    for tool_id, (path, price) in expected.items():
+        entry = by_id[tool_id]
+        assert entry["object"] == "model"
+        assert entry["owned_by"] == "satsforge-labs"
+        assert entry["endpoint"] == f"{PUBLIC_BASE}{path}"
+        assert entry["price_sats"] == price
+        assert isinstance(entry["created"], int)
+
+
+async def test_plain_http_proxy_blocks_keepalive_pipelining_and_host_smuggling() -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    proxy = SafeBrowserProxy(make_resolver({}, mutable=table), connect_timeout=1.0)
+    port = await proxy.start()
+    opened: list[tuple[str, int]] = []
+
+    class RecordingWriter:
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            self.data.extend(chunk)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    upstream_writer = RecordingWriter()
+    raw_response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+
+    async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        opened.append((ip, upstream_port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw_response)
+        # No EOF on purpose: the proxy must stop after Content-Length and close the socket.
+        return reader, upstream_writer
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            smuggled = (
+                "GET http://public.test/first HTTP/1.1\r\n"
+                "Host: spoofed.internal\r\n"
+                "Connection: keep-alive, X-Remove-Me\r\n"
+                "X-Remove-Me: secret\r\n"
+                "Proxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic c2VjcmV0\r\n"
+                "X-Keep: yes\r\n\r\n"
+                "GET http://127.0.0.1/secret HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(smuggled)
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        expected = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        assert data == expected
+        assert opened == [("93.184.216.34", 80)]
+        forwarded = bytes(upstream_writer.data)
+        assert forwarded.startswith(b"GET /first HTTP/1.1\r\n")
+        assert forwarded.count(b"GET ") == 1
+        assert b"/secret" not in forwarded and b"127.0.0.1" not in forwarded
+        assert b"Host: public.test\r\n" in forwarded
+        assert b"spoofed.internal" not in forwarded
+        assert b"Connection: close\r\n" in forwarded
+        assert b"keep-alive" not in forwarded.lower()
+        assert b"Proxy-Connection" not in forwarded and b"Proxy-Authorization" not in forwarded
+        assert b"X-Remove-Me" not in forwarded
+        assert b"X-Keep: yes\r\n" in forwarded
+        assert upstream_writer.closed is True
+
+        # Conflicting framing headers (Content-Length + Transfer-Encoding) are rejected.
+        opened.clear()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(
+                b"POST http://public.test/smuggle HTTP/1.1\r\nHost: public.test\r\n"
+                b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        assert b" 400 " in data[:20] and opened == []
+    finally:
+        await proxy.close()
+
+
+async def test_plain_http_proxy_forwards_chunked_response_and_post_body_then_closes() -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    proxy = SafeBrowserProxy(make_resolver({}, mutable=table), connect_timeout=1.0)
+    port = await proxy.start()
+    opened: list[tuple[str, int]] = []
+
+    class RecordingWriter:
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            self.data.extend(chunk)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    upstream_writer = RecordingWriter()
+    raw_response = (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    )
+
+    async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        opened.append((ip, upstream_port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw_response)
+        return reader, upstream_writer
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(
+                b"POST http://public.test/submit HTTP/1.1\r\nHost: public.test\r\n"
+                b"Content-Length: 7\r\nX-Keep: 1\r\n\r\npayload"
+            )
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        expected = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        )
+        assert data == expected
+        assert opened == [("93.184.216.34", 80)]
+        forwarded = bytes(upstream_writer.data)
+        assert forwarded.endswith(b"\r\n\r\npayload")
+        assert b"Connection: close\r\n" in forwarded
+        assert upstream_writer.closed is True
+    finally:
+        await proxy.close()
+
+
+async def test_proxy_session_byte_cap_aborts_plain_http_and_connect_sessions() -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    resolver = make_resolver({}, mutable=table)
+
+    class RecordingWriter:
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            self.data.extend(chunk)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    # Plain HTTP: the response body is cut off as soon as the session cap is exceeded.
+    proxy = SafeBrowserProxy(resolver, connect_timeout=1.0, max_session_bytes=200)
+    port = await proxy.start()
+    upstream_writer = RecordingWriter()
+    response_head = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"
+
+    async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(response_head + b"A" * 500)
+        return reader, upstream_writer
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"GET http://public.test/big HTTP/1.1\r\nHost: public.test\r\n\r\n")
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        assert proxy.exceeded is True
+        assert proxy.bytes_relayed > 200
+        assert b"Connection: close\r\n\r\n" in data
+        body = data.split(b"\r\n\r\n", 1)[1]
+        assert len(body) < 500
+        assert upstream_writer.closed is True
+    finally:
+        await proxy.close()
+
+    # CONNECT tunnel: bytes count in both directions and the tunnel closes immediately.
+    proxy2 = SafeBrowserProxy(resolver, connect_timeout=1.0, max_session_bytes=50)
+    port2 = await proxy2.start()
+    tunnel_writer = RecordingWriter()
+
+    async def fake_tunnel(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"B" * 400)
+        return reader, tunnel_writer
+
+    proxy2._open_upstream = fake_tunnel  # type: ignore[method-assign]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port2)
+        try:
+            writer.write(b"CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\n")
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        assert data == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        assert proxy2.exceeded is True
+        assert proxy2.bytes_relayed > 50
+        assert tunnel_writer.closed is True
+    finally:
+        await proxy2.close()
+
+
+async def test_renderer_aborts_media_and_rejects_byte_cap_exhausted_sessions(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"], "cdn.test": ["93.184.216.35"]}
+    harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML})
+    renderer = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_session_bytes=100),
+        make_resolver({}, mutable=table),
+        playwright_factory=harness.factory,
+    )
+    try:
+        await renderer.render("https://public.test/app")
+        route_handler = harness.routes["**/*"]
+        for url, resource_type in (
+            ("https://cdn.test/movie.mp4", "media"),
+            ("https://cdn.test/movie.mp4", "fetch"),
+            ("https://cdn.test/stream.m3u8", "xhr"),
+            ("https://cdn.test/app.js", "media"),
+            ("https://cdn.test/segment.ts", "fetch"),
+        ):
+            route = FakePlaywrightRoute(url, resource_type)
+            await route_handler(route)
+            assert route.continued is False and route.aborted == "blockedbyclient", (url, resource_type)
+        # Legitimate scripts and documents with a media-like extension are not aborted.
+        for url, resource_type in (
+            ("https://cdn.test/app.js", "script"),
+            ("https://cdn.test/audio.mp3", "script"),
+            ("https://cdn.test/docs.ts", "document"),
+        ):
+            route = FakePlaywrightRoute(url, resource_type)
+            await route_handler(route)
+            assert route.continued is True and route.aborted is None, (url, resource_type)
+    finally:
+        await renderer.close()
+
+    # A session over the proxy byte cap surfaces as a clean upstream error.
+    created: list[SafeBrowserProxy] = []
+
+    def proxy_factory(resolver: SafeResolver) -> SafeBrowserProxy:
+        proxy = SafeBrowserProxy(resolver, connect_timeout=1.0, max_session_bytes=100)
+        created.append(proxy)
+        return proxy
+
+    def on_goto(page: Any, harness_obj: Any) -> None:
+        created[-1]._account(10_000)
+
+    cap_harness = FakePlaywrightHarness({"on_goto": on_goto})
+    cap_renderer = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_session_bytes=100),
+        make_resolver({}, mutable=table),
+        playwright_factory=cap_harness.factory,
+        proxy_factory=proxy_factory,
+    )
+    try:
+        with pytest.raises(UpstreamTooLargeError) as exc_info:
+            await cap_renderer.render("https://public.test/app")
+        assert "byte limit" in exc_info.value.message
+        assert created[-1].exceeded is True
+        assert cap_harness.closed_context is True
+    finally:
+        await cap_renderer.close()
+
+    # When Chromium drops the connection because of the cap, it is still mapped to the cap error.
+    created2: list[SafeBrowserProxy] = []
+
+    def proxy_factory2(resolver: SafeResolver) -> SafeBrowserProxy:
+        proxy = SafeBrowserProxy(resolver, connect_timeout=1.0, max_session_bytes=100)
+        created2.append(proxy)
+        return proxy
+
+    def on_goto2(page: Any, harness_obj: Any) -> None:
+        created2[-1]._account(10_000)
+
+    cap_harness2 = FakePlaywrightHarness({"on_goto": on_goto2, "goto_error": RuntimeError("net::ERR_EMPTY_RESPONSE")})
+    cap_renderer2 = PlaywrightRenderer(
+        make_settings(tmp_path, render_max_session_bytes=100),
+        make_resolver({}, mutable=table),
+        playwright_factory=cap_harness2.factory,
+        proxy_factory=proxy_factory2,
+    )
+    try:
+        with pytest.raises(UpstreamTooLargeError):
+            await cap_renderer2.render("https://public.test/app")
+        assert created2[-1].exceeded is True
+    finally:
+        await cap_renderer2.close()
+
+
+def test_render_byte_cap_and_media_protection_preserve_fair_billing(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    exceed = [True]
+
+    def setup(settings_dir: Path) -> tuple[Any, FakePlaywrightHarness]:
+        settings = make_settings(settings_dir, free_calls_per_window=1, render_max_session_bytes=100)
+        proxies: list[SafeBrowserProxy] = []
+
+        def proxy_factory(resolver: SafeResolver) -> SafeBrowserProxy:
+            proxy = SafeBrowserProxy(resolver, connect_timeout=1.0, max_session_bytes=100)
+            proxies.append(proxy)
+            return proxy
+
+        def on_goto(page: Any, harness_obj: Any) -> None:
+            if exceed[0]:
+                proxies[-1]._account(10_000)
+
+        harness = FakePlaywrightHarness({"on_goto": on_goto})
+        renderer = PlaywrightRenderer(
+            settings, make_resolver({}, mutable=table), playwright_factory=harness.factory, proxy_factory=proxy_factory
+        )
+        return make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer), harness
+
+    payload = {"url": "https://public.test/app", "selectors": {"title": "h1"}}
+
+    # Free tier: an over-budget render does not use the free call.
+    app, harness = setup(tmp_path / "free")
+    with TestClient(app) as client:
+        failed = client.post("/v1/render-extract", json=payload)
+        assert failed.status_code == 502
+        assert failed.json()["error"] == "upstream_too_large"
+        assert db_rows(tmp_path / "free", "SELECT * FROM free_calls WHERE status = 'used'") == []
+        exceed[0] = False
+        ok = client.post("/v1/render-extract", json=payload)
+        assert ok.status_code == 200, ok.text
+        assert ok.headers["x-free-calls-remaining"] == "0"
+    # FastAPI lifespan shutdown closed the pooled browser cleanly.
+    assert harness.exited is True and harness.closed_browser is True
+
+    # Prepaid credit and single-use tokens are not charged on over-budget renders.
+    exceed[0] = True
+    app2, harness2 = setup(tmp_path / "prepaid")
+    with TestClient(app2) as client:
+        topup_challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        activated = client.post(
+            "/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup_challenge)
+        )
+        assert activated.status_code == 200 and activated.json()["balance_sats"] == 100
+        payment_id = macaroon_payment_id(topup_challenge)
+        failed = client.post("/v1/render-extract", json=payload, headers=auth_headers(topup_challenge))
+        assert failed.status_code == 502 and failed.json()["error"] == "upstream_too_large"
+        assert app2.state.store.prepaid_balance(payment_id) == 100
+        exceed[0] = False
+        ok = client.post("/v1/render-extract", json=payload, headers=auth_headers(topup_challenge))
+        assert ok.status_code == 200, ok.text
+        assert ok.headers["x-l402-balance-remaining"] == "65"
+        assert app2.state.store.prepaid_balance(payment_id) == 65
+
+        # Single-use token: the free call is still available, so exhaust it first.
+        assert client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}).status_code == 200
+        exceed[0] = True
+        single_challenge = request_challenge(client, "/v1/render-extract", payload)
+        failed_single = client.post(
+            "/v1/render-extract", json=payload, headers=auth_headers(single_challenge)
+        )
+        assert failed_single.status_code == 502 and failed_single.json()["error"] == "upstream_too_large"
+        assert app2.state.store.total_sats == 100
+        assert app2.state.store.is_consumed(macaroon_payment_id(single_challenge)) is False
+        exceed[0] = False
+        retried = client.post(
+            "/v1/render-extract", json=payload, headers=auth_headers(single_challenge)
+        )
+        assert retried.status_code == 200, retried.text
+        assert retried.headers["x-l402-paid-sats"] == "35"
+        assert app2.state.store.total_sats == 135
+    assert harness2.exited is True and harness2.closed_browser is True
+
+
+def test_ipv6_slash64_normalization_helpers_and_forwarded_headers() -> None:
+    assert normalize_client_ip("203.0.113.7") == "203.0.113.7"
+    assert normalize_client_ip("203.0.113.7:443") == "203.0.113.7"
+    assert normalize_client_ip("2001:db8:abcd:12:1:2:3:4") == "2001:db8:abcd:12::/64"
+    assert normalize_client_ip("2001:db8:abcd:12:ffff:ffff:ffff:ffff") == "2001:db8:abcd:12::/64"
+    assert normalize_client_ip("2001:0db8:abcd:0012::1") == "2001:db8:abcd:12::/64"
+    assert normalize_client_ip("2001:db8:abcd:13::1") == "2001:db8:abcd:13::/64"
+    assert normalize_client_ip("[2001:db8:abcd:12::5]") == "2001:db8:abcd:12::/64"
+    assert normalize_client_ip("[2001:db8:abcd:12::5]:443") == "2001:db8:abcd:12::/64"
+    assert normalize_client_ip("::ffff:203.0.113.9") == "203.0.113.9"
+    assert normalize_client_ip("unknown") is None and normalize_client_ip("") is None
+    scope = {
+        "type": "http",
+        "headers": [(b"cf-connecting-ip", b"[2001:db8:abcd:12::9]:5555")],
+        "client": ("10.0.0.1", 1234),
+    }
+    assert get_client_ip(scope, True) == "2001:db8:abcd:12::/64"
+    scope_xff = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.1, [2001:db8:abcd:77::1]:443")],
+        "client": ("10.0.0.1", 1234),
+    }
+    assert get_client_ip(scope_xff, True) == "2001:db8:abcd:77::/64"
+    # A valid X-Forwarded-For hop takes precedence over a client-supplied CF-Connecting-IP.
+    scope_spoof = {
+        "type": "http",
+        "headers": [
+            (b"x-forwarded-for", b"203.0.113.5, 2001:db8:abcd:31::1"),
+            (b"cf-connecting-ip", b"198.51.100.9"),
+        ],
+        "client": ("10.0.0.1", 1234),
+    }
+    assert get_client_ip(scope_spoof, True) == "2001:db8:abcd:31::/64"
+    ipv4_scope = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"10.0.0.1, 203.0.113.7:8080")],
+        "client": ("10.0.0.1", 1234),
+    }
+    assert get_client_ip(ipv4_scope, True) == "203.0.113.7"
+    untrusted = {
+        "type": "http",
+        "headers": [(b"cf-connecting-ip", b"203.0.113.8")],
+        "client": ("198.51.100.4", 1234),
+    }
+    assert get_client_ip(untrusted, False) == "198.51.100.4"
+
+
+def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path / "rate",
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60,
+        trust_proxy_headers=True,
+    )
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        ip_a = {"X-Forwarded-For": "203.0.113.99, 2001:db8:abcd:12::1"}
+        same_prefix = {
+            "X-Forwarded-For": "203.0.113.250, 2001:db8:abcd:12:ffff::9999",
+            "CF-Connecting-IP": "198.51.100.55",
+        }
+        other_prefix = {"CF-Connecting-IP": "2001:db8:abcd:13::1"}
+        assert client.get("/healthz", headers=ip_a).status_code == 200
+        assert client.get("/healthz", headers=same_prefix).status_code == 200
+        shared_limit = client.get(
+            "/healthz",
+            headers={
+                "X-Forwarded-For": "203.0.113.7, [2001:db8:abcd:12::7]:443",
+                "CF-Connecting-IP": "198.51.100.66",
+            },
+        )
+        assert shared_limit.status_code == 429
+        assert shared_limit.headers["x-ratelimit-remaining"] == "0"
+        assert client.get("/healthz", headers=other_prefix).status_code == 200
+
+        # IPv4 stays a /32 bucket: each address has its own limit.
+        for ip in ("203.0.113.10", "203.0.113.10"):
+            assert client.get("/healthz", headers={"CF-Connecting-IP": ip}).status_code == 200
+        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.10"}).status_code == 429
+        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.11"}).status_code == 200
+
+    # SQLite free-tier store normalizes IPv6 to /64 before storing or checking.
+    folder = tmp_path / "store"
+    store = StateStore(folder / "api_state.db", free_calls_per_window=1)
+    store.initialize()
+    try:
+        assert store.reserve_free_call("2001:db8:abcd:20::1") is not None
+        assert db_rows(folder, "SELECT client_ip FROM free_calls")[0]["client_ip"] == "2001:db8:abcd:20::/64"
+        assert store.reserve_free_call("2001:db8:abcd:20::9999") is None
+        assert store.reserve_free_call("2001:db8:abcd:21::1") is not None
+    finally:
+        store.close()
+    folder_v4 = tmp_path / "store_v4"
+    store_v4 = StateStore(folder_v4 / "api_state.db", free_calls_per_window=1)
+    store_v4.initialize()
+    try:
+        assert store_v4.reserve_free_call("203.0.113.5") is not None
+        assert store_v4.reserve_free_call("203.0.113.6") is not None
+        assert store_v4.reserve_free_call("203.0.113.5") is None
+    finally:
+        store_v4.close()
+
+
+async def test_alby_nwc_timeout_is_hard_closed_and_returns_503_without_leaking_url(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret = "f" * 64
+    nwc_url = f"nostr+walletconnect://{'a' * 64}?relay=wss%3A%2F%2Frelay.example&secret={secret}"
+    shutdown_events: list[str] = []
+
+    class HangingClient:
+        async def shutdown(self) -> None:
+            shutdown_events.append("shutdown")
+
+    class HangingNwc:
+        async def make_invoice(self, request: Any) -> Any:
+            await asyncio.Event().wait()
+
+        async def lookup_invoice(self, request: Any) -> Any:
+            await asyncio.Event().wait()
+
+        def client(self) -> HangingClient:
+            return HangingClient()
+
+    class FakeUri:
+        @staticmethod
+        def parse(uri: str) -> str:
+            return uri
+
+    class FakeBuilder:
+        def __init__(self, uri: Any) -> None:
+            self.uri = uri
+
+        def build(self) -> HangingNwc:
+            return HangingNwc()
+
+    class FakeSdk:
+        NostrWalletConnectUri = FakeUri
+        NostrWalletConnectBuilder = staticmethod(lambda uri: FakeBuilder(uri))
+        MakeInvoiceRequest = staticmethod(lambda **kwargs: SimpleNamespace(**kwargs))
+        LookupInvoiceRequest = staticmethod(lambda **kwargs: SimpleNamespace(**kwargs))
+
+    backend = AlbyNwcBackend(nwc_url, sdk=FakeSdk, timeout_seconds=0.05)
+    started = time.monotonic()
+    with pytest.raises(LightningTimeoutError) as exc_info:
+        await backend.create_invoice(amount_sats=10, memo="x", expiry_seconds=600)
+    assert time.monotonic() - started < 1.0
+    assert exc_info.value.reason == "lightning_backend_timeout"
+    assert nwc_url not in str(exc_info.value) and secret not in str(exc_info.value)
+    assert shutdown_events
+
+    shutdown_events.clear()
+    with pytest.raises(LightningTimeoutError) as lookup_exc:
+        await backend.get_payment_status(TEST_PAYMENT_HASH)
+    assert lookup_exc.value.reason == "lightning_backend_timeout"
+    assert shutdown_events
+    assert nwc_url not in str(lookup_exc.value) and secret not in str(lookup_exc.value)
+
+    settings = make_prod_settings(
+        tmp_path,
+        lightning_provider="alby_nwc",
+        alby_nwc_url=SecretStr(nwc_url),
+        nwc_timeout_seconds=1.0,
+    )
+    api_backend = AlbyNwcBackend(nwc_url, sdk=FakeSdk, timeout_seconds=0.05)
+    app = make_app(settings, lightning_backend=api_backend, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with caplog.at_level(logging.WARNING):
+        with TestClient(app) as client:
+            response = client.post("/v1/clean-markdown", json={"url": "https://example.com/article"})
+            assert response.status_code == 503
+            data = response.json()
+            assert data["error"] == "lightning_unavailable"
+            assert data["reason"] == "lightning_backend_timeout"
+            assert response.headers["retry-after"] == "5"
+            assert response.headers["cache-control"] == "no-store"
+            combined = response.text + str(dict(response.headers))
+            assert nwc_url not in combined and secret not in combined
+            assert "nostr+walletconnect" not in combined
+
+            now = int(time.time())
+            payment_id = uuid.uuid4().hex
+            macaroon = make_macaroon(
+                f"l402:{payment_id}",
+                {
+                    "kind": "prepaid",
+                    "payment_id": payment_id,
+                    "payment_hash": TEST_PAYMENT_HASH,
+                    "amount_sats": "100",
+                    "resource": "prepaid",
+                    "expires_at": str(now + 3600),
+                    "invoice_expires_at": str(now + 600),
+                },
+            )
+            auth_header = {"Authorization": f"L402 {macaroon}:{TEST_PREIMAGE}"}
+            topup = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_header)
+            assert topup.status_code == 503
+            assert topup.json()["reason"] == "lightning_backend_timeout"
+            assert nwc_url not in topup.text and secret not in topup.text
+            assert app.state.store.prepaid_status(payment_id) is None
+            retry = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_header)
+            assert retry.status_code == 503
+            assert retry.json()["reason"] == "lightning_backend_timeout"
+    assert nwc_url not in caplog.text and secret not in caplog.text
+    assert "nostr+walletconnect" not in caplog.text
+
+
+def test_search_auto_prefers_brave_and_filters_unsafe_results(tmp_path: Path) -> None:
+    brave_key = "brave-secret-key-123"
+    calls: list[tuple[str, str, dict[str, str], Any]] = []
+
+    def api_handler(method: str, url: str, headers: dict[str, str], payload: Any) -> RawResponse:
+        calls.append((method, url, headers, payload))
+        return _search_json(
+            200,
+            {
+                "web": {
+                    "results": [
+                        {"title": "Brave One", "url": "https://brave.example/one", "description": "First result"},
+                        {"title": "Loopback", "url": "http://127.0.0.1/admin", "description": "blocked"},
+                        {"title": "Metadata", "url": "http://169.254.169.254/latest/meta-data/", "description": "x"},
+                        {"title": "Mapped", "url": "http://[::ffff:127.0.0.1]/", "description": "x"},
+                        {"title": "File", "url": "file:///etc/passwd", "description": "x"},
+                        {"title": "Brave Dup", "url": "https://brave.example/one", "description": "dup"},
+                        {"title": "Brave Two", "url": "https://brave.example/two", "description": "Second result"},
+                    ]
+                }
+            },
+        )
+
+    fetcher = ProviderFetcher(api_handler=api_handler, html=DDG_LITE_HTML)
+    settings = make_settings(
+        tmp_path,
+        search_backend="auto",
+        brave_search_api_key=SecretStr(brave_key),
+        tavily_api_key=SecretStr("tavily-key"),
+    )
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"query": "bitcoin l402", "max_results": 5}
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/web-search", payload)
+        response = client.post("/v1/web-search", json=payload, headers=auth_headers(challenge))
+    assert response.status_code == 200, response.text
+    assert brave_key not in response.text
+    data = response.json()
+    assert data["backend"] == "brave"
+    assert data["result_count"] == 2
+    assert [item["url"] for item in data["results"]] == ["https://brave.example/one", "https://brave.example/two"]
+    assert data["results"][0]["title"] == "Brave One" and data["results"][0]["snippet"] == "First result"
+    assert [item["rank"] for item in data["results"]] == [1, 2]
+    assert len(calls) == 1 and len(fetcher.calls) == 0
+    method, url, headers, _payload = calls[0]
+    assert method == "GET"
+    assert url.startswith("https://api.search.brave.com/res/v1/web/search?")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    assert query["q"] == ["bitcoin l402"] and query["count"] == ["5"]
+    assert headers["X-Subscription-Token"] == brave_key
+
+
+async def test_search_auto_falls_back_across_providers_on_outages() -> None:
+    brave_key = "brave-key-secret"
+    tavily_key = "tavily-key-secret"
+
+    # 1) Brave 429 -> Tavily 200 (with POST payload, bearer token and SSRF filtering).
+    api_calls: list[tuple[str, str, dict[str, str], Any]] = []
+
+    def handler_429(method: str, url: str, headers: dict[str, str], payload: Any) -> RawResponse:
+        api_calls.append((method, url, headers, payload))
+        if "brave" in url:
+            return _search_json(429, {"error": "rate limited"})
+        return _search_json(
+            200,
+            {
+                "results": [
+                    {"title": "Tavily One", "url": "https://tavily.example/one", "content": "Tavily snippet"},
+                    {"title": "Private", "url": "http://10.0.0.5/internal", "content": "blocked"},
+                    {"title": "Tavily Two", "url": "https://tavily.example/two", "content": "Second"},
+                ]
+            },
+        )
+
+    fetcher = ProviderFetcher(api_handler=handler_429, html=DDG_LITE_HTML)
+    service = WebSearchService(fetcher, backend="auto", brave_api_key=brave_key, tavily_api_key=tavily_key)
+    hits, backend = await service.search_with_backend("l402 api", 5)
+    assert backend == "tavily"
+    assert [hit.url for hit in hits] == ["https://tavily.example/one", "https://tavily.example/two"]
+    assert hits[0].title == "Tavily One" and hits[0].snippet == "Tavily snippet"
+    assert [call[0] for call in api_calls] == ["GET", "POST"]
+    assert "brave" in api_calls[0][1] and api_calls[1][1] == "https://api.tavily.com/search"
+    assert api_calls[1][2]["Authorization"] == f"Bearer {tavily_key}"
+    assert api_calls[1][3]["api_key"] == tavily_key
+    assert api_calls[1][3]["query"] == "l402 api" and api_calls[1][3]["max_results"] == 5
+    assert fetcher.calls == []
+
+    # 2) Brave 503 + Tavily network timeout -> DuckDuckGo Lite.
+    def handler_fail(method: str, url: str, headers: dict[str, str], payload: Any) -> Any:
+        if "brave" in url:
+            return _search_json(503, {})
+        raise UpstreamTimeoutError("upstream timeout")
+
+    lite_fetcher = ProviderFetcher(api_handler=handler_fail, html=DDG_LITE_HTML)
+    service2 = WebSearchService(lite_fetcher, backend="auto", brave_api_key=brave_key, tavily_api_key=tavily_key)
+    hits2, backend2 = await service2.search_with_backend("l402", 5)
+    assert backend2 == "duckduckgo_lite"
+    assert [hit.url for hit in hits2] == ["https://lite.example/one", "https://lite.example/three"]
+    assert len(lite_fetcher.api_calls) == 2
+    assert lite_fetcher.calls[0]["url"].startswith("https://lite.duckduckgo.com/lite/?q=l402")
+
+    # 3) Brave timeout -> DuckDuckGo Lite when no Tavily key is configured.
+    def handler_timeout(method: str, url: str, headers: dict[str, str], payload: Any) -> Any:
+        raise UpstreamTimeoutError("timeout")
+
+    fetcher4 = ProviderFetcher(api_handler=handler_timeout, html=DDG_LITE_HTML)
+    service4 = WebSearchService(fetcher4, backend="auto", brave_api_key=brave_key)
+    _hits4, backend4 = await service4.search_with_backend("x", 5)
+    assert backend4 == "duckduckgo_lite"
+    assert len(fetcher4.api_calls) == 1
+
+    # 4) No provider keys -> DuckDuckGo Lite challenge, then DuckDuckGo HTML.
+    challenge = (
+        "<html><body>Unfortunately, bots use DuckDuckGo too. "
+        "Please complete the following challenge.</body></html>"
+    )
+
+    def fetch_challenge_then_html(url: str) -> FetchedPage:
+        if "lite.duckduckgo.com" in url:
+            return FetchedPage(url, url, 200, "text/html", challenge, len(challenge))
+        return FetchedPage(url, url, 200, "text/html", DDG_HTML, len(DDG_HTML))
+
+    fetcher3 = ProviderFetcher(fetch_handler=fetch_challenge_then_html)
+    service3 = WebSearchService(fetcher3, backend="auto")
+    hits3, backend3 = await service3.search_with_backend("l402", 5)
+    assert backend3 == "duckduckgo_html"
+    assert [hit.url for hit in hits3] == [
+        "https://example.com/alpha?x=1",
+        "https://example.org/beta",
+        "https://example.net/gamma?a=1&b=2",
+    ]
+    assert fetcher3.api_calls == []
+    assert len(fetcher3.calls) == 2
+
+    # 5) Explicit DuckDuckGo backends keep their old behaviour and never call providers.
+    explicit_fetcher = ProviderFetcher(api_handler=handler_fail, html=DDG_LITE_HTML)
+    explicit = WebSearchService(
+        explicit_fetcher, backend="duckduckgo_lite", brave_api_key=brave_key, tavily_api_key=tavily_key
+    )
+    _explicit_hits, explicit_backend = await explicit.search_with_backend("l402", 5)
+    assert explicit_backend == "duckduckgo_lite"
+    assert explicit_fetcher.api_calls == []
+
+
+def test_search_bot_challenges_raise_clean_error_and_preserve_fair_billing(tmp_path: Path) -> None:
+    lite_challenge = (
+        "<html><body>Unfortunately, bots use DuckDuckGo too. "
+        "Please complete the following challenge.</body></html>"
+    )
+    html_challenge = (
+        "<html><body><form id='challenge-form'>Please verify you are human (captcha)</form></body></html>"
+    )
+    blocked = [True]
+
+    def fetch_handler(url: str) -> FetchedPage:
+        if blocked[0]:
+            page = lite_challenge if "lite.duckduckgo.com" in url else html_challenge
+            return FetchedPage(url, url, 200, "text/html", page, len(page))
+        return FetchedPage(url, url, 200, "text/html", DDG_LITE_HTML, len(DDG_LITE_HTML))
+
+    fetcher = ProviderFetcher(fetch_handler=fetch_handler)
+    settings = make_free_settings(tmp_path, free_calls_per_window=1, search_backend="auto")
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"query": "l402", "max_results": 3}
+    with TestClient(app) as client:
+        failed = client.post("/v1/web-search", json=payload)
+        assert failed.status_code == 502
+        assert failed.json()["error"] == "search_upstream_failed"
+        assert db_rows(tmp_path, "SELECT * FROM free_calls WHERE status = 'used'") == []
+        blocked[0] = False
+        ok = client.post("/v1/web-search", json=payload)
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["backend"] == "duckduckgo_lite"
+        assert ok.headers["x-free-calls-remaining"] == "0"
+    # A valid result page that mentions "captcha" in its results is still accepted.
+    hits, recognized = parse_lite_results(
+        "<html><body><table><tr><td>"
+        "<a class='result-link' href='https://captcha.example/'>Captcha Solver</a>"
+        "</td></tr><tr><td class='result-snippet'>Solve captcha</td></tr>"
+        "</table></body></html>",
+        5,
+    )
+    assert recognized is True
+    assert [hit.url for hit in hits] == ["https://captcha.example/"]
+
+
+def test_search_provider_failures_do_not_leak_api_keys(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    brave_key = "brave-super-secret-value"
+    tavily_key = "tavily-super-secret-value"
+
+    def handler(method: str, url: str, headers: dict[str, str], payload: Any) -> RawResponse:
+        return _search_json(500 if "brave" in url else 503, {"error": f"bad key {brave_key} {tavily_key}"})
+
+    fetcher = ProviderFetcher(api_handler=handler, html="<html><body>blocked</body></html>")
+    settings = make_settings(
+        tmp_path,
+        search_backend="auto",
+        brave_search_api_key=SecretStr(brave_key),
+        tavily_api_key=SecretStr(tavily_key),
+    )
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
+    payload = {"query": "secret test"}
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app) as client:
+            challenge = request_challenge(client, "/v1/web-search", payload)
+            response = client.post("/v1/web-search", json=payload, headers=auth_headers(challenge))
+    assert response.status_code == 502
+    assert response.json()["error"] == "search_upstream_failed"
+    combined = response.text + str(dict(response.headers))
+    assert brave_key not in combined and tavily_key not in combined
+    assert brave_key not in caplog.text and tavily_key not in caplog.text
+    # Fair billing: the unused single-use token is not consumed.
+    assert app.state.store.is_consumed(macaroon_payment_id(challenge)) is False
+    assert app.state.store.total_sats == 0
+
+
+async def test_pooled_renderer_reuses_warm_browser_and_isolates_contexts(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    seen_cookies: list[dict[str, str]] = []
+
+    def on_goto(page: Any, harness: Any) -> None:
+        seen_cookies.append(dict(page.context.cookies))
+        page.context.cookies["session"] = f"secret-{len(seen_cookies)}"
+
+    settings = make_settings(tmp_path, render_max_uses=25, render_max_concurrency=2)
+    harness = FakePlaywrightHarness({"on_goto": on_goto})
+    renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+    try:
+        first = await renderer.render("https://public.test/one")
+        second = await renderer.render("https://public.test/two")
+        assert first.url == "https://public.test/one" and second.url == "https://public.test/two"
+        assert len(harness.launches) == 1  # one warm Chromium process
+        assert len(harness.contexts) == 2
+        assert harness.contexts[0] is not harness.contexts[1]
+        assert seen_cookies == [{}, {}]  # nothing leaks from request 1 into request 2
+        assert all(ctx.closed for ctx in harness.contexts)
+        assert harness.browser_closes == 0
+        assert harness.closed_browser is False
+        # The context is still closed when navigation fails; the warm browser survives.
+        harness.config["goto_error"] = RuntimeError("net::ERR_FAILED")
+        with pytest.raises(RenderError):
+            await renderer.render("https://public.test/boom")
+        assert harness.contexts[-1].closed is True
+        del harness.config["goto_error"]
+        await renderer.render("https://public.test/three")
+        assert len(harness.launches) == 1
+        assert len(harness.contexts) == 4
+    finally:
+        await renderer.close()
+    assert harness.exited is True and harness.closed_browser is True
+
+
+async def test_pooled_renderer_recycles_after_max_uses_and_respawns_after_disconnect(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    settings = make_settings(tmp_path, render_max_uses=2, render_max_concurrency=2)
+    harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML})
+    renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+    try:
+        for _ in range(2):
+            await renderer.render("https://public.test/app")
+        assert len(harness.launches) == 1 and harness.context_closes == 2
+        await renderer.render("https://public.test/app")  # third context -> recycle
+        assert len(harness.launches) == 2
+        assert harness.launches[0].closed is True
+        assert harness.launches[1].closed is False
+        assert harness.browser_closes == 1
+
+        # Disconnect event: the next render respawns the Chromium process immediately.
+        harness.launches[1].disconnect()
+        await renderer.render("https://public.test/app")
+        assert len(harness.launches) == 3
+        assert harness.launches[1].closed is True
+        assert harness.launches[2].closed is False
+
+        # Silent crash (is_connected() is False without an event) is detected too.
+        harness.launches[2].connected = False
+        await renderer.render("https://public.test/app")
+        assert len(harness.launches) == 4
+        assert harness.launches[2].closed is True
+        assert harness.launches[3].closed is False
+        assert harness.browser_closes == 3
+    finally:
+        await renderer.close()
+    assert harness.browser_closes == 4
+    assert harness.exited is True
+    # Every launch used the hardened flags (each context adds its own proxy).
+    args = harness.launch_kwargs["args"]
+    assert harness.launch_kwargs["chromium_sandbox"] is True
+    assert "--js-flags=--max-old-space-size=256" in args
+    assert "--disable-dev-shm-usage" in args
+    assert "--proxy-bypass-list=<-loopback>" in args
+    assert all("--proxy-server" not in str(arg) for arg in args)
+    assert harness.context_kwargs["proxy"]["bypass"] == "<-loopback>"
+    assert harness.context_kwargs["permissions"] == []
+
+
+async def test_pooled_renderer_enforces_concurrency_limit(tmp_path: Path) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    settings = make_settings(tmp_path, render_max_concurrency=1, render_max_uses=25)
+    harness = FakePlaywrightHarness({"goto_delay": 0.03})
+    renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+    try:
+        results = await asyncio.gather(*(renderer.render("https://public.test/app") for _ in range(3)))
+        assert len(results) == 3
+        assert harness.max_active_gotos == 1
+        assert len(harness.launches) == 1
+        assert len(harness.contexts) == 3
+    finally:
+        await renderer.close()
+
+    settings2 = make_settings(tmp_path / "two", render_max_concurrency=2, render_max_uses=25)
+    harness2 = FakePlaywrightHarness({"goto_delay": 0.05})
+    renderer2 = PlaywrightRenderer(settings2, make_resolver({}, mutable=table), playwright_factory=harness2.factory)
+    try:
+        await asyncio.gather(*(renderer2.render("https://public.test/app") for _ in range(4)))
+        assert harness2.max_active_gotos == 2
+        assert len(harness2.launches) == 1
+    finally:
+        await renderer2.close()
+
+
+def test_lifespan_shutdown_closes_pooled_browser_and_checkpoints_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    settings = make_settings(tmp_path)
+    harness = FakePlaywrightHarness({"html": JS_RENDERED_HTML})
+    renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+    checkpoint_calls: list[Any] = []
+    original_checkpoint = StateStore.checkpoint
+
+    def spy_checkpoint(self: StateStore) -> tuple[int, int, int] | None:
+        result = original_checkpoint(self)
+        checkpoint_calls.append(result)
+        return result
+
+    monkeypatch.setattr(StateStore, "checkpoint", spy_checkpoint)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer)
+    with TestClient(app) as client:
+        rendered = client.portal.call(renderer.render, "https://public.test/app")
+        assert rendered.status_code == 200
+        assert len(harness.launches) == 1
+        assert harness.closed_browser is False
+    assert harness.exited is True and harness.closed_browser is True
+    assert checkpoint_calls and checkpoint_calls[-1] is not None
+
+
+def test_http_hardening_headers_l402_hints_and_no_store(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+
+    def assert_security_headers(response: Any) -> None:
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["referrer-policy"] == "no-referrer"
+        assert "camera=()" in response.headers["permissions-policy"]
+
+    with TestClient(app) as client:
+        for path in ("/", "/healthz", "/llms.txt", "/robots.txt", "/.well-known/agent.json", "/pricing", "/v1/models"):
+            response = client.get(path)
+            assert response.status_code == 200, path
+            assert_security_headers(response)
+        assert client.get("/v1/models").headers["cache-control"] == "no-store"
+        for path, payload, price in (
+            ("/v1/clean-markdown", {"url": "https://example.com/a"}, 10),
+            ("/v1/extract-metadata", {"url": "https://example.com/a"}, 5),
+            ("/v1/dns-ssl-audit", {"domain": "example.com"}, 15),
+            ("/v1/web-search", {"query": "l402"}, 20),
+            ("/v1/render-extract", {"url": "https://example.com/app"}, 35),
+        ):
+            response = client.post(path, json=payload)
+            assert response.status_code == 402, path
+            assert_security_headers(response)
+            assert response.headers["cache-control"] == "no-store"
+            assert response.headers["x-l402-price-sats"] == str(price), path
+            assert response.headers["x-l402-topup-url"] == f"{PUBLIC_BASE}/v1/topup"
+            assert response.headers["www-authenticate"].startswith('L402 macaroon="')
+        topup = client.post("/v1/topup", json={"amount_sats": 500})
+        assert topup.status_code == 402
+        assert topup.headers["x-l402-price-sats"] == "500"
+        assert topup.headers["x-l402-topup-url"] == f"{PUBLIC_BASE}/v1/topup"
+        assert topup.headers["cache-control"] == "no-store"
+        assert_security_headers(topup)
+        payload = {"url": "https://example.com/a"}
+        paid = client.post(
+            "/v1/clean-markdown", json=payload, headers=auth_headers(request_challenge(client, "/v1/clean-markdown", payload))
+        )
+        assert paid.status_code == 200, paid.text
+        assert paid.headers["cache-control"] == "no-store"
+        assert_security_headers(paid)
+
+    # Free-tier validation failure on /v1/* is also no-store with the security headers.
+    free_app = make_app(make_free_settings(tmp_path / "free"), fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(free_app) as client:
+        blocked = client.post("/v1/clean-markdown", json={"url": "http://127.0.0.1/secret"})
+        assert blocked.status_code == 403
+        assert blocked.headers["cache-control"] == "no-store"
+        assert_security_headers(blocked)
+
+
+def test_sqlite_quick_check_fails_fast_on_corruption_and_wal_checkpoint_runs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    healthy = StateStore(tmp_path / "healthy.db", free_calls_per_window=5)
+    healthy.initialize()
+    result = healthy.checkpoint()
+    assert result is not None and len(result) == 3
+    healthy.close()
+    # Closing an uninitialised store is a safe no-op and creates no database file.
+    never = StateStore(tmp_path / "never.db", free_calls_per_window=5)
+    never.close()
+    assert not (tmp_path / "never.db").exists()
+
+    bad_path = tmp_path / "corrupt" / "api_state.db"
+    bad_path.parent.mkdir(parents=True)
+    store = StateStore(bad_path, free_calls_per_window=5)
+    store.initialize()
+    connection = sqlite3.connect(str(bad_path))
+    connection.execute("PRAGMA journal_mode = DELETE")
+    connection.execute("INSERT INTO meta(key, value) VALUES('blob', ?)", ("x" * 300_000,))
+    connection.commit()
+    connection.close()
+    data = bytearray(bad_path.read_bytes())
+    assert len(data) > 16_384
+    for offset in range(4096, len(data), 4096):
+        data[offset : offset + 512] = b"\xff" * 512
+    bad_path.write_bytes(bytes(data))
+
+    bad_store = StateStore(bad_path, free_calls_per_window=5)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="app.revenue"):
+        with pytest.raises(StateStoreError):
+            bad_store.initialize()
+    assert "quick_check" in caplog.text.lower()
+    # FastAPI startup fails fast on the corrupted database instead of serving traffic.
+    settings = make_settings(tmp_path / "corrupt-app", state_db_path=bad_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with pytest.raises(StateStoreError):
+        with TestClient(app):
+            pass
+
+
+async def test_red_team_ipv6_mapped_ipv4_and_redirect_chains_are_blocked() -> None:
+    for url in (
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:10.0.0.1]/",
+        "http://[::7f00:1]/",
+        "http://[64:ff9b::7f00:1]/",
+    ):
+        with pytest.raises(SSRFBlockedError):
+            parse_and_validate_url(url)
+    resolver = make_resolver(
+        {},
+        mutable={
+            "mapped.test": ["::ffff:127.0.0.1"],
+            "meta.test": ["::ffff:169.254.169.254"],
+            "public.test": ["93.184.216.34"],
+        },
+    )
+    for host in ("mapped.test", "meta.test"):
+        with pytest.raises(SSRFBlockedError):
+            await resolver.resolve_public_ips(host, 80)
+    guard = BrowserRequestGuard(resolver)
+    for url in ("http://[::ffff:127.0.0.1]/", "http://mapped.test/", "https://meta.test/"):
+        allowed, reason = await guard.check_http_url(url)
+        assert allowed is False and reason != "ok", (url, reason)
+
+    proxy = SafeBrowserProxy(resolver, connect_timeout=1.0)
+    port = await proxy.start()
+    opened: list[tuple[str, int]] = []
+
+    async def fake_upstream(ip: str, upstream_port: int) -> Any:
+        opened.append((ip, upstream_port))
+        raise AssertionError("must not connect")
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+    try:
+        for payload in (
+            b"CONNECT [::ffff:127.0.0.1]:443 HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:443\r\n\r\n",
+            b"GET http://[::ffff:127.0.0.1]/secret HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET http://mapped.test/ HTTP/1.1\r\nHost: mapped.test\r\n\r\n",
+        ):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(payload)
+                await writer.drain()
+                data = await asyncio.wait_for(reader.read(), timeout=2.0)
+            finally:
+                writer.close()
+            assert b" 403 " in data[:20], (payload, data[:80])
+        assert opened == []
+    finally:
+        await proxy.close()
+
+    # Redirect chain: a public URL redirecting to an IPv4-mapped loopback address is blocked.
+    fetcher = SafeFetcher(resolver=resolver, timeout_seconds=1.0, connect_timeout_seconds=1.0)
+    responses = [RawResponse(status=302, headers={"location": "http://[::ffff:127.0.0.1]/admin"}, body=b"")]
+
+    async def fake_fetch_once(target: Any) -> RawResponse:
+        return responses.pop(0)
+
+    fetcher._fetch_once = fake_fetch_once  # type: ignore[method-assign]
+    try:
+        with pytest.raises(SSRFBlockedError):
+            await fetcher.fetch("https://public.test/start")
+    finally:
+        await fetcher.close()
+
+
+async def test_plain_http_proxy_rejects_malformed_upstream_response_framing() -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    resolver = make_resolver({}, mutable=table)
+    cases = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 99\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+    )
+
+    class RecordingWriter:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def write(self, chunk: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            self.closed = True
+
+    for raw in cases:
+        proxy = SafeBrowserProxy(resolver, connect_timeout=1.0)
+        port = await proxy.start()
+        upstream_writer = RecordingWriter()
+
+        async def fake_upstream(ip: str, upstream_port: int, raw: bytes = raw) -> tuple[asyncio.StreamReader, Any]:
+            reader = asyncio.StreamReader()
+            reader.feed_data(raw)
+            return reader, upstream_writer
+
+        proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"GET http://public.test/ HTTP/1.1\r\nHost: public.test\r\n\r\n")
+                await writer.drain()
+                data = await asyncio.wait_for(reader.read(), timeout=2.0)
+            finally:
+                writer.close()
+            assert data.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"), (raw, data[:120])
+            assert b"Content-Length: 99" not in data and b"hello" not in data
+            assert upstream_writer.closed is True
+        finally:
+            await proxy.close()
+
+
+async def test_plain_http_proxy_normalizes_identical_duplicate_content_length() -> None:
+    table = {"public.test": ["93.184.216.34"]}
+    proxy = SafeBrowserProxy(make_resolver({}, mutable=table), connect_timeout=1.0)
+    port = await proxy.start()
+    upstream_writer = type("W", (), {"closed": False, "write": lambda self, c: None, "drain": lambda self: asyncio.sleep(0), "close": lambda self: setattr(self, "closed", True)})()
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+
+    async def fake_upstream(ip: str, upstream_port: int) -> tuple[asyncio.StreamReader, Any]:
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw)
+        return reader, upstream_writer
+
+    proxy._open_upstream = fake_upstream  # type: ignore[method-assign]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"GET http://public.test/ HTTP/1.1\r\nHost: public.test\r\n\r\n")
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2.0)
+        finally:
+            writer.close()
+        assert data == b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    finally:
+        await proxy.close()
+
+
+async def test_renderer_queue_wait_counts_toward_the_hard_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.renderer as renderer_module
+
+    table = {"public.test": ["93.184.216.34"]}
+    monkeypatch.setattr(renderer_module, "_RENDER_HARD_GRACE_SECONDS", 0.05)
+    settings = make_settings(tmp_path, render_max_concurrency=1).model_copy(
+        update={"render_timeout_seconds": 0.2}
+    )
+    harness = FakePlaywrightHarness({"goto_delay": 0.2})
+    renderer = PlaywrightRenderer(settings, make_resolver({}, mutable=table), playwright_factory=harness.factory)
+    try:
+        started = time.monotonic()
+        results = await asyncio.gather(
+            renderer.render("https://public.test/one"),
+            renderer.render("https://public.test/two"),
+            return_exceptions=True,
+        )
+        elapsed = time.monotonic() - started
+        assert sum(isinstance(result, RenderedPage) for result in results) == 1
+        assert sum(isinstance(result, UpstreamTimeoutError) for result in results) == 1
+        assert elapsed < 0.6
+        assert harness.max_active_gotos == 1
+        assert all(ctx.closed for ctx in harness.contexts)
+    finally:
+        await renderer.close()

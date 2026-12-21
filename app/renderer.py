@@ -1,18 +1,25 @@
-"""Sandboxed headless Chromium renderer and structured DOM extraction.
+"""Sandboxed headless Chromium renderer with a warm browser pool and structured extraction.
 
 Security layers
 ---------------
 1. The target URL is validated with the shared SSRF URL policy (``security.validate_target``)
-   and all its DNS answers must be public before a browser starts.
-2. Chromium runs with its own sandbox enabled, a fresh browser process per request and
-   strict wall-clock, navigation and memory limits.
-3. Every browser connection goes through the local validating proxy in ``browser_proxy``:
-   it re-resolves each CONNECT/HTTP target and connects only to a validated public IP on
-   port 80 or 443, which closes the DNS rebinding window.
-4. A Playwright route guard checks every document, sub-resource and redirect request
-   against the same blocklist before it leaves the browser. WebSockets and WebRTC are
-   blocked during rendering.
-5. The final URL after redirects is validated again before content is extracted.
+   and all its DNS answers must be public before a browser is touched.
+2. One warm Chromium browser process is shared by a bounded number of concurrent render
+   sessions (``RENDER_MAX_CONCURRENCY``). Each request gets a fresh, isolated
+   ``BrowserContext`` with zero shared cookies, storage, cache or permissions. The context
+   is always closed in ``finally``. The browser is recycled after ``RENDER_MAX_USES``
+   contexts, or immediately when it disconnects or crashes.
+3. Chromium runs with its own sandbox enabled, a 256 MB V8 heap cap, disabled WebRTC/UDP
+   and strict wall-clock limits.
+4. Every render session gets its own local validating proxy (``SafeBrowserProxy``) wired
+   to its ``BrowserContext``: it re-resolves each CONNECT/HTTP target, connects only to a
+   validated public IP on port 80 or 443, forces ``Connection: close`` for plain HTTP and
+   caps the total bytes relayed for that session (``RENDER_MAX_SESSION_BYTES``).
+5. A Playwright route guard checks every document, sub-resource and redirect request
+   against the same blocklist before it leaves the browser. Media streams and obvious
+   streaming audio/video extensions are aborted immediately to protect the 768 MB
+   container memory budget. WebSockets and WebRTC are blocked during rendering.
+6. The final URL after redirects is validated again before content is extracted.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .browser_proxy import BrowserRequestGuard, SafeBrowserProxy
 from .config import Settings
@@ -61,6 +69,40 @@ _BROWSER_ARGS_TAIL = (
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
 )
 
+# Media that can exhaust memory or fill the session byte budget. Requests of type "media"
+# are always aborted; these extensions are aborted even when fetched as XHR/fetch (HLS/DASH).
+_MEDIA_EXTENSIONS = frozenset(
+    {
+        ".m3u8",
+        ".mpd",
+        ".m4s",
+        ".ts",
+        ".mp4",
+        ".m4v",
+        ".webm",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".flv",
+        ".wmv",
+        ".mpg",
+        ".mpeg",
+        ".ogv",
+        ".3gp",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".ogg",
+        ".oga",
+        ".opus",
+        ".wav",
+        ".flac",
+        ".weba",
+    }
+)
+
+_RENDER_HARD_GRACE_SECONDS = 15.0
+
 _BROWSER_LOCKDOWN_SCRIPT = "".join(
     [
         # WebSockets and WebRTC are not needed for rendering and bypass the HTTP proxy.
@@ -73,6 +115,25 @@ _BROWSER_LOCKDOWN_SCRIPT = "".join(
         "}",
     ]
 )
+
+
+def is_media_request(url: str, resource_type: str) -> bool:
+    """Return True for media streams and obvious streaming audio/video extensions."""
+    kind = (resource_type or "").strip().lower()
+    if kind == "media":
+        return True
+    # Documents, scripts, stylesheets and fonts are never aborted by URL extension:
+    # a legitimate page (for example a TypeScript docs page ending in .ts) must load.
+    if kind in ("document", "script", "stylesheet", "font"):
+        return False
+    try:
+        path = urlsplit(url or "").path.lower()
+    except ValueError:
+        return False
+    if not path:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return any(name.endswith(extension) for extension in _MEDIA_EXTENSIONS)
 
 
 @dataclass(frozen=True)
@@ -133,12 +194,12 @@ def extract_structured_data(html: str, selectors: dict[str, str | list[str]]) ->
 
 
 # ---------------------------------------------------------------------------
-# Headless Chromium renderer
+# Pooled headless Chromium renderer
 # ---------------------------------------------------------------------------
 
 
 class PlaywrightRenderer:
-    """Render JavaScript pages in sandboxed headless Chromium with SSRF guards."""
+    """Render JavaScript pages in a pooled, sandboxed headless Chromium browser."""
 
     def __init__(
         self,
@@ -152,8 +213,27 @@ class PlaywrightRenderer:
         self._resolver = resolver
         self._playwright_factory = playwright_factory
         self._proxy_factory = proxy_factory or (
-            lambda r: SafeBrowserProxy(r, connect_timeout=settings.fetch_connect_timeout_seconds)
+            lambda r: SafeBrowserProxy(
+                r,
+                connect_timeout=settings.fetch_connect_timeout_seconds,
+                max_session_bytes=settings.render_max_session_bytes,
+            )
         )
+        self._pool_lock = asyncio.Lock()
+        self._semaphore = asyncio.Semaphore(max(1, int(settings.render_max_concurrency)))
+        self._playwright_cm: Any = None
+        self._browser: Any = None
+        self._browser_uses = 0
+        self._generation = 0
+        self._disconnected_generation = 0
+
+    # ------------------------------------------------------------------
+    # Warm browser pool lifecycle
+    # ------------------------------------------------------------------
+
+    @property
+    def browser_uses(self) -> int:
+        return self._browser_uses
 
     async def _validate_target(self, url: str) -> str:
         target = validate_target(url)
@@ -172,13 +252,137 @@ class PlaywrightRenderer:
             raise RenderUnavailableError("The rendering engine is not installed on this server.") from exc
         return async_playwright()
 
-    def _browser_args(self, proxy_port: int) -> list[str]:
-        return [f"--proxy-server=http://127.0.0.1:{proxy_port}", *_BROWSER_ARGS_TAIL]
+    def _browser_args(self) -> list[str]:
+        # Each BrowserContext is wired to its own per-session SafeBrowserProxy via the
+        # context "proxy" option. The hardened process flags stay identical for the pool.
+        return list(_BROWSER_ARGS_TAIL)
 
-    async def _install_guards(self, context: Any, guard: BrowserRequestGuard) -> None:
+    @staticmethod
+    def _browser_connected(browser: Any) -> bool:
+        checker = getattr(browser, "is_connected", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return True
+
+    def _attach_disconnect_listener(self, browser: Any, generation: int) -> None:
+        register = getattr(browser, "on", None)
+        if not callable(register):
+            return
+
+        def _on_disconnect(*_args: Any) -> None:
+            if self._generation == generation:
+                self._disconnected_generation = generation
+                logger.warning("Pooled Chromium browser disconnected; it will be respawned.")
+
+        try:
+            register("disconnected", _on_disconnect)
+        except Exception:
+            logger.debug("Could not register the Chromium disconnect listener.", exc_info=True)
+
+    async def _start_browser_locked(self) -> None:
+        playwright_cm = self._create_playwright()
+        try:
+            playwright = await playwright_cm.__aenter__()
+            launcher = playwright.chromium
+        except AppError:
+            raise
+        except Exception as exc:
+            logger.error("Headless browser start failed: %s", type(exc).__name__)
+            try:
+                await playwright_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            raise RenderUnavailableError("The rendering engine is not available. Try again shortly.") from exc
+        try:
+            browser = await launcher.launch(
+                headless=True,
+                chromium_sandbox=True,
+                args=self._browser_args(),
+            )
+        except Exception as exc:
+            logger.error("Chromium launch failed: %s", type(exc).__name__)
+            try:
+                await playwright_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
+        self._playwright_cm = playwright_cm
+        self._browser = browser
+        self._browser_uses = 0
+        self._generation += 1
+        self._attach_disconnect_listener(browser, self._generation)
+
+    async def _close_browser_locked(self) -> None:
+        browser = self._browser
+        playwright_cm = self._playwright_cm
+        self._browser = None
+        self._playwright_cm = None
+        self._browser_uses = 0
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if playwright_cm is not None:
+            try:
+                await playwright_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    async def _acquire_browser(self) -> tuple[Any, int]:
+        """Return a connected warm browser and reserve one context use on it."""
+        max_uses = max(1, int(self._settings.render_max_uses))
+        async with self._pool_lock:
+            browser = self._browser
+            stale = (
+                browser is None
+                or self._disconnected_generation == self._generation
+                or not self._browser_connected(browser)
+                or self._browser_uses >= max_uses
+            )
+            if stale:
+                await self._close_browser_locked()
+                await self._start_browser_locked()
+                browser = self._browser
+            self._browser_uses += 1
+            return browser, self._generation
+
+    async def _drop_browser_if_broken(self, generation: int) -> None:
+        """Recycle the browser immediately if its process died or disconnected."""
+        async with self._pool_lock:
+            if self._generation != generation:
+                return
+            browser = self._browser
+            broken = (
+                browser is None
+                or self._disconnected_generation == generation
+                or not self._browser_connected(browser)
+            )
+            if broken:
+                await self._close_browser_locked()
+
+    async def close(self) -> None:
+        """Close the pooled browser and Playwright driver cleanly."""
+        async with self._pool_lock:
+            await self._close_browser_locked()
+
+    # ------------------------------------------------------------------
+    # Per-request guards and rendering
+    # ------------------------------------------------------------------
+
+    async def _install_guards(self, context: Any, guard: BrowserRequestGuard, proxy: SafeBrowserProxy) -> None:
         async def route_handler(route: Any) -> None:
-            allowed, _reason = await guard.check_http_url(route.request.url)
-            if allowed:
+            request = getattr(route, "request", None)
+            url = str(getattr(request, "url", "") or "")
+            resource_type = str(getattr(request, "resource_type", "") or "")
+            if proxy.exceeded or is_media_request(url, resource_type):
+                await route.abort("blockedbyclient")
+                return
+            allowed, _reason = await guard.check_http_url(url)
+            if allowed and not proxy.exceeded:
                 await route.continue_()
             else:
                 await route.abort("blockedbyclient")
@@ -192,6 +396,9 @@ class PlaywrightRenderer:
             await context.route_web_socket("**", websocket_handler)
         await context.add_init_script(_BROWSER_LOCKDOWN_SCRIPT)
 
+    def _session_limit_message(self) -> str:
+        return f"The render session exceeded the {self._settings.render_max_session_bytes} byte limit."
+
     async def render(
         self,
         url: str,
@@ -200,11 +407,15 @@ class PlaywrightRenderer:
         requested_url = url.strip()
         normalized = await self._validate_target(requested_url)
         timeout = float(self._settings.render_timeout_seconds)
+
+        async def _render_in_slot() -> RenderedPage:
+            async with self._semaphore:
+                return await self._render_with_browser(requested_url, normalized, selectors, timeout)
+
+        # The hard deadline covers both the wait for a concurrency slot and the render
+        # itself, so queued requests cannot outlive the in-flight reservation TTL.
         try:
-            return await asyncio.wait_for(
-                self._render_with_browser(requested_url, normalized, selectors, timeout),
-                timeout=timeout + 15.0,
-            )
+            return await asyncio.wait_for(_render_in_slot(), timeout=timeout + _RENDER_HARD_GRACE_SECONDS)
         except asyncio.TimeoutError as exc:
             raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
 
@@ -219,28 +430,11 @@ class PlaywrightRenderer:
         guard = BrowserRequestGuard(self._resolver)
         proxy = self._proxy_factory(self._resolver)
         await proxy.start()
-        playwright_cm: Any = None
+        context: Any = None
         browser: Any = None
+        generation: int | None = None
         try:
-            playwright_cm = self._create_playwright()
-            try:
-                playwright = await playwright_cm.__aenter__()
-                launcher = playwright.chromium
-            except AppError:
-                raise
-            except Exception as exc:
-                logger.error("Headless browser start failed: %s", type(exc).__name__)
-                raise RenderUnavailableError("The rendering engine is not available. Try again shortly.") from exc
-            try:
-                browser = await launcher.launch(
-                    headless=True,
-                    chromium_sandbox=True,
-                    args=self._browser_args(proxy.port),
-                )
-            except Exception as exc:
-                logger.error("Chromium launch failed: %s", type(exc).__name__)
-                raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
-
+            browser, generation = await self._acquire_browser()
             try:
                 context = await browser.new_context(
                     service_workers="block",
@@ -252,20 +446,26 @@ class PlaywrightRenderer:
                     locale="en-US",
                     timezone_id="UTC",
                     permissions=[],
+                    proxy={
+                        "server": f"http://127.0.0.1:{proxy.port}",
+                        "bypass": "<-loopback>",
+                    },
                 )
             except AppError:
                 raise
             except Exception as exc:
                 logger.error("Headless browser context creation failed: %s", type(exc).__name__)
+                await self._drop_browser_if_broken(generation)
                 raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
             try:
                 try:
-                    await self._install_guards(context, guard)
+                    await self._install_guards(context, guard, proxy)
                     page = await context.new_page()
                 except AppError:
                     raise
                 except Exception as exc:
                     logger.error("Headless browser page setup failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
                     raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
                 try:
                     response = await page.goto(
@@ -276,10 +476,15 @@ class PlaywrightRenderer:
                 except AppError:
                     raise
                 except Exception as exc:
+                    if proxy.exceeded:
+                        raise UpstreamTooLargeError(self._session_limit_message()) from exc
                     if type(exc).__name__ == "TimeoutError":
                         raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
                     logger.warning("Page navigation failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
                     raise RenderError("Could not render the upstream page.") from exc
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
                 if response is None:
                     raise RenderError("The upstream server did not return a response.")
                 status = int(response.status)
@@ -303,7 +508,10 @@ class PlaywrightRenderer:
                     html = await page.content()
                 except Exception as exc:
                     logger.warning("Reading the rendered page failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
                     raise RenderError("Could not read the rendered page.") from exc
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
                 if not isinstance(html, str):
                     raise RenderError("The browser returned no page content.")
                 if len(html.encode("utf-8", errors="ignore")) > self._settings.render_max_html_bytes:
@@ -321,19 +529,15 @@ class PlaywrightRenderer:
                     render_time_ms=elapsed_ms,
                 )
             finally:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
         finally:
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
-            if playwright_cm is not None:
-                try:
-                    await playwright_cm.__aexit__(None, None, None)
-                except Exception:
-                    pass
             await proxy.close()
+            if generation is not None:
+                try:
+                    await self._drop_browser_if_broken(generation)
+                except Exception:
+                    pass

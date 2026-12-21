@@ -162,9 +162,10 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         price_sats=20,
         summary="Search the live web and return ranked results with title, URL and snippet.",
         description=(
-            "Runs a live web search through an SSRF-safe fetcher and returns ranked, deduplicated "
+            "Runs a live web search through an SSRF-safe fetcher with automatic provider fallback "
+            "(Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML) and returns ranked, deduplicated "
             "results with a title, a public http/https URL and a text snippet. No search API key or "
-            "subscription is needed."
+            "subscription is needed from the caller."
         ),
         input_field="search",
         input_example={"query": "bitcoin lightning l402 api", "max_results": 5},

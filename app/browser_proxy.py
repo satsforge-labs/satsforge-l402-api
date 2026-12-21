@@ -4,10 +4,22 @@ Every browser network request is checked twice:
 
 1. ``BrowserRequestGuard`` runs inside a Playwright route handler and validates the
    request URL and its DNS answers before the request can leave the browser.
-2. ``SafeBrowserProxy`` is the local HTTP/CONNECT proxy Chromium is pointed at. It
-   re-resolves every target and connects only to a validated public IP on port 80
-   or 443, which closes the DNS rebinding window for the document, sub-resources,
+2. ``SafeBrowserProxy`` is the local HTTP/CONNECT proxy a browser context is pointed
+   at. It re-resolves every target and connects only to a validated public IP on port
+   80 or 443, which closes the DNS rebinding window for the document, sub-resources,
    XHR/fetch and WebSocket tunnels.
+
+Hardening added in v1.1.1:
+
+- Plain HTTP (port 80) upstream requests always use ``Connection: close``. Client
+  ``Connection``/``Proxy-Connection`` headers (and any header named by Connection) are
+  stripped, the Host header is rebuilt from the validated URL, and the upstream socket
+  is closed as soon as the first HTTP response has been forwarded. A page script can
+  therefore never reuse a keep-alive socket to pipeline a request with a spoofed Host
+  header that bypasses SSRF validation.
+- Every byte relayed for one render session (both directions) is counted. When the
+  cumulative total exceeds ``max_session_bytes`` (``RENDER_MAX_SESSION_BYTES``) the
+  proxy marks the session as exceeded and closes the sockets immediately.
 """
 
 from __future__ import annotations
@@ -25,6 +37,23 @@ logger = logging.getLogger("app.render")
 _PROXY_HEADER_LIMIT = 16_384
 _PROXY_IO_TIMEOUT = 10.0
 _PROXY_ALLOWED_PORTS = frozenset({80, 443})
+_STREAM_CHUNK = 65_536
+DEFAULT_MAX_SESSION_BYTES = 15_000_000
+
+# Hop-by-hop headers that are never forwarded to a plain HTTP upstream. Headers named in
+# the client's Connection header are removed as well.
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +93,28 @@ class BrowserRequestGuard:
 # ---------------------------------------------------------------------------
 
 
+class _PlainHttpError(Exception):
+    """Malformed or timed-out upstream response while forwarding plain HTTP."""
+
+
 class SafeBrowserProxy:
     """HTTP/CONNECT proxy bound to 127.0.0.1 that only reaches validated public IPs."""
 
-    def __init__(self, resolver: SafeResolver, *, connect_timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        resolver: SafeResolver,
+        *,
+        connect_timeout: float = 5.0,
+        max_session_bytes: int = DEFAULT_MAX_SESSION_BYTES,
+    ) -> None:
         self._resolver = resolver
         self._connect_timeout = float(connect_timeout)
+        limit = int(max_session_bytes)
+        if limit <= 0:
+            raise ValueError("max_session_bytes must be positive.")
+        self._max_session_bytes = limit
+        self._bytes_relayed = 0
+        self._exceeded = False
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -79,6 +124,19 @@ class SafeBrowserProxy:
         if self._port is None:
             raise RuntimeError("Proxy is not started.")
         return self._port
+
+    @property
+    def exceeded(self) -> bool:
+        """True once this session relayed more than max_session_bytes."""
+        return self._exceeded
+
+    @property
+    def bytes_relayed(self) -> int:
+        return self._bytes_relayed
+
+    @property
+    def max_session_bytes(self) -> int:
+        return self._max_session_bytes
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(
@@ -102,6 +160,18 @@ class SafeBrowserProxy:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def _account(self, size: int) -> bool:
+        """Count relayed bytes. Returns False (and marks the session) when over budget."""
+        if size <= 0:
+            return not self._exceeded
+        if self._exceeded:
+            return False
+        self._bytes_relayed += size
+        if self._bytes_relayed > self._max_session_bytes:
+            self._exceeded = True
+            return False
+        return True
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
@@ -169,11 +239,20 @@ class SafeBrowserProxy:
             pass
 
     @staticmethod
-    async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def _close_writer(writer: Any) -> None:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+    async def _pump(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Relay bytes in one direction until EOF, error or the session byte limit."""
         try:
             while True:
-                chunk = await reader.read(65_536)
+                chunk = await reader.read(_STREAM_CHUNK)
                 if not chunk:
+                    break
+                if not self._account(len(chunk)):
                     break
                 writer.write(chunk)
                 await writer.drain()
@@ -182,10 +261,7 @@ class SafeBrowserProxy:
         except (ConnectionError, OSError):
             pass
         finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
+            self._close_writer(writer)
 
     async def _relay_both(
         self,
@@ -194,16 +270,366 @@ class SafeBrowserProxy:
         upstream_reader: asyncio.StreamReader,
         upstream_writer: asyncio.StreamWriter,
     ) -> None:
+        tasks = [
+            asyncio.create_task(self._pump(client_reader, upstream_writer)),
+            asyncio.create_task(self._pump(upstream_reader, client_writer)),
+        ]
         try:
-            await asyncio.gather(
-                self._pump(client_reader, upstream_writer),
-                self._pump(upstream_reader, client_writer),
-            )
+            _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            self._close_writer(upstream_writer)
+            self._close_writer(client_writer)
+
+    # ------------------------------------------------------------------
+    # Plain HTTP (port 80): one request, one response, Connection: close
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _host_header_value(host: str) -> str:
+        return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+    def _build_upstream_request(
+        self,
+        *,
+        method: str,
+        version: str,
+        path: str,
+        host: str,
+        header_lines: list[str],
+    ) -> tuple[bytes, str | None, int | None]:
+        """Rebuild a safe upstream request head (Host from URL, Connection: close)."""
+        connection_tokens: set[str] = set()
+        parsed_headers: list[tuple[str, str]] = []
+        for line in header_lines:
+            if not line or "\r" in line or "\n" in line:
+                continue
+            if ":" not in line:
+                continue
+            name, value = line.split(":", 1)
+            normalized_name = name.strip().lower()
+            if normalized_name == "connection":
+                for token in value.split(","):
+                    token = token.strip().lower()
+                    if token:
+                        connection_tokens.add(token)
+                continue
+            parsed_headers.append((normalized_name, line))
+
+        strip_names = _HOP_BY_HOP_HEADERS | connection_tokens
+        forwarded: list[str] = [f"{method} {path} {version}", f"Host: {self._host_header_value(host)}"]
+        content_length: int | None = None
+        content_length_seen = False
+        chunked = False
+        for normalized_name, line in parsed_headers:
+            if normalized_name in strip_names:
+                continue
+            if normalized_name == "host":
+                # Never trust the client Host header; it is rebuilt from the validated URL.
+                continue
+            if normalized_name == "content-length":
+                raw_value = line.split(":", 1)[1].strip()
+                if not raw_value.isdigit():
+                    raise _PlainHttpError("Invalid Content-Length.")
+                if content_length_seen:
+                    raise _PlainHttpError("Duplicate Content-Length.")
+                content_length_seen = True
+                content_length = int(raw_value)
+            elif normalized_name == "transfer-encoding":
+                if "chunked" in line.split(":", 1)[1].lower():
+                    chunked = True
+            forwarded.append(line)
+        if chunked and content_length is not None:
+            raise _PlainHttpError("Conflicting framing headers.")
+        forwarded.append("Connection: close")
+        head = ("\r\n".join(forwarded) + "\r\n\r\n").encode("latin-1")
+        return head, ("chunked" if chunked else None), content_length
+
+    async def _forward_request_body(
+        self,
+        client_reader: asyncio.StreamReader,
+        upstream_writer: asyncio.StreamWriter,
+        *,
+        chunked: bool,
+        content_length: int | None,
+    ) -> bool:
+        """Forward a bounded request body. Returns False when the session is over budget."""
+        if chunked:
+            while True:
+                line = await asyncio.wait_for(client_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
+                if not self._account(len(line)):
+                    return False
+                upstream_writer.write(line)
+                await upstream_writer.drain()
+                size_text = line.split(b";", 1)[0].strip()
+                try:
+                    size = int(size_text, 16)
+                except ValueError as exc:
+                    raise _PlainHttpError("Invalid chunk size.") from exc
+                if size < 0:
+                    raise _PlainHttpError("Invalid chunk size.")
+                if size == 0:
+                    while True:
+                        trailer = await asyncio.wait_for(
+                            client_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
+                        )
+                        if not self._account(len(trailer)):
+                            return False
+                        upstream_writer.write(trailer)
+                        await upstream_writer.drain()
+                        if trailer == b"\r\n":
+                            return True
+                remaining = size + 2
+                while remaining > 0:
+                    chunk = await asyncio.wait_for(
+                        client_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
+                    )
+                    if not chunk:
+                        raise _PlainHttpError("Incomplete request body.")
+                    if not self._account(len(chunk)):
+                        return False
+                    upstream_writer.write(chunk)
+                    await upstream_writer.drain()
+                    remaining -= len(chunk)
+        if content_length is not None and content_length > 0:
+            remaining = content_length
+            while remaining > 0:
+                chunk = await asyncio.wait_for(
+                    client_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
+                )
+                if not chunk:
+                    raise _PlainHttpError("Incomplete request body.")
+                if not self._account(len(chunk)):
+                    return False
+                upstream_writer.write(chunk)
+                await upstream_writer.drain()
+                remaining -= len(chunk)
+        return True
+
+    async def _forward_one_response(
+        self,
+        upstream_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        *,
+        method: str,
+    ) -> None:
+        """Forward exactly one HTTP response, then return so the sockets can close."""
+        header_bytes = await asyncio.wait_for(
+            upstream_reader.readuntil(b"\r\n\r\n"), timeout=_PROXY_IO_TIMEOUT
+        )
+        if not self._account(len(header_bytes)):
+            return
+        text = header_bytes.decode("latin-1")
+        lines = text.split("\r\n")
+        status_line = lines[0]
+        parts = status_line.split(" ", 2)
+        # Parse and validate framing before a single byte of the response is forwarded.
+        try:
+            if len(parts) < 2 or not parts[0].upper().startswith("HTTP/"):
+                raise _PlainHttpError("Invalid upstream status line.")
             try:
-                upstream_writer.close()
-            except Exception:
-                pass
+                status = int(parts[1])
+            except ValueError as exc:
+                raise _PlainHttpError("Invalid upstream status code.") from exc
+
+            response_headers: dict[str, str] = {}
+            forwarded_lines = [status_line]
+            content_lengths: list[int] = []
+            transfer_encodings: list[str] = []
+            for line in lines[1:]:
+                if not line or ":" not in line:
+                    continue
+                name, value = line.split(":", 1)
+                normalized = name.strip().lower()
+                if normalized == "connection" or normalized in _HOP_BY_HOP_HEADERS:
+                    continue
+                if normalized == "content-length":
+                    for token in value.split(","):
+                        token = token.strip()
+                        if not token.isdigit():
+                            raise _PlainHttpError("Invalid upstream Content-Length.")
+                        content_lengths.append(int(token))
+                    continue
+                if normalized == "transfer-encoding":
+                    transfer_encodings.append(value.strip().lower())
+                    continue
+                response_headers[normalized] = value.strip().lower()
+                forwarded_lines.append(line)
+            if len(set(content_lengths)) > 1:
+                raise _PlainHttpError("Conflicting upstream Content-Length headers.")
+            if transfer_encodings:
+                encodings = [
+                    token.strip()
+                    for value in transfer_encodings
+                    for token in value.split(",")
+                    if token.strip()
+                ]
+                if encodings != ["chunked"]:
+                    raise _PlainHttpError("Unsupported upstream Transfer-Encoding.")
+                if content_lengths:
+                    raise _PlainHttpError("Conflicting upstream framing headers.")
+                response_headers["transfer-encoding"] = "chunked"
+                forwarded_lines.append("Transfer-Encoding: chunked")
+            elif content_lengths:
+                response_headers["content-length"] = str(content_lengths[0])
+                forwarded_lines.append(f"Content-Length: {content_lengths[0]}")
+            forwarded_lines.append("Connection: close")
+        except _PlainHttpError:
+            await self._send_error(client_writer, 502, "Bad Gateway")
+            return
+        response_head = ("\r\n".join(forwarded_lines) + "\r\n\r\n").encode("latin-1")
+        client_writer.write(response_head)
+        await client_writer.drain()
+
+        if method == "HEAD" or status in (204, 304) or 100 <= status < 200:
+            return
+
+        transfer_encoding = response_headers.get("transfer-encoding", "")
+        if "chunked" in transfer_encoding:
+            while True:
+                size_line = await asyncio.wait_for(
+                    upstream_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
+                )
+                if not self._account(len(size_line)):
+                    return
+                client_writer.write(size_line)
+                await client_writer.drain()
+                size_text = size_line.split(b";", 1)[0].strip()
+                try:
+                    size = int(size_text, 16)
+                except ValueError as exc:
+                    raise _PlainHttpError("Invalid upstream chunk size.") from exc
+                if size == 0:
+                    while True:
+                        trailer = await asyncio.wait_for(
+                            upstream_reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT
+                        )
+                        if not self._account(len(trailer)):
+                            return
+                        client_writer.write(trailer)
+                        await client_writer.drain()
+                        if trailer == b"\r\n":
+                            return
+                remaining = size + 2
+                while remaining > 0:
+                    chunk = await asyncio.wait_for(
+                        upstream_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
+                    )
+                    if not chunk:
+                        raise _PlainHttpError("Incomplete upstream chunk.")
+                    if not self._account(len(chunk)):
+                        return
+                    client_writer.write(chunk)
+                    await client_writer.drain()
+                    remaining -= len(chunk)
+            return
+
+        raw_length = response_headers.get("content-length", "")
+        if raw_length.isdigit():
+            remaining = int(raw_length)
+            while remaining > 0:
+                chunk = await asyncio.wait_for(
+                    upstream_reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT
+                )
+                if not chunk:
+                    raise _PlainHttpError("Incomplete upstream response body.")
+                if not self._account(len(chunk)):
+                    return
+                client_writer.write(chunk)
+                await client_writer.drain()
+                remaining -= len(chunk)
+            return
+
+        # No Content-Length and no chunked framing: the body ends when upstream closes.
+        while True:
+            chunk = await asyncio.wait_for(upstream_reader.read(_STREAM_CHUNK), timeout=_PROXY_IO_TIMEOUT)
+            if not chunk:
+                return
+            if not self._account(len(chunk)):
+                return
+            client_writer.write(chunk)
+            await client_writer.drain()
+
+    async def _process_plain_http(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        method: str,
+        target: str,
+        version: str,
+        lines: list[str],
+        parsed: Any,
+    ) -> None:
+        if version not in ("HTTP/1.0", "HTTP/1.1"):
+            await self._send_error(writer, 400, "Bad Request")
+            return
+        if parsed.scheme != "http" or parsed.port != 80:
+            await self._send_error(writer, 403, "Forbidden")
+            return
+        ip = await self._resolve_public(parsed.host, 80)
+        if ip is None:
+            await self._send_error(writer, 403, "Forbidden")
+            return
+        split = urlsplit(parsed.normalized)
+        path = split.path or "/"
+        if split.query:
+            path = f"{path}?{split.query}"
+        try:
+            request_head, transfer_encoding, content_length = self._build_upstream_request(
+                method=method,
+                version=version,
+                path=path,
+                host=parsed.host,
+                header_lines=lines[1:],
+            )
+        except _PlainHttpError:
+            await self._send_error(writer, 400, "Bad Request")
+            return
+        if not self._account(len(request_head)):
+            await self._send_error(writer, 502, "Bad Gateway")
+            return
+        try:
+            up_reader, up_writer = await self._open_upstream(ip, 80)
+        except (OSError, asyncio.TimeoutError):
+            await self._send_error(writer, 502, "Bad Gateway")
+            return
+        response_started = False
+        try:
+            up_writer.write(request_head)
+            await up_writer.drain()
+            try:
+                body_ok = await self._forward_request_body(
+                    reader,
+                    up_writer,
+                    chunked=transfer_encoding == "chunked",
+                    content_length=content_length,
+                )
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, _PlainHttpError):
+                if not self._exceeded:
+                    await self._send_error(writer, 400, "Bad Request")
+                return
+            if not body_ok or self._exceeded:
+                return
+            try:
+                response_started = True
+                await self._forward_one_response(up_reader, writer, method=method)
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, _PlainHttpError):
+                if not self._exceeded:
+                    # The response head may already be on the wire; close so the client sees EOF.
+                    logger.debug("Plain HTTP upstream response failed on port 80.", exc_info=True)
+                return
+        except (ConnectionError, OSError):
+            if not response_started and not self._exceeded:
+                await self._send_error(writer, 502, "Bad Gateway")
+        finally:
+            # Always close the upstream port-80 socket as soon as the first response is
+            # forwarded (or on any error), so keep-alive connection reuse is impossible.
+            self._close_writer(up_writer)
+            if response_started or self._exceeded:
+                self._close_writer(writer)
 
     async def _process(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -251,35 +677,12 @@ class SafeBrowserProxy:
         except AppError:
             await self._send_error(writer, 403, "Forbidden")
             return
-        if parsed.scheme != "http" or parsed.port != 80:
-            await self._send_error(writer, 403, "Forbidden")
-            return
-        ip = await self._resolve_public(parsed.host, 80)
-        if ip is None:
-            await self._send_error(writer, 403, "Forbidden")
-            return
-        split = urlsplit(parsed.normalized)
-        path = split.path or "/"
-        if split.query:
-            path = f"{path}?{split.query}"
-        forwarded = [f"{method} {path} {version}"]
-        for line in lines[1:]:
-            if not line:
-                continue
-            name = line.split(":", 1)[0].strip().lower()
-            if name in ("proxy-connection", "proxy-authorization"):
-                continue
-            forwarded.append(line)
-        request_bytes = ("\r\n".join(forwarded) + "\r\n\r\n").encode("latin-1")
-        try:
-            up_reader, up_writer = await self._open_upstream(ip, 80)
-        except (OSError, asyncio.TimeoutError):
-            await self._send_error(writer, 502, "Bad Gateway")
-            return
-        try:
-            up_writer.write(request_bytes)
-            await up_writer.drain()
-        except (ConnectionError, OSError):
-            up_writer.close()
-            return
-        await self._relay_both(reader, writer, up_reader, up_writer)
+        await self._process_plain_http(
+            reader,
+            writer,
+            method=method,
+            target=target,
+            version=version,
+            lines=lines,
+            parsed=parsed,
+        )

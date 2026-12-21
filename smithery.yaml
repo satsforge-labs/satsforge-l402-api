@@ -9,8 +9,8 @@ startCommand:
     properties:
       apiBaseUrl:
         type: string
-        description: Base URL of the deployed L402 Web Tools API. Replace with your own deployment URL.
-        default: https://api.example.com
+        description: Base URL of the deployed L402 Web Tools API.
+        default: https://satsforge.tail55ceab.ts.net
       maxPriceSats:
         type: integer
         description: Maximum price in sats per tool call that the client will pay automatically.
@@ -25,12 +25,12 @@ startCommand:
       command: 'python',
       args: ['mcp_server.py'],
       env: {
-        L402_API_BASE_URL: config.apiBaseUrl || 'https://api.example.com',
+        L402_API_BASE_URL: config.apiBaseUrl || 'https://satsforge.tail55ceab.ts.net',
         L402_MCP_MAX_PRICE_SATS: String(config.maxPriceSats ?? 100),
         L402_MCP_NWC_URL: config.nwcUrl || ''
       }
     })
   exampleConfig:
-    apiBaseUrl: https://api.example.com
+    apiBaseUrl: https://satsforge.tail55ceab.ts.net
     maxPriceSats: 100
     nwcUrl: ""

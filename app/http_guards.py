@@ -37,27 +37,89 @@ async def _send_json(
     await response(scope, receive, send)
 
 
-def _canonical_ip(value: str | None) -> str | None:
+def parse_ip_literal(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP from a header entry that may be bracketed and/or carry a port."""
     if not value:
         return None
+    text = value.strip()
+    if not text:
+        return None
+    # [2001:db8::1] or [2001:db8::1]:443
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        host = text[1:end]
+        remainder = text[end + 1 :]
+        if remainder and not (remainder.startswith(":") and remainder[1:].isdigit()):
+            return None
+        text = host
+    else:
+        try:
+            return ipaddress.ip_address(text)
+        except ValueError:
+            pass
+        # 203.0.113.7:443 (IPv4 with a port). A bare IPv6 address never has a single colon.
+        if text.count(":") == 1 and "." in text:
+            host_part, _, port_part = text.partition(":")
+            if host_part and port_part.isdigit():
+                text = host_part
     try:
-        return str(ipaddress.ip_address(value.strip()))
+        return ipaddress.ip_address(text)
     except ValueError:
         return None
+
+
+def normalize_client_ip(value: str | None) -> str | None:
+    """Normalize a client IP for quotas and rate limiting.
+
+    IPv4 stays a single address (/32). IPv6 is reduced to its canonical /64 network
+    prefix, so every address inside one /64 shares the same free-tier and rate buckets.
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    # Already normalized IPv6 /64 prefix: normalize again so callers stay idempotent.
+    if raw.endswith("/64") and ":" in raw:
+        try:
+            network = ipaddress.IPv6Network(raw, strict=False)
+            if network.prefixlen == 64:
+                return str(network)
+        except ValueError:
+            return None
+    ip = parse_ip_literal(raw)
+    if ip is None:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+def _canonical_ip(value: str | None) -> str | None:
+    return normalize_client_ip(value)
 
 
 def get_client_ip(scope: dict[str, Any], trust_proxy_headers: bool) -> str:
     """Return the client IP. Proxy headers are used only when explicitly trusted."""
     if trust_proxy_headers:
         headers = Headers(scope=scope)
+        # X-Forwarded-For is set (or appended) by the trusted local proxy. Use the
+        # rightmost valid hop, which is the address the proxy saw; leftmost entries and
+        # a client-supplied CF-Connecting-IP cannot be used to pick a fresh bucket.
+        x_forwarded_for = headers.get("x-forwarded-for")
+        if x_forwarded_for:
+            for entry in reversed(x_forwarded_for.split(",")):
+                last = _canonical_ip(entry)
+                if last:
+                    return last
         forwarded = _canonical_ip(headers.get("cf-connecting-ip"))
         if forwarded:
             return forwarded
-        x_forwarded_for = headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            first = _canonical_ip(x_forwarded_for.split(",", 1)[0])
-            if first:
-                return first
         real_ip = _canonical_ip(headers.get("x-real-ip"))
         if real_ip:
             return real_ip
@@ -135,12 +197,17 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = str(scope.get("path", ""))
+        no_store_path = path == "/v1" or path.startswith("/v1/")
+
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 for name, value in SECURITY_HEADERS.items():
-                    if name not in headers:
-                        headers[name] = value
+                    headers[name] = value
+                status_code = int(message.get("status", 0))
+                if no_store_path or status_code == 402:
+                    headers["Cache-Control"] = "no-store"
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
