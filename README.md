@@ -1,5 +1,7 @@
 # L402 Web Tools API
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-satsforge-labs-satsforge-l402-api-aabd6783/badge.svg)](https://www.tensorblock.co/mcp/servers/github-satsforge-labs-satsforge-l402-api-aabd6783)
+
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit. Live deployment: `https://satsforge.tail55ceab.ts.net` (permanent Tailscale Funnel URL from `PUBLIC_BASE_URL`).
 [![Version 1.1.4](https://img.shields.io/badge/version-1.1.4-f7931a.svg)](CHANGELOG.md)
 
