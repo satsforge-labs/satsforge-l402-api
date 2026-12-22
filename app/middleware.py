@@ -6,16 +6,28 @@ Billing finalization (settle on HTTP 200, release otherwise) lives in ``app.bill
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from pydantic import ValidationError
+from pymacaroons import Macaroon
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
 from .billing import BillingState, build_billing_send_wrapper
-from .catalog import ENDPOINTS_BY_PATH, TOPUP_AMOUNTS, TOPUP_PATH, TOPUP_SPEC, EndpointSpec
+from .catalog import (
+    ENDPOINTS_BY_PATH,
+    HERO_TOPUP_SATS,
+    TOPUP_AMOUNTS,
+    TOPUP_PATH,
+    TOPUP_SPEC,
+    EndpointSpec,
+    topup_hero_bundle,
+)
 from .config import Settings
 from .discovery import _discovery_links
 from .errors import AppError, LightningError, StateStoreError
@@ -29,6 +41,7 @@ from .http_guards import (
     SlidingWindowRateLimiter,
     _send_json,
     get_client_ip,
+    normalize_client_ip,
 )
 from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
 from .models import TopupRequest
@@ -81,6 +94,8 @@ def build_payment_required_body(
         "topup": {
             "endpoint": f"{base}{TOPUP_PATH}",
             "amounts_sats": list(TOPUP_AMOUNTS),
+            "recommended_sats": HERO_TOPUP_SATS,
+            "hero_bundle": topup_hero_bundle(),
             "balance_header": "X-L402-Balance-Remaining",
         },
     }
@@ -211,6 +226,40 @@ def _service_unavailable(error: str, message: str) -> dict[str, Any]:
     return {"error": error, "message": message, "retry_after_seconds": 5}
 
 
+_SCRIPTING_UA_PREFIXES = ("curl/", "python-requests/", "go-http-client/", "wget/")
+
+
+def _is_scripting_user_agent(user_agent: str | None) -> bool:
+    """Return True when the User-Agent is empty or a default scripting client."""
+    value = (user_agent or "").strip().lower()
+    if not value:
+        return True
+    return value.startswith(_SCRIPTING_UA_PREFIXES)
+
+
+def _target_domain(spec: EndpointSpec, body: bytes) -> str:
+    """Extract the normalized target domain from a prevalidated request body."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    if spec.input_field in ("url", "render") and isinstance(payload.get("url"), str):
+        try:
+            host = urlsplit(payload["url"]).hostname or ""
+        except ValueError:
+            return ""
+    elif spec.input_field == "domain" and isinstance(payload.get("domain"), str):
+        host = payload["domain"]
+    else:
+        return ""
+    host = host.strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
 class L402Middleware:
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
@@ -228,6 +277,10 @@ class L402Middleware:
         self._service = service
         self._store = store
         self._converter = converter
+        self._invoice_lock = asyncio.Lock()
+        self._pending_global_hour = 0
+        self._pending_by_ip: dict[str, int] = {}
+        self._inflight_invoices: dict[tuple[str, str, int, str], asyncio.Event] = {}
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -284,6 +337,51 @@ class L402Middleware:
         except StateStoreError as exc:
             logger.warning("Could not release the prepaid hold: %s", exc)
 
+    async def _send_invoice_limited(
+        self, scope: dict[str, Any], receive: Any, send: Any, retry_after: int
+    ) -> None:
+        retry = max(1, int(retry_after))
+        await _send_json(
+            scope,
+            receive,
+            send,
+            429,
+            {
+                "error": "invoice_rate_limited",
+                "message": "Too many open or new Lightning invoices from this IP address. Retry later.",
+                "retry_after_seconds": retry,
+            },
+            headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+        )
+
+    @staticmethod
+    def _payment_id_from_macaroon(macaroon: str) -> str:
+        try:
+            identifier = Macaroon.deserialize(macaroon).identifier
+            if isinstance(identifier, bytes):
+                identifier = identifier.decode("utf-8", errors="replace")
+            return str(identifier).split(":", 1)[1]
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _challenge_from_record(record: dict[str, Any], now_epoch: int) -> PaymentChallenge:
+        kind = str(record.get("kind") or "single")
+        expires_at = int(record["expires_at"])
+        invoice_expires_at = int(record["invoice_expires_at"])
+        return PaymentChallenge(
+            macaroon=str(record["macaroon"]),
+            invoice=str(record["invoice"]),
+            payment_hash=str(record["payment_hash"]),
+            price_sats=int(record["amount_sats"]),
+            resource=str(record["endpoint"]),
+            expires_at=expires_at,
+            expires_in_seconds=max(1, expires_at - now_epoch),
+            kind=kind,
+            invoice_expires_at=invoice_expires_at if kind == "prepaid" else None,
+            invoice_expires_in_seconds=max(1, invoice_expires_at - now_epoch) if kind == "prepaid" else None,
+        )
+
     async def _issue_challenge(
         self,
         scope: dict[str, Any],
@@ -297,35 +395,141 @@ class L402Middleware:
         extra_body: dict[str, Any] | None = None,
     ) -> None:
         settings = self._service.settings
-        try:
-            if spec.kind == "prepaid":
-                challenge = await self._service.create_topup_challenge(int(amount_sats or 0))
-            else:
-                challenge = await self._service.create_challenge(spec)
-        except LightningError as exc:
-            logger.error("Lightning invoice creation failed on %s: %s", spec.path, exc)
-            await self._send_unavailable(
-                scope,
-                receive,
-                send,
-                "lightning_unavailable",
-                "Could not create a Lightning invoice. Try again shortly.",
-                reason=self._lightning_failure_reason(exc),
-            )
-            return
-        body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
         client_ip = get_client_ip(
             scope,
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
         )
+        pending_key = normalize_client_ip(client_ip) or client_ip
+        is_prepaid = spec.kind == "prepaid"
+        amount = int(amount_sats or 0) if is_prepaid else spec.price_sats
+        kind = "prepaid" if is_prepaid else "single"
+        flight_key = (pending_key, spec.path, amount, kind)
+        reused = False
+        challenge: PaymentChallenge | None = None
+        my_event: asyncio.Event | None = None
+        try:
+            while challenge is None:
+                wait_event: asyncio.Event | None = None
+                denial_retry: int | None = None
+                claimed = False
+                async with self._invoice_lock:
+                    existing = self._store.reusable_challenge(
+                        client_ip=client_ip, endpoint=spec.path, amount_sats=amount, kind=kind
+                    )
+                    if existing is not None:
+                        challenge = self._challenge_from_record(existing, self._service.now())
+                        reused = True
+                    else:
+                        # Coalesce concurrent first requests for the same IP, endpoint and
+                        # amount onto one Lightning invoice instead of calling NWC twice.
+                        wait_event = self._inflight_invoices.get(flight_key)
+                        if wait_event is None:
+                            pending_ip = self._pending_by_ip.get(pending_key, 0)
+                            allowed, retry_after = self._store.invoice_quota(
+                                client_ip,
+                                max_open=settings.max_open_invoices_per_ip,
+                                max_per_ip_hour=settings.max_invoices_per_ip_per_hour,
+                                max_global_hour=settings.max_invoices_global_per_hour,
+                                pending_open=pending_ip,
+                                pending_ip_hour=pending_ip,
+                                pending_global_hour=self._pending_global_hour,
+                            )
+                            if not allowed:
+                                denial_retry = retry_after
+                            else:
+                                my_event = asyncio.Event()
+                                self._inflight_invoices[flight_key] = my_event
+                                self._pending_global_hour += 1
+                                self._pending_by_ip[pending_key] = pending_ip + 1
+                                claimed = True
+                if denial_retry is not None:
+                    await self._send_invoice_limited(scope, receive, send, denial_retry)
+                    return
+                if claimed:
+                    break
+                if wait_event is not None:
+                    await wait_event.wait()
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be read. Try again shortly.",
+            )
+            return
+
+        if challenge is None:
+            if my_event is None:  # pragma: no cover - loop only breaks with one or the other
+                raise RuntimeError("invoice single-flight state was not reserved")
+            lightning_error: LightningError | None = None
+            try:
+                if is_prepaid:
+                    challenge = await self._service.create_topup_challenge(amount)
+                else:
+                    challenge = await self._service.create_challenge(spec)
+                payment_id = self._payment_id_from_macaroon(challenge.macaroon)
+                try:
+                    self._store.save_challenge(
+                        {
+                            "payment_id": payment_id or f"unknown-{challenge.payment_hash}",
+                            "client_ip": client_ip,
+                            "endpoint": spec.path,
+                            "amount_sats": amount,
+                            "kind": kind,
+                            "macaroon": challenge.macaroon,
+                            "invoice": challenge.invoice,
+                            "payment_hash": challenge.payment_hash,
+                            "expires_at": challenge.expires_at,
+                            "invoice_expires_at": challenge.invoice_expires_at or challenge.expires_at,
+                        }
+                    )
+                except StateStoreError as exc:
+                    logger.warning("Could not persist the invoice challenge: %s", exc)
+                if is_prepaid:
+                    try:
+                        self._store.record_metric("topup_invoice", TOPUP_PATH)
+                    except StateStoreError as exc:
+                        logger.warning("Could not record the top-up invoice metric: %s", exc)
+            except LightningError as exc:
+                lightning_error = exc
+            finally:
+                async with self._invoice_lock:
+                    self._pending_global_hour = max(0, self._pending_global_hour - 1)
+                    remaining_pending = max(0, self._pending_by_ip.get(pending_key, 1) - 1)
+                    if remaining_pending:
+                        self._pending_by_ip[pending_key] = remaining_pending
+                    else:
+                        self._pending_by_ip.pop(pending_key, None)
+                    if self._inflight_invoices.get(flight_key) is my_event:
+                        self._inflight_invoices.pop(flight_key, None)
+                my_event.set()
+            if lightning_error is not None:
+                logger.error("Lightning invoice creation failed on %s: %s", spec.path, lightning_error)
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "lightning_unavailable",
+                    "Could not create a Lightning invoice. Try again shortly.",
+                    reason=self._lightning_failure_reason(lightning_error),
+                )
+                return
+        try:
+            self._store.record_metric("challenge_402", spec.path)
+        except StateStoreError as exc:
+            logger.warning("Could not record the 402 metric: %s", exc)
+
+        body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
         logger.info(
-            "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s ip=%s",
+            "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s reused=%s",
             spec.path,
             challenge.price_sats,
             reason,
-            client_ip,
+            reused,
         )
         headers = {
             "WWW-Authenticate": build_www_authenticate(challenge),
@@ -583,18 +787,23 @@ class L402Middleware:
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec
     ) -> None:
         settings = self._service.settings
-        if settings.free_calls_per_window <= 0:
-            await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
-            return
-
+        headers = Headers(scope=scope)
         client_ip = get_client_ip(
             scope,
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
         )
+        # Scripting clients with an empty or default User-Agent skip the free tier.
+        if _is_scripting_user_agent(headers.get("user-agent")):
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
+            return
+        if settings.free_calls_per_window <= 0:
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
+            return
+
         try:
-            quota = self._store.free_quota(client_ip)
+            quota = self._store.free_quota(client_ip, spec.path)
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -626,10 +835,9 @@ class L402Middleware:
         if rejection is not None:
             status_code, payload, extra_headers = rejection
             logger.info(
-                "Free request rejected before execution: endpoint=%s status=%d ip=%s",
+                "Free request rejected before execution: endpoint=%s status=%d",
                 spec.path,
                 status_code,
-                client_ip,
             )
             await _send_json(
                 scope,
@@ -641,8 +849,9 @@ class L402Middleware:
             )
             return
 
+        target_domain = _target_domain(spec, body)
         try:
-            reservation = self._store.reserve_free_call(client_ip)
+            reservation = self._store.reserve_free_call(client_ip, spec.path, target_domain)
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -655,7 +864,7 @@ class L402Middleware:
             return
         if reservation is None:
             try:
-                quota = self._store.free_quota(client_ip)
+                quota = self._store.free_quota(client_ip, spec.path)
                 reset_seconds = max(1, quota.reset_after_seconds)
             except StateStoreError:
                 reset_seconds = 1
@@ -757,17 +966,10 @@ class L402Middleware:
         rejection = _prevalidation_error(spec, body)
         if rejection is not None:
             status_code, payload, extra_headers = rejection
-            client_ip = get_client_ip(
-            scope,
-            settings.trust_proxy_headers,
-            trusted_proxy_header=settings.trusted_proxy_header,
-            trusted_proxy_hops=settings.trusted_proxy_hops,
-        )
             logger.info(
-                "Paid request rejected before redemption: endpoint=%s status=%d ip=%s",
+                "Paid request rejected before redemption: endpoint=%s status=%d",
                 spec.path,
                 status_code,
-                client_ip,
             )
             await _send_json(
                 scope,

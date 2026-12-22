@@ -1,0 +1,265 @@
+"""Static HTML pages for the API (dependency-free, zero external assets)."""
+
+from __future__ import annotations
+
+import html
+
+from .catalog import HERO_TOPUP_SATS, TOPUP_AMOUNTS, format_topup_value
+from .config import Settings
+
+
+def build_topup_page(settings: Settings) -> str:
+    base = html.escape(settings.public_base_url, quote=True)
+    amounts_json = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
+    demo = "true" if settings.demo_mode else "false"
+    hero = HERO_TOPUP_SATS
+    hero_summary = html.escape(format_topup_value(), quote=True)
+    buttons = []
+    for amount in TOPUP_AMOUNTS:
+        label = f"{amount:,} sats"
+        if amount == HERO_TOPUP_SATS:
+            label += " (recommended)"
+        css = "primary" if amount == HERO_TOPUP_SATS else ""
+        buttons.append(
+            f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
+        )
+    buttons_html = "\n        ".join(buttons)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Top up prepaid credit - L402 Web Tools</title>
+<style>
+  :root {{ color-scheme: light; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
+  main {{ max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }}
+  h1 {{ font-size: 1.6rem; margin: 0 0 8px; }}
+  h2 {{ font-size: 1.1rem; margin: 28px 0 8px; }}
+  p {{ margin: 8px 0; }}
+  a {{ color: #0b57d0; }}
+  .card {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; margin-top: 16px; }}
+  .buttons {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }}
+  button {{ font: inherit; padding: 10px 16px; border-radius: 6px; border: 1px solid #8a8a84; background: #fff; cursor: pointer; }}
+  button.primary {{ background: #111; color: #fff; border-color: #111; font-weight: 600; }}
+  button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+  #qr {{ display: flex; justify-content: center; margin: 12px 0; min-height: 0; }}
+  #qr svg {{ width: 260px; height: 260px; max-width: 100%; height: auto; }}
+  code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+  pre {{ background: #f0f0ec; border: 1px solid #d9d9d4; border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; font-size: 0.85rem; }}
+  .invoice {{ font-size: 0.8rem; word-break: break-all; background: #f0f0ec; padding: 8px; border-radius: 6px; }}
+  label {{ display: block; font-weight: 600; margin-top: 10px; }}
+  input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border: 1px solid #8a8a84; border-radius: 6px; }}
+  .muted {{ color: #55554f; font-size: 0.9rem; }}
+  .status {{ margin: 10px 0; font-weight: 600; min-height: 1.5em; }}
+  .ok {{ color: #0a6b2d; }}
+  .err {{ color: #a01818; }}
+  footer {{ margin-top: 32px; font-size: 0.85rem; color: #55554f; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Top up prepaid credit</h1>
+  <p>Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie.</p>
+  <p class="muted">Recommended bundle: {hero_summary}</p>
+  <div class="card">
+    <div class="buttons" id="amounts">
+        {buttons_html}
+    </div>
+    <div class="status" id="status" aria-live="polite"></div>
+    <div id="invoice-box" hidden>
+      <p class="muted">Invoice (expires in {settings.invoice_expiry_seconds} seconds):</p>
+      <div class="invoice" id="invoice-text"></div>
+      <div id="qr"></div>
+      <p class="muted" id="payment-status">Waiting for payment...</p>
+      <label for="preimage">Preimage from your wallet (64 hex characters)</label>
+      <input id="preimage" type="text" autocomplete="off" spellcheck="false" placeholder="paste preimage after paying">
+      <div class="buttons">
+        <button type="button" class="primary" id="activate" disabled>Activate balance</button>
+      </div>
+    </div>
+    <div id="result" hidden>
+      <p class="ok" id="balance-line"></p>
+      <h2>Authorization header</h2>
+      <pre id="auth-header"></pre>
+      <h2>curl example</h2>
+      <pre id="curl-example"></pre>
+      <h2>MCP configuration</h2>
+      <pre id="mcp-config"></pre>
+      <p class="muted">Keep the preimage private. It is the bearer secret for this balance.</p>
+    </div>
+  </div>
+  <p class="muted">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/pricing">pricing</a> &middot; <a href="{base}/economics">economics</a> &middot; <a href="{base}/terms">terms</a> &middot; <a href="{base}/privacy">privacy</a> &middot; <a href="{base}/legal">fair billing</a></p>
+  <footer>Questions or refunds: <a href="https://github.com/satsforge-labs/satsforge-l402-api/issues">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</footer>
+</main>
+<script>
+(function () {{
+  "use strict";
+  var API_BASE = "{base}";
+  var AMOUNTS = [{amounts_json}];
+  var DEMO = {demo};
+  var state = {{ amount: null, macaroon: "", paymentHash: "", invoice: "", activated: false }};
+  var pollTimer = null;
+  var statusEl = document.getElementById("status");
+  var invoiceBox = document.getElementById("invoice-box");
+  var resultBox = document.getElementById("result");
+  var qrEl = document.getElementById("qr");
+  var preimageInput = document.getElementById("preimage");
+  var activateBtn = document.getElementById("activate");
+  var paymentStatusEl = document.getElementById("payment-status");
+
+  function setStatus(text, css) {{
+    statusEl.textContent = text || "";
+    statusEl.className = "status" + (css ? " " + css : "");
+  }}
+
+  function stopPolling() {{
+    if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+  }}
+
+  async function refreshStatus() {{
+    if (!state.paymentHash || state.activated) return;
+    try {{
+      var res = await fetch(API_BASE + "/topup/status?payment_hash=" + encodeURIComponent(state.paymentHash), {{ cache: "no-store" }});
+      if (!res.ok) return;
+      var data = await res.json();
+      if (data.paid) {{
+        paymentStatusEl.textContent = DEMO ? "Demo invoice marked paid. Activating..." : "Payment seen. Paste the preimage from your wallet and activate.";
+        paymentStatusEl.className = "muted ok";
+        if (DEMO) {{ activate(); }}
+      }}
+    }} catch (err) {{ /* keep polling */ }}
+  }}
+
+  async function chooseAmount(amount) {{
+    if (AMOUNTS.indexOf(amount) === -1) return;
+    stopPolling();
+    state = {{ amount: amount, macaroon: "", paymentHash: "", invoice: "", activated: false }};
+    invoiceBox.hidden = true;
+    resultBox.hidden = true;
+    qrEl.textContent = "";
+    preimageInput.value = "";
+    activateBtn.disabled = true;
+    setStatus("Creating invoice for " + amount.toLocaleString("en-US") + " sats...");
+    try {{
+      var res = await fetch(API_BASE + "/v1/topup", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ amount_sats: amount }})
+      }});
+      var data = await res.json().catch(function () {{ return {{}}; }});
+      if (res.status !== 402) {{
+        setStatus(data.error || ("Could not create invoice (HTTP " + res.status + ")."), "err");
+        return;
+      }}
+      state.macaroon = data.macaroon || "";
+      state.paymentHash = data.payment_hash || "";
+      state.invoice = data.invoice || "";
+      document.getElementById("invoice-text").textContent = state.invoice;
+      invoiceBox.hidden = false;
+      setStatus("Invoice ready. Scan the QR code with a Lightning wallet.", "ok");
+      paymentStatusEl.textContent = "Waiting for payment...";
+      paymentStatusEl.className = "muted";
+      if (/^ln/i.test(state.invoice)) {{
+        var qrRes = await fetch(API_BASE + "/topup/qr.svg?invoice=" + encodeURIComponent(state.invoice));
+        if (qrRes.ok) {{
+          qrEl.innerHTML = await qrRes.text();
+        }}
+      }} else {{
+        qrEl.textContent = "Demo invoice: not a payable BOLT-11 invoice, so there is no QR code to scan.";
+      }}
+      if (DEMO && data.demo_preimage) {{
+        preimageInput.value = data.demo_preimage;
+        activateBtn.disabled = false;
+        paymentStatusEl.textContent = "Demo mode: activating with demo preimage...";
+        paymentStatusEl.className = "muted ok";
+        await activate();
+      }} else {{
+        pollTimer = setInterval(refreshStatus, 3000);
+        refreshStatus();
+      }}
+    }} catch (err) {{
+      setStatus("Network error while creating invoice. Try again.", "err");
+    }}
+  }}
+
+  preimageInput.addEventListener("input", function () {{
+    var value = preimageInput.value.trim();
+    activateBtn.disabled = !(state.macaroon && /^[0-9a-fA-F]{{64}}$/.test(value));
+  }});
+
+  async function activate() {{
+    if (state.activated) return;
+    var preimage = preimageInput.value.trim();
+    if (!/^[0-9a-fA-F]{{64}}$/.test(preimage)) {{
+      setStatus("Enter the 64-character hex preimage from your wallet.", "err");
+      return;
+    }}
+    if (state.macaroon && preimage.length === 64) {{
+      activateBtn.disabled = false;
+    }}
+    setStatus("Activating balance...");
+    try {{
+      var res = await fetch(API_BASE + "/v1/topup", {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/json",
+          "Authorization": "L402 " + state.macaroon + ":" + preimage
+        }},
+        body: JSON.stringify({{ amount_sats: state.amount }})
+      }});
+      var data = await res.json().catch(function () {{ return {{}}; }});
+      if (!res.ok) {{
+        setStatus(data.error || ("Activation failed (HTTP " + res.status + ")."), "err");
+        activateBtn.disabled = false;
+        return;
+      }}
+      state.activated = true;
+      stopPolling();
+      var remaining = res.headers.get("X-L402-Balance-Remaining") || String(data.balance_sats || state.amount);
+      var authValue = "L402 " + state.macaroon + ":" + preimage;
+      document.getElementById("balance-line").textContent = "Balance active: " + remaining + " sats available.";
+      document.getElementById("auth-header").textContent = "Authorization: " + authValue;
+      var bs = String.fromCharCode(92);
+      var dq = String.fromCharCode(34);
+      var sq = String.fromCharCode(39);
+      var payload = '{{"url":"https://example.com"}}';
+      document.getElementById("curl-example").textContent = [
+        "curl -sS -X POST " + API_BASE + "/v1/clean-markdown " + bs,
+        "  -H " + dq + "Authorization: " + authValue + dq + " " + bs,
+        "  -H " + dq + "Content-Type: application/json" + dq + " " + bs,
+        "  -d " + sq + payload + sq
+      ].join(String.fromCharCode(10));
+      document.getElementById("mcp-config").textContent = JSON.stringify({{
+        mcpServers: {{
+          "l402-web-tools": {{
+            command: "python",
+            args: ["mcp_server.py"],
+            env: {{
+              L402_API_BASE_URL: API_BASE,
+              L402_MCP_AUTHORIZATION: authValue,
+              L402_MCP_MAX_PRICE_SATS: "100",
+              L402_MCP_MAX_SESSION_SATS: "5000"
+            }}
+          }}
+        }}
+      }}, null, 2);
+      resultBox.hidden = false;
+      setStatus("Prepaid balance activated.", "ok");
+      invoiceBox.hidden = true;
+    }} catch (err) {{
+      setStatus("Network error while activating. Try again.", "err");
+    }}
+  }}
+
+  activateBtn.addEventListener("click", activate);
+  document.getElementById("amounts").addEventListener("click", function (event) {{
+    var target = event.target.closest("button[data-amount]");
+    if (!target) return;
+    chooseAmount(parseInt(target.getAttribute("data-amount"), 10));
+  }});
+}})();
+</script>
+</body>
+</html>
+"""

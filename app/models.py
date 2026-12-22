@@ -8,10 +8,16 @@ from typing import Any, Literal
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .catalog import TOPUP_AMOUNTS, format_topup_amounts
+from .catalog import (
+    MAX_SELECTOR_KEYS,
+    MAX_SELECTORS_PER_KEY,
+    TOPUP_AMOUNTS,
+    format_topup_amounts,
+)
 
 _SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_MAX_SELECTORS = 20
+_MAX_SELECTORS = MAX_SELECTOR_KEYS
+_MAX_SELECTORS_PER_KEY = MAX_SELECTORS_PER_KEY
 _MAX_SELECTOR_LENGTH = 200
 
 
@@ -71,7 +77,7 @@ class DomainRequest(BaseModel):
 class TopupRequest(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
-        json_schema_extra={"examples": [{"amount_sats": 100}]},
+        json_schema_extra={"examples": [{"amount_sats": 5000}]},
     )
 
     amount_sats: Literal[*TOPUP_AMOUNTS] = Field(
@@ -102,18 +108,19 @@ class RenderExtractRequest(BaseModel):
     selectors: dict[str, str | list[str]] | None = Field(
         default=None,
         json_schema_extra={
-            "maxProperties": 20,
+            "maxProperties": MAX_SELECTOR_KEYS,
             "additionalProperties": {
                 "oneOf": [
                     {"type": "string", "maxLength": 200},
-                    {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
+                    {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": MAX_SELECTORS_PER_KEY},
                 ]
             },
         },
         description=(
             "Optional map of output keys to CSS selectors. A string selector returns the text of the first "
             "matching element (or null). A list of selectors returns a list with the text of every matching "
-            "element, in order. At most 20 keys and 200 characters per selector."
+            "element, in order. At most 10 keys and 5 selectors per key (50 selectors total), 200 characters "
+            "per selector."
         ),
     )
 
@@ -138,8 +145,10 @@ class RenderExtractRequest(BaseModel):
             elif isinstance(item, list):
                 if not item:
                     raise ValueError(f"Selector list for '{key}' must not be empty.")
-                if len(item) > _MAX_SELECTORS:
-                    raise ValueError(f"Selector list for '{key}' allows at most {_MAX_SELECTORS} selectors.")
+                if len(item) > _MAX_SELECTORS_PER_KEY:
+                    raise ValueError(
+                        f"Selector list for '{key}' allows at most {_MAX_SELECTORS_PER_KEY} selectors."
+                    )
                 cleaned[key] = [_validate_css_selector(entry, key) for entry in item]
             else:
                 raise ValueError(f"Selector for '{key}' must be a string or a list of strings.")
@@ -203,7 +212,9 @@ class ExtractMetadataResponse(BaseModel):
             "Repeated properties become a list."
         )
     )
-    json_ld: list[Any] = Field(description="All valid application/ld+json blocks, parsed as JSON.")
+    json_ld: list[Any] | None = Field(
+        description="All valid application/ld+json blocks, parsed as JSON, or null when the payload is too deep."
+    )
     external_links: list[ExternalLink] = Field(
         description="Every anchor whose host differs from the page host (a leading www. is ignored)."
     )
@@ -216,7 +227,9 @@ class PageMetadata(BaseModel):
     open_graph: dict[str, str | list[str]] = Field(
         description="All OpenGraph meta tags, keyed by property name. Repeated properties become a list."
     )
-    json_ld: list[Any] = Field(description="All valid application/ld+json blocks, parsed as JSON.")
+    json_ld: list[Any] | None = Field(
+        description="All valid application/ld+json blocks, parsed as JSON, or null when the payload is too deep."
+    )
     external_links: list[ExternalLink] = Field(
         description="Every anchor whose host differs from the page host (a leading www. is ignored)."
     )

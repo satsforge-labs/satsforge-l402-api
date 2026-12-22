@@ -70,22 +70,25 @@ def parse_ip_literal(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv
         return None
 
 
+IPv6_BUCKET_PREFIX = 48
+
+
 def normalize_client_ip(value: str | None) -> str | None:
     """Normalize a client IP for quotas and rate limiting.
 
-    IPv4 stays a single address (/32). IPv6 is reduced to its canonical /64 network
-    prefix, so every address inside one /64 shares the same free-tier and rate buckets.
+    IPv4 stays a single address (/32). IPv6 is reduced to its canonical /48 network
+    prefix, so every address inside one /48 shares the same free-tier and rate buckets.
     """
     if not value:
         return None
     raw = value.strip()
     if not raw:
         return None
-    # Already normalized IPv6 /64 prefix: normalize again so callers stay idempotent.
-    if raw.endswith("/64") and ":" in raw:
+    # Already normalized IPv6 /48 prefix: normalize again so callers stay idempotent.
+    if raw.endswith(f"/{IPv6_BUCKET_PREFIX}") and ":" in raw:
         try:
             network = ipaddress.IPv6Network(raw, strict=False)
-            if network.prefixlen == 64:
+            if network.prefixlen == IPv6_BUCKET_PREFIX:
                 return str(network)
         except ValueError:
             return None
@@ -96,7 +99,7 @@ def normalize_client_ip(value: str | None) -> str | None:
         mapped = ip.ipv4_mapped
         if mapped is not None:
             return str(mapped)
-        return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+        return str(ipaddress.IPv6Network(f"{ip}/{IPv6_BUCKET_PREFIX}", strict=False))
     return str(ip)
 
 
@@ -115,6 +118,21 @@ _TRUSTED_PROXY_NETWORKS = (
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),
 )
+# Tailscale's CGNAT range. These addresses are accepted only as proxy hops inside
+# X-Forwarded-For when the direct socket peer is a local/Docker-bridge proxy.
+_TAILSCALE_PROXY_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_tailscale_hop(value: str | None) -> bool:
+    ip = parse_ip_literal(value)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            return False
+    return ip in _TAILSCALE_PROXY_NETWORK
 
 
 def _is_trusted_proxy_peer(peer_host: str) -> bool:
@@ -159,8 +177,16 @@ def get_client_ip(
             for raw_value in headers.getlist("x-forwarded-for"):
                 parts.extend(part.strip() for part in raw_value.split(","))
             hops = max(1, int(trusted_proxy_hops))
-            if len(parts) >= hops:
-                candidate = _canonical_ip(parts[-hops])
+            index = len(parts) - hops
+            # Tailscale Funnel (100.64.0.0/10) may appear as a proxy hop between the
+            # Docker bridge peer and the public client. Skip those hops only because
+            # the direct peer already passed the local/loopback/private check above.
+            skipped = 0
+            while index >= 0 and _is_tailscale_hop(parts[index]) and skipped < 4:
+                index -= 1
+                skipped += 1
+            if index >= 0:
+                candidate = _canonical_ip(parts[index])
                 if candidate:
                     return candidate
             return peer_ip
@@ -234,9 +260,13 @@ class SlidingWindowRateLimiter:
             return RateLimitResult(True, self._limit, remaining, 0.0, reset_after)
 
 
+HSTS_HEADER = "max-age=63072000; includeSubDomains; preload"
+
+
 class SecurityHeadersMiddleware:
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, *, hsts: bool = False) -> None:
         self.app = app
+        self._hsts = hsts
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -245,12 +275,17 @@ class SecurityHeadersMiddleware:
 
         path = str(scope.get("path", ""))
         no_store_path = path == "/v1" or path.startswith("/v1/")
+        headers_in = Headers(scope=scope)
+        forwarded_proto = headers_in.get("x-forwarded-proto", "")
+        https_request = self._hsts or forwarded_proto.split(",")[-1].strip().lower() == "https"
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 for name, value in SECURITY_HEADERS.items():
                     headers[name] = value
+                if https_request:
+                    headers["Strict-Transport-Security"] = HSTS_HEADER
                 status_code = int(message.get("status", 0))
                 if no_store_path or status_code == 402:
                     headers["Cache-Control"] = "no-store"

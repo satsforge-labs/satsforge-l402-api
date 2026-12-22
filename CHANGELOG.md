@@ -2,6 +2,29 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.3] - 2026-12-22
+
+### Availability and abuse resistance
+- HTML and selector parsing moved to a bounded process pool (2 workers, 4.0 second deadline, 1.5 MB input cap, selectors limited to 10 keys x 5). A timed-out parse replaces the pool; concurrent workers that shared it get one fresh retry.
+- SafeFetcher has one total deadline over DNS, connect, redirects and body, with DNS lookups in a bounded ThreadPoolExecutor(4).
+- JSON-LD is capped at 32 levels and 256 KB per block; RecursionError and PydanticSerializationError return 422 instead of 500.
+- Invoice creation is limited to 3 open invoices per IP, 6 new invoices per IP per hour and 30 globally per hour; open invoices for the same IP, endpoint and amount are reused, concurrent same-key requests share one invoice, and Alby NWC make_invoice uses a semaphore of 2. Invoice expiry defaults to 300 seconds.
+- Free tier grouped IPv4 by /32 and IPv6 by /48, with 5 shared light calls and 1 free render per 24 hours per IP, 250 free calls and 50 free web searches per 24 hours globally, 3 free calls per hour per target domain, and a skip for empty or scripting User-Agents. Added free_calls cleanup indexes.
+- Tailscale Funnel client IP extraction skips 100.64.0.0/10 hops only when the direct socket peer is loopback or a Docker/private bridge. HSTS is sent on HTTPS responses, including unhandled errors. Uvicorn access logging is disabled.
+
+### Browser, container and client hardening
+- Chromium gets a 256 MB JS heap cap, a fail-closed CDP DOM size guard, blocked SharedWorker/Worker/service worker, and fair billing on every render or upstream failure. Removed a request-only CSP header that did not restrict the response.
+- Seccomp uses exact NEWUSER/NEWPID/NEWNET flags for setns; Compose adds noexec,nosuid,nodev mounts, 64 MB /dev/shm and `DEMO_MODE=${DEMO_MODE:-false}`.
+- BOLT-11 decoding was moved to app/bolt11.py with BIP-0173 Bech32 polymod checksum and HRP validation (lnbc/lntb/lnbcrt). The example agent now uses the shared parser, a spend cap, and HTTPS-only httpx with follow_redirects=False.
+- Brave Search is supported as a fallback between Tavily and DuckDuckGo; auto order is Tavily, Brave, DuckDuckGo Lite, DuckDuckGo HTML.
+- MCP server accepts `L402_MCP_AUTHORIZATION` to spend an active prepaid balance; descriptions match the 1 render/24h free limit.
+
+### Product and discovery
+- 5,000-sat hero bundle listed first everywhere with value breakdown; fixed prices remain 5/10/15/20/35 sats. Auth wording now states that every paid endpoint requires L402.
+- New routes: `GET /topup` with a dependency-free inline SVG QR code, `/topup/qr.svg`, `/topup/status`, `GET /.well-known/mcp/server-card.json`, `/mcp.json`, `/.mcp.json`, `/about`, `/economics`, `/terms`, `/privacy` and `/legal` (GET and HEAD where applicable). Version is 1.1.3.
+- Anonymous daily funnel metrics: free calls and 402 challenges per endpoint, top-up invoices and activations, paid calls and net revenue per endpoint, plus public counters on `/` and `/economics`. No IP addresses are stored in the aggregates.
+- Added `SECURITY.md` and a repository `llms.txt`; rewrote `README.md` in a shorter, factual style.
+
 ## [1.1.2] - 2026-12-21
 
 ### Deep security hardening

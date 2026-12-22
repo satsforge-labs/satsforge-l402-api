@@ -65,4 +65,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # prepaid balances, free-tier usage and revenue live in SQLite (WAL mode,
 # BEGIN IMMEDIATE transactions), so the state store is safe across workers.
 # --no-proxy-headers: client IP trust is controlled by TRUST_PROXY_HEADERS in the app.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers", "--no-access-log"]

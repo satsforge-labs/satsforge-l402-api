@@ -33,10 +33,11 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
-from .catalog import TOPUP_PATH
+from .catalog import ENDPOINTS, TOPUP_PATH
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
 from .http_guards import normalize_client_ip
@@ -46,6 +47,9 @@ logger = logging.getLogger("app.revenue")
 IN_FLIGHT_TTL_SECONDS = 600.0
 
 _EUR_GOAL_EPSILON = 1e-9
+GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
+_FUNNEL_ENDPOINTS = tuple(spec.path for spec in ENDPOINTS)
+_PAID_ENDPOINTS = (*_FUNNEL_ENDPOINTS, TOPUP_PATH)
 
 T = TypeVar("T")
 
@@ -120,13 +124,47 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         client_ip TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('reserved', 'used')),
         created_at REAL NOT NULL,
-        used_at REAL
+        used_at REAL,
+        endpoint TEXT NOT NULL DEFAULT '',
+        target_domain TEXT NOT NULL DEFAULT ''
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_free_calls_ip ON free_calls(client_ip, status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_free_calls_used ON free_calls(client_ip, status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_used ON free_calls(status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_created ON free_calls(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_endpoint ON free_calls(client_ip, endpoint, status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_domain ON free_calls(target_domain, status, used_at)",
     "CREATE INDEX IF NOT EXISTS idx_prepaid_holds_payment ON prepaid_holds(payment_id)",
     "CREATE INDEX IF NOT EXISTS idx_prepaid_charges_payment ON prepaid_charges(payment_id)",
+    """
+    CREATE TABLE IF NOT EXISTS challenges (
+        payment_id TEXT PRIMARY KEY,
+        client_ip TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        amount_sats INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('single', 'prepaid')),
+        macaroon TEXT NOT NULL,
+        invoice TEXT NOT NULL,
+        payment_hash TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        invoice_expires_at INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('open', 'consumed'))
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_challenges_lookup ON challenges(client_ip, endpoint, amount_sats, status, invoice_expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_challenges_created ON challenges(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_challenges_ip_created ON challenges(client_ip, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS daily_metrics (
+        day TEXT NOT NULL,
+        metric TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, metric, endpoint)
+    )
+    """,
 )
 
 
@@ -199,6 +237,10 @@ class StateStore:
         clock: Callable[[], float] | None = None,
         free_calls_per_window: int = 5,
         free_tier_window_seconds: int = 86_400,
+        free_global_daily_limit: int = 250,
+        free_web_search_daily_limit: int = 50,
+        free_domain_hourly_limit: int = 3,
+        free_render_daily_limit: int = 1,
     ) -> None:
         self._db_path = Path(db_path)
         self._goal_eur = float(goal_eur)
@@ -207,6 +249,10 @@ class StateStore:
         self._clock = clock or time.time
         self._free_limit = max(0, int(free_calls_per_window))
         self._free_window_seconds = max(1, int(free_tier_window_seconds))
+        self._free_global_daily_limit = max(0, int(free_global_daily_limit))
+        self._free_web_search_daily_limit = max(0, int(free_web_search_daily_limit))
+        self._free_domain_hourly_limit = max(0, int(free_domain_hourly_limit))
+        self._free_render_daily_limit = max(0, int(free_render_daily_limit))
         self._init_lock = threading.Lock()
         self._initialized = False
 
@@ -282,6 +328,18 @@ class StateStore:
                     with self._write_transaction(conn):
                         for statement in _SCHEMA_STATEMENTS:
                             conn.execute(statement)
+                        free_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(free_calls)").fetchall()
+                        }
+                        if "endpoint" not in free_columns:
+                            conn.execute(
+                                "ALTER TABLE free_calls ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''"
+                            )
+                        if "target_domain" not in free_columns:
+                            conn.execute(
+                                "ALTER TABLE free_calls ADD COLUMN target_domain TEXT NOT NULL DEFAULT ''"
+                            )
                         total = self._total_sats_in_tx(conn)
                         total_eur = sats_to_eur(total, self._fallback_rate)
                         exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
@@ -354,6 +412,23 @@ class StateStore:
     def _total_sats_in_tx(conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT COALESCE(SUM(amount_sats), 0) AS total FROM payments").fetchone()
         return int(row["total"])
+
+    @staticmethod
+    def _increment_metric_in_tx(conn: sqlite3.Connection, metric: str, endpoint: str, now: float) -> None:
+        day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        conn.execute(
+            "INSERT INTO daily_metrics(day, metric, endpoint, count) VALUES(?, ?, ?, 1) "
+            "ON CONFLICT(day, metric, endpoint) DO UPDATE SET count = count + 1",
+            (day, metric, endpoint or ""),
+        )
+
+    def record_metric(self, metric: str, endpoint: str = "") -> None:
+        """Increment one anonymous daily counter (no IP or personal data)."""
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                self._increment_metric_in_tx(conn, metric, endpoint, self._now())
+
+        self._run("record a metric", op)
 
     def _apply_milestone_in_tx(self, conn: sqlite3.Connection, btc_eur_rate: float) -> tuple[int, float, bool]:
         """Return (total_sats, total_eur, milestone_reached_now) and persist the milestone flag."""
@@ -472,6 +547,12 @@ class StateStore:
                         row["provider"],
                         now,
                     ),
+                )
+                endpoint = str(row["endpoint"])
+                self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
+                conn.execute(
+                    "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
+                    (payment_id,),
                 )
                 total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return SettlementResult(
@@ -597,6 +678,12 @@ class StateStore:
                     "kind, created_at) VALUES(?, ?, ?, ?, ?, 'prepaid_topup', ?)",
                     (payment_id, payment_hash, TOPUP_PATH, int(amount_sats), provider, now),
                 )
+                conn.execute(
+                    "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
+                    (payment_id,),
+                )
+                self._increment_metric_in_tx(conn, "topup_activation", TOPUP_PATH, now)
+                self._increment_metric_in_tx(conn, "paid_call", TOPUP_PATH, now)
                 total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return PrepaidActivation(
                     activated_now=True,
@@ -675,6 +762,7 @@ class StateStore:
                     "VALUES(?, ?, ?, ?)",
                     (payment_id, endpoint, amount, now),
                 )
+                self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
                 return PrepaidChargeResult(
                     payment_id=payment_id,
                     amount_sats=amount,
@@ -691,17 +779,39 @@ class StateStore:
         self._run("release the prepaid hold", op)
 
     # ------------------------------------------------------------------
-    # Free tier: rolling window per client IP
+    # Free tier: rolling window per client IP and endpoint
     # ------------------------------------------------------------------
 
-    def _free_counts_in_tx(self, conn: sqlite3.Connection, client_ip: str, now: float) -> tuple[int, float | None]:
+    RENDER_ENDPOINT = "/v1/render-extract"
+    WEB_SEARCH_ENDPOINT = "/v1/web-search"
+
+    def _free_endpoint_limit(self, endpoint: str) -> int:
+        if endpoint == self.RENDER_ENDPOINT:
+            return min(self._free_limit, self._free_render_daily_limit)
+        return self._free_limit
+
+    def _free_counts_in_tx(
+        self, conn: sqlite3.Connection, client_ip: str, now: float, endpoint: str = ""
+    ) -> tuple[int, float | None]:
+        """Count active free calls for one IP bucket.
+
+        The four light endpoints share one 5-call rolling bucket per client IP. The
+        heavy render endpoint has its own separate 1-call rolling bucket.
+        """
         window_start = now - float(self._free_window_seconds)
         lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
-        rows = conn.execute(
-            "SELECT status, created_at, used_at FROM free_calls WHERE client_ip = ? AND ("
-            "(status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
-            (client_ip, window_start, lock_cutoff),
-        ).fetchall()
+        if endpoint == self.RENDER_ENDPOINT:
+            rows = conn.execute(
+                "SELECT status, created_at, used_at FROM free_calls WHERE client_ip = ? AND endpoint = ? AND ("
+                "(status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
+                (client_ip, self.RENDER_ENDPOINT, window_start, lock_cutoff),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT status, created_at, used_at FROM free_calls WHERE client_ip = ? AND endpoint != ? AND ("
+                "(status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
+                (client_ip, self.RENDER_ENDPOINT, window_start, lock_cutoff),
+            ).fetchall()
         count = 0
         earliest_expiry: float | None = None
         for row in rows:
@@ -714,8 +824,11 @@ class StateStore:
                 earliest_expiry = expiry
         return count, earliest_expiry
 
-    def _free_quota_from_counts(self, count: int, earliest_expiry: float | None, now: float) -> FreeQuota:
-        limit = self._free_limit
+    def _free_quota_from_counts(
+        self, count: int, earliest_expiry: float | None, now: float, *, limit: int | None = None
+    ) -> FreeQuota:
+        if limit is None:
+            limit = self._free_limit
         if limit <= 0:
             return FreeQuota(allowed=False, limit=0, remaining=0, reset_after_seconds=0)
         remaining = max(0, limit - count)
@@ -727,20 +840,42 @@ class StateStore:
             reset_after_seconds=reset,
         )
 
-    def free_quota(self, client_ip: str) -> FreeQuota:
-        """Read the free-tier quota for a client IP without changing it."""
+    def free_quota(self, client_ip: str, endpoint: str = "") -> FreeQuota:
+        """Read the free-tier quota for a client IP and endpoint without changing it."""
         bucket = normalize_client_ip(client_ip) or str(client_ip)
+        limit = self._free_endpoint_limit(endpoint)
 
         def op(conn: sqlite3.Connection) -> FreeQuota:
             now = self._now()
-            count, earliest = self._free_counts_in_tx(conn, bucket, now)
-            return self._free_quota_from_counts(count, earliest, now)
+            count, earliest = self._free_counts_in_tx(conn, bucket, now, endpoint)
+            return self._free_quota_from_counts(count, earliest, now, limit=limit)
 
         return self._run("read the free-tier quota", op)
 
-    def reserve_free_call(self, client_ip: str) -> FreeCallReservation | None:
-        """Reserve one free call atomically. Returns None when the quota is used up."""
+    def _count_active_in_tx(
+        self, conn: sqlite3.Connection, now: float, *, since: float, endpoint: str | None = None
+    ) -> int:
+        lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
+        sql = (
+            "SELECT COUNT(*) AS n FROM free_calls WHERE "
+            "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))"
+        )
+        params: list[Any] = [since, lock_cutoff]
+        if endpoint is not None:
+            sql += " AND endpoint = ?"
+            params.append(endpoint)
+        row = conn.execute(sql, tuple(params)).fetchone()
+        return int(row["n"])
+
+    def reserve_free_call(
+        self, client_ip: str, endpoint: str = "", target_domain: str = ""
+    ) -> FreeCallReservation | None:
+        """Reserve one free call atomically, enforcing every anti-abuse limit."""
         bucket = normalize_client_ip(client_ip) or str(client_ip)
+        domain = (target_domain or "").strip().lower().rstrip(".")
+        if domain.startswith("www."):
+            domain = domain[4:]
+        limit = self._free_endpoint_limit(endpoint)
 
         def op(conn: sqlite3.Connection) -> FreeCallReservation | None:
             now = self._now()
@@ -750,13 +885,37 @@ class StateStore:
                     "OR (status = 'reserved' AND created_at <= ?)",
                     (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
                 )
-                count, _ = self._free_counts_in_tx(conn, bucket, now)
-                if self._free_limit <= 0 or count >= self._free_limit:
+                if limit <= 0:
                     return None
+                count, _ = self._free_counts_in_tx(conn, bucket, now, endpoint)
+                if count >= limit:
+                    return None
+                if self._free_global_daily_limit <= 0:
+                    return None
+                if self._count_active_in_tx(conn, now, since=now - 86_400.0) >= self._free_global_daily_limit:
+                    return None
+                if endpoint == self.WEB_SEARCH_ENDPOINT:
+                    if (
+                        self._free_web_search_daily_limit <= 0
+                        or self._count_active_in_tx(
+                            conn, now, since=now - 86_400.0, endpoint=self.WEB_SEARCH_ENDPOINT
+                        )
+                        >= self._free_web_search_daily_limit
+                    ):
+                        return None
+                if domain and self._free_domain_hourly_limit > 0:
+                    lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM free_calls WHERE target_domain = ? AND "
+                        "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
+                        (domain, now - 3600.0, lock_cutoff),
+                    ).fetchone()
+                    if int(row["n"]) >= self._free_domain_hourly_limit:
+                        return None
                 cursor = conn.execute(
-                    "INSERT INTO free_calls(client_ip, status, created_at, used_at) "
-                    "VALUES(?, 'reserved', ?, NULL)",
-                    (bucket, now),
+                    "INSERT INTO free_calls(client_ip, status, created_at, used_at, endpoint, target_domain) "
+                    "VALUES(?, 'reserved', ?, NULL, ?, ?)",
+                    (bucket, now, endpoint or "", domain),
                 )
                 return FreeCallReservation(reservation_id=int(cursor.lastrowid))
 
@@ -768,19 +927,23 @@ class StateStore:
             now = self._now()
             with self._write_transaction(conn):
                 row = conn.execute(
-                    "SELECT client_ip FROM free_calls WHERE id = ? AND status = 'reserved'",
+                    "SELECT client_ip, endpoint FROM free_calls WHERE id = ? AND status = 'reserved'",
                     (reservation_id,),
                 ).fetchone()
                 if row is None:
                     return FreeCallResult(limit=self._free_limit, remaining=0, reset_after_seconds=0)
                 client_ip = str(row["client_ip"])
+                endpoint = str(row["endpoint"] or "")
                 conn.execute(
                     "UPDATE free_calls SET status = 'used', used_at = ? "
                     "WHERE id = ? AND status = 'reserved'",
                     (now, reservation_id),
                 )
-                count, earliest = self._free_counts_in_tx(conn, client_ip, now)
-                quota = self._free_quota_from_counts(count, earliest, now)
+                self._increment_metric_in_tx(conn, "free_call", endpoint, now)
+                limit = self._free_endpoint_limit(endpoint)
+                bucket_endpoint = self.RENDER_ENDPOINT if endpoint == self.RENDER_ENDPOINT else ""
+                count, earliest = self._free_counts_in_tx(conn, client_ip, now, bucket_endpoint)
+                quota = self._free_quota_from_counts(count, earliest, now, limit=limit)
                 return FreeCallResult(
                     limit=quota.limit,
                     remaining=quota.remaining,
@@ -801,8 +964,243 @@ class StateStore:
         self._run("release the free call reservation", op)
 
     # ------------------------------------------------------------------
+    # Invoice challenge reuse and anti-flooding quotas
+    # ------------------------------------------------------------------
+
+    def reusable_challenge(
+        self, *, client_ip: str, endpoint: str, amount_sats: int, kind: str
+    ) -> dict[str, Any] | None:
+        """Return an open, unexpired challenge for the same IP, endpoint and amount."""
+        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        now_epoch = int(self._now())
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM challenges WHERE client_ip = ? AND endpoint = ? AND amount_sats = ? "
+                "AND kind = ? AND status = 'open' AND invoice_expires_at > ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (bucket, endpoint, int(amount_sats), kind, now_epoch),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._run("read a reusable invoice challenge", op)
+
+    def invoice_quota(
+        self,
+        client_ip: str,
+        *,
+        max_open: int = 3,
+        max_per_ip_hour: int = 6,
+        max_global_hour: int = 30,
+        pending_open: int = 0,
+        pending_ip_hour: int = 0,
+        pending_global_hour: int = 0,
+    ) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds) for creating a new invoice."""
+        bucket = normalize_client_ip(client_ip) or str(client_ip)
+
+        def op(conn: sqlite3.Connection) -> tuple[bool, int]:
+            now = self._now()
+            now_epoch = int(now)
+            hour_ago = now - 3600.0
+            open_row = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
+                "WHERE client_ip = ? AND status = 'open' AND invoice_expires_at > ?",
+                (bucket, now_epoch),
+            ).fetchone()
+            open_count = int(open_row["n"]) + pending_open
+            if open_count >= max_open:
+                soonest = open_row["soonest"]
+                retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
+                return False, min(retry, 300)
+            ip_row = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges "
+                "WHERE client_ip = ? AND created_at > ?",
+                (bucket, hour_ago),
+            ).fetchone()
+            if int(ip_row["n"]) + pending_ip_hour >= max_per_ip_hour:
+                retry = 60
+                if ip_row["oldest"] is not None:
+                    retry = max(1, math.ceil(float(ip_row["oldest"]) + 3600.0 - now))
+                return False, retry
+            global_row = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges WHERE created_at > ?",
+                (hour_ago,),
+            ).fetchone()
+            if int(global_row["n"]) + pending_global_hour >= max_global_hour:
+                retry = 60
+                if global_row["oldest"] is not None:
+                    retry = max(1, math.ceil(float(global_row["oldest"]) + 3600.0 - now))
+                return False, retry
+            return True, 0
+
+        return self._run("read the invoice quota", op)
+
+    def cleanup_transient_data(self) -> None:
+        """Delete expired free-tier rows and challenge rows older than one hour.
+
+        IP buckets are only needed while a rate limit or free-tier window is active.
+        Invoice challenge rows are only needed for the one-hour invoice quota.
+        """
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM free_calls WHERE (status = 'used' AND used_at <= ?) "
+                    "OR (status = 'reserved' AND created_at <= ?)",
+                    (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
+                )
+                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+
+        self._run("clean up expired transient rows", op)
+
+    def save_challenge(self, record: dict[str, Any]) -> None:
+        """Persist a freshly created invoice challenge for reuse and quota accounting."""
+        bucket = normalize_client_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
+                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                    (
+                        str(record["payment_id"]),
+                        bucket,
+                        str(record["endpoint"]),
+                        int(record["amount_sats"]),
+                        str(record["kind"]),
+                        str(record["macaroon"]),
+                        str(record["invoice"]),
+                        str(record["payment_hash"]),
+                        int(record["expires_at"]),
+                        int(record["invoice_expires_at"]),
+                        now,
+                    ),
+                )
+
+        self._run("save the invoice challenge", op)
+
+    def delete_challenge(self, payment_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE payment_id = ?", (payment_id,))
+
+        self._run("delete the invoice challenge", op)
+
+    # ------------------------------------------------------------------
     # Reporting
     # ------------------------------------------------------------------
+
+    def funnel_report(self, *, btc_eur_rate: float | None = None, rate_source: str = "fallback") -> dict[str, Any]:
+        """Anonymous daily and total conversion funnel. No IPs or personal data are stored."""
+        rate = self._resolve_rate(btc_eur_rate)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            today_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+            metrics: dict[str, dict[str, dict[str, int]]] = {}
+            for row in conn.execute("SELECT day, metric, endpoint, count FROM daily_metrics"):
+                day = str(row["day"])
+                bucket = metrics.setdefault(day, {})
+                bucket.setdefault(str(row["metric"]), {})[str(row["endpoint"])] = int(row["count"])
+            revenue_rows = conn.execute(
+                "SELECT date(created_at, 'unixepoch') AS day, endpoint, "
+                "COALESCE(SUM(amount_sats), 0) AS sats FROM payments GROUP BY day, endpoint"
+            ).fetchall()
+            revenue_by_day: dict[str, dict[str, int]] = {}
+            revenue_total_by_endpoint: dict[str, int] = {}
+            for row in revenue_rows:
+                day = str(row["day"])
+                endpoint = str(row["endpoint"])
+                sats = int(row["sats"])
+                revenue_by_day.setdefault(day, {})[endpoint] = sats
+                revenue_total_by_endpoint[endpoint] = revenue_total_by_endpoint.get(endpoint, 0) + sats
+            total_sats = self._total_sats_in_tx(conn)
+            total_eur = sats_to_eur(total_sats, rate)
+            goal_exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
+
+            def build_block(day: str | None) -> dict[str, Any]:
+                day_metrics = metrics.get(day, {}) if day else {}
+
+                def sum_metric(metric: str, endpoints: tuple[str, ...]) -> dict[str, int]:
+                    if day:
+                        source = day_metrics.get(metric, {})
+                        return {endpoint: int(source.get(endpoint, 0)) for endpoint in endpoints}
+                    totals: dict[str, int] = {endpoint: 0 for endpoint in endpoints}
+                    for bucket in metrics.values():
+                        for endpoint, count in bucket.get(metric, {}).items():
+                            totals[endpoint] = totals.get(endpoint, 0) + int(count)
+                    return totals
+
+                def single_metric(metric: str) -> int:
+                    if day:
+                        values = day_metrics.get(metric, {})
+                        return int(sum(values.values()))
+                    return int(
+                        sum(
+                            int(count)
+                            for bucket in metrics.values()
+                            for count in bucket.get(metric, {}).values()
+                        )
+                    )
+
+                if day:
+                    revenue_map = {endpoint: int(revenue_by_day.get(day, {}).get(endpoint, 0)) for endpoint in _PAID_ENDPOINTS}
+                else:
+                    revenue_map = {
+                        endpoint: int(revenue_total_by_endpoint.get(endpoint, 0)) for endpoint in _PAID_ENDPOINTS
+                    }
+                revenue_sats = sum(revenue_map.values())
+                free_calls = sum_metric("free_call", _FUNNEL_ENDPOINTS)
+                challenges = sum_metric("challenge_402", _PAID_ENDPOINTS)
+                paid_calls = sum_metric("paid_call", _PAID_ENDPOINTS)
+                return {
+                    "free_calls": free_calls,
+                    "challenges_402": challenges,
+                    "topup_invoices_created": single_metric("topup_invoice"),
+                    "topup_activations": single_metric("topup_activation"),
+                    "paid_calls": paid_calls,
+                    "revenue_sats": revenue_sats,
+                    "revenue_eur": round(sats_to_eur(revenue_sats, rate), 4),
+                    "revenue_sats_by_endpoint": revenue_map,
+                }
+
+            today_block = build_block(today_key)
+            today_block["date"] = today_key
+            totals_block = build_block(None)
+            daily = []
+            for day in sorted(set(metrics) | set(revenue_by_day))[-90:]:
+                block = build_block(day)
+                block["date"] = day
+                daily.append(block)
+            revenue_per_endpoint = {
+                endpoint: {
+                    "sats": int(revenue_total_by_endpoint.get(endpoint, 0)),
+                    "eur": round(sats_to_eur(int(revenue_total_by_endpoint.get(endpoint, 0)), rate), 4),
+                }
+                for endpoint in _PAID_ENDPOINTS
+            }
+            return {
+                "goal_eur": self._goal_eur,
+                "goal_purpose": GOAL_PURPOSE,
+                "goal_sats_equivalent": round((self._goal_eur * SATS_PER_BTC) / rate, 2),
+                "goal_reached": goal_exceeded,
+                "eur_rate": rate,
+                "eur_rate_source": rate_source,
+                "total_sats": total_sats,
+                "total_eur": round(total_eur, 4),
+                "distance_to_goal_eur": 0.0 if goal_exceeded else round(self._goal_eur - total_eur, 4),
+                "revenue_per_endpoint": revenue_per_endpoint,
+                "today": today_block,
+                "totals": totals_block,
+                "daily": daily,
+            }
+
+        return self._run("build the conversion funnel", op)
 
     def report(self, *, btc_eur_rate: float | None = None, rate_source: str = "fallback") -> dict[str, Any]:
         """Build a read-only summary of revenue, prepaid balances and usage."""
@@ -849,6 +1247,7 @@ class StateStore:
                 "eur_rate": rate,
                 "eur_rate_source": rate_source,
                 "goal_eur": self._goal_eur,
+                "goal_purpose": GOAL_PURPOSE,
                 "goal_sats_equivalent": round((self._goal_eur * SATS_PER_BTC) / rate, 2),
                 "goal_exceeded": goal_exceeded,
                 "eur_remaining_to_goal": 0.0 if goal_exceeded else round(self._goal_eur - total_eur, 4),

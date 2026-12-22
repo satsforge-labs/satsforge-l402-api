@@ -19,6 +19,25 @@ _SKIP_LINK_PREFIXES = ("mailto:", "tel:", "javascript:", "data:", "blob:", "sms:
 _LD_JSON_TYPE_RE = re.compile(r"^application/ld\+json(?:\s*;.*)?$", re.IGNORECASE)
 _HTML_COMMENT_START_RE = re.compile(r"^\s*<!--")
 _HTML_COMMENT_END_RE = re.compile(r"-->\s*$")
+MAX_JSON_LD_BLOCK_CHARS = 256_000
+MAX_JSON_LD_DEPTH = 32
+MAX_JSON_LD_BLOCKS = 64
+
+
+def _within_depth_limit(value: Any, max_depth: int = MAX_JSON_LD_DEPTH) -> bool:
+    """Iteratively reject JSON values nested deeper than max_depth levels."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            return False
+        if isinstance(current, dict):
+            for item in current.values():
+                stack.append((item, depth + 1))
+        elif isinstance(current, list):
+            for item in current:
+                stack.append((item, depth + 1))
+    return True
 
 
 def _host_key(hostname: str | None) -> str:
@@ -58,9 +77,11 @@ def _extract_open_graph(soup: Any) -> dict[str, str | list[str]]:
     return open_graph
 
 
-def _extract_json_ld(soup: Any) -> list[Any]:
+def _extract_json_ld(soup: Any) -> list[Any] | None:
     schemas: list[Any] = []
     for script in soup.find_all("script"):
+        if len(schemas) >= MAX_JSON_LD_BLOCKS:
+            break
         script_type = normalize_whitespace(str(script.get("type", "")))
         if not _LD_JSON_TYPE_RE.match(script_type):
             continue
@@ -70,11 +91,19 @@ def _extract_json_ld(soup: Any) -> list[Any]:
         raw = _HTML_COMMENT_END_RE.sub("", raw).strip()
         if not raw:
             continue
+        if len(raw) > MAX_JSON_LD_BLOCK_CHARS:
+            logger.debug("Skipping an oversized JSON-LD block on the page.")
+            continue
         try:
             data = json.loads(raw, strict=False)
+        except RecursionError:
+            return None
         except (json.JSONDecodeError, TypeError, ValueError):
             logger.debug("Skipping a malformed JSON-LD block on the page.")
             continue
+        if not _within_depth_limit(data):
+            logger.debug("Rejecting JSON-LD nested deeper than %d levels.", MAX_JSON_LD_DEPTH)
+            return None
         if isinstance(data, list):
             schemas.extend(item for item in data if isinstance(item, (dict, list)))
         elif isinstance(data, dict):
@@ -165,13 +194,24 @@ def _extract_external_links(soup: Any, base_url: str) -> list[dict[str, str]]:
 
 def extract_metadata(html: str, url: str) -> dict[str, Any]:
     """Extract OpenGraph, JSON-LD, canonical URL, language and external links from HTML."""
-    soup = make_soup(html)
-    open_graph = _extract_open_graph(soup)
-    return {
-        "title": extract_title(soup),
-        "language": _extract_language(soup, open_graph),
-        "canonical_url": _extract_canonical(soup, url),
-        "open_graph": open_graph,
-        "json_ld": _extract_json_ld(soup),
-        "external_links": _extract_external_links(soup, url),
-    }
+    try:
+        soup = make_soup(html)
+        open_graph = _extract_open_graph(soup)
+        json_ld = _extract_json_ld(soup)
+        return {
+            "title": extract_title(soup),
+            "language": _extract_language(soup, open_graph),
+            "canonical_url": _extract_canonical(soup, url),
+            "open_graph": open_graph,
+            "json_ld": json_ld,
+            "external_links": _extract_external_links(soup, url),
+        }
+    except RecursionError:
+        return {
+            "title": None,
+            "language": None,
+            "canonical_url": None,
+            "open_graph": {},
+            "json_ld": None,
+            "external_links": [],
+        }

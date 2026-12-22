@@ -9,8 +9,10 @@ import markdownify
 import trafilatura
 from bs4 import BeautifulSoup, Comment, Tag
 
-from .errors import ContentExtractionError
+from .errors import ContentExtractionError, UpstreamTooLargeError
 from .html_utils import extract_title, make_soup, normalize_whitespace
+
+MAX_PARSE_HTML_BYTES = 1_500_000
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +285,10 @@ def extract_clean_markdown(html: str, url: str) -> dict[str, object]:
     """Return title, clean Markdown and word count for an HTML document."""
     if not html or not html.strip():
         raise ContentExtractionError("The page contains no content that can be extracted.")
+    if len(html.encode("utf-8", errors="ignore")) > MAX_PARSE_HTML_BYTES:
+        raise UpstreamTooLargeError(
+            f"The page exceeds the {MAX_PARSE_HTML_BYTES} byte parsing limit."
+        )
 
     soup = make_soup(html)
     title = extract_title(soup)

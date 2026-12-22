@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from typing import Any, Callable
@@ -11,11 +13,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from pydantic_core import PydanticSerializationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .catalog import (
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
+    HERO_TOPUP_SATS,
     RENDER_SELECTORS_SCHEMA,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
@@ -24,40 +28,66 @@ from .catalog import (
 )
 from .config import Settings
 from .discovery import (
+    ABOUT_PATH,
     AGENT_CARD_ALIAS_PATH,
     AGENT_CARD_PATH,
+    ECONOMICS_PATH,
     L402_DISCOVERY_PATH,
+    LEGAL_PATH,
+    MCP_CARD_PATH,
+    MCP_DOT_PATH,
     MODELS_PATH,
     PRICING_PATH,
+    PRIVACY_PATH,
     ROBOTS_PATH,
+    SERVER_CARD_PATH,
+    TERMS_PATH,
+    TOPUP_PAGE_PATH,
     X402_DISCOVERY_JSON_PATH,
     X402_DISCOVERY_PATH,
+    build_about,
     build_agent_card,
     build_ai_plugin,
+    build_economics,
+    build_legal,
     build_llms_txt,
     build_mcp_manifest,
+    build_mcp_server_card,
     build_models_catalog,
     build_payment_discovery,
     build_pricing,
+    build_privacy,
     build_robots_txt,
     build_root_index,
+    build_terms,
     build_topup_info,
     openapi_description,
 )
 from .dns_ssl_service import DnsSslAuditor, SystemDnsClient
 from .errors import AppError
+from .extraction import (
+    ExtractionTimeoutError,
+    run_clean_markdown,
+    run_extract_metadata,
+    shutdown_extraction_pool,
+)
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
-from .markdown_service import extract_clean_markdown
-from .metadata_service import extract_metadata as extract_page_metadata
 from .eur import SatsEurConverter
 from .http_guards import (
+    HSTS_HEADER,
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
     SlidingWindowRateLimiter,
 )
+from .pages import build_topup_page
+from .qr import invoice_qr_svg
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
+
 from .middleware import L402Middleware
 from .models import (
     CleanMarkdownResponse,
@@ -77,7 +107,7 @@ from .models import (
 from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
 from .search_service import WebSearchService
-from .state_store import StateStore
+from .state_store import StateStore, StateStoreError
 from .security import SafeFetcher, SafeResolver
 
 logger = logging.getLogger("app.main")
@@ -122,6 +152,10 @@ def create_app(
         clock=now_fn,
         free_calls_per_window=settings.free_calls_per_window,
         free_tier_window_seconds=settings.free_tier_window_seconds,
+        free_global_daily_limit=settings.free_global_daily_limit,
+        free_web_search_daily_limit=settings.free_web_search_daily_limit,
+        free_domain_hourly_limit=settings.free_domain_hourly_limit,
+        free_render_daily_limit=settings.free_render_daily_limit,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -146,7 +180,7 @@ def create_app(
         search_service = WebSearchService(
             fetcher,
             backend=settings.search_backend,
-            brave_api_key=settings.brave_search_api_key.get_secret_value(),
+            brave_api_key=settings.resolved_brave_api_key,
             tavily_api_key=settings.tavily_api_key.get_secret_value(),
         )
     if auditor is None:
@@ -163,6 +197,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         store.initialize()
+        try:
+            store.cleanup_transient_data()
+        except StateStoreError as exc:
+            logger.warning("Transient data cleanup failed on startup: %s", exc)
         if settings.demo_mode:
             logger.warning(
                 "DEMO_MODE is enabled: payments are simulated with a fixed test preimage; no real sats are collected."
@@ -191,27 +229,44 @@ def create_app(
                 store.total_sats,
                 store.goal_eur,
             )
-        yield
-        close_fetcher = getattr(fetcher, "close", None)
-        if callable(close_fetcher):
-            with suppress(Exception):
-                await close_fetcher()
-        close_backend = getattr(backend, "close", None)
-        if callable(close_backend):
-            with suppress(Exception):
-                await close_backend()
-        close_auditor = getattr(auditor, "close", None)
-        if callable(close_auditor):
-            with suppress(Exception):
-                await close_auditor()
-        close_renderer = getattr(renderer, "close", None)
-        if callable(close_renderer):
-            with suppress(Exception):
-                await close_renderer()
-        close_store = getattr(store, "close", None)
-        if callable(close_store):
-            with suppress(Exception):
-                close_store()
+        async def _cleanup_loop() -> None:
+            while True:
+                await asyncio.sleep(TRANSIENT_CLEANUP_INTERVAL_SECONDS)
+                try:
+                    store.cleanup_transient_data()
+                except StateStoreError as exc:
+                    logger.warning("Periodic transient data cleanup failed: %s", exc)
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Periodic transient data cleanup error: %s", type(exc).__name__)
+
+        cleanup_task = asyncio.create_task(_cleanup_loop())
+        try:
+            yield
+        finally:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
+            close_fetcher = getattr(fetcher, "close", None)
+            if callable(close_fetcher):
+                with suppress(Exception):
+                    await close_fetcher()
+            close_backend = getattr(backend, "close", None)
+            if callable(close_backend):
+                with suppress(Exception):
+                    await close_backend()
+            close_auditor = getattr(auditor, "close", None)
+            if callable(close_auditor):
+                with suppress(Exception):
+                    await close_auditor()
+            close_renderer = getattr(renderer, "close", None)
+            if callable(close_renderer):
+                with suppress(Exception):
+                    await close_renderer()
+            close_store = getattr(store, "close", None)
+            if callable(close_store):
+                with suppress(Exception):
+                    close_store()
+            shutdown_extraction_pool()
 
     app = FastAPI(
         title=settings.app_name,
@@ -255,15 +310,57 @@ def create_app(
     async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content=validation_error_payload(exc))
 
+    @app.exception_handler(RecursionError)
+    async def recursion_error_handler(request: Request, exc: RecursionError) -> JSONResponse:
+        logger.warning("RecursionError while processing %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "validation_error",
+                "message": "The document is too deeply nested to process.",
+            },
+            headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(PydanticSerializationError)
+    async def serialization_error_handler(request: Request, exc: PydanticSerializationError) -> JSONResponse:
+        logger.warning("Serialization error while processing %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": "serialization_error",
+                "message": "The result could not be serialized.",
+            },
+            headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(ExtractionTimeoutError)
+    async def extraction_timeout_handler(request: Request, exc: ExtractionTimeoutError) -> JSONResponse:
+        logger.warning("Extraction deadline exceeded on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error": "upstream_timeout",
+                "message": "HTML parsing exceeded the 4.0 second deadline.",
+            },
+            headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
+        )
+
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled error while processing %s %s", request.method, request.url.path)
         # ServerErrorMiddleware sits outside the app middleware stack, so attach the
-        # standard headers here as well.
+        # standard headers (and HSTS on HTTPS requests) here as well.
+        headers = {**SECURITY_HEADERS, "Cache-Control": "no-store"}
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        if settings.public_base_url.lower().startswith("https://") or (
+            forwarded_proto.split(",")[-1].strip().lower() == "https"
+        ):
+            headers["Strict-Transport-Security"] = HSTS_HEADER
         return JSONResponse(
             status_code=500,
             content={"error": "internal_error", "message": "An internal error occurred."},
-            headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
+            headers=headers,
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -293,14 +390,18 @@ def create_app(
     # Discovery endpoints (free)
     # ------------------------------------------------------------------
 
-    @app.get("/", tags=["discovery"], summary="Service index and price list")
+    def _cached_funnel() -> dict[str, Any]:
+        snapshot = converter.snapshot()
+        return store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+
+    @app.get("/", tags=["discovery"], summary="Service index, price list and public counters")
     async def root() -> dict[str, Any]:
-        return build_root_index(settings)
+        return build_root_index(settings, _cached_funnel())
 
     # HEAD returns the same headers as GET with an empty body (Starlette suppresses the body).
     @app.api_route("/", methods=["HEAD"], include_in_schema=False)
     async def root_head() -> dict[str, Any]:
-        return build_root_index(settings)
+        return build_root_index(settings, _cached_funnel())
 
     favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
@@ -335,8 +436,89 @@ def create_app(
         return build_ai_plugin(settings)
 
     @app.get("/.well-known/mcp.json", tags=["discovery"], summary="MCP server and tool manifest")
+    @app.get(MCP_CARD_PATH, tags=["discovery"], summary="MCP server manifest (alias)")
+    @app.get(MCP_DOT_PATH, tags=["discovery"], summary="MCP server manifest (alias)")
+    @app.api_route(MCP_CARD_PATH, methods=["HEAD"], include_in_schema=False)
+    @app.api_route(MCP_DOT_PATH, methods=["HEAD"], include_in_schema=False)
+    @app.api_route("/.well-known/mcp.json", methods=["HEAD"], include_in_schema=False)
     async def mcp_server_manifest() -> dict[str, Any]:
         return build_mcp_manifest(settings)
+
+    @app.get(SERVER_CARD_PATH, tags=["discovery"], summary="MCP server card")
+    @app.api_route(SERVER_CARD_PATH, methods=["HEAD"], include_in_schema=False)
+    async def mcp_server_card() -> dict[str, Any]:
+        return build_mcp_server_card(settings)
+
+    @app.get(ABOUT_PATH, tags=["discovery"], summary="About, prices and public counters")
+    @app.api_route(ABOUT_PATH, methods=["HEAD"], include_in_schema=False)
+    async def about() -> dict[str, Any]:
+        return build_about(settings, _cached_funnel())
+
+    @app.get(ECONOMICS_PATH, tags=["discovery"], summary="Cost model, cash rule and revenue counters")
+    @app.api_route(ECONOMICS_PATH, methods=["HEAD"], include_in_schema=False)
+    async def economics() -> dict[str, Any]:
+        snapshot = await converter.refresh()
+        funnel = store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+        return build_economics(settings, snapshot.rate, snapshot.source, funnel)
+
+    @app.get(TERMS_PATH, tags=["discovery"], summary="Terms of service")
+    @app.api_route(TERMS_PATH, methods=["HEAD"], include_in_schema=False)
+    async def terms() -> dict[str, Any]:
+        return build_terms(settings)
+
+    @app.get(PRIVACY_PATH, tags=["discovery"], summary="Privacy statement")
+    @app.api_route(PRIVACY_PATH, methods=["HEAD"], include_in_schema=False)
+    async def privacy() -> dict[str, Any]:
+        return build_privacy(settings)
+
+    @app.get(LEGAL_PATH, tags=["discovery"], summary="Fair billing and refund policy")
+    @app.api_route(LEGAL_PATH, methods=["HEAD"], include_in_schema=False)
+    async def legal() -> dict[str, Any]:
+        return build_legal(settings)
+
+    @app.get(TOPUP_PAGE_PATH, tags=["discovery"], summary="Prepaid top-up page with Lightning QR code")
+    @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
+    async def topup_page() -> Response:
+        return Response(
+            content=build_topup_page(settings),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": (
+                    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                    "frame-ancestors 'none'"
+                ),
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    @app.get("/topup/qr.svg", tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
+    async def topup_qr(invoice: str) -> Response:
+        try:
+            svg = invoice_qr_svg(invoice.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid BOLT-11 invoice.") from exc
+        return Response(
+            content=svg,
+            media_type="image/svg+xml",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            },
+        )
+
+    @app.get("/topup/status", tags=["discovery"], summary="Settlement status of a top-up invoice", include_in_schema=False)
+    async def topup_status(payment_hash: str) -> dict[str, Any]:
+        normalized = payment_hash.strip().lower()
+        if not _HEX64_RE.fullmatch(normalized):
+            raise HTTPException(status_code=400, detail="payment_hash must be 64 hexadecimal characters.")
+        try:
+            status = await backend.get_payment_status(normalized)
+        except Exception as exc:
+            logger.warning("Top-up status lookup failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Payment status is temporarily unavailable.") from exc
+        return {"payment_hash": normalized, "paid": bool(status.paid)}
 
     @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402)")
     @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402 JSON alias)")
@@ -388,7 +570,7 @@ def create_app(
     )
     async def clean_markdown_endpoint(payload: UrlRequest, request: Request) -> CleanMarkdownResponse:
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
-        extracted = extract_clean_markdown(page.text, page.url)
+        extracted = await run_clean_markdown(page.text, page.url)
         markdown = str(extracted["markdown"])
         return CleanMarkdownResponse(
             requested_url=page.requested_url,
@@ -410,7 +592,7 @@ def create_app(
     )
     async def extract_metadata_endpoint(payload: UrlRequest, request: Request) -> ExtractMetadataResponse:
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
-        extracted = extract_page_metadata(page.text, page.url)
+        extracted = await run_extract_metadata(page.text, page.url)
         return ExtractMetadataResponse(
             requested_url=page.requested_url,
             url=page.url,
@@ -433,8 +615,8 @@ def create_app(
     )
     async def render_extract_endpoint(payload: RenderExtractRequest, request: Request) -> RenderExtractResponse:
         rendered = await request.app.state.renderer.render(payload.url, payload.selectors)
-        extracted = extract_clean_markdown(rendered.html, rendered.url)
-        metadata = extract_page_metadata(rendered.html, rendered.url)
+        extracted = await run_clean_markdown(rendered.html, rendered.url)
+        metadata = await run_extract_metadata(rendered.html, rendered.url)
         markdown = str(extracted["markdown"])
         return RenderExtractResponse(
             requested_url=rendered.requested_url,
@@ -575,10 +757,17 @@ def create_app(
                         "openapi": {"type": "string"},
                         "ai_plugin": {"type": "string"},
                         "mcp_manifest": {"type": "string"},
+                        "server_card": {"type": "string"},
                         "agent_card": {"type": "string"},
                         "pricing": {"type": "string"},
                         "l402_discovery": {"type": "string"},
                         "x402_discovery": {"type": "string"},
+                        "topup_page": {"type": "string"},
+                        "about": {"type": "string"},
+                        "economics": {"type": "string"},
+                        "terms": {"type": "string"},
+                        "privacy": {"type": "string"},
+                        "legal": {"type": "string"},
                         "health": {"type": "string"},
                     },
                 },
@@ -588,6 +777,8 @@ def create_app(
                     "properties": {
                         "endpoint": {"type": "string"},
                         "amounts_sats": {"type": "array", "items": {"type": "integer"}},
+                        "recommended_sats": {"type": "integer"},
+                        "hero_bundle": {"type": "object"},
                         "balance_header": {"type": "string"},
                     },
                 },
@@ -635,6 +826,7 @@ def create_app(
         topup_operation = paths.get(TOPUP_PATH, {}).get("post")
         if isinstance(topup_operation, dict):
             topup_operation["x-topup-amounts-sats"] = list(TOPUP_AMOUNTS)
+            topup_operation["x-recommended-topup-sats"] = HERO_TOPUP_SATS
             topup_operation["security"] = [{"L402": []}]
             topup_responses = topup_operation.setdefault("responses", {})
             topup_responses["402"] = {
@@ -677,7 +869,10 @@ def create_app(
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
     )
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        hsts=settings.public_base_url.lower().startswith("https://"),
+    )
 
     return app
 

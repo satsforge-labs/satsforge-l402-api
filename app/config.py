@@ -29,14 +29,14 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = "1.1.2"
+    api_version: str = "1.1.3"
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode
     demo_mode: bool = True
     demo_preimage: SecretStr = SecretStr(DEFAULT_DEMO_PREIMAGE)
     l402_secret_key: SecretStr = SecretStr(DEFAULT_L402_SECRET_KEY)
-    invoice_expiry_seconds: int = Field(default=600, ge=60, le=86400)
+    invoice_expiry_seconds: int = Field(default=300, ge=60, le=86400)
 
     # Real Lightning backend (used only when demo_mode is false)
     lightning_provider: Literal["lnbits", "alby_nwc"] = "lnbits"
@@ -55,7 +55,20 @@ class Settings(BaseSettings):
 
     # Free tier: successful calls per client IP in a rolling window
     free_calls_per_window: int = Field(default=5, ge=0, le=1000)
-    free_tier_window_seconds: int = Field(default=86_400, ge=60, le=31_536_000)
+    free_tier_window_seconds: int = Field(default=86_400, ge=60, le=86_400)
+    # Anti-abuse limits: global daily cap, web-search daily cap, per-domain hourly cap
+    # and the separate 1-call daily limit for the heavy /v1/render-extract endpoint.
+    free_global_daily_limit: int = Field(default=250, ge=0, le=100_000)
+    free_web_search_daily_limit: int = Field(default=50, ge=0, le=100_000)
+    free_domain_hourly_limit: int = Field(default=3, ge=0, le=1000)
+    free_render_daily_limit: int = Field(default=1, ge=0, le=100)
+
+    # Invoice anti-flooding: per-IP open/unsettled invoices, hourly invoices per IP and
+    # globally, plus the NWC make_invoice concurrency limit.
+    max_open_invoices_per_ip: int = Field(default=3, ge=1, le=100)
+    max_invoices_per_ip_per_hour: int = Field(default=6, ge=1, le=1000)
+    max_invoices_global_per_hour: int = Field(default=30, ge=1, le=10_000)
+    invoice_concurrency: int = Field(default=2, ge=1, le=20)
 
     # Prepaid L402 macaroons (multi-use credit)
     prepaid_macaroon_expiry_seconds: int = Field(default=2_592_000, ge=600, le=31_536_000)
@@ -91,10 +104,11 @@ class Settings(BaseSettings):
     # Recycled Chromium browser process after this many BrowserContexts.
     render_max_uses: int = Field(default=25, ge=1, le=100_000)
 
-    # Web search backend (POST /v1/web-search). "auto" uses Brave (when configured), then
-    # Tavily (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. The DuckDuckGo
+    # Web search backend (POST /v1/web-search). "auto" uses Tavily (when configured), then
+    # Brave (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. The DuckDuckGo
     # values remain valid explicit backends.
     search_backend: Literal["auto", "duckduckgo_lite", "duckduckgo_html"] = "auto"
+    brave_api_key: SecretStr = SecretStr("")
     brave_search_api_key: SecretStr = SecretStr("")
     tavily_api_key: SecretStr = SecretStr("")
 
@@ -127,7 +141,7 @@ class Settings(BaseSettings):
     def _strip_user_agent(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("brave_search_api_key", "tavily_api_key")
+    @field_validator("brave_api_key", "brave_search_api_key", "tavily_api_key")
     @classmethod
     def _strip_api_key(cls, value: SecretStr) -> SecretStr:
         return SecretStr(value.get_secret_value().strip())
@@ -179,6 +193,11 @@ class Settings(BaseSettings):
     @property
     def resolved_user_agent(self) -> str:
         return self.user_agent or f"{self.app_name}/{self.api_version} (+{self.public_base_url})"
+
+    @property
+    def resolved_brave_api_key(self) -> str:
+        """Return the configured Brave key from BRAVE_SEARCH_API_KEY or BRAVE_API_KEY."""
+        return self.brave_search_api_key.get_secret_value().strip() or self.brave_api_key.get_secret_value().strip()
 
 
 def load_settings() -> Settings:

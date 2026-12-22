@@ -21,8 +21,8 @@ Security layers
    streaming audio/video extensions are aborted immediately to protect the 768 MB
    container memory budget. WebSockets and WebRTC are blocked during rendering.
 6. The final URL after redirects is validated again before content is extracted. Before
-   calling ``page.content()``, a lightweight DOM size check rejects DOM bombs so a huge
-   serialized document cannot exhaust the 768 MB container.
+   calling ``page.content()``, a fail-closed CDP isolated-world byte check rejects DOM bombs
+   so a huge serialized document cannot exhaust the 768 MB container.
 """
 
 from __future__ import annotations
@@ -55,7 +55,6 @@ logger = logging.getLogger("app.render")
 MAX_MATCHES_PER_SELECTOR = 20
 MAX_VALUES_PER_KEY = 50
 MAX_VALUE_LENGTH = 2000
-_DOM_OUTER_HTML_LENGTH_JS = "document.documentElement ? document.documentElement.outerHTML.length : 0"
 # Runs in a fresh CDP isolated world with pristine DOM prototypes, so hostile page JS
 # cannot shadow outerHTML/document.documentElement to spoof the guard. It returns the
 # exact UTF-8 byte length without allocating a second encoded buffer.
@@ -83,8 +82,8 @@ _BROWSER_ARGS_TAIL = (
     "--disable-dns-prefetch",
     "--dns-prefetch-disable",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--force-webrtc-ip-handling-policy",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-features=SharedWorker",
     "--disable-background-networking",
     "--disable-component-update",
     "--no-pings",
@@ -119,7 +118,17 @@ _RENDER_HARD_GRACE_SECONDS = 15.0
 
 _BROWSER_LOCKDOWN_SCRIPT = "".join(
     [
-        # WebSockets and WebRTC are not needed for rendering and bypass the HTTP proxy.
+        # WebSockets, workers and WebRTC are not needed for rendering and would bypass
+        # the Playwright route guard or the HTTP proxy. Block Worker too so page scripts
+        # cannot move requests into a worker context.
+        "try { delete window.SharedWorker; } catch (e) {}",
+        "try { Object.defineProperty(window, 'SharedWorker', { value: undefined, "
+        "writable: false, configurable: false }); } catch (e) {}",
+        "try { delete window.Worker; } catch (e) {}",
+        "try { Object.defineProperty(window, 'Worker', { value: undefined, "
+        "writable: false, configurable: false }); } catch (e) {}",
+        "try { Object.defineProperty(Navigator.prototype, 'serviceWorker', { get: function () {",
+        " return undefined; }, configurable: false }); } catch (e) {}",
         "try { Object.defineProperty(window, 'WebSocket', { value: function () { "
         "throw new Error('WebSocket is blocked during rendering'); }, writable: false, configurable: false }); } catch (e) {}",
         "for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) {",
@@ -397,6 +406,9 @@ class PlaywrightRenderer:
                 return
             allowed, _reason = await guard.check_http_url(url)
             if allowed and not proxy.exceeded:
+                # Worker constructors are removed by _BROWSER_LOCKDOWN_SCRIPT in every
+                # frame, service workers are blocked by the context option, and
+                # --disable-features=SharedWorker removes SharedWorker at the engine level.
                 await route.continue_()
             else:
                 await route.abort("blockedbyclient")
@@ -413,17 +425,16 @@ class PlaywrightRenderer:
     def _session_limit_message(self) -> str:
         return f"The render session exceeded the {self._settings.render_max_session_bytes} byte limit."
 
-    async def _measure_dom_utf8_bytes_isolated(self, page: Any) -> int | None:
+    async def _measure_dom_utf8_bytes_isolated(self, page: Any) -> int:
         """Measure the real DOM in UTF-8 bytes from a CDP isolated world.
 
-        Returns None only when the page object has no CDP session support (for
-        example a lightweight test double). When CDP is available, a failure is
-        fail-closed instead of falling back to page-world JavaScript.
+        Strictly fail-closed: without CDP there is no trusted DOM size measurement,
+        so the render fails instead of trusting page-world JavaScript.
         """
         context = getattr(page, "context", None)
         new_cdp_session = getattr(context, "new_cdp_session", None)
         if not callable(new_cdp_session):
-            return None
+            raise RenderError("Could not measure the rendered page.")
         session: Any = None
         try:
             session = await new_cdp_session(page)
@@ -592,36 +603,15 @@ class PlaywrightRenderer:
                     raise SSRFBlockedError("The page ended on a blocked URL.") from exc
                 except HostResolutionError as exc:
                     raise FetchError("Could not resolve the upstream hostname.") from exc
-                # Measure the DOM before serializing it. A JS DOM bomb must not reach
-                # page.content(), which would allocate a huge string inside the container.
-                try:
-                    dom_length = await page.evaluate(_DOM_OUTER_HTML_LENGTH_JS)
-                except Exception as exc:
-                    if proxy.exceeded:
-                        raise UpstreamTooLargeError(self._session_limit_message()) from exc
-                    logger.warning("Measuring the rendered DOM failed: %s", type(exc).__name__)
-                    await self._drop_browser_if_broken(generation)
-                    raise RenderError("Could not measure the rendered page.") from exc
-                if (
-                    isinstance(dom_length, bool)
-                    or not isinstance(dom_length, (int, float))
-                    or not math.isfinite(float(dom_length))
-                    or dom_length < 0
-                ):
-                    raise RenderError("The browser returned an invalid rendered page size.")
+                # Trusted fail-closed DOM guard: measure real UTF-8 bytes in an isolated
+                # CDP world before page.content() can allocate a huge string. Page-world
+                # JavaScript is never used for this decision because the page can spoof it.
                 if proxy.exceeded:
                     raise UpstreamTooLargeError(self._session_limit_message())
-                if dom_length > self._settings.render_max_html_bytes:
-                    raise UpstreamTooLargeError(
-                        f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
-                    )
-                # Trusted byte-aware check: page JS can spoof outerHTML in its own world,
-                # and UTF-16 .length undercounts multibyte DOMs. In Chromium this measures
-                # real UTF-8 bytes in an isolated CDP world before page.content() can run.
                 trusted_bytes = await self._measure_dom_utf8_bytes_isolated(page)
                 if proxy.exceeded:
                     raise UpstreamTooLargeError(self._session_limit_message())
-                if trusted_bytes is not None and trusted_bytes > self._settings.render_max_html_bytes:
+                if trusted_bytes > self._settings.render_max_html_bytes:
                     raise UpstreamTooLargeError(
                         f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
                     )
@@ -639,7 +629,12 @@ class PlaywrightRenderer:
                     raise UpstreamTooLargeError(
                         f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
                     )
-                structured = extract_structured_data(html, selectors) if selectors else None
+                if selectors:
+                    from .extraction import run_extract_structured
+
+                    structured = await run_extract_structured(html, selectors)
+                else:
+                    structured = None
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 return RenderedPage(
                     requested_url=requested_url,
