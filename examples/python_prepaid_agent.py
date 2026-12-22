@@ -6,9 +6,9 @@ Uses the same shared BOLT-11 parser and session spend tracker as mcp_server.py
 base URLs, so Authorization headers are never forwarded on a redirect.
 
 1. Calls POST /v1/web-search and /v1/render-extract without Authorization first.
-   Every client IP gets 5 free calls per 24h on light endpoints and 1 free render.
-   Scripting User-Agents (curl/, python-requests/, go-http-client/, wget/) and an
-   empty User-Agent skip the free tier.
+   Every client network (IPv4 /24, IPv6 /48) gets 5 free calls per 24h across the four
+   light endpoints; /v1/render-extract is always paid. Scripting User-Agents (curl/,
+   python-requests/, go-http-client/, wget/) and an empty User-Agent skip the free tier.
 2. On HTTP 402, buys prepaid credit with POST /v1/topup (5000, 500 or 100 sats;
    5000 is recommended) and activates it with the preimage from the wallet.
 3. Verifies the BOLT-11 Bech32 checksum and exact amount before any wallet call,

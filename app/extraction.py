@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import logging
 import multiprocessing
+import os
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
@@ -23,6 +24,7 @@ EXTRACTION_TIMEOUT_SECONDS = 4.0
 EXTRACTION_WORKERS = 2
 
 _pool: ProcessPoolExecutor | None = None
+_warmed_pool: ProcessPoolExecutor | None = None
 _pool_lock = None
 
 
@@ -67,8 +69,13 @@ def _structured_job(html: str, selectors: dict[str, str | list[str]]) -> dict[st
     return extract_structured_data(html, selectors)
 
 
+def _warm_job(_: None) -> int:
+    """Trivial picklable task that forces a freshly spawned worker to start."""
+    return os.getpid()
+
+
 def _get_pool() -> ProcessPoolExecutor:
-    global _pool, _pool_lock
+    global _pool, _pool_lock, _warmed_pool
     if _pool_lock is None:
         _pool_lock = asyncio.Lock()
     if _pool is None:
@@ -76,14 +83,42 @@ def _get_pool() -> ProcessPoolExecutor:
         # process. The seccomp profile allows fork/vfork/execve/wait4 for workers.
         context = multiprocessing.get_context("spawn")
         _pool = ProcessPoolExecutor(max_workers=EXTRACTION_WORKERS, mp_context=context)
+        _warmed_pool = None
     return _pool
+
+
+async def _ensure_warm(loop: asyncio.AbstractEventLoop, pool: ProcessPoolExecutor) -> None:
+    """Start both workers before the parsing deadline begins.
+
+    Worker interpreter startup is not HTML parsing. On Windows spawn startup can take
+    longer than a strict parse budget under load, so it gets a bounded startup grace
+    (five times the parse deadline, clamped to 1-10 s); the actual parse still has
+    exactly EXTRACTION_TIMEOUT_SECONDS.
+    """
+    global _warmed_pool
+    if _warmed_pool is pool:
+        return
+    grace = max(1.0, min(10.0, float(EXTRACTION_TIMEOUT_SECONDS) * 5.0))
+    try:
+        async with asyncio.timeout(grace):
+            await asyncio.gather(
+                *[
+                    loop.run_in_executor(pool, _warm_job, None)
+                    for _ in range(EXTRACTION_WORKERS)
+                ]
+            )
+    except (TimeoutError, BrokenProcessPool) as exc:
+        await _discard_pool(pool)
+        raise ExtractionTimeoutError("HTML extraction workers did not start in time.") from exc
+    _warmed_pool = pool
 
 
 def shutdown_extraction_pool() -> None:
     """Stop worker processes (called from app shutdown and at interpreter exit)."""
-    global _pool, _pool_lock
+    global _pool, _pool_lock, _warmed_pool
     pool = _pool
     _pool = None
+    _warmed_pool = None
     _pool_lock = None
     if pool is not None:
         try:
@@ -122,11 +157,12 @@ async def _discard_pool(expected: ProcessPoolExecutor | None = None) -> None:
     When another request already installed a fresh pool, leave that pool alone and
     only stop the stale one that failed.
     """
-    global _pool, _pool_lock
+    global _pool, _pool_lock, _warmed_pool
     current = _pool
     if expected is not None and current is not expected:
         return
     _pool = None
+    _warmed_pool = None
     if current is not None:
         _terminate_pool_workers(current)
     if _pool_lock is None:
@@ -141,6 +177,7 @@ async def _run(job: Any, *args: Any) -> Any:
     for attempt in range(2):
         async with _pool_lock:
             pool = _get_pool()
+        await _ensure_warm(loop, pool)
         try:
             async with asyncio.timeout(EXTRACTION_TIMEOUT_SECONDS):
                 return await loop.run_in_executor(pool, job, *args)

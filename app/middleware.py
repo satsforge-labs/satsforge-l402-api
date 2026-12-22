@@ -7,6 +7,7 @@ Billing finalization (settle on HTTP 200, release otherwise) lives in ``app.bill
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -36,16 +37,19 @@ from .http_guards import (
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
-    RateLimitResult,
     SecurityHeadersMiddleware,
-    SlidingWindowRateLimiter,
     _send_json,
     get_client_ip,
     normalize_client_ip,
 )
 from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
 from .models import TopupRequest
-from .request_validation import prevalidate_paid_request, validation_error_payload
+from .request_validation import (
+    DuplicateJSONKeyError,
+    prevalidate_paid_request,
+    reject_duplicate_json_keys,
+    validation_error_payload,
+)
 from .state_store import StateStore
 
 logger = logging.getLogger("app.api")
@@ -55,9 +59,7 @@ __all__ = [
     "BodySizeLimitMiddleware",
     "L402Middleware",
     "RateLimitMiddleware",
-    "RateLimitResult",
     "SecurityHeadersMiddleware",
-    "SlidingWindowRateLimiter",
     "build_payment_required_body",
     "get_client_ip",
 ]
@@ -211,6 +213,10 @@ def _replay_body(body: bytes) -> Callable[[], Awaitable[dict[str, Any]]]:
 def _prevalidation_error(spec: EndpointSpec, body: bytes) -> tuple[int, dict[str, Any], dict[str, str]] | None:
     """Validate paid input before token redemption. Returns (status, body, headers) on error."""
     try:
+        reject_duplicate_json_keys(body)
+    except DuplicateJSONKeyError as exc:
+        return 400, {"error": "invalid_json", "message": str(exc)}, {}
+    try:
         prevalidate_paid_request(spec, body)
     except ValidationError as exc:
         return 422, validation_error_payload(exc, prefix_body=True), {}
@@ -235,6 +241,32 @@ def _is_scripting_user_agent(user_agent: str | None) -> bool:
     if not value:
         return True
     return value.startswith(_SCRIPTING_UA_PREFIXES)
+
+
+def _request_fingerprint(spec: EndpointSpec, body: bytes) -> str:
+    """SHA-256 fingerprint of endpoint + normalized target URL/domain/query."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    target = ""
+    if isinstance(payload.get("url"), str):
+        try:
+            parsed = urlsplit(payload["url"].strip())
+            host = (parsed.hostname or "").lower().rstrip(".")
+            path = parsed.path or "/"
+            target = f"{parsed.scheme.lower()}://{host}{path}?{parsed.query}"
+        except ValueError:
+            target = str(payload.get("url"))
+    elif isinstance(payload.get("domain"), str):
+        target = payload["domain"].strip().lower().rstrip(".")
+    elif isinstance(payload.get("query"), str):
+        target = payload["query"].strip().lower()
+    if not target:
+        return ""
+    return hashlib.sha256(f"{spec.path}|{target}".encode("utf-8")).hexdigest()
 
 
 def _target_domain(spec: EndpointSpec, body: bytes) -> str:
@@ -264,7 +296,7 @@ class L402Middleware:
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
     Billing rules:
-    - Free tier: the first ``FREE_CALLS_PER_WINDOW`` successful calls per client IP in the
+    - Free tier: the first ``FREE_CALLS_PER_WINDOW`` successful calls per client network (IPv4 /24, IPv6 /48) in the
       rolling window are free. Invalid input and failed upstream calls do not use a slot.
     - Single-use token: reserved while the request runs and marked spent only when the
       response is HTTP 200. A failed upstream fetch leaves the token unused.
@@ -295,8 +327,11 @@ class L402Middleware:
         message: str,
         *,
         reason: str | None = None,
+        retry_after: int = 5,
     ) -> None:
+        retry = max(1, int(retry_after))
         payload = _service_unavailable(error, message)
+        payload["retry_after_seconds"] = retry
         if reason:
             payload["reason"] = reason
         await _send_json(
@@ -305,13 +340,26 @@ class L402Middleware:
             send,
             503,
             payload,
-            headers={"Retry-After": "5", "Cache-Control": "no-store"},
+            headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+        )
+
+    async def _send_unauthorized(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        """One uniform 401 body for every L402 authentication failure."""
+        scope["l402_auth"] = "invalid"
+        scope["l402_context"] = "invalid_credentials"
+        await _send_json(
+            scope,
+            receive,
+            send,
+            401,
+            {"error": "unauthorized", "message": "Invalid or expired L402 credentials."},
+            headers={"WWW-Authenticate": "L402", "Cache-Control": "no-store"},
         )
 
     @staticmethod
     def _lightning_failure_reason(exc: LightningError) -> str | None:
         reason = getattr(exc, "reason", None)
-        return reason if reason == "lightning_backend_timeout" else None
+        return reason if reason in ("lightning_backend_timeout", "lightning_circuit_open") else None
 
     def _release_token_safely(self, payment_id: str) -> None:
         try:
@@ -516,6 +564,7 @@ class L402Middleware:
                     "lightning_unavailable",
                     "Could not create a Lightning invoice. Try again shortly.",
                     reason=self._lightning_failure_reason(lightning_error),
+                    retry_after=getattr(lightning_error, "retry_after_seconds", None) or 5,
                 )
                 return
         try:
@@ -523,6 +572,8 @@ class L402Middleware:
         except StateStoreError as exc:
             logger.warning("Could not record the 402 metric: %s", exc)
 
+        scope["l402_auth"] = "none"
+        scope["l402_context"] = f"challenge:{reason}"
         body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
         logger.info(
             "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s reused=%s",
@@ -623,24 +674,13 @@ class L402Middleware:
                     )
                     return
         if not token.valid:
-            await self._issue_challenge(
-                scope,
-                receive,
-                send,
-                spec=TOPUP_SPEC,
-                reason=token.reason or "invalid_macaroon",
-                amount_sats=amount_sats,
-            )
+            await self._send_unauthorized(scope, receive, send)
             return
         if token.kind != "prepaid":
-            await self._issue_challenge(
-                scope, receive, send, spec=TOPUP_SPEC, reason="token_wrong_resource", amount_sats=amount_sats
-            )
+            await self._send_unauthorized(scope, receive, send)
             return
         if token.amount_sats != amount_sats:
-            await self._issue_challenge(
-                scope, receive, send, spec=TOPUP_SPEC, reason="token_wrong_amount", amount_sats=amount_sats
-            )
+            await self._send_unauthorized(scope, receive, send)
             return
 
         payment_id = token.payment_id or ""
@@ -692,6 +732,7 @@ class L402Middleware:
                 "lightning_unavailable",
                 "Payment verification is temporarily unavailable. Try again shortly.",
                 reason=self._lightning_failure_reason(exc),
+                retry_after=getattr(exc, "retry_after_seconds", None) or 5,
             )
             return
         if not check.ok:
@@ -712,6 +753,7 @@ class L402Middleware:
                 payment_id=payment_id,
                 payment_hash=token.payment_hash or "",
                 amount_sats=amount_sats,
+                expires_at=token.expires_at,
                 provider=self._service.backend.provider_name,
                 btc_eur_rate=btc_eur_rate,
             )
@@ -798,7 +840,7 @@ class L402Middleware:
         if _is_scripting_user_agent(headers.get("user-agent")):
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
-        if settings.free_calls_per_window <= 0:
+        if settings.free_calls_per_window <= 0 or spec.path == "/v1/render-extract":
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
 
@@ -850,8 +892,11 @@ class L402Middleware:
             return
 
         target_domain = _target_domain(spec, body)
+        fingerprint = _request_fingerprint(spec, body)
         try:
-            reservation = self._store.reserve_free_call(client_ip, spec.path, target_domain)
+            reservation = self._store.reserve_free_call(
+                client_ip, spec.path, target_domain, fingerprint=fingerprint
+            )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -889,11 +934,16 @@ class L402Middleware:
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 return None
-            return {
+            headers = {
                 "X-Free-Calls-Remaining": str(result.remaining),
                 "X-Free-Calls-Limit": str(result.limit),
                 "X-Free-Calls-Reset": str(result.reset_after_seconds),
             }
+            if result.limit == 5 and result.remaining in (0, 1):
+                headers["X-L402-Topup-Hint"] = f"{settings.public_base_url}{TOPUP_PATH}"
+            scope["l402_auth"] = "free"
+            scope["l402_context"] = f"free_remaining:{result.remaining}"
+            return headers
 
         async def send_state_error() -> None:
             await self._send_unavailable(
@@ -926,7 +976,7 @@ class L402Middleware:
     ) -> None:
         token = self._service.parse_authorization(authorization)
         if not token.valid:
-            await self._issue_challenge(scope, receive, send, spec=spec, reason=token.reason or "invalid_macaroon")
+            await self._send_unauthorized(scope, receive, send)
             return
         if token.kind == "prepaid":
             await self._handle_prepaid_paid(scope, receive, send, spec, token)
@@ -937,17 +987,19 @@ class L402Middleware:
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
     ) -> None:
         settings = self._service.settings
+        scope["l402_auth"] = "single"
+        scope["l402_context"] = "paid_call"
         if token.resource != spec.path:
-            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_wrong_resource")
+            await self._send_unauthorized(scope, receive, send)
             return
         if token.amount_sats != spec.price_sats:
-            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_wrong_price")
+            await self._send_unauthorized(scope, receive, send)
             return
 
         payment_id = token.payment_id or ""
         try:
             if self._store.is_consumed(payment_id):
-                await self._issue_challenge(scope, receive, send, spec=spec, reason="token_already_used")
+                await self._send_unauthorized(scope, receive, send)
                 return
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
@@ -1000,32 +1052,14 @@ class L402Middleware:
             )
             return
         if reservation == "already_used":
-            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_already_used")
+            await self._send_unauthorized(scope, receive, send)
             return
         if reservation == "in_flight":
-            await self._issue_challenge(scope, receive, send, spec=spec, reason="token_in_use")
+            await self._send_unauthorized(scope, receive, send)
             return
 
-        # The token is locked for this request. Verify the payment with the Lightning backend.
-        try:
-            check = await self._service.check_settlement(token)
-        except LightningError as exc:
-            logger.error("Lightning verification error on %s: %s", spec.path, exc)
-            self._release_token_safely(payment_id)
-            await self._send_unavailable(
-                scope,
-                receive,
-                send,
-                "lightning_unavailable",
-                "Payment verification is temporarily unavailable. Try again shortly.",
-                reason=self._lightning_failure_reason(exc),
-            )
-            return
-        if not check.ok:
-            self._release_token_safely(payment_id)
-            await self._issue_challenge(scope, receive, send, spec=spec, reason=check.reason or "payment_not_settled")
-            return
-
+        # Primary verification is fully local and cryptographic: parse_authorization()
+        # already checked SHA256(preimage) == payment_hash. No backend lookup is needed here.
         state = BillingState()
 
         async def settle() -> dict[str, str] | None:
@@ -1037,7 +1071,10 @@ class L402Middleware:
                 settled = None
             if settled is None:
                 return None
-            headers = {"X-L402-Paid-Sats": str(spec.price_sats)}
+            headers = {
+                "X-L402-Paid-Sats": str(spec.price_sats),
+                "X-L402-Topup-Hint": f"{settings.public_base_url}{TOPUP_PATH}",
+            }
             if settled.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
             logger.info(
@@ -1078,6 +1115,8 @@ class L402Middleware:
     async def _handle_prepaid_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
     ) -> None:
+        scope["l402_auth"] = "prepaid"
+        scope["l402_context"] = "paid_call"
         payment_id = token.payment_id or ""
         try:
             status = self._store.prepaid_status(payment_id)

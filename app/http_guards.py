@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import math
 import time
-from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -22,7 +20,23 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
+
+API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+HTML_CSP_BASE = (
+    "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+# FastAPI's Swagger UI and ReDoc pages load their bundled assets from jsDelivr.
+DOCS_CSP = (
+    "default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
 
 
 async def _send_json(
@@ -103,8 +117,35 @@ def normalize_client_ip(value: str | None) -> str | None:
     return str(ip)
 
 
-def _canonical_ip(value: str | None) -> str | None:
-    return normalize_client_ip(value)
+def normalize_network_ip(value: str | None) -> str | None:
+    """Normalize a client IP to the free-tier/abuse network bucket.
+
+    IPv4 is grouped by /24 and IPv6 by /48, so rotating addresses inside one cloud
+    subnet cannot reset free-tier limits or schema-fuzzing cooldowns. Paid calls and
+    burst rate limits keep using normalize_client_ip (IPv4 /32, IPv6 /48).
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    for suffix, family in (("/24", ipaddress.IPv4Network), ("/48", ipaddress.IPv6Network)):
+        if raw.endswith(suffix):
+            try:
+                network = family(raw, strict=False)
+                if network.prefixlen == int(suffix[1:]):
+                    return str(network)
+            except ValueError:
+                return None
+    ip = parse_ip_literal(raw)
+    if ip is None:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return str(ipaddress.IPv4Network(f"{mapped}/24", strict=False))
+        return str(ipaddress.IPv6Network(f"{ip}/{IPv6_BUCKET_PREFIX}", strict=False))
+    return str(ipaddress.IPv4Network(f"{ip}/24", strict=False))
 
 
 _TRUSTED_PROXY_HEADERS = frozenset({"x-forwarded-for", "cf-connecting-ip", "x-real-ip"})
@@ -164,7 +205,7 @@ def get_client_ip(
     """
     client = scope.get("client")
     peer_host = str(client[0]) if client and client[0] else "unknown"
-    peer_ip = _canonical_ip(peer_host) or peer_host
+    peer_ip = normalize_client_ip(peer_host) or peer_host
     if trust_proxy_headers and _is_trusted_proxy_peer(peer_host):
         headers = Headers(scope=scope)
         header_name = (trusted_proxy_header or "").strip().lower()
@@ -186,14 +227,14 @@ def get_client_ip(
                 index -= 1
                 skipped += 1
             if index >= 0:
-                candidate = _canonical_ip(parts[index])
+                candidate = normalize_client_ip(parts[index])
                 if candidate:
                     return candidate
             return peer_ip
         # Single-value headers: use the last non-empty header line, never the first.
         values = headers.getlist(header_name)
         for raw_value in reversed(values):
-            candidate = _canonical_ip(str(raw_value))
+            candidate = normalize_client_ip(str(raw_value))
             if candidate:
                 return candidate
             if str(raw_value).strip():
@@ -210,54 +251,22 @@ class RateLimitResult:
     reset_after_seconds: float
 
 
-class SlidingWindowRateLimiter:
-    """In-memory sliding-window rate limiter keyed by client IP."""
+class SqliteRateLimiter:
+    """Shared sliding-window limiter backed by the SQLite WAL state store.
 
-    def __init__(
-        self,
-        limit: int,
-        window_seconds: int,
-        *,
-        clock: Callable[[], float] | None = None,
-        max_tracked_ips: int = 100_000,
-    ) -> None:
+    The state survives container restarts and is shared by every worker process,
+    so a rate limit cannot be bypassed by scaling out or restarting the API.
+    """
+
+    def __init__(self, store: Any, limit: int, window_seconds: int) -> None:
+        self._store = store
         self._limit = int(limit)
         self._window = float(window_seconds)
-        self._clock = clock or time.monotonic
-        self._max_tracked_ips = int(max_tracked_ips)
-        self._hits: dict[str, deque[float]] = {}
-        self._lock = asyncio.Lock()
-
-    def _cleanup(self, cutoff: float, *, force: bool = False) -> None:
-        if not force and len(self._hits) < self._max_tracked_ips:
-            return
-        stale = [key for key, hits in self._hits.items() if not hits or hits[-1] <= cutoff]
-        for key in stale:
-            self._hits.pop(key, None)
-        while len(self._hits) >= self._max_tracked_ips:
-            oldest = next(iter(self._hits), None)
-            if oldest is None:
-                break
-            self._hits.pop(oldest, None)
 
     async def check(self, key: str) -> RateLimitResult:
-        async with self._lock:
-            now = self._clock()
-            cutoff = now - self._window
-            hits = self._hits.get(key)
-            if hits is None:
-                self._cleanup(cutoff, force=len(self._hits) >= self._max_tracked_ips)
-                hits = deque()
-                self._hits[key] = hits
-            while hits and hits[0] <= cutoff:
-                hits.popleft()
-            if len(hits) >= self._limit:
-                retry_after = max(0.001, hits[0] + self._window - now)
-                return RateLimitResult(False, self._limit, 0, retry_after, retry_after)
-            hits.append(now)
-            remaining = self._limit - len(hits)
-            reset_after = max(0.0, hits[0] + self._window - now)
-            return RateLimitResult(True, self._limit, remaining, 0.0, reset_after)
+        return self._store.check_rate_limit(
+            f"burst:{key}", limit=self._limit, window_seconds=self._window
+        )
 
 
 HSTS_HEADER = "max-age=63072000; includeSubDomains; preload"
@@ -289,6 +298,13 @@ class SecurityHeadersMiddleware:
                 status_code = int(message.get("status", 0))
                 if no_store_path or status_code == 402:
                     headers["Cache-Control"] = "no-store"
+                if "content-security-policy" not in headers:
+                    content_type = headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html"):
+                        docs_path = path in ("/docs", "/redoc", "/docs/oauth2-redirect")
+                        headers["Content-Security-Policy"] = DOCS_CSP if docs_path else HTML_CSP_BASE
+                    else:
+                        headers["Content-Security-Policy"] = API_CSP
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
@@ -299,13 +315,15 @@ class RateLimitMiddleware:
         self,
         app: Any,
         *,
-        limiter: SlidingWindowRateLimiter,
+        limiter: Any,
+        store: Any | None = None,
         trust_proxy_headers: bool = False,
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
     ) -> None:
         self.app = app
         self._limiter = limiter
+        self._store = store
         self._trust_proxy_headers = trust_proxy_headers
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
@@ -320,6 +338,24 @@ class RateLimitMiddleware:
             trusted_proxy_header=self._trusted_proxy_header,
             trusted_proxy_hops=self._trusted_proxy_hops,
         )
+        if self._store is not None:
+            cooldown = self._store.invalid_request_cooldown(client_ip)
+            if cooldown > 0:
+                # Blocked requests do not extend the cooldown, so one actor cannot lock a /24 forever.
+                retry_after = max(1, int(cooldown))
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    429,
+                    {
+                        "error": "rate_limit_exceeded",
+                        "message": "Too many invalid requests. Slow down and retry later.",
+                        "retry_after_seconds": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+                return
         result = await self._limiter.check(client_ip)
         rate_headers = {
             "X-RateLimit-Limit": str(result.limit),
@@ -342,14 +378,99 @@ class RateLimitMiddleware:
             )
             return
 
+        status_holder = {"status": 0}
+
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
+                status_holder["status"] = int(message.get("status", 0))
                 headers = MutableHeaders(scope=message)
                 for name, value in rate_headers.items():
                     headers[name] = value
             await send(message)
 
-        await self.app(scope, receive, send_wrapper)
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            if self._store is not None and status_holder["status"] in (400, 405, 422):
+                try:
+                    self._store.record_invalid_request(client_ip)
+                except Exception:
+                    logger.warning("Could not record an invalid request for fuzzing backoff.")
+
+
+class RequestLogMiddleware:
+    """One structured, privacy-safe application log line per request.
+
+    Raw client IPs are never logged; only the IPv4 /24 or IPv6 /48 network bucket.
+    Successful GET /healthz requests are skipped so the log stays readable.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        trust_proxy_headers: bool = False,
+        trusted_proxy_header: str = "X-Forwarded-For",
+        trusted_proxy_hops: int = 1,
+    ) -> None:
+        self.app = app
+        self._trust_proxy_headers = trust_proxy_headers
+        self._trusted_proxy_header = trusted_proxy_header
+        self._trusted_proxy_hops = trusted_proxy_hops
+
+    @staticmethod
+    def _clean(value: str, limit: int = 100) -> str:
+        cleaned = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in (value or ""))
+        return cleaned[:limit]
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        status_holder = {"status": 0}
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        headers = Headers(scope=scope)
+        authorization = headers.get("authorization", "")
+        user_agent = headers.get("user-agent", "")
+        client_ip = get_client_ip(
+            scope,
+            self._trust_proxy_headers,
+            trusted_proxy_header=self._trusted_proxy_header,
+            trusted_proxy_hops=self._trusted_proxy_hops,
+        )
+        net_bucket = normalize_network_ip(client_ip) or "unknown"
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status_holder["status"] = int(message.get("status", 0))
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            # Unhandled exceptions are converted to 500 by the outer error handler.
+            status_holder["status"] = 500
+            raise
+        finally:
+            status = int(status_holder["status"] or 0)
+            if not (method == "GET" and path == "/healthz" and status == 200):
+                elapsed_ms = int(round((time.perf_counter() - started) * 1000))
+                auth_label = "l402" if authorization.strip().lower().startswith("l402") else "none"
+                auth_context = str(scope.get("l402_auth") or auth_label)
+                context = str(scope.get("l402_context") or "") or "-"
+                logger.info(
+                    "%s %s -> %s (%sms) auth=%s net=%s ua=%s context=%s",
+                    method,
+                    self._clean(path, 200),
+                    status,
+                    elapsed_ms,
+                    self._clean(auth_context, 40),
+                    net_bucket,
+                    self._clean(user_agent, 80) or "-",
+                    self._clean(context, 80),
+                )
 
 
 class BodySizeLimitMiddleware:

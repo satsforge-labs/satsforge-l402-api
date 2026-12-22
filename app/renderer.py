@@ -41,12 +41,15 @@ from .errors import (
     AppError,
     FetchError,
     HostResolutionError,
+    RenderBusyError,
     RenderError,
     RenderUnavailableError,
     SSRFBlockedError,
+    TooManyRedirectsError,
     UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
+from .extractor import remove_hidden_dom_nodes, sanitize_extracted_text
 from .html_utils import make_soup, normalize_whitespace
 from .security import SafeResolver, validate_target
 
@@ -114,7 +117,8 @@ _MEDIA_EXTENSIONS = frozenset(
     }
 )
 
-_RENDER_HARD_GRACE_SECONDS = 15.0
+_RENDER_HARD_GRACE_SECONDS = 1.0
+_CLEANUP_TIMEOUT_SECONDS = 0.5
 
 _BROWSER_LOCKDOWN_SCRIPT = "".join(
     [
@@ -136,8 +140,35 @@ _BROWSER_LOCKDOWN_SCRIPT = "".join(
         " throw new Error(name + ' is blocked during rendering'); },",
         " writable: false, configurable: false }); } catch (e) {}",
         "}",
+        # Out-of-band exfiltration channels: sendBeacon, prefetch and dns-prefetch are disabled.
+        "try { Object.defineProperty(Navigator.prototype, 'sendBeacon', { value: function () {",
+        " return false; }, writable: false, configurable: false }); } catch (e) {}",
+        "try { delete navigator.sendBeacon; } catch (e) {}",
+        "try {",
+        " const removePrefetch = function () {",
+        "  try { document.querySelectorAll('link[rel~=\"prefetch\"],link[rel~=\"dns-prefetch\"],link[rel~=\"preconnect\"]').forEach(function (n) { n.remove(); }); } catch (e) {}",
+        " };",
+        " document.addEventListener('DOMContentLoaded', removePrefetch);",
+        " if (typeof MutationObserver !== 'undefined' && document.documentElement) {",
+        "  new MutationObserver(removePrefetch).observe(document.documentElement, { childList: true, subtree: true });",
+        " }",
+        "} catch (e) {}",
     ]
 )
+
+_BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+_BLOCKED_URL_SCHEMES = ("blob:", "filesystem:", "javascript:", "mailto:", "tel:")
+
+
+def should_block_request(url: str, resource_type: str) -> bool:
+    """Block heavy resource types and OOB/navigation schemes before Chromium fetches them."""
+    kind = (resource_type or "").strip().lower()
+    if kind in _BLOCKED_RESOURCE_TYPES:
+        return True
+    lowered = (url or "").strip().lower()
+    if lowered.startswith(_BLOCKED_URL_SCHEMES):
+        return True
+    return is_media_request(url, resource_type)
 
 
 def is_media_request(url: str, resource_type: str) -> bool:
@@ -175,7 +206,7 @@ class RenderedPage:
 
 
 def _element_text(tag: Any) -> str:
-    text = normalize_whitespace(tag.get_text(" ", strip=True))
+    text = sanitize_extracted_text(normalize_whitespace(tag.get_text(" ", strip=True)))
     if len(text) > MAX_VALUE_LENGTH:
         return text[:MAX_VALUE_LENGTH]
     return text
@@ -188,6 +219,7 @@ def extract_structured_data(html: str, selectors: dict[str, str | list[str]]) ->
     A list of selectors returns the text of every matching element, in order.
     """
     soup = make_soup(html)
+    remove_hidden_dom_nodes(soup)
     structured: dict[str, str | list[str] | None] = {}
     for key, spec in selectors.items():
         if isinstance(spec, str):
@@ -243,7 +275,8 @@ class PlaywrightRenderer:
             )
         )
         self._pool_lock = asyncio.Lock()
-        self._semaphore = asyncio.Semaphore(max(1, int(settings.render_max_concurrency)))
+        # Hard product cap: at most 2 parallel renders per process.
+        self._semaphore = asyncio.Semaphore(min(2, max(1, int(settings.render_max_concurrency))))
         self._playwright_cm: Any = None
         self._browser: Any = None
         self._browser_uses = 0
@@ -357,7 +390,7 @@ class PlaywrightRenderer:
 
     async def _acquire_browser(self) -> tuple[Any, int]:
         """Return a connected warm browser and reserve one context use on it."""
-        max_uses = max(1, int(self._settings.render_max_uses))
+        max_uses = min(25, max(1, int(self._settings.render_max_uses)))
         async with self._pool_lock:
             browser = self._browser
             stale = (
@@ -397,11 +430,24 @@ class PlaywrightRenderer:
     # ------------------------------------------------------------------
 
     async def _install_guards(self, context: Any, guard: BrowserRequestGuard, proxy: SafeBrowserProxy) -> None:
+        redirect_state = {"exceeded": False}
+
         async def route_handler(route: Any) -> None:
             request = getattr(route, "request", None)
             url = str(getattr(request, "url", "") or "")
             resource_type = str(getattr(request, "resource_type", "") or "")
-            if proxy.exceeded or is_media_request(url, resource_type):
+            hops = 0
+            cursor = request
+            while cursor is not None and getattr(cursor, "redirected_from", None) is not None:
+                hops += 1
+                cursor = getattr(cursor, "redirected_from", None)
+                if hops > 3:
+                    break
+            if hops > 3:
+                redirect_state["exceeded"] = True
+                await route.abort("blockedbyclient")
+                return
+            if proxy.exceeded or should_block_request(url, resource_type):
                 await route.abort("blockedbyclient")
                 return
             allowed, _reason = await guard.check_http_url(url)
@@ -421,6 +467,7 @@ class PlaywrightRenderer:
 
             await context.route_web_socket("**", websocket_handler)
         await context.add_init_script(_BROWSER_LOCKDOWN_SCRIPT)
+        return redirect_state
 
     def _session_limit_message(self) -> str:
         return f"The render session exceeded the {self._settings.render_max_session_bytes} byte limit."
@@ -485,17 +532,17 @@ class PlaywrightRenderer:
     ) -> RenderedPage:
         requested_url = url.strip()
         normalized = await self._validate_target(requested_url)
-        timeout = float(self._settings.render_timeout_seconds)
+        timeout = min(float(self._settings.render_timeout_seconds), 6.0)
+        queue_timeout = min(2.0, max(0.1, float(self._settings.render_queue_timeout_seconds)))
         deadline = time.monotonic() + timeout
 
         async def _render_in_slot() -> RenderedPage:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise UpstreamTimeoutError("The page did not finish rendering in time.")
             try:
-                await asyncio.wait_for(self._semaphore.acquire(), timeout=remaining)
+                await asyncio.wait_for(self._semaphore.acquire(), timeout=queue_timeout)
             except asyncio.TimeoutError as exc:
-                raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+                # Fast queue overload: no sats are charged (Fair Billing reserves only
+                # after a render slot and the response is 503 with Retry-After: 5).
+                raise RenderBusyError() from exc
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -510,11 +557,8 @@ class PlaywrightRenderer:
             finally:
                 self._semaphore.release()
 
-        # The semaphore wait and the render share the render_timeout_seconds budget, so
-        # queued requests fail fast and never outlive the in-flight reservation TTL. The
-        # outer wait_for adds cleanup grace without extending the queue deadline.
         try:
-            return await asyncio.wait_for(_render_in_slot(), timeout=timeout + _RENDER_HARD_GRACE_SECONDS)
+            return await asyncio.wait_for(_render_in_slot(), timeout=timeout + queue_timeout + _RENDER_HARD_GRACE_SECONDS)
         except asyncio.TimeoutError as exc:
             raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
 
@@ -558,7 +602,7 @@ class PlaywrightRenderer:
                 raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
             try:
                 try:
-                    await self._install_guards(context, guard, proxy)
+                    redirect_state = await self._install_guards(context, guard, proxy)
                     page = await context.new_page()
                 except AppError:
                     raise
@@ -577,6 +621,8 @@ class PlaywrightRenderer:
                 except Exception as exc:
                     if proxy.exceeded:
                         raise UpstreamTooLargeError(self._session_limit_message()) from exc
+                    if redirect_state.get("exceeded"):
+                        raise TooManyRedirectsError("Too many redirects (maximum 3).") from exc
                     if type(exc).__name__ == "TimeoutError":
                         raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
                     logger.warning("Page navigation failed: %s", type(exc).__name__)
@@ -647,11 +693,14 @@ class PlaywrightRenderer:
             finally:
                 if context is not None:
                     try:
-                        await context.close()
+                        await asyncio.wait_for(context.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
                     except Exception:
                         pass
         finally:
-            await proxy.close()
+            try:
+                await asyncio.wait_for(proxy.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+            except Exception:
+                pass
             if generation is not None:
                 try:
                     await self._drop_browser_if_broken(generation)

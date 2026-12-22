@@ -84,7 +84,7 @@ from app.errors import (
     UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
-from app.http_guards import SlidingWindowRateLimiter, get_client_ip, normalize_client_ip
+from app.http_guards import get_client_ip, normalize_client_ip
 from app.l402 import L402Service
 from app.lightning import (
     AlbyNwcBackend,
@@ -135,6 +135,7 @@ TEST_PREIMAGE = "0123456789abcdef" * 4
 OTHER_PREIMAGE = "fedcba9876543210" * 4
 TEST_SECRET = "3f9a1c7e5b2d4f6a8c0e1d3b5a7c9e2f4d6b8a0c1e3f5a7b9d1c3e5f7a9b0d2c"
 TEST_PAYMENT_HASH = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+UNAUTHORIZED_BODY = {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
 
 PAYMENT_DISCOVERY_PATHS = ("/.well-known/x402", "/.well-known/x402.json", "/.well-known/l402.json")
 PAYMENT_DISCOVERY_SECURITY_HEADERS = {
@@ -206,10 +207,15 @@ def _assert_payment_discovery_document(
         "payment",
         "free_tier",
         "prepaid_topup",
+        "topup_hint",
         "endpoints",
         "discovery",
     }
     assert data["schema_version"] == "1.0"
+    hint = data["topup_hint"]
+    assert hint["endpoint"] == f"{PUBLIC_BASE}/v1/topup"
+    assert hint["page"] == f"{PUBLIC_BASE}/topup"
+    assert "5,000 sats" in hint["message"]
     assert (data["name"], data["version"], data["description"]) == (
         settings.app_name,
         settings.api_version,
@@ -259,15 +265,16 @@ def _assert_payment_discovery_document(
     assert payment["invoice_expiry_seconds"] == settings.invoice_expiry_seconds
     assert data["free_tier"] == {
         "calls_per_window": settings.free_calls_per_window,
-        "render_calls_per_window": settings.free_render_daily_limit,
+        "render_calls_per_window": 0,
         "global_daily_limit": settings.free_global_daily_limit,
         "web_search_daily_limit": settings.free_web_search_daily_limit,
         "per_domain_hourly_limit": settings.free_domain_hourly_limit,
         "window_seconds": settings.free_tier_window_seconds,
-        "scope": "per client IP (IPv4 /32, IPv6 /48)",
+        "scope": "per client network (IPv4 /24, IPv6 /48)",
         "header_remaining": "X-Free-Calls-Remaining",
         "header_limit": "X-Free-Calls-Limit",
         "header_reset": "X-Free-Calls-Reset",
+        "header_topup_hint": "X-L402-Topup-Hint",
     }
     prepaid = data["prepaid_topup"]
     assert set(prepaid) == {
@@ -651,6 +658,16 @@ def db_rows(tmp_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict
         conn.close()
 
 
+def clear_invalid_requests(tmp_path: Path) -> None:
+    """Reset the schema-fuzzing cooldown counter between unrelated test assertions."""
+    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    try:
+        conn.execute("DELETE FROM invalid_requests")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def db_dump(tmp_path: Path) -> str:
     """Concatenate every row of every user table as text for secret-leak assertions."""
     conn = sqlite3.connect(str(tmp_path / "api_state.db"))
@@ -736,6 +753,8 @@ def test_valid_production_settings_and_backend_factory(tmp_path: Path, monkeypat
         lightning_provider="alby_nwc",
         alby_nwc_url=SecretStr(nwc_url),
         nwc_timeout_seconds=7.5,
+        lnbits_url="",
+        lnbits_invoice_key=SecretStr(""),
     )
     seen_kwargs: dict[str, Any] = {}
 
@@ -1642,8 +1661,8 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         render_request_schema = schema["components"]["schemas"]["RenderExtractRequest"]
         catalog_selectors = ENDPOINTS_BY_PATH["/v1/render-extract"].input_schema["properties"]["selectors"]
         assert render_request_schema["properties"]["selectors"] == catalog_selectors
-        assert catalog_selectors["maxProperties"] == 10
-        assert catalog_selectors["additionalProperties"]["oneOf"][1]["maxItems"] == 5
+        assert catalog_selectors["maxProperties"] == 5
+        assert catalog_selectors["additionalProperties"]["oneOf"][1]["maxItems"] == 3
         topup_request_schema = schema["components"]["schemas"]["TopupRequest"]
         assert topup_request_schema["properties"]["amount_sats"]["enum"] == [5000, 500, 100]
         assert "5000, 500 or 100 sats" in plugin_data["description_for_model"]
@@ -1715,7 +1734,8 @@ def test_paid_endpoints_return_402_with_clear_l402_challenge(tmp_path: Path, pat
         assert macaroon.location == PUBLIC_BASE
         assert macaroon.identifier.startswith("l402:")
         caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in macaroon.caveats}
-        assert set(caveats) == {"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"}
+        assert set(caveats) == {"payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "kid"}
+        assert len(caveats["kid"]) == 8
         assert caveats["resource"] == path and caveats["amount_sats"] == str(price)
         assert caveats["payment_hash"] == data["payment_hash"]
         assert response.headers["x-ratelimit-limit"] == "1000"
@@ -1762,9 +1782,9 @@ def test_demo_paid_flow_clean_markdown_logs_revenue_and_blocks_replay(tmp_path: 
             json={"url": "https://example.com/article"},
             headers=auth_headers(challenge),
         )
-        assert replay.status_code == 402
-        assert replay.json()["reason"] == "token_already_used"
-        assert replay.headers["www-authenticate"].startswith("L402 ")
+        assert replay.status_code == 401
+        assert replay.json() == UNAUTHORIZED_BODY
+        assert replay.headers["www-authenticate"].startswith("L402")
         assert len(db_rows(tmp_path, "SELECT * FROM payments")) == 1
         assert app.state.store.total_sats == 10
         assert app.state.store.payment_count == 1
@@ -1819,19 +1839,19 @@ def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> N
         challenge = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         url_payload = {"url": "https://example.com/article"}
 
-        for header, reason in (
+        for header, _reason in (
             ("Basic dXNlcjpwYXNz", "malformed_authorization"),
             ("L402 abcdef", "malformed_authorization"),
             (f"L402 {challenge['macaroon']}:{'0' * 64}", "invalid_preimage"),
             (f"L402 {challenge['macaroon'][:-6]}AAAAAA:{TEST_PREIMAGE}", "invalid_macaroon"),
         ):
             response = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": header})
-            assert response.status_code == 402, (header, response.text)
-            assert response.json()["reason"] == reason
+            assert response.status_code == 401, (header, response.text)
+            assert response.json() == UNAUTHORIZED_BODY
 
         wrong_resource = client.post("/v1/extract-metadata", json=url_payload, headers=auth_headers(challenge))
-        assert wrong_resource.status_code == 402
-        assert wrong_resource.json()["reason"] == "token_wrong_resource"
+        assert wrong_resource.status_code == 401
+        assert wrong_resource.json() == UNAUTHORIZED_BODY
 
         payment_id = uuid.uuid4().hex
         wrong_price_macaroon = Macaroon(location=PUBLIC_BASE, identifier=f"l402:{payment_id}", key=TEST_SECRET)
@@ -1848,8 +1868,8 @@ def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> N
             json=url_payload,
             headers={"Authorization": f"L402 {wrong_price_macaroon.serialize()}:{TEST_PREIMAGE}"},
         )
-        assert wrong_price.status_code == 402
-        assert wrong_price.json()["reason"] == "token_wrong_price"
+        assert wrong_price.status_code == 401
+        assert wrong_price.json() == UNAUTHORIZED_BODY
 
         # None of the rejected tokens consumed the valid challenge or produced revenue.
         assert app.state.store.total_sats == 0
@@ -1871,7 +1891,7 @@ async def test_l402_service_expiry_macaroons_and_invalid_backend_invoice(tmp_pat
     assert challenge.price_sats == 10 and challenge.resource == "/v1/clean-markdown"
     macaroon = Macaroon.deserialize(challenge.macaroon)
     caveat_keys = {caveat.caveat_id.split("=", 1)[0] for caveat in macaroon.caveats}
-    assert caveat_keys == {"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"}
+    assert caveat_keys == {"payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "kid"}
     assert macaroon.identifier == "l402:" + dict(c.caveat_id.split("=", 1) for c in macaroon.caveats)["payment_id"]
 
     parsed = service.parse_authorization(f"L402 {challenge.macaroon}:{TEST_PREIMAGE}")
@@ -1894,7 +1914,7 @@ async def test_l402_service_expiry_macaroons_and_invalid_backend_invoice(tmp_pat
     assert topup.expires_at == 1_700_000_301 + settings.prepaid_macaroon_expiry_seconds
     topup_macaroon = Macaroon.deserialize(topup.macaroon)
     assert {c.caveat_id.split("=", 1)[0] for c in topup_macaroon.caveats} == {
-        "kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"
+        "kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at", "kid"
     }
     topup_parsed = service.parse_authorization(f"L402 {topup.macaroon}:{TEST_PREIMAGE}")
     assert topup_parsed.valid is True and topup_parsed.kind == "prepaid"
@@ -1947,31 +1967,31 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         )
         assert paid.status_code == 200, paid.text
         assert paid.headers["x-l402-paid-sats"] == "10"
-        assert backend.status_calls == 1
+        # Primary L402 verification is local: SHA256(preimage) matches payment_hash.
+        assert backend.status_calls == 0
         assert app.state.store.total_sats == 10
         rows = db_rows(tmp_path, "SELECT * FROM payments")
         assert len(rows) == 1 and rows[0]["provider"] == "fake"
 
-        # Unpaid invoice: valid macaroon + preimage, backend says not settled.
+        # A matching local preimage is accepted even when the wallet status endpoint answers unpaid.
         backend.paid = False
-        unpaid_challenge = request_challenge(client, "/v1/clean-markdown", payload)
-        unpaid = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {unpaid_challenge['macaroon']}:{TEST_PREIMAGE}"})
-        assert unpaid.status_code == 402
-        assert unpaid.json()["reason"] == "payment_not_settled"
-        assert app.state.store.total_sats == 10
-
-        # Backend says paid but returns a different preimage.
+        local_challenge = request_challenge(client, "/v1/clean-markdown", payload)
+        local_ok = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {local_challenge['macaroon']}:{TEST_PREIMAGE}"})
+        assert local_ok.status_code == 200, local_ok.text
+        assert backend.status_calls == 0
+        assert app.state.store.total_sats == 20
         backend.paid = True
-        backend.status_preimage = OTHER_PREIMAGE
+
+        # A wrong preimage is a uniform 401 and never reaches the wallet backend.
         mismatch_challenge = request_challenge(client, "/v1/clean-markdown", payload)
-        mismatch = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {mismatch_challenge['macaroon']}:{TEST_PREIMAGE}"})
-        assert mismatch.status_code == 402
-        assert mismatch.json()["reason"] == "invalid_preimage"
-        assert app.state.store.total_sats == 10
-        backend.status_preimage = TEST_PREIMAGE
+        mismatch = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {mismatch_challenge['macaroon']}:{OTHER_PREIMAGE}"})
+        assert mismatch.status_code == 401
+        assert mismatch.json() == UNAUTHORIZED_BODY
+        assert backend.status_calls == 0
+        assert app.state.store.total_sats == 20
 
         # Invoice creation failure -> 503. Use a fresh endpoint so an open challenge
-        # from the previous settlement attempts cannot be reused.
+        # from the previous attempts cannot be reused.
         backend.fail_create = True
         unavailable = client.post("/v1/extract-metadata", json=payload)
         assert unavailable.status_code == 503
@@ -1979,13 +1999,19 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         assert unavailable.headers["retry-after"] == "5"
         backend.fail_create = False
 
-        # Settlement lookup failure -> 503 and no consumed token / no revenue.
-        fail_challenge = request_challenge(client, "/v1/clean-markdown", payload)
+        # Top-up activation still uses the secondary wallet settlement poller: a lookup
+        # failure returns 503 and never credits the balance.
+        topup_challenge = client.post("/v1/topup", json={"amount_sats": 100}).json()
         backend.fail_status = True
-        failed = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {fail_challenge['macaroon']}:{TEST_PREIMAGE}"})
-        assert failed.status_code == 503
-        assert failed.json()["error"] == "lightning_unavailable"
-        assert app.state.store.total_sats == 10
+        failed_topup = client.post(
+            "/v1/topup",
+            json={"amount_sats": 100},
+            headers={"Authorization": f"L402 {topup_challenge['macaroon']}:{TEST_PREIMAGE}"},
+        )
+        assert failed_topup.status_code == 503
+        assert failed_topup.json()["error"] == "lightning_unavailable"
+        assert app.state.store.total_sats == 20
+        assert app.state.store.prepaid_balance(macaroon_payment_id(topup_challenge)) is None
         backend.fail_status = False
 
     assert backend.closed is True
@@ -2286,7 +2312,10 @@ def test_unexpected_errors_return_generic_json_500_without_leaking_details(
             challenge = request_challenge(client, "/v1/clean-markdown", payload)
             response = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(challenge))
     assert response.status_code == 500
-    assert response.json() == {"error": "internal_error", "message": "An internal error occurred."}
+    error_body = response.json()
+    assert set(error_body) == {"error", "request_id"}
+    assert error_body["error"] == "internal_error"
+    assert len(error_body["request_id"]) == 12 and all(c in "0123456789abcdef" for c in error_body["request_id"])
     assert "secret-internal-detail" not in response.text
     assert "Traceback" not in response.text
     assert response.headers["x-content-type-options"] == "nosniff"
@@ -2297,7 +2326,8 @@ def test_unexpected_errors_return_generic_json_500_without_leaking_details(
     # Fair billing: a 500 response leaves the single-use token unspent and books nothing.
     assert app.state.store.total_sats == 0
     assert app.state.store.payment_count == 0
-    assert "Unhandled error while processing POST /v1/clean-markdown" in caplog.text
+    assert "Unhandled error" in caplog.text and "while processing POST /v1/clean-markdown" in caplog.text
+    assert error_body["request_id"] in caplog.text
 
 
 def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(tmp_path: Path) -> None:
@@ -2340,7 +2370,7 @@ def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(
         assert app.state.store.total_sats == 10
         assert app.state.store.payment_count == 1
         again = client.post("/v1/clean-markdown", json=payload_ok, headers=headers)
-        assert again.status_code == 402 and again.json()["reason"] == "token_already_used"
+        assert again.status_code == 401 and again.json() == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 10
 
         # Domain validation happens before redemption as well.
@@ -2943,35 +2973,39 @@ def test_free_tier_trusted_proxy_ipv6_normalization_and_window_boundary(tmp_path
     payload = {"url": "https://example.com/article"}
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         ip_a = {"X-Forwarded-For": "2001:db8::1"}
-        for _ in range(5):
-            assert client.post("/v1/clean-markdown", json=payload, headers=ip_a).status_code == 200
-        sixth = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        for index in range(5):
+            assert client.post(
+                "/v1/clean-markdown",
+                json={"url": f"https://example.com/article-{index}"},
+                headers=ip_a,
+            ).status_code == 200
+        sixth = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-5"}, headers=ip_a)
         assert sixth.status_code == 402 and sixth.json()["reason"] == "free_tier_exhausted"
 
         # The same IPv6 address written in expanded form shares the same quota.
         # The trusted proxy appends the real client on the right; the left entry is a spoof.
         expanded = {"X-Forwarded-For": "10.0.0.1, 2001:0db8:0:0:0:0:0:1"}
-        same_ip = client.post("/v1/clean-markdown", json=payload, headers=expanded)
+        same_ip = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-6"}, headers=expanded)
         assert same_ip.status_code == 402 and same_ip.json()["reason"] == "free_tier_exhausted"
 
         # A different host inside the same /48 shares the free-tier bucket.
         same_prefix = {"X-Forwarded-For": "2001:db8::2"}
-        shared = client.post("/v1/clean-markdown", json=payload, headers=same_prefix)
+        shared = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-7"}, headers=same_prefix)
         assert shared.status_code == 402 and shared.json()["reason"] == "free_tier_exhausted"
 
         # A client in a different /48 prefix has its own quota.
         other = {"X-Forwarded-For": "2001:db9::1"}
-        other_response = client.post("/v1/clean-markdown", json=payload, headers=other)
+        other_response = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-0"}, headers=other)
         assert other_response.status_code == 200
         assert other_response.headers["x-free-calls-remaining"] == "4"
 
         # One second before the 24-hour boundary the quota is still exhausted ...
         clock[0] += 86_399
-        still_blocked = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        still_blocked = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-8"}, headers=ip_a)
         assert still_blocked.status_code == 402 and still_blocked.json()["reason"] == "free_tier_exhausted"
         # ... and at the boundary the oldest call leaves the rolling window.
         clock[0] += 1
-        rolled = client.post("/v1/clean-markdown", json=payload, headers=ip_a)
+        rolled = client.post("/v1/clean-markdown", json={"url": "https://example.com/article-9"}, headers=ip_a)
         assert rolled.status_code == 200, rolled.text
         assert rolled.headers["x-free-calls-remaining"] == "4"
 
@@ -3041,7 +3075,7 @@ def test_topup_activation_balance_deductions_and_insufficient_balance(tmp_path: 
         assert challenge_response.headers["www-authenticate"].startswith('L402 macaroon="')
         topup_macaroon = Macaroon.deserialize(challenge["macaroon"])
         caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in topup_macaroon.caveats}
-        assert set(caveats) == {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"}
+        assert set(caveats) == {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at", "kid"}
         assert caveats["kind"] == "prepaid" and caveats["amount_sats"] == "100" and caveats["resource"] == "prepaid"
         assert caveats["payment_hash"] == TEST_PAYMENT_HASH
 
@@ -3153,13 +3187,12 @@ def test_prepaid_unactivated_and_wrong_amount_requests(tmp_path: Path) -> None:
         challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         # Same macaroon used with a different requested amount.
         mismatch = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(challenge))
-        assert mismatch.status_code == 402
-        assert mismatch.json()["reason"] == "token_wrong_amount"
+        assert mismatch.status_code == 401 and mismatch.json() == UNAUTHORIZED_BODY
         assert app.state.store.prepaid_status(challenge["macaroon"]) is None
         # A single-use macaroon is not accepted by the top-up endpoint.
         single = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         wrong_kind = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(single))
-        assert wrong_kind.status_code == 402 and wrong_kind.json()["reason"] == "token_wrong_resource"
+        assert wrong_kind.status_code == 401 and wrong_kind.json() == UNAUTHORIZED_BODY
         # A prepaid macaroon is never valid on the single-use scan of a paid endpoint before activation.
         assert app.state.store.total_sats == 0
 
@@ -3179,24 +3212,24 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         # 1. Forged macaroon signed with an attacker-controlled key.
         forged_key = make_macaroon(f"l402:{payment_id}", base_caveats, key=OTHER_PREIMAGE)
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {forged_key}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # 2. Valid signature but an extra unknown caveat (privilege escalation attempt).
         escalate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["role=admin"])
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {escalate}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # 3. Duplicate caveat added by an attacker with a valid signature.
         duplicate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["amount_sats=5000"])
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {duplicate}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # 4. Modified amount_sats with a valid signature is checked against the requested amount.
         altered_caveats = dict(base_caveats)
         altered_caveats["amount_sats"] = "5000"
         altered = make_macaroon(f"l402:{payment_id}", altered_caveats)
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {altered}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "token_wrong_amount"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
         # And the altered macaroon cannot credit 5000 either until a 5000 invoice is proven; body 5000
         # does not match the original payment_hash invoice in production, and here the payment_id is locked
         # only after a valid request. The ledger must still show zero revenue so far.
@@ -3215,16 +3248,16 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
             },
         )
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {swapped}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "token_wrong_resource"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # 6. Byte-tampered serialization.
         broken = topup["macaroon"][:-4] + "AAAA"
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {broken}:{TEST_PREIMAGE}"})
-        assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # 7. Wrong preimage for a valid macaroon.
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {topup['macaroon']}:{'0' * 64}"})
-        assert r.status_code == 402 and r.json()["reason"] == "invalid_preimage"
+        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
         # The real macaroon still works and is not damaged by failed attempts.
         ok = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup))
@@ -3234,7 +3267,7 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         # 8. Single-use token for clean-markdown cannot pay for render-extract or a top-up.
         single = request_challenge(client, "/v1/clean-markdown", url_payload)
         on_render = client.post("/v1/render-extract", json={"url": "https://example.com/app"}, headers=auth_headers(single))
-        assert on_render.status_code == 402 and on_render.json()["reason"] == "token_wrong_resource"
+        assert on_render.status_code == 401 and on_render.json() == UNAUTHORIZED_BODY
         # 9. Single-use macaroon with an inflated price is rejected by the price check.
         single_mac = Macaroon.deserialize(single["macaroon"])
         single_caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in single_mac.caveats}
@@ -3242,16 +3275,16 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         inflated_caveats["amount_sats"] = "1"
         inflated = make_macaroon(f"l402:{single_caveats['payment_id']}", inflated_caveats)
         wrong_price = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": f"L402 {inflated}:{TEST_PREIMAGE}"})
-        assert wrong_price.status_code == 402 and wrong_price.json()["reason"] == "token_wrong_price"
+        assert wrong_price.status_code == 401 and wrong_price.json() == UNAUTHORIZED_BODY
 
         # 10. Expired prepaid macaroon: advance the clock past its 30-day lifetime.
         pending = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         clock[0] += settings.prepaid_macaroon_expiry_seconds + 1
         expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(pending))
-        assert expired.status_code == 402 and expired.json()["reason"] == "token_expired"
+        assert expired.status_code == 401 and expired.json() == UNAUTHORIZED_BODY
         # The earlier token is expired for paid endpoints too.
         expired_paid = client.post("/v1/clean-markdown", json=url_payload, headers=auth_headers(topup))
-        assert expired_paid.status_code == 402 and expired_paid.json()["reason"] == "token_expired"
+        assert expired_paid.status_code == 401 and expired_paid.json() == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 100
         assert app.state.store.prepaid_balance(payment_id) == 100
 
@@ -3363,8 +3396,8 @@ async def test_api_concurrent_same_single_use_token_only_one_wins(tmp_path: Path
     assert statuses.count(200) == 1, statuses
     for response in responses:
         if response.status_code != 200:
-            assert response.status_code == 402
-            assert response.json()["reason"] in ("token_in_use", "token_already_used")
+            assert response.status_code == 401
+            assert response.json() == UNAUTHORIZED_BODY
     assert app.state.store.total_sats == 10
     assert app.state.store.payment_count == 1
     assert db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM tokens GROUP BY status") == [{"status": "spent", "n": 1}]
@@ -3436,7 +3469,7 @@ def test_fair_billing_failed_single_use_and_prepaid_calls_are_not_charged(tmp_pa
         assert recovered.headers["x-l402-paid-sats"] == "10"
         assert app.state.store.total_sats == 10
         replay = client.post("/v1/clean-markdown", json=payload, headers=headers)
-        assert replay.status_code == 402 and replay.json()["reason"] == "token_already_used"
+        assert replay.status_code == 401 and replay.json() == UNAUTHORIZED_BODY
 
         # Prepaid: failed render, failed search, failed fetch, failed extraction leave balance untouched.
         topup, _topup_id = prepaid_session(client)
@@ -3547,6 +3580,7 @@ def test_render_extract_validation_ssrf_and_failure_errors(tmp_path: Path) -> No
             assert response.status_code == status, (url, response.text)
             assert response.json()["error"] == code
         assert renderer.calls == []
+        clear_invalid_requests(tmp_path)
 
         # Selector validation.
         bad_selectors = [
@@ -3574,6 +3608,7 @@ def test_render_extract_validation_ssrf_and_failure_errors(tmp_path: Path) -> No
             response = client.post("/v1/render-extract", json={"url": "https://example.com/app", "selectors": selectors}, headers=headers)
             assert response.status_code == 422, (selectors, response.text)
             assert response.json()["error"] == "validation_error"
+            clear_invalid_requests(tmp_path)
         # The token survived all invalid attempts.
         assert renderer.calls == []
 
@@ -3640,6 +3675,7 @@ def test_web_search_endpoint_and_backends(tmp_path: Path) -> None:
             response = client.post("/v1/web-search", json=bad, headers=valid_headers)
             assert response.status_code == 422, (bad, response.text)
             assert response.json()["error"] == "validation_error"
+            clear_invalid_requests(tmp_path)
         limited = client.post("/v1/web-search", json=valid_payload, headers=valid_headers)
         assert limited.status_code == 200, limited.text
         assert limited.json()["result_count"] == 1
@@ -4641,7 +4677,7 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     goto_call = harness.goto_calls[0]
     assert goto_call["url"] == "https://public.test/app"
     assert goto_call["wait_until"] == "networkidle"
-    assert 19_000 <= goto_call["timeout"] <= 20_000
+    assert 5_500 <= goto_call["timeout"] <= 6_500
 
     assert "**/*" in harness.routes and "**" in harness.websocket_handlers
     init_script = " ".join(harness.init_scripts)
@@ -4737,8 +4773,8 @@ def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
         # One second after the invoice expiry the top-up cannot be activated any more.
         clock[0] += 601
         expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
-        assert expired.status_code == 402
-        assert expired.json()["reason"] == "token_expired"
+        assert expired.status_code == 401
+        assert expired.json() == UNAUTHORIZED_BODY
         assert app.state.store.prepaid_status(macaroon_payment_id(challenge)) is None
         assert app.state.store.total_sats == 0
 
@@ -4833,7 +4869,7 @@ def test_extract_structured_data_limits_and_selector_validation() -> None:
             "url": "https://example.com/app",
             "selectors": {
                 "price": "h2.title",
-                "ids": ["#price", "div[data-x='1']", "ul > li:nth-child(2)", "a[href^='https']"],
+                "ids": ["#price", "div[data-x='1']", "ul > li:nth-child(2)"],
                 "a-b.c_1": "main article > p",
             },
         }
@@ -4853,6 +4889,8 @@ def test_extract_structured_data_limits_and_selector_validation() -> None:
         {"": "div"},
         {"k" * 65: "div"},
         {"k": ["div"] * 21},
+        {"k": ["div"] * 4},
+        {f"k{i}": "div" for i in range(6)},
         {"k": 5},
     ):
         with pytest.raises(ValidationError):
@@ -4923,8 +4961,8 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
                     json={"url": "https://example.com/article"},
                     headers={"Authorization": f"L402 {payload}:{payload}"},
                 )
-                assert bad_auth.status_code == 402
-                assert bad_auth.json()["error"] == "payment_required"
+                assert bad_auth.status_code == 401
+                assert bad_auth.json() == UNAUTHORIZED_BODY
                 assert app.state.store.total_sats == 0
 
             # Token survives hostile selectors, then still works with valid input.
@@ -4970,7 +5008,7 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
                     json={"url": "https://example.com/article"},
                     headers={"Authorization": f"L402 {payload}:{TEST_PREIMAGE}"},
                 )
-                assert r.status_code == 402 and r.json()["reason"] == "invalid_macaroon"
+                assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
             tables_after = {row["name"] for row in db_rows(tmp_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
             assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges", "free_calls"} <= tables_after
@@ -5070,26 +5108,28 @@ async def test_mcp_client_uses_free_tier_first_then_pays_and_new_tools(tmp_path:
     assert metadata["title"] == "Paginatitel - Voorbeeldsite"
     audit = await client.post_paid("/v1/dns-ssl-audit", {"domain": "example.com"})
     assert audit["score"] == 100
-    # Render has its own 1/24h free bucket; four light calls are used so far.
+    # Render is always paid (35 sats); four light free calls are used so far.
+    assert app.state.store.total_sats == 35
     assert app.state.store.free_quota("127.0.0.1").remaining == 1
     fifth = await client.post_paid("/v1/web-search", {"query": "fifth free", "max_results": 1})
     assert fifth["result_count"] == 1
 
-    # Five light free calls plus one free render used, nothing paid yet.
+    # Five light free calls used; render was paid at 35 sats.
     # httpx ASGITransport connects as 127.0.0.1.
-    assert app.state.store.total_sats == 0
-    assert app.state.store.payment_count == 0
+    assert app.state.store.total_sats == 35
+    assert app.state.store.payment_count == 1
     assert app.state.store.free_quota("127.0.0.1").remaining == 0
 
     # The next call gets HTTP 402 and the MCP client pays automatically with the demo preimage.
     paid_search = await client.post_paid("/v1/web-search", {"query": "paid search", "max_results": 1})
     assert paid_search["result_count"] == 1
-    assert app.state.store.total_sats == 20
-    assert app.state.store.payment_count == 1
-    assert db_rows(tmp_path, "SELECT kind, endpoint, amount_sats FROM payments") == [
-        {"kind": "single", "endpoint": "/v1/web-search", "amount_sats": 20}
+    assert app.state.store.total_sats == 55
+    assert app.state.store.payment_count == 2
+    assert db_rows(tmp_path, "SELECT kind, endpoint, amount_sats FROM payments ORDER BY rowid") == [
+        {"kind": "single", "endpoint": "/v1/render-extract", "amount_sats": 35},
+        {"kind": "single", "endpoint": "/v1/web-search", "amount_sats": 20},
     ]
-    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 6}]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 5}]
 
 
 async def test_mcp_new_tools_surface_validation_errors_before_payment() -> None:
@@ -6103,17 +6143,22 @@ def test_render_byte_cap_and_media_protection_preserve_fair_billing(tmp_path: Pa
 
     payload = {"url": "https://public.test/app", "selectors": {"title": "h1"}}
 
-    # Free tier: an over-budget render does not use the free call.
+    # Render is always paid; an over-budget render leaves the single-use token unused.
     app, harness = setup(tmp_path / "free")
     with TestClient(app) as client:
-        failed = client.post("/v1/render-extract", json=payload)
+        unauth = client.post("/v1/render-extract", json=payload)
+        assert unauth.status_code == 402 and unauth.json()["reason"] == "missing_authorization"
+        challenge = request_challenge(client, "/v1/render-extract", payload)
+        failed = client.post("/v1/render-extract", json=payload, headers=auth_headers(challenge))
         assert failed.status_code == 502
         assert failed.json()["error"] == "upstream_too_large"
         assert db_rows(tmp_path / "free", "SELECT * FROM free_calls WHERE status = 'used'") == []
+        assert app.state.store.total_sats == 0
         exceed[0] = False
-        ok = client.post("/v1/render-extract", json=payload)
+        ok = client.post("/v1/render-extract", json=payload, headers=auth_headers(challenge))
         assert ok.status_code == 200, ok.text
-        assert ok.headers["x-free-calls-remaining"] == "0"
+        assert ok.headers["x-l402-paid-sats"] == "35"
+        assert app.state.store.total_sats == 35
     # FastAPI lifespan shutdown closed the pooled browser cleanly.
     assert harness.exited is True and harness.closed_browser is True
 
@@ -6136,12 +6181,7 @@ def test_render_byte_cap_and_media_protection_preserve_fair_billing(tmp_path: Pa
         assert ok.headers["x-l402-balance-remaining"] == "65"
         assert app2.state.store.prepaid_balance(payment_id) == 65
 
-        # Single-use token: render has its own 1/24h free bucket, so exhaust it first.
-        assert client.post("/v1/extract-metadata", json={"url": "https://example.com/article"}).status_code == 200
-        exceed[0] = False
-        free_render = client.post("/v1/render-extract", json=payload)
-        assert free_render.status_code == 200, free_render.text
-        assert free_render.headers["x-free-calls-remaining"] == "0"
+        # Single-use token: an over-budget render releases the token; retry charges once.
         exceed[0] = True
         single_challenge = request_challenge(client, "/v1/render-extract", payload)
         failed_single = client.post(
@@ -6257,7 +6297,8 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
     store_v4.initialize()
     try:
         assert store_v4.reserve_free_call("203.0.113.5") is not None
-        assert store_v4.reserve_free_call("203.0.113.6") is not None
+        assert store_v4.reserve_free_call("203.0.113.6") is None
+        assert store_v4.reserve_free_call("203.0.114.5") is not None
         assert store_v4.reserve_free_call("203.0.113.5") is None
     finally:
         store_v4.close()
@@ -8036,20 +8077,23 @@ def test_dom_bomb_abort_preserves_fair_billing(tmp_path: Path) -> None:
         )
         return make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer), harness
 
-    # Free tier: DOM-bomb abort consumes no free call and never calls page.content().
+    # Render is always paid: a DOM-bomb abort leaves the token unspent and never calls page.content().
     app, harness = setup(tmp_path / "free")
     with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/render-extract", payload)
         dom_bomb[0] = True
-        failed = client.post("/v1/render-extract", json=payload)
+        failed = client.post("/v1/render-extract", json=payload, headers=auth_headers(challenge))
         assert failed.status_code == 502
         assert failed.json()["error"] == "upstream_too_large"
         assert db_rows(tmp_path / "free", "SELECT * FROM free_calls WHERE status = 'used'") == []
+        assert app.state.store.total_sats == 0
         assert harness.content_calls == 0
         assert harness.closed_context is True
         dom_bomb[0] = False
-        ok = client.post("/v1/render-extract", json=payload)
+        ok = client.post("/v1/render-extract", json=payload, headers=auth_headers(challenge))
         assert ok.status_code == 200, ok.text
-        assert ok.headers["x-free-calls-remaining"] == "0"
+        assert ok.headers["x-l402-paid-sats"] == "35"
+        assert app.state.store.total_sats == 35
         assert harness.content_calls == 1
     assert harness.exited is True and harness.closed_browser is True
 
@@ -8409,18 +8453,17 @@ def test_v113_free_tier_domain_render_ua_global_and_indexes(tmp_path: Path) -> N
         other_domain = client.post("/v1/clean-markdown", json={"url": "https://other.example/article"})
         assert other_domain.status_code == 200, other_domain.text
 
-    # Render has its own 1/24h free bucket; light endpoints keep their 5-call bucket.
+    # Render is always paid even when a legacy FREE_RENDER_DAILY_LIMIT is configured.
     render_settings = make_free_settings(tmp_path / "render", free_render_daily_limit=1)
     render_app = make_app(
         render_settings, fetcher=RoutingFetcher(), renderer=FakeRenderer(), auditor=FakeAuditor()
     )
     with TestClient(render_app) as client:
         first = client.post("/v1/render-extract", json={"url": "https://example.com/app"})
-        assert first.status_code == 200, first.text
-        assert first.headers["x-free-calls-limit"] == "1"
-        assert first.headers["x-free-calls-remaining"] == "0"
+        assert first.status_code == 402 and first.json()["reason"] == "missing_authorization"
+        assert "x-free-calls-remaining" not in first.headers
         second = client.post("/v1/render-extract", json={"url": "https://example.com/app"})
-        assert second.status_code == 402 and second.json()["reason"] == "free_tier_exhausted"
+        assert second.status_code == 402 and second.json()["reason"] == "missing_authorization"
         light = client.post("/v1/web-search", json={"query": "l402", "max_results": 2})
         assert light.status_code == 200, light.text
         assert light.headers["x-free-calls-limit"] == "5"

@@ -46,13 +46,29 @@ def _print_report() -> None:
         f"({report['prepaid_charged_sats']} sats charged)"
     )
     print(f"Free calls 24h : {report['free_calls_last_24h']}")
+    funnel = report.get("conversion_funnel", {})
+    print(
+        "Funnel         : "
+        f"Free {funnel.get('free_calls', 0)} -> 402 {funnel.get('challenges_402', 0)} "
+        f"({funnel.get('free_to_402_pct', 0.0):.2f}%) -> First paid {funnel.get('first_paid_calls', 0)} "
+        f"({funnel.get('402_to_paid_pct', 0.0):.2f}%) -> 5,000-sat top-up "
+        f"{funnel.get('prepaid_topup_5000_sats', 0)} ({funnel.get('paid_to_topup_pct', 0.0):.2f}%)"
+    )
     if report["per_endpoint"]:
         print("Per endpoint   :")
+        shares = report.get("revenue_share_by_endpoint", {})
         for endpoint, bucket in sorted(report["per_endpoint"].items()):
             print(
                 f"  {endpoint}: {bucket['payments']} payments, "
-                f"{bucket['sats']} sats (EUR {bucket['eur']:.4f})"
+                f"{bucket['sats']} sats (EUR {bucket['eur']:.4f}, "
+                f"{shares.get(endpoint, 0.0):.2f}% of revenue)"
             )
+    concentration = report.get("prepaid_concentration", {})
+    print(
+        "Prepaid conc.  : "
+        f"{concentration.get('active_macaroons', 0)} active macaroons, "
+        f"largest share {concentration.get('largest_share_pct', 0.0):.2f}%"
+    )
 
 
 def main() -> None:

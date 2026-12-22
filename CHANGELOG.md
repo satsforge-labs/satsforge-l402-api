@@ -4,26 +4,40 @@ All notable changes to the L402 Web Tools API are documented in this file.
 
 ## [1.1.3] - 2026-12-22
 
-### Availability and abuse resistance
-- HTML and selector parsing moved to a bounded process pool (2 workers, 4.0 second deadline, 1.5 MB input cap, selectors limited to 10 keys x 5). A timed-out parse replaces the pool; concurrent workers that shared it get one fresh retry.
-- SafeFetcher has one total deadline over DNS, connect, redirects and body, with DNS lookups in a bounded ThreadPoolExecutor(4).
-- JSON-LD is capped at 32 levels and 256 KB per block; RecursionError and PydanticSerializationError return 422 instead of 500.
-- Invoice creation is limited to 3 open invoices per IP, 6 new invoices per IP per hour and 30 globally per hour; open invoices for the same IP, endpoint and amount are reused, concurrent same-key requests share one invoice, and Alby NWC make_invoice uses a semaphore of 2. Invoice expiry defaults to 300 seconds.
-- Free tier grouped IPv4 by /32 and IPv6 by /48, with 5 shared light calls and 1 free render per 24 hours per IP, 250 free calls and 50 free web searches per 24 hours globally, 3 free calls per hour per target domain, and a skip for empty or scripting User-Agents. Added free_calls cleanup indexes.
-- Tailscale Funnel client IP extraction skips 100.64.0.0/10 hops only when the direct socket peer is loopback or a Docker/private bridge. HSTS is sent on HTTPS responses, including unhandled errors. Uvicorn access logging is disabled.
+### Margin, concurrency and infra
+- `/v1/render-extract` never uses the free tier. Rendering blocks image/media/font resource types, has a hard 6-second deadline, limits selectors to 5 keys x 3 (15 total), allows at most 2 parallel renders with a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, 0 sats charged) and recycles the pooled browser every 25 renders. Selector schemas, discovery text and agents match 5x3.
+- Rate limiting moved from process memory to a shared SQLite WAL table. Free-tier IPv4 clients are grouped by `/24` (IPv6 `/48`); paid calls and burst limits stay per IPv4 `/32` (IPv6 `/48`). Five free light calls per 24 hours use `BEGIN IMMEDIATE` and are charged only on HTTP 200; calls four and five send `X-L402-Topup-Hint`.
+- L402 key rotation: optional `L402_PREVIOUS_SECRET_KEYS` (verify only) and `L402_REVOKED_KEY_IDS` (8-hex `kid` caveat). Primary verification is local (`SHA256(preimage) == payment_hash`); the wallet status poller is only used for `/v1/topup`. All rejected L402 credentials return the same HTTP 401 body.
+- Alby NWC circuit breaker: 3 consecutive `make_invoice` failures open a 60-second breaker returning HTTP 503 + `Retry-After: 30` for new invoices while prepaid macaroons keep working. Optional LNbits backup via `LNBITS_URL` + `LNBITS_API_KEY`/`LNBITS_INVOICE_KEY`.
+- SQLite `PRAGMA quick_check` runs at startup (fail-fast), on `/healthz`, and on hot-backups. Startup and a 6-hour loop create transactionally consistent backups in `data/backups/` with the last 14 kept.
+- One structured request log line per call: `METHOD PATH -> STATUS (XXms) auth=... net=<IPv4 /24 or IPv6 /48> ua=... context=...`. Successful `GET /healthz` is skipped, raw client IPs are never logged, Uvicorn access logs stay off and the `urllib3` DependencyWarning is suppressed. `/privacy` matches this.
+- GitHub Actions: `pytest` runs on pushes to `main` (new `ci.yml`); `Publish to MCP Registry` triggers only on `v*` tags or manual dispatch. Dockerfile remains multi-stage with `--no-install-recommends` and cache cleanup.
+
+### AI-adversary and autonomous-agent defenses
+- Extraction strips HTML comments, zero-width/bidi controls, hidden DOM nodes (`hidden`, `aria-hidden`, `display:none`, `visibility:hidden`, `font-size:0`), fake tool/system delimiters and NFC-normalizes all text.
+- URLs and domains are NFC-normalized before validation. Mixed-script/homograph IDNs, unzipped format characters, control characters and nested CSS `:has()`/`:not()` selectors are rejected; URLs above 2048 characters and redirect chains above 3 hops are refused.
+- Pydantic request models forbid unknown fields. Duplicate JSON keys return 400 `invalid_json`; null bytes and control characters are rejected. Compression ratios above 20:1 are rejected (anti-zip-bomb).
+- Free-tier fingerprint cap: identical `(endpoint, normalized target URL/query)` SHA-256 fingerprints are limited to 5 per minute globally. More than 10 schema errors (400/405/422) per network in 60 seconds trigger an escalating HTTP 429 cooldown (5 s up to 300 s).
+- Chromium blocks `blob:`, `filesystem:`, `javascript:`, `mailto:` and `tel:` navigations, `navigator.sendBeacon`, prefetch/dns-prefetch/preconnect links, WebSockets and SharedWorker; redirect chains are capped at 3 hops.
+- Local L402 verification uses dummy hash/HMAC work on error paths so error responses share one shape and comparable runtime. Unexpected exceptions return only `{"error": "internal_error", "request_id": "<12 hex>"}` and log internally with that id.
 
 ### Browser, container and client hardening
-- Chromium gets a 256 MB JS heap cap, a fail-closed CDP DOM size guard, blocked SharedWorker/Worker/service worker, and fair billing on every render or upstream failure. Removed a request-only CSP header that did not restrict the response.
-- Seccomp uses exact NEWUSER/NEWPID/NEWNET flags for setns; Compose adds noexec,nosuid,nodev mounts, 64 MB /dev/shm and `DEMO_MODE=${DEMO_MODE:-false}`.
-- BOLT-11 decoding was moved to app/bolt11.py with BIP-0173 Bech32 polymod checksum and HRP validation (lnbc/lntb/lnbcrt). The example agent now uses the shared parser, a spend cap, and HTTPS-only httpx with follow_redirects=False.
-- Brave Search is supported as a fallback between Tavily and DuckDuckGo; auto order is Tavily, Brave, DuckDuckGo Lite, DuckDuckGo HTML.
-- MCP server accepts `L402_MCP_AUTHORIZATION` to spend an active prepaid balance; descriptions match the 1 render/24h free limit.
+- HTML parsing runs in a bounded process pool (2 workers, 4.0 second deadline, 1.5 MB input). A timed-out parse replaces the pool; concurrent workers get one fresh retry. SafeFetcher has one total deadline over DNS, connect, redirects and body, with DNS lookups in a bounded ThreadPoolExecutor(4).
+- JSON-LD is capped at 32 levels and 256 KB per block; RecursionError and PydanticSerializationError return 422 instead of 500.
+- Invoice creation is limited to 3 open invoices per IP, 6 new invoices per IP per hour and 30 globally per hour; open invoices are reused, concurrent same-key requests share one invoice, and Alby NWC `make_invoice` uses a semaphore of 2. Invoice expiry defaults to 300 seconds.
+- Free-tier caps: 5 light calls per network per 24 hours, 250 free calls and 50 free web searches per 24 hours globally, 3 free calls per hour per target domain, and a skip for empty or scripting User-Agents.
+- Tailscale Funnel client IP extraction skips 100.64.0.0/10 hops only when the direct socket peer is loopback or a Docker/private bridge. HSTS is sent on HTTPS responses, including unhandled errors.
+- Chromium has a 256 MB JS heap cap, a fail-closed CDP DOM size guard, blocked SharedWorker/Worker/service worker and fair billing on every render or upstream failure. Seccomp uses exact NEWUSER/NEWPID/NEWNET flags for setns; Compose adds noexec,nosuid,nodev mounts, 64 MB /dev/shm and `DEMO_MODE=${DEMO_MODE:-false}`.
+- BOLT-11 decoding lives in `app/bolt11.py` with BIP-0173 Bech32 checksum and HRP validation (lnbc/lntb/lnbcrt). Brave Search is a fallback between Tavily and DuckDuckGo; auto order is Tavily, Brave, DuckDuckGo Lite, DuckDuckGo HTML.
+- MCP server accepts `L402_MCP_AUTHORIZATION` to spend an active prepaid balance and maps HTTP 401 to a payment error with recovery guidance.
 
-### Product and discovery
-- 5,000-sat hero bundle listed first everywhere with value breakdown; fixed prices remain 5/10/15/20/35 sats. Auth wording now states that every paid endpoint requires L402.
-- New routes: `GET /topup` with a dependency-free inline SVG QR code, `/topup/qr.svg`, `/topup/status`, `GET /.well-known/mcp/server-card.json`, `/mcp.json`, `/.mcp.json`, `/about`, `/economics`, `/terms`, `/privacy` and `/legal` (GET and HEAD where applicable). Version is 1.1.3.
-- Anonymous daily funnel metrics: free calls and 402 challenges per endpoint, top-up invoices and activations, paid calls and net revenue per endpoint, plus public counters on `/` and `/economics`. No IP addresses are stored in the aggregates.
-- Added `SECURITY.md` and a repository `llms.txt`; rewrote `README.md` in a shorter, factual style.
+### Product, discovery and tests
+- 5,000-sat hero bundle listed first everywhere with value breakdown; fixed prices remain 5/10/15/20/35 sats.
+- Strict CSP: API/JSON responses use `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`; `/topup` uses a SHA-256 script hash without `unsafe-inline`; `/economics`, `/terms`, `/privacy` and `/legal` also render script-free HTML for `Accept: text/html`.
+- Local CLI conversion report (`python -m app.revenue`): 3-step funnel (free -> 402 -> first paid -> 5,000-sat top-up), revenue share per endpoint and anonymous prepaid concentration. Payment discovery adds `topup_hint` and keeps `5000` sats first for Satring.
+- Four reference agents in `examples/` share `l402_client.py`: domain security auditor, competitor changelog monitor, live research brief and JS page extractor (all HTTPS-only, no redirects, BOLT-11 parsed, spend-capped).
+- Regression suites in `tests/`: SSRF, fair billing, concurrent holds, renderer isolation and round-two security (rotation/revocation, backups, CSP, prompt stripping, zip-bomb, schema lockdown, swarm/backoff, uniform 401, circuit breaker, logging, CLI).
+- New routes: `GET /topup` with inline SVG QR code, `/topup/qr.svg`, `/topup/status`, `GET /.well-known/mcp/server-card.json`, `/mcp.json`, `/.mcp.json`, `/about`, `/economics`, `/terms`, `/privacy`, `/legal` and version 1.1.3. Rewrote `README.md`, `SECURITY.md`, `CHANGELOG.md` and `llms.txt`.
 
 ## [1.1.2] - 2026-12-21
 

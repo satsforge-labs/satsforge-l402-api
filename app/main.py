@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
+import warnings
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from typing import Any, Callable
@@ -75,18 +77,22 @@ from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
 from .eur import SatsEurConverter
 from .http_guards import (
+    API_CSP,
     HSTS_HEADER,
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
+    RequestLogMiddleware,
     SecurityHeadersMiddleware,
-    SlidingWindowRateLimiter,
+    SqliteRateLimiter,
 )
-from .pages import build_topup_page
+from .pages import build_document_page, build_topup_page, topup_script_sha256
 from .qr import invoice_qr_svg
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
+BACKUP_INTERVAL_SECONDS = 6 * 3600.0
+HOT_BACKUP_KEEP = 14
 
 from .middleware import L402Middleware
 from .models import (
@@ -116,10 +122,15 @@ _logging_configured = False
 
 def _configure_logging() -> None:
     global _logging_configured
+    # urllib3 emits a cosmetic DependencyWarning for its optional SOCKS extra at import time.
+    warnings.filterwarnings("ignore", message=r".*SOCKS support in urllib3.*", category=Warning)
+    warnings.filterwarnings("ignore", category=Warning, module=r"urllib3\.contrib\.socks")
     logging.getLogger("app").setLevel(logging.INFO)
     # httpx logs every outbound call at INFO; keep API logs readable.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
+    # Structured RequestLogMiddleware lines replace Uvicorn access logs everywhere.
+    logging.getLogger("uvicorn.access").disabled = True
     if _logging_configured:
         return
     root = logging.getLogger()
@@ -155,7 +166,6 @@ def create_app(
         free_global_daily_limit=settings.free_global_daily_limit,
         free_web_search_daily_limit=settings.free_web_search_daily_limit,
         free_domain_hourly_limit=settings.free_domain_hourly_limit,
-        free_render_daily_limit=settings.free_render_daily_limit,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -168,7 +178,7 @@ def create_app(
     if fetcher is None:
         fetcher = SafeFetcher(
             max_bytes=settings.fetch_max_bytes,
-            max_redirects=settings.fetch_max_redirects,
+            max_redirects=min(settings.fetch_max_redirects, 3),
             timeout_seconds=settings.fetch_timeout_seconds,
             connect_timeout_seconds=settings.fetch_connect_timeout_seconds,
             user_agent=settings.resolved_user_agent,
@@ -192,7 +202,7 @@ def create_app(
         )
 
     l402_service = L402Service(settings, backend, now_fn=now_fn)
-    limiter = SlidingWindowRateLimiter(settings.rate_limit_requests, settings.rate_limit_window_seconds)
+    limiter = SqliteRateLimiter(store, settings.rate_limit_requests, settings.rate_limit_window_seconds)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -201,6 +211,10 @@ def create_app(
             store.cleanup_transient_data()
         except StateStoreError as exc:
             logger.warning("Transient data cleanup failed on startup: %s", exc)
+        try:
+            store.backup_database(keep=HOT_BACKUP_KEEP)
+        except StateStoreError as exc:
+            logger.warning("Startup SQLite hot backup failed: %s", exc)
         if settings.demo_mode:
             logger.warning(
                 "DEMO_MODE is enabled: payments are simulated with a fixed test preimage; no real sats are collected."
@@ -215,8 +229,8 @@ def create_app(
             settings.rate_limit_window_seconds,
         )
         logger.info(
-            "Free tier: %d free calls per %d seconds per client IP; prepaid top-ups: %s sats; "
-            "revenue goal: EUR %.2f.",
+            "Free tier: %d free light calls per %d seconds per client network (IPv4 /24, IPv6 /48; "
+            "render always paid); prepaid top-ups: %s sats; revenue goal: EUR %.2f.",
             settings.free_calls_per_window,
             settings.free_tier_window_seconds,
             ", ".join(str(amount) for amount in TOPUP_AMOUNTS),
@@ -239,13 +253,27 @@ def create_app(
                 except Exception as exc:  # pragma: no cover - defensive background task
                     logger.warning("Periodic transient data cleanup error: %s", type(exc).__name__)
 
+        async def _backup_loop() -> None:
+            while True:
+                await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
+                try:
+                    store.backup_database(keep=HOT_BACKUP_KEEP)
+                except StateStoreError as exc:
+                    logger.warning("Periodic SQLite hot backup failed: %s", exc)
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Periodic SQLite hot backup error: %s", type(exc).__name__)
+
         cleanup_task = asyncio.create_task(_cleanup_loop())
+        backup_task = asyncio.create_task(_backup_loop())
         try:
             yield
         finally:
             cleanup_task.cancel()
+            backup_task.cancel()
             with suppress(asyncio.CancelledError):
                 await cleanup_task
+            with suppress(asyncio.CancelledError):
+                await backup_task
             close_fetcher = getattr(fetcher, "close", None)
             if callable(close_fetcher):
                 with suppress(Exception):
@@ -282,7 +310,7 @@ def create_app(
                 "name": "paid",
                 "description": (
                     "Pay-per-call endpoints protected by L402 (HTTP 402). Prices are in satoshis. "
-                    "Each client IP gets a free tier before payment starts."
+                    "Each client network (IPv4 /24, IPv6 /48) gets a free tier before payment starts; render is always paid."
                 ),
             },
         ],
@@ -348,10 +376,22 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled error while processing %s %s", request.method, request.url.path)
+        request_id = uuid.uuid4().hex[:12]
+        logger.error(
+            "Unhandled error request_id=%s while processing %s %s: %s",
+            request_id,
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            exc_info=True,
+        )
         # ServerErrorMiddleware sits outside the app middleware stack, so attach the
         # standard headers (and HSTS on HTTPS requests) here as well.
-        headers = {**SECURITY_HEADERS, "Cache-Control": "no-store"}
+        headers = {
+            **SECURITY_HEADERS,
+            "Content-Security-Policy": API_CSP,
+            "Cache-Control": "no-store",
+        }
         forwarded_proto = request.headers.get("x-forwarded-proto", "")
         if settings.public_base_url.lower().startswith("https://") or (
             forwarded_proto.split(",")[-1].strip().lower() == "https"
@@ -359,7 +399,7 @@ def create_app(
             headers["Strict-Transport-Security"] = HSTS_HEADER
         return JSONResponse(
             status_code=500,
-            content={"error": "internal_error", "message": "An internal error occurred."},
+            content={"error": "internal_error", "request_id": request_id},
             headers=headers,
         )
 
@@ -420,6 +460,8 @@ def create_app(
 
     @app.get("/healthz", tags=["discovery"], summary="Health check")
     async def healthz() -> dict[str, Any]:
+        if not store.quick_check():
+            raise HTTPException(status_code=503, detail="State database integrity check failed.")
         return {
             "status": "ok",
             "service": settings.app_name,
@@ -454,41 +496,66 @@ def create_app(
     async def about() -> dict[str, Any]:
         return build_about(settings, _cached_funnel())
 
+    def _wants_html(request: Request) -> bool:
+        accept = request.headers.get("accept", "").lower()
+        return "text/html" in accept and "application/json" not in accept
+
+    def _document_response(request: Request, title: str, document: dict[str, Any]) -> Response:
+        if _wants_html(request):
+            return Response(
+                content=build_document_page(settings, title, document),
+                media_type="text/html; charset=utf-8",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": (
+                        "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                        "script-src 'none'; connect-src 'self'; frame-ancestors 'none'; "
+                        "base-uri 'none'; form-action 'none'"
+                    ),
+                },
+            )
+        return JSONResponse(content=document)
+
     @app.get(ECONOMICS_PATH, tags=["discovery"], summary="Cost model, cash rule and revenue counters")
     @app.api_route(ECONOMICS_PATH, methods=["HEAD"], include_in_schema=False)
-    async def economics() -> dict[str, Any]:
+    async def economics(request: Request) -> Any:
         snapshot = await converter.refresh()
         funnel = store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
-        return build_economics(settings, snapshot.rate, snapshot.source, funnel)
+        document = build_economics(settings, snapshot.rate, snapshot.source, funnel)
+        if request.method == "HEAD":
+            return _document_response(request, "Economics", document)
+        return _document_response(request, "Economics", document)
 
     @app.get(TERMS_PATH, tags=["discovery"], summary="Terms of service")
     @app.api_route(TERMS_PATH, methods=["HEAD"], include_in_schema=False)
-    async def terms() -> dict[str, Any]:
-        return build_terms(settings)
+    async def terms(request: Request) -> Any:
+        return _document_response(request, "Terms of service", build_terms(settings))
 
     @app.get(PRIVACY_PATH, tags=["discovery"], summary="Privacy statement")
     @app.api_route(PRIVACY_PATH, methods=["HEAD"], include_in_schema=False)
-    async def privacy() -> dict[str, Any]:
-        return build_privacy(settings)
+    async def privacy(request: Request) -> Any:
+        return _document_response(request, "Privacy statement", build_privacy(settings))
 
     @app.get(LEGAL_PATH, tags=["discovery"], summary="Fair billing and refund policy")
     @app.api_route(LEGAL_PATH, methods=["HEAD"], include_in_schema=False)
-    async def legal() -> dict[str, Any]:
-        return build_legal(settings)
+    async def legal(request: Request) -> Any:
+        return _document_response(request, "Fair billing and refund policy", build_legal(settings))
 
     @app.get(TOPUP_PAGE_PATH, tags=["discovery"], summary="Prepaid top-up page with Lightning QR code")
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def topup_page() -> Response:
+        script_hash = topup_script_sha256(settings)
+        csp = (
+            "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            f"script-src '{script_hash}'; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'"
+        )
         return Response(
             content=build_topup_page(settings),
             media_type="text/html; charset=utf-8",
             headers={
                 "Cache-Control": "no-store",
-                "Content-Security-Policy": (
-                    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
-                    "frame-ancestors 'none'"
-                ),
+                "Content-Security-Policy": csp,
                 "Referrer-Policy": "no-referrer",
             },
         )
@@ -859,12 +926,13 @@ def create_app(
     app.openapi = custom_openapi  # type: ignore[method-assign]
 
     # Starlette runs the last added middleware first:
-    # SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
+    # RequestLog -> SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
     app.add_middleware(L402Middleware, service=l402_service, store=store, converter=converter)
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_payload_bytes)
     app.add_middleware(
         RateLimitMiddleware,
         limiter=limiter,
+        store=store,
         trust_proxy_headers=settings.trust_proxy_headers,
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
@@ -872,6 +940,12 @@ def create_app(
     app.add_middleware(
         SecurityHeadersMiddleware,
         hsts=settings.public_base_url.lower().startswith("https://"),
+    )
+    app.add_middleware(
+        RequestLogMiddleware,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_header=settings.trusted_proxy_header,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
     )
 
     return app

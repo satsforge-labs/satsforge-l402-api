@@ -8,6 +8,7 @@ paywall.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .catalog import EndpointSpec
@@ -62,6 +63,34 @@ def _check_semantics(
     if spec.input_field == "amount_sats" and isinstance(parsed, TopupRequest):
         return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
+
+
+class DuplicateJSONKeyError(ValueError):
+    """The JSON request body contains the same object key more than once."""
+
+
+def reject_duplicate_json_keys(body: bytes) -> None:
+    """Reject JSON objects with duplicate keys before Pydantic or FastAPI parses them."""
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise DuplicateJSONKeyError("Duplicate JSON keys are not allowed.")
+            result[key] = value
+        return result
+
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DuplicateJSONKeyError("The request body is not valid UTF-8 JSON.") from exc
+    try:
+        json.loads(text, object_pairs_hook=hook)
+    except DuplicateJSONKeyError:
+        raise
+    except json.JSONDecodeError:
+        # Malformed JSON is reported by Pydantic's normal 422 validation path.
+        return
 
 
 def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:

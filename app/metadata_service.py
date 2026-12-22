@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import Tag
 
+from .extractor import remove_hidden_dom_nodes, sanitize_extracted_text, sanitize_value
 from .html_utils import extract_title, make_soup, normalize_whitespace
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ def _extract_open_graph(soup: Any) -> dict[str, str | list[str]]:
             continue
         if meta.get("content") is None:
             continue
-        value = normalize_whitespace(str(meta.get("content")))
+        value = sanitize_extracted_text(normalize_whitespace(str(meta.get("content"))))
         if not value:
             continue
         if key in open_graph:
@@ -185,7 +186,7 @@ def _extract_external_links(soup: Any, base_url: str) -> list[dict[str, str]]:
         links.append(
             {
                 "url": absolute,
-                "text": normalize_whitespace(anchor.get_text(" ", strip=True)),
+                "text": sanitize_extracted_text(normalize_whitespace(anchor.get_text(" ", strip=True))),
                 "rel": normalize_whitespace(rel_value),
             }
         )
@@ -196,15 +197,18 @@ def extract_metadata(html: str, url: str) -> dict[str, Any]:
     """Extract OpenGraph, JSON-LD, canonical URL, language and external links from HTML."""
     try:
         soup = make_soup(html)
+        remove_hidden_dom_nodes(soup)
         open_graph = _extract_open_graph(soup)
         json_ld = _extract_json_ld(soup)
+        title = extract_title(soup)
+        canonical = _extract_canonical(soup, url)
         return {
-            "title": extract_title(soup),
-            "language": _extract_language(soup, open_graph),
-            "canonical_url": _extract_canonical(soup, url),
-            "open_graph": open_graph,
-            "json_ld": json_ld,
-            "external_links": _extract_external_links(soup, url),
+            "title": sanitize_extracted_text(title) if title else None,
+            "language": sanitize_extracted_text(_extract_language(soup, open_graph)),
+            "canonical_url": sanitize_extracted_text(canonical) if canonical else None,
+            "open_graph": sanitize_value(open_graph),
+            "json_ld": sanitize_value(json_ld),
+            "external_links": sanitize_value(_extract_external_links(soup, url)),
         }
     except RecursionError:
         return {

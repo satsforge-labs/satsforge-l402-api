@@ -20,6 +20,7 @@ import json
 import re
 import socket
 import ssl
+import unicodedata
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -100,9 +101,47 @@ def is_ip_blocked(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) ->
     return _is_blocked_ip(ip)
 
 
+_SCRIPT_RANGES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    ("latin", ((0x0041, 0x024F), (0x1E00, 0x1EFF))),
+    ("greek", ((0x0370, 0x03FF), (0x1F00, 0x1FFF))),
+    ("cyrillic", ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))),
+    ("hebrew", ((0x0590, 0x05FF),)),
+    ("arabic", ((0x0600, 0x06FF), (0x0750, 0x077F))),
+    ("han", ((0x4E00, 0x9FFF), (0x3400, 0x4DBF))),
+    ("kana", ((0x3040, 0x30FF),)),
+    ("hangul", ((0xAC00, 0xD7AF),)),
+)
+_CONFUSABLE_SCRIPTS = frozenset({"latin", "greek", "cyrillic"})
+
+
+def _script_of(ch: str) -> str | None:
+    code = ord(ch)
+    if code < 0x80:
+        return "latin" if ch.isalpha() else None
+    for name, ranges in _SCRIPT_RANGES:
+        if any(start <= code <= end for start, end in ranges):
+            return name
+    return None
+
+
+def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
+    scripts = {script for ch in label if (script := _script_of(ch)) is not None}
+    if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
+        raise SSRFBlockedError("Mixed-script (homograph) hostnames are not allowed.")
+    if decoded_punycode:
+        # Reject control/format characters hidden inside punycode labels.
+        if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
+            raise SSRFBlockedError("Punycode hostnames with hidden Unicode characters are not allowed.")
+    if any(unicodedata.category(ch) == "Mn" and ord(ch) < 0x0300 for ch in label):
+        raise SSRFBlockedError("Hostname contains suspicious combining characters.")
+
+
 def _to_ascii_hostname(hostname: str) -> str:
     """Normalize a hostname or IP literal to lower-case ASCII, enforcing hostname policy."""
-    host = hostname.strip().lower()
+    try:
+        host = unicodedata.normalize("NFC", hostname).strip().lower()
+    except (TypeError, ValueError) as exc:
+        raise InvalidURLError("The hostname is not valid.") from exc
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
     host = host.rstrip(".")
@@ -123,10 +162,26 @@ def _to_ascii_hostname(hostname: str) -> str:
     if host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES):
         raise SSRFBlockedError("Local and internal hostnames are not allowed.")
 
+    if not host.isascii():
+        for label in host.split("."):
+            if not label:
+                continue
+            if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
+                raise InvalidURLError("The hostname contains hidden or invalid Unicode characters.")
+            _check_label_scripts(label)
     try:
         ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError as exc:
         raise InvalidURLError("The hostname is not valid.") from exc
+    for label in ascii_host.split("."):
+        if label.startswith("xn--"):
+            try:
+                decoded = label[4:].encode("ascii").decode("punycode")
+            except UnicodeError as exc:
+                raise InvalidURLError("The hostname contains an invalid punycode label.") from exc
+            _check_label_scripts(unicodedata.normalize("NFC", decoded), decoded_punycode=True)
+        else:
+            _check_label_scripts(label)
 
     if not ascii_host or len(ascii_host) > 253:
         raise InvalidURLError("The hostname is empty or too long.")
@@ -160,7 +215,7 @@ def validate_target(url: str) -> UrlTarget:
     """
     if not isinstance(url, str):
         raise InvalidURLError("The URL must be a string.")
-    raw = url.strip()
+    raw = unicodedata.normalize("NFC", url.strip())
     if not raw:
         raise InvalidURLError("The URL must not be empty.")
     if len(raw) > 2048:
@@ -374,6 +429,14 @@ class _ZlibDecodeError(Exception):
     pass
 
 
+MAX_DECOMPRESSION_RATIO = 20
+
+
+def _check_decompression_ratio(compressed_size: int, output_size: int) -> None:
+    if output_size > compressed_size * MAX_DECOMPRESSION_RATIO:
+        raise UpstreamTooLargeError("The upstream response exceeds the 20:1 decompression ratio limit.")
+
+
 def _inflate_limited(raw: bytes, wbits: int, max_bytes: int) -> bytes:
     try:
         decompressor = zlib.decompressobj(wbits)
@@ -388,6 +451,40 @@ def _inflate_limited(raw: bytes, wbits: int, max_bytes: int) -> bytes:
         )
     if not decompressor.eof:
         raise _ZlibDecodeError("Compressed stream is incomplete.")
+    _check_decompression_ratio(len(raw), len(output))
+    return output
+
+
+def _brotli_limited(raw: bytes, max_bytes: int) -> bytes:
+    try:
+        import brotli  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise FetchError("Unsupported upstream Content-Encoding: br.") from exc
+    try:
+        decompressor = brotli.Decompressor()
+        chunks: list[bytes] = []
+        total = 0
+        # Feed small slices so a brotli bomb cannot allocate unbounded memory before the cap.
+        for offset in range(0, len(raw), 16_384):
+            piece = decompressor.process(raw[offset : offset + 16_384])
+            total += len(piece)
+            if total > max_bytes:
+                raise UpstreamTooLargeError(
+                    f"The upstream response exceeds the {max_bytes} byte limit after decompression."
+                )
+            _check_decompression_ratio(len(raw), total)
+            if piece:
+                chunks.append(piece)
+        output = b"".join(chunks)
+    except UpstreamTooLargeError:
+        raise
+    except Exception as exc:
+        raise FetchError("The upstream response could not be decompressed.") from exc
+    if len(output) > max_bytes:
+        raise UpstreamTooLargeError(
+            f"The upstream response exceeds the {max_bytes} byte limit after decompression."
+        )
+    _check_decompression_ratio(len(raw), len(output))
     return output
 
 
@@ -408,6 +505,8 @@ def _decompress_body(raw: bytes, encoding: str, max_bytes: int) -> bytes:
                 return _inflate_limited(raw, -zlib.MAX_WBITS, max_bytes)
             except _ZlibDecodeError as exc:
                 raise FetchError("The upstream response could not be decompressed.") from exc
+    if encoding == "br":
+        return _brotli_limited(raw, max_bytes)
     raise FetchError(f"Unsupported upstream Content-Encoding: {encoding}.")
 
 
@@ -445,14 +544,14 @@ class SafeFetcher:
         self,
         *,
         max_bytes: int = 2_000_000,
-        max_redirects: int = 5,
+        max_redirects: int = 3,
         timeout_seconds: float = 15.0,
         connect_timeout_seconds: float = 5.0,
         user_agent: str = "L402 Web Tools API/1.0",
         resolver: SafeResolver | None = None,
     ) -> None:
         self._max_bytes = int(max_bytes)
-        self._max_redirects = int(max_redirects)
+        self._max_redirects = min(3, max(0, int(max_redirects)))
         self._timeout = float(timeout_seconds)
         self._connect_timeout = float(connect_timeout_seconds)
         self._user_agent = user_agent

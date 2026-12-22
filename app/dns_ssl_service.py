@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import ssl
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -21,7 +22,7 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 
 from .errors import HostResolutionError, InvalidDomainError, SSRFBlockedError
 from .html_utils import normalize_whitespace
-from .security import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, SafeResolver
+from .security import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, SafeResolver, _to_ascii_hostname
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ def validate_domain(raw: str) -> tuple[str, str]:
     """Validate a bare domain name. Returns (display_name, ascii_idna_name)."""
     if not isinstance(raw, str):
         raise InvalidDomainError("The domain must be a string.")
-    display = raw.strip().lower()
+    display = unicodedata.normalize("NFC", raw).strip().lower()
     while display.endswith("."):
         display = display[:-1]
     if not display:
@@ -47,6 +48,8 @@ def validate_domain(raw: str) -> tuple[str, str]:
         raise InvalidDomainError("The domain is too long (maximum 253 characters).")
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in display):
         raise InvalidDomainError("The domain must not contain whitespace or control characters.")
+    if any(unicodedata.category(ch) == "Cf" for ch in display):
+        raise InvalidDomainError("The domain must not contain hidden Unicode characters.")
     if "://" in display or any(ch in display for ch in ("/", "@", ":", "\\", "%")):
         raise InvalidDomainError(
             "Enter a bare domain name like example.com (no scheme, path, port or credentials)."
@@ -64,6 +67,12 @@ def validate_domain(raw: str) -> tuple[str, str]:
     if "." not in display:
         raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
 
+    if not display.isascii():
+        try:
+            checked = _to_ascii_hostname(display)
+        except Exception as exc:
+            raise InvalidDomainError("The domain name uses mixed scripts or an invalid IDN encoding.") from exc
+        _ = checked
     try:
         ascii_domain = display.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError as exc:

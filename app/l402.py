@@ -30,11 +30,19 @@ from .errors import LightningError
 from .lightning import LightningBackend
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_KID_RE = re.compile(r"^[0-9a-f]{8}$")
 _SINGLE_CAVEAT_KEYS = frozenset({"payment_id", "payment_hash", "amount_sats", "resource", "expires_at"})
 _PREPAID_CAVEAT_KEYS = frozenset(
     {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"}
 )
-_ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS
+_ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS | frozenset({"kid"})
+
+
+def _key_id(secret: str) -> str:
+    """Short public key id caveat: first 8 hex characters of SHA-256(secret)."""
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
+
+
 PREPAID_RESOURCE = "prepaid"
 
 
@@ -111,6 +119,25 @@ class L402Service:
         self._backend = backend
         self._now = now_fn or time.time
         self._secret = settings.l402_secret_key.get_secret_value()
+        previous = [
+            part.strip()
+            for part in settings.l402_previous_secret_keys.split(",")
+            if part.strip()
+        ]
+        # Only the primary key signs; previous keys are verify-only for zero-downtime rotation.
+        self._verify_secrets: tuple[str, ...] = tuple(dict.fromkeys([self._secret, *previous]))
+        self._revoked_kids = frozenset(
+            part.strip().lower()
+            for part in settings.l402_revoked_key_ids.split(",")
+            if part.strip()
+        )
+        self._primary_kid = _key_id(self._secret)
+        # Fixed macaroon used solely to equalize verification cost on malformed inputs.
+        self._dummy_macaroon = Macaroon(
+            location=self._settings.public_base_url,
+            identifier="l402:dummy",
+            key=self._secret,
+        )
 
     @property
     def settings(self) -> Settings:
@@ -133,6 +160,26 @@ class L402Service:
         for key, value in caveats.items():
             macaroon.add_first_party_caveat(f"{key}={value}")
         return macaroon.serialize()
+
+    def _burn_macaroon_verify(self) -> None:
+        """Spend the same HMAC verification work as a real macaroon signature check."""
+        for candidate_secret in self._verify_secrets:
+            verifier = Verifier()
+            try:
+                verifier.verify(self._dummy_macaroon, candidate_secret)
+            except Exception:
+                pass
+
+    def _burn_timing(self, preimage: str | None = None, *, verify: bool = False) -> None:
+        """Spend the same crypto work on every authentication failure path."""
+        if verify:
+            self._burn_macaroon_verify()
+        candidate = preimage or ("0" * 64)
+        try:
+            digest = hashlib.sha256(bytes.fromhex(candidate)).hexdigest()
+        except ValueError:
+            digest = hashlib.sha256(b"0" * 32).hexdigest()
+        hmac.compare_digest(digest, "0" * 64)
 
     async def _create_invoice(self, amount_sats: int, memo: str) -> tuple[str, str, int]:
         now = int(self._now())
@@ -166,6 +213,7 @@ class L402Service:
                 "amount_sats": str(spec.price_sats),
                 "resource": spec.path,
                 "expires_at": str(expires_at),
+                "kid": self._primary_kid,
             },
         )
         return PaymentChallenge(
@@ -197,6 +245,7 @@ class L402Service:
                 "resource": PREPAID_RESOURCE,
                 "expires_at": str(token_expires_at),
                 "invoice_expires_at": str(invoice_expires_at),
+                "kid": self._primary_kid,
             },
         )
         return PaymentChallenge(
@@ -220,25 +269,31 @@ class L402Service:
         activated after its Lightning invoice expired.
         """
         if not authorization or not authorization.strip():
+            self._burn_timing(verify=True)
             return ParsedToken(valid=False, reason="missing_authorization")
         scheme, separator, credentials = authorization.strip().partition(" ")
         if not separator or scheme.upper() not in ("L402", "LSAT"):
+            self._burn_timing(verify=True)
             return ParsedToken(valid=False, reason="malformed_authorization")
         credentials = credentials.strip()
         if ":" not in credentials:
+            self._burn_timing(verify=True)
             return ParsedToken(valid=False, reason="malformed_authorization")
         macaroon_token, preimage_raw = credentials.rsplit(":", 1)
         if not macaroon_token or not preimage_raw:
+            self._burn_timing(verify=True)
             return ParsedToken(valid=False, reason="malformed_authorization")
 
         try:
             preimage = _normalize_preimage(preimage_raw)
         except ValueError:
+            self._burn_timing(verify=True)
             return ParsedToken(valid=False, reason="invalid_preimage")
 
         try:
             macaroon = Macaroon.deserialize(macaroon_token)
         except Exception:
+            self._burn_timing(preimage, verify=True)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
         def allow_known_caveat(predicate: str) -> bool:
@@ -247,36 +302,63 @@ class L402Service:
             key = predicate.split("=", 1)[0]
             return key in _ALLOWED_CAVEAT_KEYS
 
+        verified_secret: str | None = None
         try:
             # pymacaroons compares the computed HMAC signature with hmac.compare_digest.
-            verifier = Verifier()
-            verifier.satisfy_general(allow_known_caveat)
-            if not verifier.verify(macaroon, self._secret):
-                return ParsedToken(valid=False, reason="invalid_macaroon")
+            for candidate_secret in self._verify_secrets:
+                verifier = Verifier()
+                verifier.satisfy_general(allow_known_caveat)
+                try:
+                    if verifier.verify(macaroon, candidate_secret):
+                        verified_secret = candidate_secret
+                        break
+                except Exception:
+                    continue
         except Exception:
+            verified_secret = None
+        if verified_secret is None:
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
         caveats: dict[str, str] = {}
         for caveat in macaroon.caveats:
             caveat_id = getattr(caveat, "caveat_id", None)
             if not isinstance(caveat_id, str) or "=" not in caveat_id:
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
             # Third-party caveats carry a location or verification id and are never issued by this API.
             if getattr(caveat, "location", None) is not None or getattr(caveat, "vid", None) is not None:
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
             key, value = caveat_id.split("=", 1)
             if key not in _ALLOWED_CAVEAT_KEYS or key in caveats:
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
             caveats[key] = value
 
+        kid = caveats.get("kid")
+        computed_kid = _key_id(verified_secret)
+        if kid is not None:
+            if not _KID_RE.fullmatch(kid) or not hmac.compare_digest(kid, computed_kid):
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+            if kid in self._revoked_kids:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="token_revoked")
+
         kind = caveats.get("kind", "single")
         if kind == "single":
-            if set(caveats) != _SINGLE_CAVEAT_KEYS:
+            keys = set(caveats)
+            if keys not in (_SINGLE_CAVEAT_KEYS, _SINGLE_CAVEAT_KEYS | {"kid"}):
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
         elif kind == "prepaid":
-            if set(caveats) != _PREPAID_CAVEAT_KEYS:
+            keys = set(caveats)
+            if keys not in (_PREPAID_CAVEAT_KEYS, _PREPAID_CAVEAT_KEYS | {"kid"}):
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
         else:
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
         identifier = macaroon.identifier
@@ -284,6 +366,7 @@ class L402Service:
             identifier = identifier.decode("utf-8", errors="replace")
         payment_id = caveats["payment_id"]
         if identifier != f"l402:{payment_id}":
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
         try:
@@ -291,27 +374,34 @@ class L402Service:
             expires_at = int(caveats["expires_at"])
             invoice_expires_at = int(caveats["invoice_expires_at"]) if kind == "prepaid" else expires_at
         except ValueError:
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
         if kind == "prepaid":
             if caveats["resource"] != PREPAID_RESOURCE or amount_sats not in TOPUP_AMOUNTS:
+                self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
 
         now = int(self._now())
         if now > expires_at:
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="token_expired")
         if for_activation and kind == "prepaid" and now > invoice_expires_at:
             # A top-up invoice that expired before activation cannot be activated any more.
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="token_expired")
 
         payment_hash = caveats["payment_hash"]
         if not _HEX64_RE.fullmatch(payment_hash):
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
         try:
             calculated_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
         except ValueError:
+            self._burn_timing()
             return ParsedToken(valid=False, reason="invalid_preimage")
         if not hmac.compare_digest(calculated_hash, payment_hash):
+            self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_preimage")
 
         return ParsedToken(

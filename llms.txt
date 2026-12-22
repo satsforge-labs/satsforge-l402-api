@@ -9,7 +9,7 @@ Version: 1.1.3
 ## Authentication
 
 Free discovery routes need no authentication. Every paid endpoint requires `Authorization: L402 <macaroon>:<preimage>`.
-Free tier responses do not need a header but are limited per client IP.
+Free tier responses do not need a header but are limited per client network.
 
 ## Prices (fixed, sats)
 
@@ -17,7 +17,7 @@ Free tier responses do not need a header but are limited per client IP.
 - `POST /v1/clean-markdown`: 10 sats. Clean Markdown, title, word count.
 - `POST /v1/dns-ssl-audit`: 15 sats. DNS records, SPF, DMARC, TLS certificate, findings, score.
 - `POST /v1/web-search`: 20 sats. Ranked live search results (title, URL, snippet, rank).
-- `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors`.
+- `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors` (max 5 keys x 3 selectors, 15 total).
 
 ## Recommended bundle: 5,000 sats
 
@@ -38,27 +38,33 @@ Top-up flow:
    and a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.
 2. Pay the BOLT-11 invoice and keep the 64-hex preimage.
 3. Retry with `Authorization: L402 <macaroon>:<preimage>`. On HTTP 200 the response includes `X-L402-Paid-Sats`.
-   Tokens are single-use, bound to one endpoint and price, and expire with the invoice.
+   Tokens are single-use, bound to one endpoint and price, and expire with the invoice. Verification is local:
+   `SHA256(preimage) == payment_hash`. All rejected L402 credentials return the same HTTP 401 body.
+   A successful single-use 200 includes `X-L402-Topup-Hint`; 5,000 sats of prepaid credit is cheaper for repeated calls.
 
 Fair billing: tokens, balances and free-tier slots are charged only on HTTP 200. Failed upstream calls are not charged.
 Invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the
-cap); an open invoice for the same IP, endpoint and amount is reused instead of creating a new one.
+cap); an open invoice for the same IP, endpoint and amount is reused instead of creating a new one. After 3
+consecutive NWC invoice failures a 60-second breaker returns HTTP 503 + `Retry-After: 30` for new invoices while
+prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` and `L402_REVOKED_KEY_IDS`.
 
 ## Free tier
 
-Every client IP gets 5 free light calls (metadata, Markdown, search, DNS/TLS) and 1 free render-extract call per
-24 hours. IPv4 is grouped by /32, IPv6 by /48. Global caps: 250 free calls per 24 hours, 50 free web searches per
-24 hours and 3 free calls per hour per target domain. Empty User-Agent or scripting agents (`curl/`,
-`python-requests/`, `go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include
-`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`. Invalid input and failed upstream calls
-do not consume a free call.
+Every client network gets 5 free light calls (metadata, Markdown, search, DNS/TLS) per 24 hours. IPv4 networks are
+grouped by /24, IPv6 by /48; `/v1/render-extract` is always paid. Global caps: 250 free calls per 24 hours,
+50 free web searches per 24 hours and 3 free calls per hour per target domain. Identical (endpoint, target)
+fingerprints are capped at 5 per minute globally; more than 10 schema errors (400/405/422) per network in 60 seconds
+trigger an escalating HTTP 429 cooldown. Empty User-Agent or scripting agents (`curl/`, `python-requests/`,
+`go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include `X-Free-Calls-Remaining`,
+`X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint`. Invalid input and failed
+upstream calls do not consume a free call.
 
 ## Discovery (free)
 
 - https://satsforge.tail55ceab.ts.net/llms.txt: this file.
 - https://satsforge.tail55ceab.ts.net/openapi.json: OpenAPI 3.1 schema with L402 security and 402 responses.
-- https://satsforge.tail55ceab.ts.net/.well-known/l402.json: L402 payment discovery (aliases /.well-known/x402,
-  /.well-known/x402.json).
+- https://satsforge.tail55ceab.ts.net/.well-known/l402.json: L402 payment discovery with `topup_hint` (aliases
+  /.well-known/x402, /.well-known/x402.json).
 - https://satsforge.tail55ceab.ts.net/.well-known/mcp.json: MCP manifest (aliases /mcp.json, /.mcp.json).
 - https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json: MCP server card.
 - https://satsforge.tail55ceab.ts.net/.well-known/agent.json: A2A Agent Card (alias /.well-known/agent-card.json).
@@ -66,12 +72,11 @@ do not consume a free call.
 - https://satsforge.tail55ceab.ts.net/pricing: live sats and EUR price sheet (alias /api/pricing).
 - https://satsforge.tail55ceab.ts.net/v1/models: OpenAI-compatible tool catalog (alias /api/models).
 - https://satsforge.tail55ceab.ts.net/v1/topup: top-up information (GET is free).
-- https://satsforge.tail55ceab.ts.net/about: about, prices and public counters.
-- https://satsforge.tail55ceab.ts.net/economics: cost model, cash rule and public funnel counters.
-- https://satsforge.tail55ceab.ts.net/terms, /privacy, /legal: terms, privacy statement, fair billing and refunds.
+- https://satsforge.tail55ceab.ts.net/about and https://satsforge.tail55ceab.ts.net/economics: prices, cost model and public aggregate counters.
+- https://satsforge.tail55ceab.ts.net/terms, https://satsforge.tail55ceab.ts.net/privacy and https://satsforge.tail55ceab.ts.net/legal: terms, privacy statement, fair billing and refunds.
 - https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
 
-## MCP server
+## MCP server and reference agents
 
 The repository ships `mcp_server.py` over stdio with five tools: `web_search`, `render_extract`, `clean_markdown`,
 `extract_metadata`, `dns_ssl_audit`. One-command start:
@@ -80,14 +85,26 @@ Set `L402_MCP_NWC_URL` for automatic payments, or `L402_MCP_AUTHORIZATION` to an
 to spend prepaid credit. The client verifies the BOLT-11 Bech32 checksum and amount before paying, enforces
 `L402_MCP_MAX_PRICE_SATS` and `L402_MCP_MAX_SESSION_SATS`, and does not follow redirects.
 
+Four reference agents in `examples/` share `l402_client.py` (HTTPS-only, `follow_redirects=False`, BOLT-11 parser,
+session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.py`, `live_research_brief.py` and
+`js_page_extractor.py`.
+
 ## Notes and limits
 
 - Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys.
   With no keys, search depends on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge.
-- Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated and DNS is pinned. HTML
-  parsing runs in a bounded process pool (2 workers, 4.0 s deadline, 1.5 MB input, selectors max 10 keys x 5).
-- `POST /v1/render-extract` uses sandboxed headless Chromium with isolated contexts, a per-session byte cap, worker,
-  SharedWorker, WebRTC and WebSocket blocks, and a fail-closed DOM size check.
+- Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated (max 3 hops) and DNS is
+  pinned; compression ratios above 20:1 are rejected. HTML parsing runs in a bounded process pool (2 workers, 4.0 s
+  deadline, 1.5 MB input). Extracted Markdown and metadata strip HTML comments, zero-width/bidi characters, hidden
+  DOM nodes and fake tool/system delimiters. URLs/domains are NFC-normalized; mixed-script IDNs and control
+  characters are rejected; request models forbid unknown fields and duplicate JSON keys.
+- `POST /v1/render-extract` uses sandboxed headless Chromium with isolated contexts, a 6-second deadline, max 2
+  parallel renders, a 2-second queue timeout (503 `Retry-After: 5`), a per-session byte cap, image/media/font aborts,
+  blocked OOB schemes, worker, SharedWorker, WebRTC and WebSocket blocks, sendBeacon/prefetch removal and a fail-closed
+  DOM size check. The browser recycles every 25 renders.
+- Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
+  buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and `/healthz`
+  run SQLite `PRAGMA quick_check`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).
 - The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Goal:
   EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).
 - Privacy: no signup, no tracking cookies, no permanent IP storage. Terms apply: https://satsforge.tail55ceab.ts.net/terms

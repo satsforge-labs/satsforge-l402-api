@@ -48,7 +48,7 @@ RUN apt-get update \
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN python -m playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /root/.cache /tmp/*
 
 COPY --chown=root:root app /app/app
 COPY --chown=root:root mcp_server.py /app/mcp_server.py
@@ -61,8 +61,9 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
 
-# Single worker on purpose: the rate limiter lives in process memory. Tokens,
-# prepaid balances, free-tier usage and revenue live in SQLite (WAL mode,
-# BEGIN IMMEDIATE transactions), so the state store is safe across workers.
+# The rate limiter, tokens, prepaid balances, free-tier usage, revenue, request-log
+# cooldowns and invalid-request counters live in shared SQLite (WAL mode, BEGIN IMMEDIATE transactions),
+# so no state is kept in process memory. One worker still keeps the Chromium pool and
+# interpretation of the 768 MB memory cap predictable.
 # --no-proxy-headers: client IP trust is controlled by TRUST_PROXY_HEADERS in the app.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers", "--no-access-log"]
