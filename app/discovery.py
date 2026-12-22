@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from .a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH
 from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
@@ -126,6 +127,14 @@ def openapi_description(settings: Settings) -> str:
         f"{SERVICE_TAGLINE}\n\n"
         "## Paid endpoints\n"
         f"{_price_list()}\n\n"
+        "## A2A JSON-RPC 2.0 bridge\n"
+        f"`POST {A2A_PATH}` (alias `POST {A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with method "
+        "`message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart payloads use "
+        "`{\"tool\":\"clean_markdown\",\"url\":\"...\"}`; TextPart text is the same JSON object as a string. "
+        "Requests call the same five tools, services, free tier, fair billing, validation and L402 middleware as "
+        "`/v1/*`; prices stay 5/10/15/20/35 sats. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
+        "`invoice`, `price_sats`, `topup` (5,000 sats recommended) and `payment_options`; retry the same request "
+        "with `Authorization: L402 <macaroon>:<preimage>`.\n\n"
         "## Recommended AI-agent workflow\n"
         "1. `POST /v1/web-search` (20 sats): find live sources for a query.\n"
         "2. `POST /v1/render-extract` (35 sats): render JavaScript pages (React, Next.js, SPA) in sandboxed "
@@ -242,6 +251,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices (aliases: {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}).",
         f"- [{base}{SERVER_CARD_PATH}]({base}{SERVER_CARD_PATH}): MCP server card with one-command start, tools, prices and auth.",
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
+        f"- [{base}{A2A_PATH}]({base}{A2A_PATH}): A2A JSON-RPC 2.0 bridge (also at [{base}{A2A_MESSAGE_SEND_PATH}]({base}{A2A_MESSAGE_SEND_PATH})).",
         f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code and ready-to-copy L402 header.",
         f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
         f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
@@ -292,6 +302,15 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
 
     lines.extend(
         [
+            "## A2A JSON-RPC 2.0 bridge",
+            "",
+            f"- `POST {base}{A2A_PATH}` (alias `POST {base}{A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with `jsonrpc: \"2.0\"`, an `id`, a `method` and `params`.",
+            "- Methods: `message/send`, `tasks/send`, `tools/call`, or a direct tool name (`extract_metadata`, `clean_markdown`, `dns_ssl_audit`, `web_search`, `render_extract`).",
+            "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
+            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact.",
+            "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
+            "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too.",
+            "",
             "## Recommended AI-agent workflow",
             "",
             "1. `POST /v1/web-search` (20 sats): find live sources for a query.",
@@ -579,6 +598,7 @@ def build_robots_txt(settings: Settings) -> str:
         f"# MCP server card: {base}{SERVER_CARD_PATH}",
         f"# A2A Agent Card: {base}{AGENT_CARD_PATH}",
         f"# A2A Agent Card alias: {base}{AGENT_CARD_ALIAS_PATH}",
+        f"# A2A JSON-RPC endpoint: {base}{A2A_PATH} (alias {base}{A2A_MESSAGE_SEND_PATH})",
         f"# HTTP 402 payment discovery: {base}{X402_DISCOVERY_PATH}",
         f"# HTTP 402 payment discovery (JSON alias): {base}{X402_DISCOVERY_JSON_PATH}",
         f"# L402 payment discovery: {base}{L402_DISCOVERY_PATH}",
@@ -600,13 +620,29 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     """Build the A2A (Agent2Agent) Agent Card for this API."""
     base = settings.public_base_url
     window = _window_label(settings.free_tier_window_seconds)
+    a2a_url = f"{base}{A2A_PATH}"
+    message_send_url = f"{base}{A2A_MESSAGE_SEND_PATH}"
+    tools_line = "; ".join(f"{spec.mcp_tool} ({spec.price_sats} sats)" for spec in ENDPOINTS)
+    free_line = (
+        f"Free tier: {settings.free_calls_per_window} free light calls per {window} per client network "
+        "(IPv4 /24, IPv6 /48) on extract_metadata, clean_markdown, dns_ssl_audit and web_search; "
+        "render_extract is always paid. "
+    )
+    bundle_line = (
+        f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats at {base}{TOPUP_PATH} "
+        f"(buyer page {base}/topup)."
+    )
+    shared_skill_line = f"Available tools: {tools_line}. {free_line}{bundle_line}"
     skills: list[dict[str, Any]] = []
     for spec in ENDPOINTS:
         skills.append(
             {
                 "id": spec.mcp_tool,
                 "name": spec.name,
-                "description": spec.description,
+                "description": (
+                    f"{spec.description} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402. "
+                    f"{shared_skill_line}"
+                ),
                 "tags": ["l402", "web", spec.id],
                 "examples": [json.dumps(spec.input_example, separators=(",", ":"))],
                 "inputModes": ["application/json"],
@@ -618,6 +654,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "method": spec.method,
                 "price_sats": spec.price_sats,
                 "currency": "sat",
+                "a2a_method": spec.mcp_tool,
+                "a2a_endpoint": a2a_url,
             }
         )
     return {
@@ -625,7 +663,21 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         "description": SERVICE_TAGLINE,
         "version": settings.api_version,
         "protocolVersion": "0.3.0",
-        "url": base,
+        "url": a2a_url,
+        "additionalInterfaces": [
+            {"url": a2a_url, "transport": "JSONRPC"},
+            {"url": message_send_url, "transport": "JSONRPC"},
+            {"url": f"{base}{TOPUP_PATH}", "transport": "HTTP+JSON"},
+        ],
+        "endpoints": {
+            "a2a": a2a_url,
+            "message_send": message_send_url,
+            "topup": f"{base}{TOPUP_PATH}",
+            "topup_page": f"{base}{TOPUP_PAGE_PATH}",
+            "agent_card": f"{base}{AGENT_CARD_PATH}",
+            "agent_card_alias": f"{base}{AGENT_CARD_ALIAS_PATH}",
+            "llms_txt": f"{base}/llms.txt",
+        },
         "provider": {"organization": PROVIDER_NAME, "url": PROVIDER_URL},
         "documentationUrl": f"{base}/llms.txt",
         "capabilities": {
@@ -641,7 +693,9 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 f"{settings.free_calls_per_window} free light calls per {window} per client network "
                 "(IPv4 /24; IPv6 /48). POST /v1/render-extract is always paid. After the free tier, paid "
                 "endpoints answer with HTTP 402 L402 Lightning challenges, or agents can buy prepaid "
-                f"multi-use credit at POST {base}{TOPUP_PATH}."
+                f"multi-use credit at POST {base}{TOPUP_PATH}. POST {base}{A2A_PATH} (alias POST "
+                f"{base}{A2A_MESSAGE_SEND_PATH}) exposes the same tools through JSON-RPC 2.0 and uses the "
+                "same free tier, Fair Billing and L402 rules."
             ),
             "free_tier": _free_tier_summary(settings),
             "l402": {

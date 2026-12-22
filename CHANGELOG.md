@@ -4,6 +4,13 @@ All notable changes to the L402 Web Tools API are documented in this file.
 
 ## [1.1.3] - 2026-12-22
 
+### A2A JSON-RPC 2.0 bridge
+- Added `POST /a2a` and `POST /v1/message:send`: custom JSON-RPC 2.0 envelopes (`message/send`, `tasks/send`, `tools/call` or a direct tool name) with DataPart and TextPart inputs route to the same five services, free tier, Fair Billing, validators, fuzzing cooldown and L402 middleware as `/v1/*`. Prices stay 5/10/15/20/35 sats; `render_extract` is never free.
+- A2A HTTP 402 keeps `WWW-Authenticate: L402 macaroon="...", invoice="..."` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, the 5,000-sat `/topup` upsell and `payment_options`. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`. All rejected L402 credentials keep the uniform HTTP 401 body.
+- Agent card `/.well-known/agent.json` and alias `/.well-known/agent-card.json` now use `"url": "<PUBLIC_BASE_URL>/a2a"`, add `additionalInterfaces` and `endpoints` for `/a2a`, `/v1/message:send` and `/v1/topup`, and state all five skill tool names and prices, the 5 free light calls per 24 hours and the recommended 5,000-sat prepaid bundle in every skill description.
+- A2A payloads use strict `extra="forbid"`, reject null bytes, control characters, duplicate keys, non-finite JSON and nesting above 32 levels; invalid requests count toward the fuzzing backoff. Output gets the existing prompt-injection sanitizer. Request logs keep `/24`/`/48` network buckets and never log tool arguments, targets or credentials.
+- New Red Team suite `tests/test_a2a_bridge.py`: free tier and shared quota, single-use/prepaid/insufficient prepaid payment, token binding, uniform 401, Fair Billing, SSRF, prompt-injection stripping, schema lockdown, fuzzing backoff, payload limits, privacy-safe logs, parity across `/a2a` and `/v1/message:send`, standard optional A2A fields, `web_search` routing and lone-surrogate rejection without free usage or charge.
+
 ### Margin, concurrency and infra
 - `/v1/render-extract` never uses the free tier. Rendering blocks image/media/font resource types, has a hard 6-second deadline, limits selectors to 5 keys x 3 (15 total), allows at most 2 parallel renders with a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, 0 sats charged) and recycles the pooled browser every 25 renders. Selector schemas, discovery text and agents match 5x3.
 - Rate limiting moved from process memory to a shared SQLite WAL table. Free-tier IPv4 clients are grouped by `/24` (IPv6 `/48`); paid calls and burst limits stay per IPv4 `/32` (IPv6 `/48`). Five free light calls per 24 hours use `BEGIN IMMEDIATE` and are charged only on HTTP 200; calls four and five send `X-L402-Topup-Hint`.
