@@ -1,18 +1,21 @@
-"""Operator CLI: print the revenue report in sats and euro.
+"""Operator CLI: print the revenue report or 24-hour digest in sats and euro.
 
 Run with ``python -m app.revenue`` (backward compatible) or ``python -m app.cli``.
+Pass ``--digest`` for a compact last-24-hours and total summary.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+from typing import Any
 
 from .config import Settings
 from .eur import SatsEurConverter
 from .state_store import build_revenue_report
 
 
-def _print_report() -> None:
+def _load_report() -> dict[str, Any]:
     settings = Settings()
     converter = SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -20,13 +23,17 @@ def _print_report() -> None:
         timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
     )
     snapshot = asyncio.run(converter.refresh())
-    report = build_revenue_report(
+    return build_revenue_report(
         settings.state_db_path,
         settings.revenue_goal_eur,
         btc_eur_rate=snapshot.rate,
         rate_source=snapshot.source,
         fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
     )
+
+
+def _print_report() -> None:
+    report = _load_report()
     print(f"State database : {report['database']}")
     print(f"Paid requests  : {report['payments']}")
     print(
@@ -71,8 +78,64 @@ def _print_report() -> None:
     )
 
 
-def main() -> None:
-    _print_report()
+def _print_digest() -> None:
+    report = _load_report()
+    digest = report["digest"]
+    last = digest["last_24h"]
+    total = digest["total"]
+    goal = digest["goal"]
+    concentration = digest["prepaid_concentration"]
+    print(f"Revenue digest (last {digest['window_hours']}h and total)")
+    print(f"State database : {report['database']}")
+    print(
+        f"Last 24h       : free calls {last['free_calls']} | 402 challenges {last['challenges_402']} | "
+        f"top-up invoices {last['topup_invoices_created']} | activations {last['topup_activations']} | "
+        f"paid calls {last['paid_calls']} | revenue {last['revenue_sats']} sats "
+        f"(EUR {last['revenue_eur']:.4f})"
+    )
+    print(
+        f"Total          : free calls {total['free_calls']} | 402 challenges {total['challenges_402']} | "
+        f"top-up invoices {total['topup_invoices_created']} | activations {total['topup_activations']} | "
+        f"paid calls {total['paid_calls']} | revenue {total['revenue_sats']} sats "
+        f"(EUR {total['revenue_eur']:.4f})"
+    )
+    if goal["goal_exceeded"]:
+        goal_text = f"EUR {goal['goal_eur']:.2f} self-sustenance goal reached; distance EUR 0.0000"
+    else:
+        goal_text = (
+            f"distance EUR {goal['distance_to_goal_eur']:.4f} to EUR {goal['goal_eur']:.2f} "
+            "self-sustenance goal"
+        )
+        print(f"Goal           : {goal_text}")
+
+    def share_line(block: dict[str, Any]) -> str:
+        endpoint_sats = block["revenue_sats_by_endpoint"]
+        endpoint_shares = block["revenue_share_by_endpoint"]
+        active = [(endpoint, sats) for endpoint, sats in endpoint_sats.items() if sats > 0]
+        if not active:
+            return "none yet"
+        ordered = sorted(active, key=lambda item: (-item[1], item[0]))
+        return ", ".join(
+            f"{endpoint} {endpoint_shares.get(endpoint, 0.0):.2f}% ({sats} sats)" for endpoint, sats in ordered
+        )
+
+    print(f"Revenue share  : last 24h {share_line(last)} | total {share_line(total)}")
+    print(
+        "Prepaid conc.  : "
+        f"{concentration.get('active_macaroons', 0)} active macaroons, "
+        f"largest share {concentration.get('largest_share_pct', 0.0):.2f}%, "
+        f"{concentration.get('active_balance_sats', 0)} sats outstanding"
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="python -m app.revenue", description="Show local revenue metrics.")
+    parser.add_argument("--digest", action="store_true", help="Show the last 24 hours and total digest.")
+    args = parser.parse_args(argv)
+    if args.digest:
+        _print_digest()
+    else:
+        _print_report()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # L402 Web Tools API
 
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit. Live deployment: `https://satsforge.tail55ceab.ts.net` (permanent Tailscale Funnel URL from `PUBLIC_BASE_URL`).
-[![Version 1.1.3](https://img.shields.io/badge/version-1.1.3-f7931a.svg)](CHANGELOG.md)
+[![Version 1.1.4](https://img.shields.io/badge/version-1.1.4-f7931a.svg)](CHANGELOG.md)
 
 Free discovery routes need no authentication. Every paid endpoint requires `Authorization: L402 <macaroon>:<preimage>`.
 
@@ -9,7 +9,7 @@ Free discovery routes need no authentication. Every paid endpoint requires `Auth
 
 `POST /v1/topup` gives one multi-use macaroon for 5,000, 500 or 100 sats. The recommended 5,000-sat bundle pays for 1,000 metadata calls (5 sats), 500 clean-markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or 142 JS-renders (35 sats). Prices stay fixed at 5, 10, 15, 20 and 35 sats.
 
-`GET /topup` is a script-light HTML page with an inline SVG QR code, a ready-to-use `Authorization` header, a `curl` command and an MCP config snippet. It loads no external scripts, fonts or trackers.
+`GET /topup` has a 1-Minute Agent Quickstart, an inline SVG QR code, one-click copy for the `Authorization` header, a `curl` command and MCP/A2A/Python snippets under a strict SHA-256 CSP. It loads no external scripts, fonts or trackers.
 
 ## Paid endpoints
 
@@ -23,7 +23,7 @@ Free discovery routes need no authentication. Every paid endpoint requires `Auth
 
 `selectors` on `/v1/render-extract` accepts at most 5 keys and 3 selectors per key (15 total); strings are capped at 200 characters. Nested `:has()` / `:not()` pseudo-selectors are rejected.
 
-Free routes: `GET /` (also `HEAD`), `GET /healthz`, `GET /llms.txt`, `GET /robots.txt`, `GET /openapi.json`, `GET /pricing` (`/api/pricing`), `GET /v1/models`, `GET /v1/topup`, `GET /favicon.ico`, `GET /docs`, `GET /redoc`, `GET /about`, `GET /economics`, `GET /terms`, `GET /privacy`, `GET /legal`, and the discovery manifests `/.well-known/ai-plugin.json`, `/.well-known/mcp.json` (aliases `/mcp.json`, `/.mcp.json`), `/.well-known/mcp/server-card.json`, `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) and `/.well-known/x402` (aliases `/.well-known/x402.json`, `/.well-known/l402.json`).
+Free routes: `GET /` (also `HEAD`), `GET /healthz`, `GET /llms.txt`, `GET /robots.txt`, `GET /sitemap.xml`, `GET /contact`, `GET /openapi.json`, `GET /pricing` (`/api/pricing`), `GET /v1/models`, `GET /v1/topup`, `GET /favicon.ico`, `GET /docs`, `GET /redoc`, `GET /about`, `GET /economics`, `GET /terms`, `GET /privacy`, `GET /legal`, and the discovery manifests `/.well-known/ai-plugin.json`, `/.well-known/mcp.json` (aliases `/mcp.json`, `/.mcp.json`), `/.well-known/mcp/server-card.json`, `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) and `/.well-known/x402` (aliases `/.well-known/x402.json`, `/.well-known/l402.json`).
 
 ## Free tier
 
@@ -31,7 +31,7 @@ Every client network gets 5 free light calls (shared across metadata, Markdown, 
 
 ## Paying
 
-Single-use L402: call a paid endpoint without `Authorization` to get HTTP 402 with `WWW-Authenticate`, `macaroon`, `invoice`, `payment_hash`, `price_sats` and `expires_at`. Pay the BOLT-11 invoice, then retry with `Authorization: L402 <macaroon>:<preimage>`. Each token works once and expires with its invoice. Verification is local: `SHA256(preimage) == payment_hash`. All rejected L402 credentials get the same HTTP 401 response.
+Single-use L402: call a paid endpoint without `Authorization` to get HTTP 402 with `WWW-Authenticate`, `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and a directly executable `quick_topup` action (`POST /v1/topup`, `{"amount_sats": 5000}`; up to 1,000 calls without one Lightning invoice per call). Pay the BOLT-11 invoice, then retry with `Authorization: L402 <macaroon>:<preimage>`. Each token works once and expires with its invoice. Verification is local: `SHA256(preimage) == payment_hash`. All rejected L402 credentials get the same HTTP 401 response.
 
 Prepaid credit: `POST /v1/topup` with `{"amount_sats": 5000}` returns a top-up macaroon and invoice. Pay it and repeat the request with `Authorization: L402 <topup-macaroon>:<preimage>` to activate the balance. Use the same header on any paid endpoint; every HTTP 200 deducts that endpoint's price and returns `X-L402-Balance-Remaining`. Activation also returns `X-L402-Paid-Sats`. Full buyer flow: `GET /topup`. Open invoices for the same IP, endpoint and amount are reused for 300 seconds; invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the cap).
 
@@ -42,7 +42,7 @@ upstream calls leave the token or balance untouched. Single-use tokens return `X
 
 ## A2A JSON-RPC 2.0 bridge
 
-`POST /a2a` and `POST /v1/message:send` accept JSON-RPC 2.0 envelopes with method `message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart is `{"kind":"data","data":{"tool":"clean_markdown","url":"..."}}` (legacy `type` alias and omitted `kind` are accepted); TextPart `text` is that inner payload object as a JSON string. Requests route through the same five services, free tier, Fair Billing, validators and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats and `render_extract` is always paid. HTTP 402 keeps `WWW-Authenticate: L402 macaroon="...", invoice="..."` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`) and `payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) points `url` at `/a2a` and lists `/v1/message:send` and `/v1/topup` plus all five skills.
+`POST /a2a` and `POST /v1/message:send` accept JSON-RPC 2.0 envelopes with method `message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart is `{"kind":"data","data":{"tool":"clean_markdown","url":"..."}}` (legacy `type` alias and omitted `kind` are accepted); TextPart `text` is that inner payload object as a JSON string. Requests route through the same five services, free tier, Fair Billing, validators and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats and `render_extract` is always paid. HTTP 402 keeps `WWW-Authenticate: L402 macaroon="...", invoice="..."` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`), `quick_topup` and `payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) points `url` at `/a2a` and lists `/v1/message:send` and `/v1/topup` plus all five skills.
 
 ## MCP server
 
@@ -57,7 +57,7 @@ Five tools over stdio: `web_search`, `render_extract`, `clean_markdown`, `extrac
 `L402 <macaroon>:<preimage>` from `/topup` to spend prepaid credit. Before paying, the client verifies the BOLT-11
 invoice with a custom BIP-0173 Bech32 checksum decoder, checks the amount against the price and caps
 (`L402_MCP_MAX_PRICE_SATS`, `L402_MCP_MAX_SESSION_SATS`), and never follows redirects. Config template:
-[`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json).
+[`examples/claude_cursor_mcp.json`](examples/claude_cursor_mcp.json). Glama listing: [satsforge-labs/satsforge-l402-api](https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api).
 
 ## Reference agents
 
@@ -81,14 +81,16 @@ charge. Set a key for reliable datacenter search.
 ## Economics and policies
 
 Anonymous funnel counters (free calls, 402 challenges, first paid calls, top-up invoices, activations, paid calls,
-revenue per endpoint and prepaid concentration, no IPs) are local CLI output (`python -m app.revenue`); public counters
+revenue per endpoint and prepaid concentration, no IPs) are local CLI output (`python -m app.revenue`), with a compact
+last-24-hours and total view via `python -m app.revenue --digest`; no public `/metrics` endpoint exists. Public counters
 remain on `/` and `/economics`. The Level 1 goal is EUR 15.00 (`goal_purpose`: infrastructure self-sustenance for VPS +
 domain) with an `X-Revenue-Milestone` header when crossed. `/economics` lists the cost model (EUR 0.00/month today,
 domain EUR 10-15/year, VPS EUR 3-6/month) and the cash rule: EUR 15.00 net revenue starts the domain + one-month VPS
 test; recurring monthly costs only at >= EUR 10.00/month recurring net revenue; no annual contracts without 12 months
 of cash coverage. Policies: `/terms`, `/privacy` (zero signup, no tracking cookies, no permanent IP storage; request
 logs carry only the IPv4 `/24` or IPv6 `/48` bucket and skip successful `GET /healthz`) and `/legal` (fair billing and
-refunds). Contact: `https://github.com/satsforge-labs/satsforge-l402-api/issues`.
+refunds). Contact: `/contact` or `https://github.com/satsforge-labs/satsforge-l402-api/issues`. Security reporting
+starts at `/legal`; the XML sitemap is at `/sitemap.xml`.
 
 ## Security and limits
 

@@ -5,7 +5,7 @@ The implementation was split into ``app.eur`` (BTC/EUR conversion), ``app.state_
 and ``python -m app.cli`` both print the revenue report.
 """
 
-from .cli import _print_report, main
+from .cli import _print_digest, _print_report, main
 from .eur import (
     DEFAULT_BTC_EUR_TICKERS,
     DEFAULT_FALLBACK_BTC_EUR_RATE,

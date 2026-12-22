@@ -96,7 +96,7 @@ class PrepaidL402Client:
             follow_redirects=False,
             trust_env=False,
             timeout=httpx.Timeout(90.0, connect=10.0),
-            headers={"Accept": "application/json", "User-Agent": "l402-reference-agent/1.1.3"},
+            headers={"Accept": "application/json", "User-Agent": "l402-reference-agent/1.1.4"},
             transport=transport,
         )
 

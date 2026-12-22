@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 from .a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH
 from .catalog import (
@@ -15,6 +16,7 @@ from .catalog import (
     TOPUP_PATH,
     TOPUP_SPEC,
     EndpointSpec,
+    build_quick_topup,
     format_topup_amounts,
     format_topup_value,
     topup_hero_bundle,
@@ -39,8 +41,28 @@ ECONOMICS_PATH = "/economics"
 TERMS_PATH = "/terms"
 PRIVACY_PATH = "/privacy"
 LEGAL_PATH = "/legal"
+CONTACT_PATH = "/contact"
+SITEMAP_PATH = "/sitemap.xml"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
+SECURITY_MD_URL = f"{REPOSITORY_URL}/blob/main/SECURITY.md"
+GLAMA_URL = "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api"
+SITEMAP_PATHS: tuple[str, ...] = (
+    "/",
+    "/topup",
+    "/pricing",
+    "/economics",
+    "/about",
+    "/contact",
+    "/terms",
+    "/privacy",
+    "/legal",
+    "/llms.txt",
+    "/openapi.json",
+    "/.well-known/l402.json",
+    "/.well-known/agent-card.json",
+    "/.well-known/mcp/server-card.json",
+)
 PROVIDER_NAME = "SatsForge Labs"
 PROVIDER_URL = REPOSITORY_URL
 AGENT_CARD_NAME = "SatsForge L402 Web Tools API"
@@ -66,6 +88,8 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "terms": f"{base}{TERMS_PATH}",
         "privacy": f"{base}{PRIVACY_PATH}",
         "legal": f"{base}{LEGAL_PATH}",
+        "contact": f"{base}{CONTACT_PATH}",
+        "sitemap": f"{base}{SITEMAP_PATH}",
         "health": f"{base}/healthz",
     }
 
@@ -133,8 +157,8 @@ def openapi_description(settings: Settings) -> str:
         "`{\"tool\":\"clean_markdown\",\"url\":\"...\"}`; TextPart text is the same JSON object as a string. "
         "Requests call the same five tools, services, free tier, fair billing, validation and L402 middleware as "
         "`/v1/*`; prices stay 5/10/15/20/35 sats. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
-        "`invoice`, `price_sats`, `topup` (5,000 sats recommended) and `payment_options`; retry the same request "
-        "with `Authorization: L402 <macaroon>:<preimage>`.\n\n"
+        "`invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup` and `payment_options`; retry "
+        "the same request with `Authorization: L402 <macaroon>:<preimage>`.\n\n"
         "## Recommended AI-agent workflow\n"
         "1. `POST /v1/web-search` (20 sats): find live sources for a query.\n"
         "2. `POST /v1/render-extract` (35 sats): render JavaScript pages (React, Next.js, SPA) in sandboxed "
@@ -188,7 +212,7 @@ def openapi_description(settings: Settings) -> str:
         f"15 minutes; offline fallback {settings.fallback_btc_eur_rate:.2f}). The Level 1 goal is "
         f"EUR {settings.revenue_goal_eur:.2f}. When total revenue exceeds it, the API logs a milestone line and "
         "adds the header `X-Revenue-Milestone` to the response that crossed the goal. Run `python -m app.revenue` "
-        "for a CLI report in sats and euro.\n\n"
+        "for a CLI report in sats and euro, or `python -m app.revenue --digest` for a 24-hour and total digest.\n\n"
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
         f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
@@ -201,6 +225,8 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
         f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
         f"- {base}{TERMS_PATH}, {base}{PRIVACY_PATH} and {base}{LEGAL_PATH}: terms, privacy statement and fair-billing/refund policy.\n"
+        f"- {base}{CONTACT_PATH}: project contact point, security reporting and discovery links (JSON or HTML).\n"
+        f"- {base}{SITEMAP_PATH}: XML sitemap of public pages and discovery endpoints.\n"
         f"- {base}{X402_DISCOVERY_PATH}, {base}{X402_DISCOVERY_JSON_PATH} and {base}{L402_DISCOVERY_PATH}: "
         "HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid credit and live euro prices.\n"
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
@@ -258,6 +284,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
         f"- [{base}{PRIVACY_PATH}]({base}{PRIVACY_PATH}): privacy statement (zero-signup, no tracking cookies, no permanent IP storage).",
         f"- [{base}{LEGAL_PATH}]({base}{LEGAL_PATH}): fair-billing and refund policy. Contact: {CONTACT_URL}",
+        f"- [{base}{CONTACT_PATH}]({base}{CONTACT_PATH}): project contact, security reporting and discovery links.",
+        f"- [{base}{SITEMAP_PATH}]({base}{SITEMAP_PATH}): XML sitemap of public pages and discovery endpoints.",
         f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
         f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
@@ -308,7 +336,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- Methods: `message/send`, `tasks/send`, `tools/call`, or a direct tool name (`extract_metadata`, `clean_markdown`, `dns_ssl_audit`, `web_search`, `render_extract`).",
             "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
             "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact.",
-            "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
+            "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
             "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too.",
             "",
             "## Recommended AI-agent workflow",
@@ -321,7 +349,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "## Prepaid credit (multi-use macaroon)",
             "",
             f"1. Send `POST {base}{TOPUP_PATH}` with JSON body `{{\"amount_sats\": {HERO_TOPUP_SATS}}}`. Allowed amounts: {format_topup_amounts()} sats (5,000 sats is the recommended bundle).",
-            f"   {format_topup_value()} Or open {base}{TOPUP_PAGE_PATH} for a Lightning QR code and copy-ready L402 header.",
+            f"   {format_topup_value()} Or open {base}{TOPUP_PAGE_PATH} for a Lightning QR code, the 1-Minute Agent Quickstart and a copy-ready L402 header.",
             "2. You receive HTTP 402 with a prepaid macaroon and a BOLT-11 invoice for the top-up amount.",
             "3. Pay the invoice and repeat the same request with `Authorization: L402 <macaroon>:<preimage>`. "
             "The API returns HTTP 200 with `balance_sats` and the header `X-L402-Balance-Remaining`.",
@@ -610,10 +638,85 @@ def build_robots_txt(settings: Settings) -> str:
         f"# Terms: {base}{TERMS_PATH}",
         f"# Privacy: {base}{PRIVACY_PATH}",
         f"# Legal: {base}{LEGAL_PATH}",
+        f"# Contact page: {base}{CONTACT_PATH}",
         f"# Contact: {CONTACT_URL}",
+        f"Sitemap: {base}{SITEMAP_PATH}",
         "",
     ]
     return "\n".join(lines)
+
+
+def build_sitemap(settings: Settings) -> str:
+    """Build a valid XML sitemap for public pages and discovery endpoints."""
+    base = settings.public_base_url
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    for path in SITEMAP_PATHS:
+        lines.append(f"  <url><loc>{xml_escape(f'{base}{path}')}</loc></url>")
+    lines.append("</urlset>")
+    return "\n".join(lines) + "\n"
+
+
+def prefers_html(accept_header: str | None) -> bool:
+    """Return True when Accept prefers HTML over JSON, honouring q-values."""
+    if not accept_header:
+        return False
+    html_q = 0.0
+    json_q = 0.0
+    wildcard_q = 0.0
+    text_wildcard_q = 0.0
+    for part in accept_header.split(","):
+        tokens = [token.strip() for token in part.split(";")]
+        media = tokens[0].lower()
+        if not media or "/" not in media:
+            continue
+        q = 1.0
+        for parameter in tokens[1:]:
+            key, separator, value = parameter.partition("=")
+            if separator and key.strip().lower() == "q":
+                try:
+                    q = float(value.strip())
+                except ValueError:
+                    q = 0.0
+                if not 0.0 <= q <= 1.0:
+                    q = 0.0
+        if media in ("text/html", "application/xhtml+xml"):
+            html_q = max(html_q, q)
+        elif media == "application/json":
+            json_q = max(json_q, q)
+        elif media == "*/*":
+            wildcard_q = max(wildcard_q, q)
+        elif media == "text/*":
+            text_wildcard_q = max(text_wildcard_q, q)
+    html_effective = max(html_q, text_wildcard_q)
+    json_effective = max(json_q, wildcard_q)
+    return html_effective > 0.0 and html_effective > json_effective
+
+
+def build_contact(settings: Settings) -> dict[str, Any]:
+    """Build the project contact and security-reporting document."""
+    base = settings.public_base_url
+    return {
+        "title": "Contact",
+        "version": settings.api_version,
+        "base_url": base,
+        "contact": CONTACT_URL,
+        "issues": CONTACT_URL,
+        "repository": REPOSITORY_URL,
+        "security": f"{base}{LEGAL_PATH}",
+        "security_policy": SECURITY_MD_URL,
+        "security_reporting": {
+            "legal": f"{base}{LEGAL_PATH}",
+            "security_md": SECURITY_MD_URL,
+            "note": (
+                "Report vulnerabilities without secrets, wallet connection strings, preimages or "
+                "unpatched exploit details in public issues."
+            ),
+        },
+        "discovery": _discovery_links(settings),
+    }
 
 
 def build_agent_card(settings: Settings) -> dict[str, Any]:
@@ -877,6 +980,7 @@ def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str =
             "3. Pay the invoice and POST the same amount to /v1/topup with 'Authorization: L402 <topup-macaroon>:<preimage>' to activate the balance.",
             "4. Send the same Authorization header to any paid endpoint; each HTTP 200 response shows the remaining balance in X-L402-Balance-Remaining.",
         ],
+        "quick_topup": build_quick_topup(base),
     }
 
 

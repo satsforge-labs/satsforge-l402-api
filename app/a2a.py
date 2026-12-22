@@ -516,6 +516,7 @@ def build_payment_required_error(
             "amounts_sats": list(TOPUP_AMOUNTS),
             "recommended_sats": HERO_TOPUP_SATS,
             "hero_bundle": topup.get("hero_bundle") or topup_hero_bundle(),
+            "quick_topup": data.get("quick_topup"),
             "multi_use": True,
             "balance_header": "X-L402-Balance-Remaining",
         },
@@ -779,7 +780,7 @@ def build_a2a_payment_error_openapi_schema(payment_properties: dict[str, Any]) -
                     "message": {"type": "string", "example": "Payment required"},
                     "data": {
                         "type": "object",
-                        "required": ["macaroon", "invoice", "price_sats", "topup", "payment_options"],
+                        "required": ["macaroon", "invoice", "price_sats", "topup", "quick_topup", "payment_options"],
                         "properties": {
                             **payment_properties,
                             "status": {"type": "integer", "example": 402},
