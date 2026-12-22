@@ -131,18 +131,19 @@ atexit.register(shutdown_extraction_pool)
 
 
 def _terminate_pool_workers(pool: ProcessPoolExecutor) -> None:
-    """Best-effort termination of hung workers after a deadline.
+    """Kill hung workers immediately after a deadline.
 
-    A timed-out parse cannot be cancelled inside Python, so the pool is discarded and
-    its worker processes are terminated. The next request starts a fresh two-worker pool;
-    a hostile page can therefore never occupy both workers indefinitely.
+    A timed-out parse cannot be cancelled inside Python, and a worker stuck in a C
+    extension (lxml or regex backtracking) may ignore SIGTERM. Every live worker is
+    therefore killed immediately. The next request starts a fresh two-worker pool; a
+    hostile page can never occupy both workers indefinitely.
     """
     processes = getattr(pool, "_processes", None)
     if isinstance(processes, dict):
         for process in list(processes.values()):
             try:
                 if process is not None and process.is_alive():
-                    process.terminate()
+                    process.kill()
             except Exception:
                 pass
     try:

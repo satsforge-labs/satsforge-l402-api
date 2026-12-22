@@ -1,9 +1,8 @@
 # L402 Web Tools API
 
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-satsforge-labs-satsforge-l402-api-aabd6783/badge.svg)](https://www.tensorblock.co/mcp/servers/github-satsforge-labs-satsforge-l402-api-aabd6783)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-satsforge-labs-satsforge-l402-api-aabd6783/badge.svg)](https://www.tensorblock.co/mcp/servers/github-satsforge-labs-satsforge-l402-api-aabd6783) [![Version 1.1.5](https://img.shields.io/badge/version-1.1.5-f7931a.svg)](CHANGELOG.md)
 
 Pay-per-call web tools for AI agents, paid with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit. Live deployment: `https://satsforge.tail55ceab.ts.net` (permanent Tailscale Funnel URL from `PUBLIC_BASE_URL`).
-[![Version 1.1.4](https://img.shields.io/badge/version-1.1.4-f7931a.svg)](CHANGELOG.md)
 
 Free discovery routes need no authentication. Every paid endpoint requires `Authorization: L402 <macaroon>:<preimage>`.
 
@@ -23,19 +22,19 @@ Free discovery routes need no authentication. Every paid endpoint requires `Auth
 | `POST /v1/web-search` | 20 sats | Ranked live results: title, URL, snippet and rank |
 | `POST /v1/render-extract` | 35 sats | Rendered Markdown, metadata and optional structured JSON from `selectors` |
 
-`selectors` on `/v1/render-extract` accepts at most 5 keys and 3 selectors per key (15 total); strings are capped at 200 characters. Nested `:has()` / `:not()` pseudo-selectors are rejected.
+`selectors` on `/v1/render-extract` accepts at most 5 keys and 3 selectors per key (15 total); strings are capped at 200 characters, each selector is limited to 6 combinator segments and 3 attribute brackets, and nested `:has()` / `:not()` pseudo-selectors are rejected.
 
 Free routes: `GET /` (also `HEAD`), `GET /healthz`, `GET /llms.txt`, `GET /robots.txt`, `GET /sitemap.xml`, `GET /contact`, `GET /openapi.json`, `GET /pricing` (`/api/pricing`), `GET /v1/models`, `GET /v1/topup`, `GET /favicon.ico`, `GET /docs`, `GET /redoc`, `GET /about`, `GET /economics`, `GET /terms`, `GET /privacy`, `GET /legal`, and the discovery manifests `/.well-known/ai-plugin.json`, `/.well-known/mcp.json` (aliases `/mcp.json`, `/.mcp.json`), `/.well-known/mcp/server-card.json`, `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) and `/.well-known/x402` (aliases `/.well-known/x402.json`, `/.well-known/l402.json`).
 
 ## Free tier
 
-Every client network gets 5 free light calls (shared across metadata, Markdown, search and DNS/TLS) per 24 hours. IPv4 networks are grouped by `/24`, IPv6 by `/48`. `/v1/render-extract` is always paid. Global caps: 250 free calls and 50 free web searches per 24 hours, and 3 free calls per hour per target domain. Identical `(endpoint, target)` requests are capped at 5 per minute globally; more than 10 schema errors from one network in 60 seconds trigger an escalating HTTP 429 cooldown. An empty `User-Agent` or a scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and gets HTTP 402 directly. Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five also send `X-L402-Topup-Hint` pointing at `/topup`. Invalid input and failed upstream calls consume no slot.
+Every client network gets 5 free light calls (shared across metadata, Markdown, search and DNS/TLS) per 24 hours. IPv4 networks are grouped by `/24`, IPv6 by `/48`. `/v1/render-extract` is always paid. Global caps: 250 free calls and 50 free web searches per 24 hours, and 3 free calls per hour per target domain. Identical `(endpoint, target)` requests are capped at 5 per minute globally; more than 10 schema errors from one network in 60 seconds trigger an escalating HTTP 429 cooldown. An empty `User-Agent` or a scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and gets HTTP 402 directly. Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five also send `X-L402-Topup-Hint` pointing at `/v1/topup` and add a `_billing` object to the JSON body (or A2A task artifact `data`) with tier, remaining calls, reset time, the 5,000-sat bundle breakdown and `quick_topup`. Free web searches use DuckDuckGo only so paid provider credits stay reserved for paid calls. More than 5 upstream HTTP 502/504 responses from one network in 10 minutes trigger an HTTP 429 cooldown (15 seconds up to 300 seconds). Invalid input and failed upstream calls consume no slot.
 
 ## Paying
 
 Single-use L402: call a paid endpoint without `Authorization` to get HTTP 402 with `WWW-Authenticate`, `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and a directly executable `quick_topup` action (`POST /v1/topup`, `{"amount_sats": 5000}`; up to 1,000 calls without one Lightning invoice per call). Pay the BOLT-11 invoice, then retry with `Authorization: L402 <macaroon>:<preimage>`. Each token works once and expires with its invoice. Verification is local: `SHA256(preimage) == payment_hash`. All rejected L402 credentials get the same HTTP 401 response.
 
-Prepaid credit: `POST /v1/topup` with `{"amount_sats": 5000}` returns a top-up macaroon and invoice. Pay it and repeat the request with `Authorization: L402 <topup-macaroon>:<preimage>` to activate the balance. Use the same header on any paid endpoint; every HTTP 200 deducts that endpoint's price and returns `X-L402-Balance-Remaining`. Activation also returns `X-L402-Paid-Sats`. Full buyer flow: `GET /topup`. Open invoices for the same IP, endpoint and amount are reused for 300 seconds; invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the cap).
+Prepaid credit: `POST /v1/topup` with `{"amount_sats": 5000}` returns a top-up macaroon and invoice. Pay it and repeat the request with `Authorization: L402 <topup-macaroon>:<preimage>` to activate the balance. Use the same header on any paid endpoint; every HTTP 200 deducts that endpoint's price and returns `X-L402-Balance-Remaining`. Activation also returns `X-L402-Paid-Sats`. Full buyer flow: `GET /topup`. Open invoices for the same IP, endpoint and amount are reused for 300 seconds; invoice slots are reserved atomically in SQLite before the Lightning call, stale pending slots are purged after 30 seconds and failed invoice creation removes its slot. Invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the cap).
 
 Key rotation: comma-separated verify-only keys in `L402_PREVIOUS_SECRET_KEYS` and revoked 8-hex key ids in `L402_REVOKED_KEY_IDS`; existing prepaid macaroons keep working during rotation. Optional LNbits (`LNBITS_URL` plus `LNBITS_API_KEY` or `LNBITS_INVOICE_KEY`) acts as backup for Alby NWC; after 3 consecutive NWC invoice failures a 60-second circuit breaker returns HTTP 503 with `Retry-After: 30` for new invoices while prepaid balances keep working.
 
@@ -76,15 +75,17 @@ HTTP 402 when prepaid credit is needed and reuse the macaroon.
 ## Web search sources
 
 `SEARCH_BACKEND=auto` tries Tavily, then Brave Search, then DuckDuckGo Lite, then DuckDuckGo HTML. Tavily and Brave
-are used only when `TAVILY_API_KEY` / `BRAVE_SEARCH_API_KEY` are set; on a 429, 5xx, timeout or bot challenge the next
-source is tried. With no keys, search depends on DuckDuckGo and can return HTTP 502 `search_upstream_failed` without
-charge. Set a key for reliable datacenter search.
+are used only when `TAVILY_API_KEY` / `BRAVE_SEARCH_API_KEY` are set, and free-tier searches skip both paid
+providers and query DuckDuckGo only; on a 429, 5xx, timeout or bot challenge the next source is tried. Titles and
+snippets are sanitized before truncation. With no keys, search depends on DuckDuckGo and can return HTTP 502
+`search_upstream_failed` without charge. Set a key for reliable datacenter search.
 
 ## Economics and policies
 
 Anonymous funnel counters (free calls, 402 challenges, first paid calls, top-up invoices, activations, paid calls,
 revenue per endpoint and prepaid concentration, no IPs) are local CLI output (`python -m app.revenue`), with a compact
-last-24-hours and total view via `python -m app.revenue --digest`; no public `/metrics` endpoint exists. Public counters
+last-24-hours and total view via `python -m app.revenue --digest`; the report separates active prepaid liability from
+expired breakage. no public `/metrics` endpoint exists. Public counters
 remain on `/` and `/economics`. The Level 1 goal is EUR 15.00 (`goal_purpose`: infrastructure self-sustenance for VPS +
 domain) with an `X-Revenue-Milestone` header when crossed. `/economics` lists the cost model (EUR 0.00/month today,
 domain EUR 10-15/year, VPS EUR 3-6/month) and the cash rule: EUR 15.00 net revenue starts the domain + one-month VPS
@@ -98,19 +99,23 @@ starts at `/legal`; the XML sitemap is at `/sitemap.xml`.
 
 - Outbound fetches allow only public `http`/`https` URLs on ports 80 and 443, at most 3 redirects, a 20:1
   decompression ratio cap and a total deadline. Every DNS answer is validated and pinned. HTML parsing runs in a
-  bounded process pool (2 workers, 4.0 s deadline, 1.5 MB input). URLs and domains are NFC-normalized; mixed-script
-  IDNs, homographs and control characters are rejected. Scraped Markdown and metadata strip HTML comments, zero-width
-  and bidi characters, hidden DOM nodes and fake tool/system delimiters.
+  bounded process pool (2 workers, 4.0 s deadline, 1.5 MB input; fetch and render downloads abort at 1,500,000 bytes).
+  URLs and domains are NFC-normalized; mixed-script IDNs, homographs and control characters are rejected. Scraped
+  Markdown and metadata strip HTML comments, zero-width and bidi characters, hidden DOM nodes (including `opacity:0`
+  and transparent text) and fake tool/system delimiters (including bracket role tags and XML-style context/instruction
+  tags).
 - `render-extract` uses a pooled sandboxed headless Chromium with isolated contexts, a 6-second deadline, at most 2
   parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, no charge), a per-session proxy byte cap, a
   256 MB JS heap, image/media/font aborts, blocked `blob:`/`filesystem:`/`javascript:`/`mailto:`/`tel:` schemes,
-  worker/SharedWorker/WebRTC/WebSocket/sendBeacon/prefetch blocks and a fail-closed CDP `page.content()` DOM size
-  check. The browser recycles after 25 renders.
+  window.open/popup creation, worker/SharedWorker/WebRTC/WebSocket/sendBeacon/prefetch blocks and a fail-closed CDP
+  `page.content()` DOM size check (1,500,000 bytes). Every Chromium request, including loopback, passes through the validating proxy
+  without a proxy bypass list. Timed-out extraction workers are killed immediately. The browser recycles after 25 renders.
 - Proxy headers are used only when `TRUST_PROXY_HEADERS=true` and the socket peer is loopback/private. The single
   configured `TRUSTED_PROXY_HEADER` is read and `X-Forwarded-For` uses the hop at `TRUSTED_PROXY_HOPS` from the right.
   Tailscale CGNAT hops (`100.64.0.0/10`) are skipped only behind a local/private peer.
 - Responses carry a strict CSP (API: `default-src 'none'`; HTML pages: no inline scripts except a SHA-256 hash on
-  `/topup`), HSTS on HTTPS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`;
+  `/topup`; `GET /` serves a script-free HTML landing page for browsers with no external assets or trackers), HSTS on
+  HTTPS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`;
   `/v1/*`, `/a2a`, `/v1/message:send` and 402 responses use `Cache-Control: no-store`. Request models, the A2A
   envelope and tool arguments forbid unknown fields and duplicate JSON keys; null bytes and control characters are
   rejected. A2A invalid requests share the fuzzing cooldown, and output is sanitized for indirect prompt injection.

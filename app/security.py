@@ -555,6 +555,9 @@ class SafeFetcher:
         self._timeout = float(timeout_seconds)
         self._connect_timeout = float(connect_timeout_seconds)
         self._user_agent = user_agent
+        # An injected resolver is shared with the renderer and owned by the app
+        # lifespan, which closes it after fetcher and renderer shutdown.
+        self._owns_resolver = resolver is None
         self._resolver = resolver or SafeResolver(timeout=self._connect_timeout)
         self._ssl_context = ssl.create_default_context(cafile=certifi.where())
         # No cross-request keep-alive: every request opens a fresh connection that is
@@ -789,6 +792,8 @@ class SafeFetcher:
 
     async def close(self) -> None:
         await self._pool.aclose()
+        if not self._owns_resolver:
+            return
         close_resolver = getattr(self._resolver, "close", None)
         if callable(close_resolver):
             close_resolver()

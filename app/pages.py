@@ -8,8 +8,15 @@ import html
 import json
 import re
 
-from .catalog import HERO_TOPUP_SATS, TOPUP_AMOUNTS, format_topup_value
+from .catalog import (
+    ENDPOINTS,
+    HERO_TOPUP_SATS,
+    TOPUP_AMOUNTS,
+    format_topup_value,
+    topup_value_breakdown,
+)
 from .config import Settings
+from .eur import sats_to_eur
 
 
 # The browser hashes the exact script element text, including its leading/trailing newlines.
@@ -398,6 +405,191 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
   }});
 }})();
 </script>
+</body>
+</html>
+"""
+
+
+def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
+    """Render the self-contained HTML landing page for browsers on GET /.
+
+    The page has no script tags, external stylesheets, web fonts, images or
+    trackers. It is served under HTML_CSP_BASE, where inline styles are allowed
+    and scripts are limited to same-origin files.
+    """
+    base = html.escape(settings.public_base_url, quote=True)
+    funnel = funnel or {}
+    rate = float(funnel.get("eur_rate") or settings.fallback_btc_eur_rate)
+    goal_eur = float(funnel.get("goal_eur") or settings.revenue_goal_eur)
+    total_eur = float(funnel.get("total_eur") or 0.0)
+    goal_reached = bool(funnel.get("goal_reached", False))
+    if goal_reached:
+        distance_eur = 0.0
+    else:
+        distance_eur = max(0.0, goal_eur - total_eur)
+    progress_pct = 0.0 if goal_eur <= 0 else max(0.0, min(100.0, (total_eur / goal_eur) * 100.0))
+
+    pricing_rows = []
+    for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
+        eur = sats_to_eur(spec.price_sats, rate)
+        pricing_rows.append(
+            "<tr>"
+            f"<td>{html.escape(spec.name, quote=True)}</td>"
+            f"<td><code>{html.escape(spec.method, quote=True)} {html.escape(spec.path, quote=True)}</code></td>"
+            f"<td class=\"num\">{spec.price_sats} sats</td>"
+            f"<td class=\"num\">EUR {eur:.4f}</td>"
+            f"<td>{html.escape(spec.summary, quote=True)}</td>"
+            "</tr>"
+        )
+    pricing_html = "\n        ".join(pricing_rows)
+    calls = topup_value_breakdown(HERO_TOPUP_SATS)
+    hero_summary = html.escape(format_topup_value(HERO_TOPUP_SATS), quote=True)
+    amount_links = ", ".join(f"{amount:,} sats" for amount in TOPUP_AMOUNTS)
+    free_calls = settings.free_calls_per_window
+    free_hours = round(settings.free_tier_window_seconds / 3600)
+    mcp_snippet = html.escape(
+        "{\n"
+        '  "mcpServers": {\n'
+        '    "l402-web-tools": {\n'
+        '      "command": "python",\n'
+        '      "args": ["mcp_server.py"],\n'
+        '      "env": {\n'
+        f'        "L402_API_BASE_URL": "{settings.public_base_url}",\n'
+        '        "L402_MCP_AUTHORIZATION": "L402 <macaroon>:<preimage>"\n'
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}",
+        quote=False,
+    )
+    curl_snippet = html.escape(
+        f"curl -sS -X POST {settings.public_base_url}/v1/extract-metadata \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"url\":\"https://example.com\"}'",
+        quote=False,
+    )
+    curl_paid_snippet = html.escape(
+        f"curl -sS -X POST {settings.public_base_url}/v1/clean-markdown \\\n"
+        "  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"url\":\"https://example.com\"}'",
+        quote=False,
+    )
+    progress_label = "goal reached" if goal_reached else f"EUR {distance_eur:.2f} remaining"
+    status_note = (
+        "The Level 1 goal is reached. Paid revenue covers the VPS and domain."
+        if goal_reached
+        else "Progress updates from settled payments stored in the local state database."
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(settings.app_name, quote=True)} - pay-per-call web tools</title>
+<meta name="description" content="Web extraction, rendering, search and DNS/TLS audits paid per call over L402 with Lightning.">
+<style>
+  :root {{ color-scheme: light; }}
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
+  main {{ max-width: 940px; margin: 0 auto; padding: 24px 16px 48px; }}
+  h1 {{ font-size: 1.7rem; margin: 0 0 8px; }}
+  h2 {{ font-size: 1.15rem; margin: 30px 0 8px; }}
+  h3 {{ font-size: 1rem; margin: 16px 0 6px; }}
+  p {{ margin: 8px 0; }}
+  a {{ color: #0b57d0; }}
+  .lead {{ font-size: 1.02rem; max-width: 70ch; }}
+  .card {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; margin-top: 14px; }}
+  .cta {{ border-color: #111; }}
+  .button {{ display: inline-block; margin-top: 10px; padding: 10px 16px; border-radius: 6px; background: #111; color: #fff; text-decoration: none; font-weight: 600; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; background: #fff; font-size: 0.92rem; }}
+  th, td {{ border: 1px solid #d9d9d4; padding: 8px; text-align: left; vertical-align: top; }}
+  th {{ background: #ececE7; font-weight: 600; }}
+  td.num {{ text-align: right; white-space: nowrap; }}
+  code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+  pre {{ background: #f0f0ec; border: 1px solid #d9d9d4; border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 0.84rem; }}
+  .progress {{ height: 16px; background: #e4e4df; border-radius: 8px; overflow: hidden; margin: 10px 0 6px; }}
+  .progress span {{ display: block; height: 100%; background: #0a6b2d; }}
+  .muted {{ color: #55554f; font-size: 0.9rem; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }}
+  footer {{ margin-top: 32px; font-size: 0.85rem; color: #55554f; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>{html.escape(settings.app_name, quote=True)}</h1>
+  <p class="lead">Five web tools with fixed sat prices over the L402 protocol (HTTP 402 plus Lightning). No account, no API key and no subscription. Each successful paid call is billed once; failed calls are not charged.</p>
+
+  <h2>Service overview</h2>
+  <ul>
+    <li>Metadata extraction, clean Markdown, headless JS rendering, web search and DNS/TLS audits.</li>
+    <li>Free trial: {free_calls} calls per client network every {free_hours} hours. Free web search uses DuckDuckGo only.</li>
+    <li>Prepaid credit: one multi-use L402 macaroon per top-up; all paid endpoints deduct their fixed price per successful call.</li>
+    <li>Machine-readable index: <a href="{base}/">JSON at /</a>, <a href="{base}/llms.txt">llms.txt</a>, <a href="{base}/pricing">pricing</a>, <a href="{base}/.well-known/mcp.json">MCP manifest</a>.</li>
+  </ul>
+
+  <h2>Fixed pricing</h2>
+  <p class="muted">Prices are fixed in sats. EUR values use the current reference rate of 1 BTC = EUR {rate:,.2f}.</p>
+  <table>
+    <thead>
+      <tr><th>Tool</th><th>Endpoint</th><th>Price</th><th>EUR equivalent</th><th>What it returns</th></tr>
+    </thead>
+    <tbody>
+        {pricing_html}
+    </tbody>
+  </table>
+
+  <section class="card cta">
+    <h2 style="margin-top:0">5,000-sat prepaid bundle</h2>
+    <p>{hero_summary}</p>
+    <p class="muted">Calls included in the {HERO_TOPUP_SATS:,}-sat bundle: {calls['extract_metadata']:,} metadata, {calls['clean_markdown']:,} clean-markdown, {calls['dns_ssl_audit']:,} DNS/TLS audits, {calls['web_search']:,} web searches or {calls['render_extract']:,} JS-renders. Other top-up amounts: {amount_links}.</p>
+    <a class="button" href="{base}/topup">Open the top-up page</a>
+    <p class="muted">The page shows a Lightning QR code, the activation step and a copy-ready L402 header. Automated agents can request an invoice with <code>POST {base}/v1/topup</code> and <code>{{"amount_sats": {HERO_TOPUP_SATS}}}</code>.</p>
+  </section>
+
+  <h2>Level 1 self-sustenance progress</h2>
+  <div class="card">
+    <p>Goal: EUR {goal_eur:.2f} paid revenue for infrastructure (VPS and domain). Received so far: EUR {total_eur:.2f}.</p>
+    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="{goal_eur:.2f}" aria-valuenow="{min(total_eur, goal_eur):.2f}" aria-label="Level 1 revenue progress"><span style="width: {progress_pct:.1f}%"></span></div>
+    <p class="muted">{progress_pct:.1f}% complete &middot; {progress_label}. {status_note}</p>
+  </div>
+
+  <h2>Comparison with hosted SaaS tools</h2>
+  <table>
+    <thead>
+      <tr><th>Item</th><th>Typical hosted SaaS API</th><th>This service</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Account and credentials</td><td>Sign-up, API key, often a credit card</td><td>No account; L402 header per call or prepaid macaroon</td></tr>
+      <tr><td>Commitment</td><td>Monthly plan or prepaid credits, with overage tiers</td><td>Pay per successful call at 5, 10, 15, 20 or 35 sats</td></tr>
+      <tr><td>Failed requests</td><td>Often billed or counted against quota</td><td>Not charged; failed paid calls do not deduct sats</td></tr>
+      <tr><td>Entry cost</td><td>Free trials usually need an account and card</td><td>{free_calls} free calls per network, then a {HERO_TOPUP_SATS:,}-sat bundle (EUR {sats_to_eur(HERO_TOPUP_SATS, rate):.2f})</td></tr>
+      <tr><td>Tracking</td><td>Cookies, analytics and usage dashboards</td><td>No cookies, no external scripts, no third-party trackers; aggregate counters only</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">Hosted plans vary by vendor and volume. The comparison describes the common subscription and credit model, not a specific provider.</p>
+
+  <h2>Quickstart</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>MCP (stdio)</h3>
+      <p class="muted">Save as an MCP client entry and run <code>python mcp_server.py</code> in the repository directory. The free tier works without the Authorization value.</p>
+      <pre>{mcp_snippet}</pre>
+    </div>
+    <div class="card">
+      <h3>curl (free trial)</h3>
+      <pre>{curl_snippet}</pre>
+      <h3>curl (paid, prepaid balance)</h3>
+      <pre>{curl_paid_snippet}</pre>
+    </div>
+  </div>
+
+  <section class="card">
+    <h2 style="margin-top:0">Agent integration</h2>
+    <p>Connect through MCP (<code>mcp_server.py</code>), A2A (<code>POST {base}/a2a</code>) or REST (<code>/v1/*</code>). The repository <code>AGENTS.md</code> describes discovery, payment, top-up and fair-billing rules.</p>
+  </section>
+
+  <footer>No external scripts, fonts, images or trackers are loaded on this page. <a href="{base}">JSON index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/terms">Terms</a> &middot; <a href="{base}/privacy">Privacy</a> &middot; <a href="{base}/legal">Fair billing</a></footer>
+</main>
 </body>
 </html>
 """

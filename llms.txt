@@ -4,7 +4,7 @@
 > DNS/TLS audits. Paid endpoints use Bitcoin Lightning L402 (HTTP 402) or prepaid credit.
 
 Base URL: https://satsforge.tail55ceab.ts.net
-Version: 1.1.4
+Version: 1.1.5
 
 ## Authentication
 
@@ -17,7 +17,7 @@ Free tier responses do not need a header but are limited per client network.
 - `POST /v1/clean-markdown`: 10 sats. Clean Markdown, title, word count.
 - `POST /v1/dns-ssl-audit`: 15 sats. DNS records, SPF, DMARC, TLS certificate, findings, score.
 - `POST /v1/web-search`: 20 sats. Ranked live search results (title, URL, snippet, rank).
-- `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors` (max 5 keys x 3 selectors, 15 total).
+- `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors` (max 5 keys x 3 selectors, 15 total; max 6 combinator segments and 3 attribute brackets per selector).
 
 ## Recommended bundle: 5,000 sats
 
@@ -71,11 +71,14 @@ grouped by /24, IPv6 by /48; `/v1/render-extract` is always paid. Global caps: 2
 fingerprints are capped at 5 per minute globally; more than 10 schema errors (400/405/422) per network in 60 seconds
 trigger an escalating HTTP 429 cooldown. Empty User-Agent or scripting agents (`curl/`, `python-requests/`,
 `go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include `X-Free-Calls-Remaining`,
-`X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint`. Invalid input and failed
-upstream calls do not consume a free call.
+`X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint` and add a `_billing`
+object to the JSON body (or A2A artifact `data`) with tier, remaining calls, reset time, the 5,000-sat bundle
+breakdown and `quick_topup`. Free web searches use DuckDuckGo only. Invalid input and failed upstream calls do not
+consume a free call.
 
 ## Discovery (free)
 
+- https://satsforge.tail55ceab.ts.net/: JSON index, or a script-free HTML landing page for browsers (no external assets or trackers).
 - https://satsforge.tail55ceab.ts.net/llms.txt: this file.
 - https://satsforge.tail55ceab.ts.net/openapi.json: OpenAPI 3.1 schema with L402 security and 402 responses.
 - https://satsforge.tail55ceab.ts.net/.well-known/l402.json: L402 payment discovery with `topup_hint` (aliases
@@ -109,17 +112,22 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
 
 ## Notes and limits
 
-- Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys.
-  With no keys, search depends on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge.
+- Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys
+  and are skipped on the free tier. Titles and snippets are sanitized before truncation. With no keys, search depends
+  on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge. More than 5 upstream 502/504
+  failures from one network in 10 minutes trigger an HTTP 429 cooldown (15 s up to 300 s).
 - Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated (max 3 hops) and DNS is
   pinned; compression ratios above 20:1 are rejected. HTML parsing runs in a bounded process pool (2 workers, 4.0 s
-  deadline, 1.5 MB input). Extracted Markdown and metadata strip HTML comments, zero-width/bidi characters, hidden
-  DOM nodes and fake tool/system delimiters. URLs/domains are NFC-normalized; mixed-script IDNs and control
+  deadline, 1.5 MB input; fetch and render downloads abort at 1,500,000 bytes). Extracted Markdown and metadata strip
+  HTML comments, zero-width/bidi characters, hidden DOM nodes (opacity:0, transparent text) and fake tool/system
+  delimiters (bracket role tags and XML context/instruction/prompt/observation tags). Selectors allow at most 6
+  combinator segments and 3 attribute brackets. URLs/domains are NFC-normalized; mixed-script IDNs and control
   characters are rejected; request models forbid unknown fields and duplicate JSON keys.
 - `POST /v1/render-extract` uses sandboxed headless Chromium with isolated contexts, a 6-second deadline, max 2
   parallel renders, a 2-second queue timeout (503 `Retry-After: 5`), a per-session byte cap, image/media/font aborts,
-  blocked OOB schemes, worker, SharedWorker, WebRTC and WebSocket blocks, sendBeacon/prefetch removal and a fail-closed
-  DOM size check. The browser recycles every 25 renders.
+  blocked OOB schemes, window.open popups, worker, SharedWorker, WebRTC and WebSocket blocks, sendBeacon/prefetch
+  removal and a fail-closed DOM size check. Every browser request including loopback passes through the validating
+  proxy without a bypass list. Timed-out extraction workers are killed immediately. The browser recycles every 25 renders.
 - Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
   buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and `/healthz`
   run SQLite `PRAGMA quick_check`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).

@@ -52,6 +52,14 @@ def _print_report() -> None:
         f"(EUR {report['prepaid_outstanding_eur']:.4f}) outstanding on {report['prepaid_macaroons']} macaroons "
         f"({report['prepaid_charged_sats']} sats charged)"
     )
+    print(
+        f"Prepaid active : {report['prepaid_active_liability_sats']} sats "
+        f"(EUR {report['prepaid_active_liability_eur']:.4f}) active liability on {report['prepaid_macaroons']} macaroons"
+    )
+    print(
+        f"Prepaid expired: {report['prepaid_expired_breakage_sats']} sats "
+        f"(EUR {report['prepaid_expired_breakage_eur']:.4f}) expired breakage on {report['prepaid_expired_macaroons']} macaroons"
+    )
     print(f"Free calls 24h : {report['free_calls_last_24h']}")
     funnel = report.get("conversion_funnel", {})
     print(
@@ -124,7 +132,9 @@ def _print_digest() -> None:
         "Prepaid conc.  : "
         f"{concentration.get('active_macaroons', 0)} active macaroons, "
         f"largest share {concentration.get('largest_share_pct', 0.0):.2f}%, "
-        f"{concentration.get('active_balance_sats', 0)} sats outstanding"
+        f"{concentration.get('active_balance_sats', 0)} sats outstanding "
+        f"({concentration.get('prepaid_active_liability_sats', 0)} sats active liability, "
+        f"{concentration.get('prepaid_expired_breakage_sats', 0)} sats expired breakage)"
     )
 
 

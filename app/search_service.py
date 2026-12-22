@@ -5,9 +5,15 @@ Provider order in ``auto`` mode:
 2. Brave Search API (``BRAVE_SEARCH_API_KEY`` or ``BRAVE_API_KEY``), through the DNS-pinned SafeFetcher.
 3. DuckDuckGo Lite, then DuckDuckGo HTML, through the same SafeFetcher.
 
+Free-tier calls pass ``allow_paid_providers=False``: ``auto`` mode then skips Tavily
+and Brave and queries only DuckDuckGo Lite and DuckDuckGo HTML. Paid calls keep the
+full provider order.
+
 The explicit backends ``duckduckgo_lite`` and ``duckduckgo_html`` keep their old
 behaviour: the configured endpoint is tried first and the other DuckDuckGo endpoint
-is tried when the page is not recognized (for example a bot challenge).
+is tried when the page is not recognized (for example a bot challenge). Result titles
+and snippets are sanitized for prompt-injection delimiters and hidden Unicode before
+they are truncated.
 
 Every result URL from every provider is validated with the shared URL policy;
 private, loopback, link-local or non-http(s) links are dropped. API keys are only
@@ -23,6 +29,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .errors import AppError, SearchError
+from .extractor import sanitize_extracted_text
 from .html_utils import make_soup, normalize_whitespace
 from .security import parse_and_validate_url
 
@@ -113,16 +120,17 @@ def _append_hit(
     if len(hits) >= max_results:
         return
     url = resolve_result_url(href)
-    if not url or not normalize_whitespace(title):
+    safe_title = sanitize_extracted_text(title)
+    if not url or not normalize_whitespace(safe_title):
         return
     if url in seen:
         return
     seen.add(url)
     hits.append(
         SearchHit(
-            title=_clean_text(title, MAX_TITLE_LENGTH),
+            title=_clean_text(safe_title, MAX_TITLE_LENGTH),
             url=url,
-            snippet=_clean_text(snippet, MAX_SNIPPET_LENGTH),
+            snippet=_clean_text(sanitize_extracted_text(snippet), MAX_SNIPPET_LENGTH),
             rank=len(hits) + 1,
         )
     )
@@ -283,12 +291,13 @@ class WebSearchService:
             return (self._backend, *(name for name in DUCKDUCKGO_ORDER if name != self._backend))
         return DUCKDUCKGO_ORDER
 
-    def _auto_providers(self) -> tuple[str, ...]:
+    def _auto_providers(self, allow_paid_providers: bool = True) -> tuple[str, ...]:
         providers: list[str] = []
-        if self._tavily_api_key:
-            providers.append("tavily")
-        if self._brave_api_key:
-            providers.append("brave")
+        if allow_paid_providers:
+            if self._tavily_api_key:
+                providers.append("tavily")
+            if self._brave_api_key:
+                providers.append("brave")
         providers.extend(DUCKDUCKGO_ORDER)
         return tuple(providers)
 
@@ -376,9 +385,11 @@ class WebSearchService:
             raise _ProviderError("The search provider returned an unexpected response.")
         return hits, backend
 
-    async def _search_auto(self, query: str, max_results: int) -> tuple[list[SearchHit], str]:
+    async def _search_auto(
+        self, query: str, max_results: int, allow_paid_providers: bool = True
+    ) -> tuple[list[SearchHit], str]:
         saw_challenge = False
-        for provider in self._auto_providers():
+        for provider in self._auto_providers(allow_paid_providers=allow_paid_providers):
             try:
                 if provider == "brave":
                     return await self._search_brave(query, max_results)
@@ -394,10 +405,19 @@ class WebSearchService:
             raise SearchError("The search provider blocked the request or returned a bot challenge.")
         raise SearchError("The search providers are unavailable or returned an unexpected response.")
 
-    async def search_with_backend(self, query: str, max_results: int = 5) -> tuple[list[SearchHit], str]:
-        """Return (hits, backend_used). Raises SearchError if no provider produced results."""
+    async def search_with_backend(
+        self, query: str, max_results: int = 5, *, allow_paid_providers: bool = True
+    ) -> tuple[list[SearchHit], str]:
+        """Return (hits, backend_used). Raises SearchError if no provider produced results.
+
+        Free-tier calls pass allow_paid_providers=False so auto mode queries only
+        DuckDuckGo Lite and DuckDuckGo HTML and keeps paid Tavily/Brave credits for
+        paid calls.
+        """
         if self._backend == "auto":
-            return await self._search_auto(query, max_results)
+            return await self._search_auto(
+                query, max_results, allow_paid_providers=allow_paid_providers
+            )
 
         saw_challenge = False
         for backend in self._duckduckgo_order():

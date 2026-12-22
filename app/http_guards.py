@@ -356,6 +356,24 @@ class RateLimitMiddleware:
                     headers={"Retry-After": str(retry_after)},
                 )
                 return
+            failure_cooldown = self._store.upstream_failure_cooldown(client_ip)
+            if failure_cooldown > 0:
+                # Uncharged upstream failures must not become a free stress test for Chromium
+                # or search providers. Blocked requests do not extend the cooldown.
+                retry_after = max(1, int(failure_cooldown))
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    429,
+                    {
+                        "error": "rate_limit_exceeded",
+                        "message": "Too many upstream failures from this network. Slow down and retry later.",
+                        "retry_after_seconds": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+                return
         result = await self._limiter.check(client_ip)
         rate_headers = {
             "X-RateLimit-Limit": str(result.limit),
@@ -391,11 +409,17 @@ class RateLimitMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         finally:
-            if self._store is not None and status_holder["status"] in (400, 405, 422):
+            status = status_holder["status"]
+            if self._store is not None and status in (400, 405, 422):
                 try:
                     self._store.record_invalid_request(client_ip)
                 except Exception:
                     logger.warning("Could not record an invalid request for fuzzing backoff.")
+            elif self._store is not None and status in (502, 504):
+                try:
+                    self._store.record_upstream_failure(client_ip)
+                except Exception:
+                    logger.warning("Could not record an upstream failure for the failure cooldown.")
 
 
 class RequestLogMiddleware:

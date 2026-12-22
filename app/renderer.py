@@ -15,11 +15,14 @@ Security layers
 4. Every render session gets its own local validating proxy (``SafeBrowserProxy``) wired
    to its ``BrowserContext``: it re-resolves each CONNECT/HTTP target, connects only to a
    validated public IP on port 80 or 443, forces ``Connection: close`` for plain HTTP and
-   caps the total bytes relayed for that session (``RENDER_MAX_SESSION_BYTES``).
+   caps the total bytes relayed for that session (``RENDER_MAX_SESSION_BYTES``). Chromium
+   uses no proxy bypass list, so loopback literals are proxied and validated like any
+   other target.
 5. A Playwright route guard checks every document, sub-resource and redirect request
    against the same blocklist before it leaves the browser. Media streams and obvious
    streaming audio/video extensions are aborted immediately to protect the 768 MB
-   container memory budget. WebSockets and WebRTC are blocked during rendering.
+   container memory budget. WebSockets, WebRTC and popups created through window.open
+   or target=_blank are blocked during rendering.
 6. The final URL after redirects is validated again before content is extracted. Before
    calling ``page.content()``, a fail-closed CDP isolated-world byte check rejects DOM bombs
    so a huge serialized document cannot exhaust the 768 MB container.
@@ -28,6 +31,7 @@ Security layers
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import time
@@ -74,7 +78,6 @@ _DOM_UTF8_BYTE_LENGTH_JS = (
     "} else { bytes += 3; } } return bytes; })()"
 )
 _BROWSER_ARGS_TAIL = (
-    "--proxy-bypass-list=<-loopback>",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-extensions",
@@ -140,6 +143,9 @@ _BROWSER_LOCKDOWN_SCRIPT = "".join(
         " throw new Error(name + ' is blocked during rendering'); },",
         " writable: false, configurable: false }); } catch (e) {}",
         "}",
+        # Popups are not needed for rendering and would escape route-level request checks.
+        "try { Object.defineProperty(window, 'open', { value: function () { return null; },",
+        " writable: false, configurable: false }); } catch (e) {}",
         # Out-of-band exfiltration channels: sendBeacon, prefetch and dns-prefetch are disabled.
         "try { Object.defineProperty(Navigator.prototype, 'sendBeacon', { value: function () {",
         " return false; }, writable: false, configurable: false }); } catch (e) {}",
@@ -469,6 +475,37 @@ class PlaywrightRenderer:
         await context.add_init_script(_BROWSER_LOCKDOWN_SCRIPT)
         return redirect_state
 
+    def _install_popup_guard(self, context: Any, main_page: Any) -> None:
+        """Close any page opened after the main page (for example target=_blank)."""
+        on = getattr(context, "on", None)
+        if not callable(on):
+            return
+
+        def handle_page(new_page: Any) -> None:
+            if new_page is main_page:
+                return
+
+            async def close_popup() -> None:
+                closer = getattr(new_page, "close", None)
+                if not callable(closer):
+                    return
+                try:
+                    result = closer()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    pass
+
+            try:
+                asyncio.get_running_loop().create_task(close_popup())
+            except RuntimeError:
+                pass
+
+        try:
+            on("page", handle_page)
+        except Exception:
+            pass
+
     def _session_limit_message(self) -> str:
         return f"The render session exceeded the {self._settings.render_max_session_bytes} byte limit."
 
@@ -589,9 +626,10 @@ class PlaywrightRenderer:
                     locale="en-US",
                     timezone_id="UTC",
                     permissions=[],
+                    # No proxy bypass list: Chromium routes every request, including
+                    # loopback literals, through the validating SafeBrowserProxy.
                     proxy={
                         "server": f"http://127.0.0.1:{proxy.port}",
-                        "bypass": "<-loopback>",
                     },
                 )
             except AppError:
@@ -604,6 +642,7 @@ class PlaywrightRenderer:
                 try:
                     redirect_state = await self._install_guards(context, guard, proxy)
                     page = await context.new_page()
+                    self._install_popup_guard(context, page)
                 except AppError:
                     raise
                 except Exception as exc:

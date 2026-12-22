@@ -176,7 +176,10 @@ def openapi_description(settings: Settings) -> str:
         "with an empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, "
         "`go-http-client/`, `wget/`) skip the free tier and receive HTTP 402 directly. Free responses include "
         "`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five also "
-        "return `X-L402-Topup-Hint` pointing at /topup. Input validation and SSRF "
+        "return `X-L402-Topup-Hint` pointing at /v1/topup and add a `_billing` object to the JSON response body "
+        "(or A2A task artifact `data`) with tier, remaining calls, reset time, a factual message naming the "
+        "5,000-sat bundle breakdown and `quick_topup`. Free web searches use DuckDuckGo only so paid provider "
+        "credits stay reserved for paid calls. Input validation and SSRF "
         "checks run on free calls too; invalid input or a failed upstream call does not use a free call. When "
         "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
@@ -188,7 +191,9 @@ def openapi_description(settings: Settings) -> str:
         "`X-L402-Balance-Remaining`. A prepaid macaroon is valid until `expires_at` (default 30 days). "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
         f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
-        "IP, endpoint and amount is reused instead of creating a new one; invoice creation is limited to "
+        "IP, endpoint and amount is reused instead of creating a new one; invoice slots are reserved atomically "
+        "in SQLite before the Lightning call, pending slots older than 30 seconds are purged and failed invoice "
+        "creation removes its slot. Invoice creation is limited to "
         f"{settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new "
         f"invoices per hour per IP and {settings.max_invoices_global_per_hour} new invoices per hour globally "
         "(HTTP 429 when exceeded).\n\n"
@@ -205,7 +210,10 @@ def openapi_description(settings: Settings) -> str:
         "## Fair billing\n"
         "A single-use token is marked spent, or a prepaid balance is deducted, only after the request "
         "succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token "
-        "or balance stays untouched. Input validation runs before any token is spent or balance is deducted.\n\n"
+        "or balance stays untouched. Input validation runs before any token is spent or balance is deducted. "
+        "More than 5 upstream HTTP 502/504 responses from one client network within 10 minutes trigger an "
+        "exponential HTTP 429 cooldown (15 seconds up to 300 seconds) so uncharged failures cannot be used "
+        "to stress Chromium or search providers.\n\n"
         f"{demo_line}\n"
         "## Revenue milestone\n"
         "Collected revenue is converted to euro at the live BTC/EUR rate (Kraken, then CoinGecko, cached for "
@@ -221,6 +229,7 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}/.well-known/mcp.json, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}: MCP server and tool manifest.\n"
         f"- {base}{SERVER_CARD_PATH}: MCP server card.\n"
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
+        f"- {base}/: JSON service index, or a self-contained HTML landing page when Accept prefers HTML (no external assets or trackers).\n"
         f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code (no external scripts or trackers).\n"
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
         f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
@@ -244,13 +253,16 @@ def openapi_description(settings: Settings) -> str:
         "2-second queue timeout (HTTP 503 with `Retry-After: 5`). Image, media and font requests are aborted, "
         "as are blob/filesystem/javascript/mailto/tel schemes, sendBeacon, prefetch links and WebSockets. "
         "Every browser request goes through a local proxy that checks the URL and pins the validated public "
-        "IP; redirect chains are capped at 3 hops and the browser recycles after 25 renders. Selectors are "
-        "limited to 5 keys and 3 selectors per key (15 total); nested :has()/:not() pseudo-selectors are "
-        "rejected. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM "
-        "nodes and fake system/tool delimiters to block indirect prompt injection.\n"
+        "IP, including loopback without a Chromium proxy bypass; redirect chains are capped at 3 hops and "
+        "the browser recycles after 25 renders. Selectors are limited to 5 keys and 3 selectors per key "
+        "(15 total), at most 6 combinator segments and 3 attribute brackets per selector; nested "
+        ":has()/:not() pseudo-selectors are rejected. Extracted Markdown and metadata strip HTML comments, "
+        "zero-width/bidi controls, hidden DOM nodes (including opacity:0 and transparent text) and fake "
+        "system/tool delimiters to block indirect prompt injection.\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
         "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
-        "and drops result URLs that are not public http/https URLs.\n"
+        "and drops result URLs that are not public http/https URLs. Free-tier searches skip Tavily and Brave "
+        "and use DuckDuckGo only. Titles and snippets are sanitized before truncation.\n"
         "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
         "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
         "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy "
@@ -300,7 +312,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     if settings.free_calls_per_window > 0:
         lines.extend(
             [
-                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint`.",
+                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint` and add a `_billing` object to the JSON response body (or A2A task artifact `data`) with tier, remaining calls, reset time, the 5,000-sat bundle breakdown and `quick_topup`.",
+                "- Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.",
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
@@ -334,8 +347,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             f"- `POST {base}{A2A_PATH}` (alias `POST {base}{A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with `jsonrpc: \"2.0\"`, an `id`, a `method` and `params`.",
             "- Methods: `message/send`, `tasks/send`, `tools/call`, or a direct tool name (`extract_metadata`, `clean_markdown`, `dns_ssl_audit`, `web_search`, `render_extract`).",
-            "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
-            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact.",
+                        "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
+            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Calls four and five include `_billing` in the artifact `data` object.",
             "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
             "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too.",
             "",
@@ -392,7 +405,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
             "- Free-tier and fuzzing/abuse limits group IPv4 clients by /24 and IPv6 clients by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
-            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total).",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
             f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new invoices per hour per IP and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same IP, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
@@ -439,12 +452,13 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`).",
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
             "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline.",
-            "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB.",
+            "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
+            "- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an exponential HTTP 429 cooldown (15 seconds up to 300 seconds).",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
             "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
-            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total).",
-            "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
+            "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs. Free-tier searches use DuckDuckGo only. Titles and snippets are sanitized before truncation.",
             "- Payments, tokens, prepaid balances and free-tier usage are stored in SQLite (WAL mode). Preimages and secrets are never stored or logged.",
             "",
         ]

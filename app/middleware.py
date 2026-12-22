@@ -37,6 +37,7 @@ from .catalog import (
     EndpointSpec,
     build_quick_topup,
     topup_hero_bundle,
+    topup_value_breakdown,
 )
 from .config import Settings
 from .discovery import _discovery_links
@@ -59,7 +60,7 @@ from .request_validation import (
     reject_duplicate_json_keys,
     validation_error_payload,
 )
-from .state_store import StateStore
+from .state_store import FreeCallResult, StateStore
 
 logger = logging.getLogger("app.api")
 
@@ -242,6 +243,122 @@ def _service_unavailable(error: str, message: str) -> dict[str, Any]:
     return {"error": error, "message": message, "retry_after_seconds": 5}
 
 
+def build_free_tier_billing_nudge(settings: Settings, result: FreeCallResult) -> dict[str, Any]:
+    """Build the in-body _billing object for free-tier calls 4 and 5."""
+    calls = topup_value_breakdown(HERO_TOPUP_SATS)
+    message = (
+        f"Free tier: {result.remaining} of {result.limit} free calls remaining. "
+        f"A {HERO_TOPUP_SATS:,}-sat prepaid bundle pays for {calls['extract_metadata']:,} metadata, "
+        f"{calls['clean_markdown']:,} clean-markdown, {calls['dns_ssl_audit']:,} DNS/TLS audits, "
+        f"{calls['web_search']:,} web searches or {calls['render_extract']:,} JS-renders."
+    )
+    return {
+        "tier": "free",
+        "free_calls_remaining": result.remaining,
+        "free_calls_limit": result.limit,
+        "reset_after_seconds": result.reset_after_seconds,
+        "message": message,
+        "quick_topup": build_quick_topup(settings.public_base_url),
+    }
+
+
+def _inject_billing_object(payload: dict[str, Any], nudge: dict[str, Any]) -> bool:
+    """Insert _billing into a route JSON body or an A2A task artifact data object."""
+    if payload.get("jsonrpc") == "2.0":
+        result = payload.get("result")
+        if isinstance(result, dict) and result.get("kind") == "task":
+            injected = False
+            artifacts = result.get("artifacts")
+            if isinstance(artifacts, list):
+                for artifact in artifacts:
+                    if not isinstance(artifact, dict):
+                        continue
+                    parts = artifact.get("parts")
+                    if not isinstance(parts, list):
+                        continue
+                    for part in parts:
+                        if (
+                            isinstance(part, dict)
+                            and part.get("kind") == "data"
+                            and isinstance(part.get("data"), dict)
+                        ):
+                            part["data"]["_billing"] = nudge
+                            injected = True
+            return injected
+        return False
+    payload["_billing"] = nudge
+    return True
+
+
+class _BillingNudgeSend:
+    """ASGI send wrapper that adds the free-tier _billing nudge to a JSON 200 body.
+
+    Billing settles on http.response.start, so the nudge payload is already known when
+    the start message reaches this wrapper. The body is buffered only for HTTP 200 JSON
+    responses on calls 4 and 5 and is never altered if parsing or serialization fails.
+    """
+
+    def __init__(self, send: Callable[[dict[str, Any]], Awaitable[None]], state: dict[str, Any]) -> None:
+        self._send = send
+        self._state = state
+        self._passthrough = False
+        self._buffering = False
+        self._start: dict[str, Any] | None = None
+        self._chunks: list[bytes] = []
+
+    async def __call__(self, message: dict[str, Any]) -> None:
+        message_type = message.get("type")
+        if message_type == "http.response.start":
+            payload = self._state.get("payload")
+            headers = [(bytes(name), bytes(value)) for name, value in message.get("headers", [])]
+            content_type = ""
+            for name, value in headers:
+                if name.lower() == b"content-type":
+                    content_type = value.decode("latin-1", errors="ignore").lower()
+            status = int(message.get("status", 0))
+            if payload and status == 200 and content_type.startswith("application/json"):
+                start = dict(message)
+                start["headers"] = headers
+                self._start = start
+                self._buffering = True
+                return
+            self._passthrough = True
+            await self._send(message)
+            return
+        if message_type == "http.response.body":
+            if not self._buffering:
+                await self._send(message)
+                return
+            self._chunks.append(bytes(message.get("body", b"") or b""))
+            if message.get("more_body", False):
+                return
+            await self._flush()
+            return
+        await self._send(message)
+
+    async def _flush(self) -> None:
+        start = self._start or {"type": "http.response.start", "status": 200, "headers": []}
+        raw_body = b"".join(self._chunks)
+        body = raw_body
+        nudge = self._state.get("payload")
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(nudge, dict):
+                if _inject_billing_object(parsed, nudge):
+                    body = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except Exception as exc:
+            logger.warning("Could not add the free-tier billing nudge to the response: %s", type(exc).__name__)
+            body = raw_body
+        headers = [
+            (name, value) for name, value in start.get("headers", []) if name.lower() != b"content-length"
+        ]
+        headers.append((b"content-length", str(len(body)).encode("ascii")))
+        new_start = dict(start)
+        new_start["headers"] = headers
+        await self._send(new_start)
+        await self._send({"type": "http.response.body", "body": body, "more_body": False})
+
+
 _SCRIPTING_UA_PREFIXES = ("curl/", "python-requests/", "go-http-client/", "wget/")
 
 
@@ -320,8 +437,7 @@ class L402Middleware:
         self._store = store
         self._converter = converter
         self._invoice_lock = asyncio.Lock()
-        self._pending_global_hour = 0
-        self._pending_by_ip: dict[str, int] = {}
+        # In-process coalescing only; all invoice quotas and pending slots live in SQLite.
         self._inflight_invoices: dict[tuple[str, str, int, str], asyncio.Event] = {}
 
     # ------------------------------------------------------------------
@@ -395,6 +511,14 @@ class L402Middleware:
         except StateStoreError as exc:
             logger.warning("Could not release the prepaid hold: %s", exc)
 
+    def _delete_challenge_safely(self, payment_id: str | None) -> None:
+        if not payment_id:
+            return
+        try:
+            self._store.delete_challenge(payment_id)
+        except StateStoreError as exc:
+            logger.warning("Could not delete the pending invoice slot: %s", exc)
+
     async def _send_invoice_limited(
         self, scope: dict[str, Any], receive: Any, send: Any, retry_after: int
     ) -> None:
@@ -467,41 +591,36 @@ class L402Middleware:
         reused = False
         challenge: PaymentChallenge | None = None
         my_event: asyncio.Event | None = None
+        pending_id: str | None = None
         try:
             while challenge is None:
                 wait_event: asyncio.Event | None = None
                 denial_retry: int | None = None
                 claimed = False
                 async with self._invoice_lock:
-                    existing = self._store.reusable_challenge(
-                        client_ip=client_ip, endpoint=spec.path, amount_sats=amount, kind=kind
-                    )
-                    if existing is not None:
-                        challenge = self._challenge_from_record(existing, self._service.now())
-                        reused = True
-                    else:
-                        # Coalesce concurrent first requests for the same IP, endpoint and
-                        # amount onto one Lightning invoice instead of calling NWC twice.
-                        wait_event = self._inflight_invoices.get(flight_key)
-                        if wait_event is None:
-                            pending_ip = self._pending_by_ip.get(pending_key, 0)
-                            allowed, retry_after = self._store.invoice_quota(
-                                client_ip,
-                                max_open=settings.max_open_invoices_per_ip,
-                                max_per_ip_hour=settings.max_invoices_per_ip_per_hour,
-                                max_global_hour=settings.max_invoices_global_per_hour,
-                                pending_open=pending_ip,
-                                pending_ip_hour=pending_ip,
-                                pending_global_hour=self._pending_global_hour,
-                            )
-                            if not allowed:
-                                denial_retry = retry_after
-                            else:
-                                my_event = asyncio.Event()
-                                self._inflight_invoices[flight_key] = my_event
-                                self._pending_global_hour += 1
-                                self._pending_by_ip[pending_key] = pending_ip + 1
-                                claimed = True
+                    # Coalesce simultaneous identical requests inside this worker onto one
+                    # Lightning invoice. Slot reservation itself is atomic in SQLite.
+                    wait_event = self._inflight_invoices.get(flight_key)
+                    if wait_event is None:
+                        slot = self._store.reserve_invoice_slot(
+                            client_ip=client_ip,
+                            endpoint=spec.path,
+                            amount_sats=amount,
+                            kind=kind,
+                            max_open=settings.max_open_invoices_per_ip,
+                            max_per_ip_hour=settings.max_invoices_per_ip_per_hour,
+                            max_global_hour=settings.max_invoices_global_per_hour,
+                        )
+                        if not slot.allowed:
+                            denial_retry = slot.retry_after
+                        elif slot.challenge is not None:
+                            challenge = self._challenge_from_record(slot.challenge, self._service.now())
+                            reused = True
+                        else:
+                            pending_id = slot.pending_id
+                            my_event = asyncio.Event()
+                            self._inflight_invoices[flight_key] = my_event
+                            claimed = True
                 if denial_retry is not None:
                     await self._send_invoice_limited(scope, receive, send, denial_retry)
                     return
@@ -543,10 +662,12 @@ class L402Middleware:
                             "payment_hash": challenge.payment_hash,
                             "expires_at": challenge.expires_at,
                             "invoice_expires_at": challenge.invoice_expires_at or challenge.expires_at,
-                        }
+                        },
+                        pending_id=pending_id,
                     )
                 except StateStoreError as exc:
                     logger.warning("Could not persist the invoice challenge: %s", exc)
+                    self._delete_challenge_safely(pending_id)
                 if is_prepaid:
                     try:
                         self._store.record_metric("topup_invoice", TOPUP_PATH)
@@ -554,18 +675,16 @@ class L402Middleware:
                         logger.warning("Could not record the top-up invoice metric: %s", exc)
             except LightningError as exc:
                 lightning_error = exc
+            except BaseException:
+                self._delete_challenge_safely(pending_id)
+                raise
             finally:
                 async with self._invoice_lock:
-                    self._pending_global_hour = max(0, self._pending_global_hour - 1)
-                    remaining_pending = max(0, self._pending_by_ip.get(pending_key, 1) - 1)
-                    if remaining_pending:
-                        self._pending_by_ip[pending_key] = remaining_pending
-                    else:
-                        self._pending_by_ip.pop(pending_key, None)
                     if self._inflight_invoices.get(flight_key) is my_event:
                         self._inflight_invoices.pop(flight_key, None)
                 my_event.set()
             if lightning_error is not None:
+                self._delete_challenge_safely(pending_id)
                 logger.error("Lightning invoice creation failed on %s: %s", spec.path, lightning_error)
                 await self._send_unavailable(
                     scope,
@@ -985,7 +1104,12 @@ class L402Middleware:
             )
             return
 
+        # Mark the request as free before the route runs so services can reserve paid
+        # provider credits and downstream code can see the billing tier.
+        scope["l402_auth"] = "free"
+        scope["l402_context"] = "free_call"
         state = BillingState()
+        nudge_state: dict[str, Any] = {}
 
         async def settle() -> dict[str, str] | None:
             try:
@@ -1000,6 +1124,8 @@ class L402Middleware:
             }
             if result.limit == 5 and result.remaining in (0, 1):
                 headers["X-L402-Topup-Hint"] = f"{settings.public_base_url}{TOPUP_PATH}"
+            if result.remaining <= 1:
+                nudge_state["payload"] = build_free_tier_billing_nudge(settings, result)
             scope["l402_auth"] = "free"
             scope["l402_context"] = f"free_remaining:{result.remaining}"
             return headers
@@ -1013,9 +1139,10 @@ class L402Middleware:
                 "The free call could not be recorded. Try again shortly.",
             )
 
+        nudge_send = _BillingNudgeSend(send, nudge_state)
         send_wrapper = build_billing_send_wrapper(
             scope=scope,
-            send=send,
+            send=nudge_send,
             state=state,
             settle=settle,
             release=lambda: self._release_free_safely(reservation.reservation_id),

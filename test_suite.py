@@ -3760,7 +3760,7 @@ def test_default_search_backend_is_auto_and_server_metadata_lists_tools() -> Non
     settings = Settings(_env_file=None)
     assert settings.search_backend == "auto"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.4"
+    assert server["version"] == "1.1.5"
     assert server["websiteUrl"].startswith("https://satsforge.tail55ceab.ts.net")
     assert "web-search" in server["description"] and "render-extract" in server["description"]
     # The MCP Registry schema rejects descriptions longer than 100 characters.
@@ -4656,7 +4656,7 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     assert launch_kwargs["chromium_sandbox"] is True
     args = launch_kwargs["args"]
     assert "--proxy-server" not in " ".join(args)  # each context gets its own session proxy
-    assert "--proxy-bypass-list=<-loopback>" in args
+    assert "--proxy-bypass-list=<-loopback>" not in args
     assert "--js-flags=--max-old-space-size=256" in args
     assert "--disable-dev-shm-usage" in args
     assert "--disable-gpu" in args
@@ -4674,7 +4674,6 @@ async def test_playwright_renderer_guards_every_request_and_uses_sandbox_flags(t
     assert harness.context_kwargs["timezone_id"] == "UTC"
     assert harness.context_kwargs["proxy"] == {
         "server": f"http://127.0.0.1:{created_proxies[0].port}",
-        "bypass": "<-loopback>",
     }
     goto_call = harness.goto_calls[0]
     assert goto_call["url"] == "https://public.test/app"
@@ -5381,16 +5380,16 @@ def _search_json(status: int, payload: Any) -> RawResponse:
 def test_release_version_official_url_and_production_topology_are_documented() -> None:
     import app as app_package
 
-    assert app_package.__version__ == "1.1.4"
+    assert app_package.__version__ == "1.1.5"
     settings = Settings(_env_file=None)
-    assert settings.api_version == "1.1.4"
+    assert settings.api_version == "1.1.5"
     assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.4"
+    assert server["version"] == "1.1.5"
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "https://satsforge.tail55ceab.ts.net" in readme
-    assert "1.1.4" in readme and "version-1.1.4" in readme
+    assert "1.1.5" in readme and "version-1.1.5" in readme
     for stale in ("trycloudflare.com", "CLOUDFLARED_TUNNEL_TOKEN", "dakota-uncertainty"):
         assert stale not in readme, stale
     env_example = (root / ".env.example").read_text(encoding="utf-8")
@@ -5541,7 +5540,7 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     data = card.json()
     assert card.headers["content-type"].startswith("application/json")
     assert data["name"] == "SatsForge L402 Web Tools API"
-    assert data["version"] == "1.1.4"
+    assert data["version"] == "1.1.5"
     assert data["url"] == f"{PUBLIC_BASE}/a2a"
     assert data["provider"] == {
         "organization": "SatsForge Labs",
@@ -6730,9 +6729,9 @@ async def test_pooled_renderer_recycles_after_max_uses_and_respawns_after_discon
     assert harness.launch_kwargs["chromium_sandbox"] is True
     assert "--js-flags=--max-old-space-size=256" in args
     assert "--disable-dev-shm-usage" in args
-    assert "--proxy-bypass-list=<-loopback>" in args
+    assert "--proxy-bypass-list=<-loopback>" not in args
     assert all("--proxy-server" not in str(arg) for arg in args)
-    assert harness.context_kwargs["proxy"]["bypass"] == "<-loopback>"
+    assert "bypass" not in harness.context_kwargs["proxy"]
     assert harness.context_kwargs["permissions"] == []
 
 
@@ -7265,7 +7264,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert needle in lowered, needle
 
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-1.1.4" in readme and "CHANGELOG.md" in readme
+    assert "version-1.1.5" in readme and "CHANGELOG.md" in readme
     assert readme.index("CHANGELOG.md") < 1500
     assert "https://satsforge.tail55ceab.ts.net" in readme
     assert "GET /v1/topup" in readme and "/favicon.ico" in readme
@@ -7283,7 +7282,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert stale not in env_example, stale
 
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.4"
+    assert server["version"] == "1.1.5"
     assert server["websiteUrl"] == "https://satsforge.tail55ceab.ts.net/llms.txt"
     assert "https://satsforge.tail55ceab.ts.net" in server["websiteUrl"]
 
@@ -8259,7 +8258,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
 
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.4"
+    assert server["version"] == "1.1.5"
     publisher_meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
     env_docs = {item["name"]: item for item in publisher_meta["environmentVariables"]}
     assert "L402_MCP_MAX_SESSION_SATS" in env_docs
@@ -8297,7 +8296,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
     assert "https://github.com/satsforge-labs/satsforge-l402-api/issues" in security
     assert "SECURITY.md" not in readme  # README stays under the line budget
     repository_llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.4" in repository_llms
+    assert "Version: 1.1.5" in repository_llms
     assert "5,000 sats pays for 1,000 metadata calls (5 sats)" in repository_llms
     assert "Every paid endpoint requires" in repository_llms
     for needle in ("https://satsforge.tail55ceab.ts.net/topup", "https://satsforge.tail55ceab.ts.net/economics", "https://satsforge.tail55ceab.ts.net/terms"):
@@ -8690,7 +8689,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert all("ip" not in column.lower() for column in columns)
 
         root = client.get("/").json()
-        assert root["version"] == "1.1.4"
+        assert root["version"] == "1.1.5"
         assert root["prepaid_topup"]["hero_bundle"] == hero
         assert root["public_stats"]["total_sats"] == 5000
         assert root["public_stats"]["free_calls_total"] == 1
@@ -8705,7 +8704,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert pricing["prepaid_topup"]["recommended_sats"] == 5000
 
         payment_discovery = client.get("/.well-known/l402.json").json()
-        assert payment_discovery["version"] == "1.1.4"
+        assert payment_discovery["version"] == "1.1.5"
         assert {item["path"]: item["price_sats"] for item in payment_discovery["endpoints"]} == expected_prices
         assert payment_discovery["prepaid_topup"]["hero_bundle"] == hero
         assert payment_discovery["discovery"]["topup_page"] == f"{PUBLIC_BASE}/topup"
@@ -8720,7 +8719,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
 
         manifest = client.get("/.well-known/mcp.json").json()
         assert manifest == client.get("/mcp.json").json() == client.get("/.mcp.json").json()
-        assert manifest["version"] == "1.1.4"
+        assert manifest["version"] == "1.1.5"
         assert {tool["name"]: tool["price_sats"] for tool in manifest["tools"]} == {
             "clean_markdown": 10,
             "extract_metadata": 5,
@@ -8732,7 +8731,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "BIP-0173 Bech32 checksum" in manifest["payment"]["automatic_payment"]
 
         card = client.get("/.well-known/mcp/server-card.json").json()
-        assert card["version"] == "1.1.4"
+        assert card["version"] == "1.1.5"
         assert card["authentication"]["paid_endpoints_require_l402"] is True
         assert card["pricing"]["prices_sats"] == expected_prices
         assert card["pricing"]["prepaid_topup"]["hero_bundle"] == hero
@@ -8747,7 +8746,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert topup_info["topup_page"] == f"{PUBLIC_BASE}/topup"
 
         about = client.get("/about").json()
-        assert about["version"] == "1.1.4"
+        assert about["version"] == "1.1.5"
         assert about["prices_sats"] == expected_prices
         assert about["prepaid_topup"] == hero
         assert about["prices_note"] == "Prices stay fixed at 5, 10, 15, 20 and 35 sats."
@@ -8775,7 +8774,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         privacy = client.get("/privacy").json()
         legal = client.get("/legal").json()
         for document in (terms, privacy, legal):
-            assert document["version"] == "1.1.4"
+            assert document["version"] == "1.1.5"
             assert document["contact"] == "https://github.com/satsforge-labs/satsforge-l402-api/issues"
         assert "5,000" in json.dumps(terms) and "5000" in json.dumps(terms)
         assert "5, 10, 15, 20 and 35" in json.dumps(terms)
@@ -8785,7 +8784,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "HTTP 200" in json.dumps(legal) and "refunded in sats" in json.dumps(legal)
 
         llms = client.get("/llms.txt").text
-        assert "Version: 1.1.4" in llms
+        assert "Version: 1.1.5" in llms
         assert "5,000 sats pays for 1,000 metadata calls (5 sats), 500 clean-markdown calls (10 sats), " \
             "333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or 142 JS-renders (35 sats)." in llms
         assert "5000, 500 or 100 sats" in llms
@@ -8799,7 +8798,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "POST /v1/clean-markdown" in llms and "HTTP 402 / L402" in llms
 
         openapi = client.get("/openapi.json").json()
-        assert openapi["info"]["version"] == "1.1.4"
+        assert openapi["info"]["version"] == "1.1.5"
         assert "L402" in openapi["components"]["securitySchemes"]
         for path, price in expected_prices.items():
             operation = openapi["paths"][path]["post"]

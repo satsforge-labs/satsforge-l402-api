@@ -22,7 +22,12 @@ _DELIMITER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"<\|[^|>\r\n]{1,64}\|>"),
     re.compile(r"<<\s*/?\s*SYS\s*>>", re.IGNORECASE),
     re.compile(r"\[\s*/?\s*INST\s*\]", re.IGNORECASE),
-    re.compile(r"</?\s*(?:system|assistant|user|developer|tool_call|tool_response|tool|function_call|instructions?)\s*>", re.IGNORECASE),
+    re.compile(r"\[\s*/?\s*(?:system|user|assistant)\s*\]", re.IGNORECASE),
+    re.compile(
+        r"</?\s*(?:system|assistant|user|developer|tool_call|tool_response|tool|function_call|"
+        r"instructions?|context|prompt|observation)\s*>",
+        re.IGNORECASE,
+    ),
     re.compile(r"</s>"),
     re.compile(r"<s>"),
     re.compile(r"</?start_of_turn>|</?end_of_turn>", re.IGNORECASE),
@@ -33,7 +38,10 @@ _HIDDEN_STYLE_TOKENS = (
     "display:none",
     "visibility:hidden",
     "font-size:0",
+    "opacity:0",
+    "color:transparent",
 )
+_OPACITY_ZERO_RE = re.compile(r"opacity:0+(?:\.0+)?(?:!important)?(?:;|$)")
 
 
 def normalize_unicode(value: str) -> str:
@@ -81,7 +89,14 @@ def sanitize_value(value: Any) -> Any:
 
 def is_hidden_style(style: str) -> bool:
     compact = re.sub(r"\s+", "", (style or "").lower())
-    return any(token in compact for token in _HIDDEN_STYLE_TOKENS)
+    for token in _HIDDEN_STYLE_TOKENS:
+        if token == "opacity:0":
+            # Match zero opacity only; opacity:0.5 stays visible.
+            if _OPACITY_ZERO_RE.search(compact):
+                return True
+        elif token in compact:
+            return True
+    return False
 
 
 def is_hidden_element(tag: Any) -> bool:

@@ -22,7 +22,13 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 
 from .errors import HostResolutionError, InvalidDomainError, SSRFBlockedError
 from .html_utils import normalize_whitespace
-from .security import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, SafeResolver, _to_ascii_hostname
+from .security import (
+    BLOCKED_HOSTNAMES,
+    BLOCKED_SUFFIXES,
+    SafeResolver,
+    _to_ascii_hostname,
+    is_ip_blocked,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +103,20 @@ class DnsQueryResult:
     records: list[str]
     status: str = "no_records"  # ok | no_records | nxdomain | error
     error: str | None = None
+
+
+def _filter_public_address_records(result: DnsQueryResult) -> DnsQueryResult:
+    """Drop A/AAAA records that point at private, loopback or split-horizon ranges."""
+    kept: list[str] = []
+    for record in result.records:
+        if is_ip_blocked(str(record)):
+            continue
+        kept.append(str(record))
+    if len(kept) == len(result.records):
+        return result
+    if not kept and result.status == "ok":
+        return DnsQueryResult([], "no_records", result.error)
+    return DnsQueryResult(kept, result.status, result.error)
 
 
 class SystemDnsClient:
@@ -677,6 +697,12 @@ class DnsSslAuditor:
         self._tls_probe = tls_probe
         self._tls_timeout = float(tls_timeout_seconds)
 
+    def close(self) -> None:
+        """Close the shared resolver pool used for TLS probes."""
+        close_resolver = getattr(self._resolver, "close", None)
+        if callable(close_resolver):
+            close_resolver()
+
     async def _safe_query(self, name: str, rdtype: str) -> DnsQueryResult:
         try:
             result = await self._dns.query(name, rdtype)
@@ -704,6 +730,10 @@ class DnsSslAuditor:
             self._safe_query(ascii_domain, "TXT"),
             dmarc_query,
         )
+        # Split-horizon or internal DNS answers (RFC 1918, loopback, CGNAT/Tailscale) must
+        # never be exposed through a paid audit report.
+        a_res = _filter_public_address_records(a_res)
+        aaaa_res = _filter_public_address_records(aaaa_res)
 
         spf = analyze_spf(txt_res.records if txt_res.status == "ok" else [])
         dmarc = analyze_dmarc(dmarc_res.records if dmarc_res.status == "ok" else [])

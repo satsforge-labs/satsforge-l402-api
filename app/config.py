@@ -96,7 +96,9 @@ class Settings(BaseSettings):
     # Outbound fetching and auditing
     fetch_timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
     fetch_connect_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
-    fetch_max_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
+    # Matches app.markdown_service.MAX_PARSE_HTML_BYTES so oversized HTML is rejected
+    # while downloading, before the isolated parser worker touches it.
+    fetch_max_bytes: int = Field(default=1_500_000, ge=65_536, le=10_000_000)
     fetch_max_redirects: int = Field(default=3, ge=0, le=10)
     dns_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
     tls_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
@@ -106,7 +108,9 @@ class Settings(BaseSettings):
     render_timeout_seconds: float = Field(default=6.0, ge=1.0, le=6.0)
     render_queue_timeout_seconds: float = Field(default=2.0, ge=0.1, le=2.0)
     render_wait_until: Literal["domcontentloaded", "load", "networkidle"] = "networkidle"
-    render_max_html_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
+    # Matches app.markdown_service.MAX_PARSE_HTML_BYTES; checked on the isolated CDP DOM
+    # byte count before page.content() and CPU parsing run.
+    render_max_html_bytes: int = Field(default=1_500_000, ge=65_536, le=10_000_000)
     # Hard cap on all bytes relayed by the per-render validating proxy (request + response).
     render_max_session_bytes: int = Field(default=15_000_000, ge=1, le=200_000_000)
     # Maximum concurrent render sessions against the pooled warm Chromium browser.
@@ -115,8 +119,9 @@ class Settings(BaseSettings):
     render_max_uses: int = Field(default=25, ge=1, le=25)
 
     # Web search backend (POST /v1/web-search). "auto" uses Tavily (when configured), then
-    # Brave (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. The DuckDuckGo
-    # values remain valid explicit backends.
+    # Brave (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. Free-tier calls
+    # skip Tavily and Brave and use DuckDuckGo only, preserving paid provider credits. The
+    # DuckDuckGo values remain valid explicit backends.
     search_backend: Literal["auto", "duckduckgo_lite", "duckduckgo_html"] = "auto"
     brave_api_key: SecretStr = SecretStr("")
     brave_search_api_key: SecretStr = SecretStr("")

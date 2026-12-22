@@ -218,18 +218,7 @@ def _clean_document(soup: BeautifulSoup) -> None:
         if getattr(tag, "attrs", None) is None:
             continue
         role = str(tag.get("role", "")).lower().strip()
-        if role in _REMOVE_ROLES or tag.has_attr("hidden"):
-            tag.decompose()
-            continue
-        if str(tag.get("aria-hidden", "")).lower().strip() == "true":
-            tag.decompose()
-            continue
-        inline_style = str(tag.get("style", "")).lower().replace(" ", "")
-        if (
-            "display:none" in inline_style
-            or "visibility:hidden" in inline_style
-            or "font-size:0" in inline_style
-        ):
+        if role in _REMOVE_ROLES or is_hidden_element(tag):
             tag.decompose()
             continue
         if any(_is_boilerplate_token(token) for token in _class_id_tokens(tag)):

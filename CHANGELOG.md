@@ -2,6 +2,25 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.5] - 2026-12-22
+
+### Security and fairness
+- Removed the Chromium `<-loopback>` proxy bypass from browser arguments and context proxy settings, so every browser connection including loopback goes through `SafeBrowserProxy` with SSRF checks and IP pinning.
+- Browser popups (`window.open`) are blocked at context level. HTML byte limits are aligned at 1,500,000 bytes for fetch, render and parsing (`FETCH_MAX_BYTES`, `RENDER_MAX_HTML_BYTES`, `MAX_PARSE_HTML_BYTES`), and timed-out extraction workers are killed immediately.
+- Scraped Markdown, metadata and search titles/snippets are sanitized. Hidden style detection adds `opacity:0` and transparent text, `_clean_document` uses `is_hidden_element`, and delimiter neutralization covers bracket role tags plus `<context>`, `<instruction>`, `<prompt>` and `<observation>` tags.
+- Selector validation rejects more than 6 combinator segments or 3 attribute brackets. DNS/TLS audits drop A/AAAA records that resolve to private, loopback, link-local or CGNAT/Tailscale ranges, and the shared fetch resolver closes after fetcher and renderer shutdown.
+- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an HTTP 429 cooldown (15 seconds up to 300 seconds, `Retry-After`). Free-tier web search uses DuckDuckGo only, and free-tier calls 4 and 5 add an in-body `_billing` object (or A2A artifact `data`) with the 5,000-sat bundle breakdown and `quick_topup`.
+
+### Billing and accounting
+- Invoice slot reservation is atomic in SQLite (`reserve_invoice_slot`): pending rows older than 30 seconds are purged before quota checks, the slot is promoted to `open` in `save_challenge` and deleted when Lightning invoice creation fails. In-memory invoice counters are removed; the `challenges` table migrates to `status IN ('pending', 'open', 'consumed')`.
+- `payments` migrates to add `btc_eur_rate` and `amount_eur`, recorded on single-use settlement and prepaid activation. Reports and `python -m app.revenue` separate `prepaid_active_liability_sats` from `prepaid_expired_breakage_sats`; `GET /topup/status` increments the anonymous `topup_status_polled` daily metric.
+
+### Discovery and docs
+- `GET /` preserves its JSON index and serves a self-contained HTML landing page when `Accept` prefers HTML: fixed prices with EUR equivalents, 5,000-sat bundle CTA to `/topup`, Level 1 progress bar, SaaS comparison, and MCP + curl snippets. The page uses no scripts, external assets or trackers.
+- Added root `AGENTS.md` for MCP, A2A and REST integration. Version 1.1.5 is synchronized across `server.json`, `glama.json`, `smithery.yaml`, README, SECURITY.md and llms.txt.
+- The 5,000-sat prepaid bundle stays the recommended tier: 5,000 sats pays for 1,000 metadata calls (5 sats), 500 clean-markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or 142 JS-renders (35 sats). Prices stay 5/10/15/20/35 sats and top-up tiers stay 5000/500/100 sats.
+- Tests cover all 11 items: unit, Red Team and schema/manifest parity checks.
+
 ## [1.1.4] - 2026-12-22
 
 ### Crawlers, conversion and operator tooling

@@ -19,6 +19,35 @@ _SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_SELECTORS = MAX_SELECTOR_KEYS
 _MAX_SELECTORS_PER_KEY = MAX_SELECTORS_PER_KEY
 _MAX_SELECTOR_LENGTH = 200
+_MAX_SELECTOR_SEGMENTS = 6
+_MAX_ATTRIBUTE_BRACKETS = 3
+
+
+def _exclude_none(value: Any) -> bool:
+    return value is None
+
+
+def _selector_segment_count(selector: str) -> int:
+    """Count segment starts separated by whitespace, combinators or comma lists.
+
+    Combinators inside :not()/:has() and comma-separated selector lists count too,
+    so complex pseudo arguments cannot bypass the complexity bound.
+    """
+    segments = 0
+    in_segment = False
+    square_depth = 0
+    for char in selector:
+        if char == "[":
+            square_depth += 1
+        elif char == "]" and square_depth > 0:
+            square_depth -= 1
+        if square_depth == 0 and (char.isspace() or char in ">+~,"):
+            in_segment = False
+            continue
+        if not in_segment:
+            segments += 1
+            in_segment = True
+    return segments
 
 
 def _reject_control_chars(value: str, label: str) -> None:
@@ -37,6 +66,14 @@ def _validate_css_selector(selector: str, key: str) -> str:
     if len(cleaned) > _MAX_SELECTOR_LENGTH:
         raise ValueError(f"Selector for '{key}' is too long (maximum {_MAX_SELECTOR_LENGTH} characters).")
     _reject_control_chars(cleaned, f"Selector for '{key}'")
+    if _selector_segment_count(cleaned) > _MAX_SELECTOR_SEGMENTS:
+        raise ValueError(
+            f"Selector for '{key}' has too many combinator segments (maximum {_MAX_SELECTOR_SEGMENTS})."
+        )
+    if cleaned.count("[") > _MAX_ATTRIBUTE_BRACKETS:
+        raise ValueError(
+            f"Selector for '{key}' has too many attribute selectors (maximum {_MAX_ATTRIBUTE_BRACKETS})."
+        )
     lowered = cleaned.lower().replace(" ", "")
     if lowered.count(":has(") > 1 or lowered.count(":not(") > 1:
         raise ValueError(f"Selector for '{key}' must not use nested :has() or :not() pseudo-selectors.")
@@ -210,6 +247,13 @@ class CleanMarkdownResponse(BaseModel):
     markdown: str = Field(description="Clean Markdown without navigation, ads, scripts or boilerplate.")
     word_count: int = Field(ge=0, description="Number of words in the returned Markdown.")
     markdown_characters: int = Field(ge=0)
+    billing: dict[str, Any] | None = Field(
+        default=None,
+        alias="_billing",
+        serialization_alias="_billing",
+        exclude_if=_exclude_none,
+        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
+    )
 
 
 class ExternalLink(BaseModel):
@@ -236,6 +280,13 @@ class ExtractMetadataResponse(BaseModel):
     )
     external_links: list[ExternalLink] = Field(
         description="Every anchor whose host differs from the page host (a leading www. is ignored)."
+    )
+    billing: dict[str, Any] | None = Field(
+        default=None,
+        alias="_billing",
+        serialization_alias="_billing",
+        exclude_if=_exclude_none,
+        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
     )
 
 
@@ -268,6 +319,13 @@ class RenderExtractResponse(BaseModel):
     )
     wait_until: str = Field(description="Page load condition used by the headless browser.")
     render_time_ms: int = Field(ge=0, description="Time spent rendering the page in milliseconds.")
+    billing: dict[str, Any] | None = Field(
+        default=None,
+        alias="_billing",
+        serialization_alias="_billing",
+        exclude_if=_exclude_none,
+        description="Free-tier top-up nudge; render-extract is always paid so this is omitted.",
+    )
 
 
 class SearchResult(BaseModel):
@@ -282,6 +340,13 @@ class WebSearchResponse(BaseModel):
     backend: str
     results: list[SearchResult]
     result_count: int = Field(ge=0)
+    billing: dict[str, Any] | None = Field(
+        default=None,
+        alias="_billing",
+        serialization_alias="_billing",
+        exclude_if=_exclude_none,
+        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
+    )
 
 
 class DnsQuerySection(BaseModel):
@@ -374,3 +439,10 @@ class DnsSslReport(BaseModel):
     findings: list[Finding]
     findings_summary: FindingsSummary
     score: int = Field(ge=0, le=100, description="Heuristic score: 100 minus severity weights.")
+    billing: dict[str, Any] | None = Field(
+        default=None,
+        alias="_billing",
+        serialization_alias="_billing",
+        exclude_if=_exclude_none,
+        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
+    )

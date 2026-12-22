@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import uuid
@@ -99,7 +100,7 @@ from .http_guards import (
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
 )
-from .pages import build_document_page, build_topup_page, topup_script_sha256
+from .pages import build_document_page, build_landing_page, build_topup_page, topup_script_sha256
 from .qr import invoice_qr_svg
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -157,6 +158,17 @@ def _configure_logging() -> None:
 
 def _request_log_path(request: Request) -> str:
     return str(request.scope.get("a2a_original_path") or request.url.path)
+
+
+async def _close_component(component: Any) -> None:
+    """Close one app component, awaiting its closer only when it is awaitable."""
+    closer = getattr(component, "close", None)
+    if not callable(closer):
+        return
+    with suppress(Exception):
+        result = closer()
+        if inspect.isawaitable(result):
+            await result
 
 
 def create_app(
@@ -291,22 +303,12 @@ def create_app(
                 await cleanup_task
             with suppress(asyncio.CancelledError):
                 await backup_task
-            close_fetcher = getattr(fetcher, "close", None)
-            if callable(close_fetcher):
-                with suppress(Exception):
-                    await close_fetcher()
-            close_backend = getattr(backend, "close", None)
-            if callable(close_backend):
-                with suppress(Exception):
-                    await close_backend()
-            close_auditor = getattr(auditor, "close", None)
-            if callable(close_auditor):
-                with suppress(Exception):
-                    await close_auditor()
-            close_renderer = getattr(renderer, "close", None)
-            if callable(close_renderer):
-                with suppress(Exception):
-                    await close_renderer()
+            await _close_component(fetcher)
+            await _close_component(backend)
+            await _close_component(auditor)
+            await _close_component(renderer)
+            # The shared fetch resolver is closed only after fetcher and renderer stop.
+            await _close_component(fetch_resolver)
             close_store = getattr(store, "close", None)
             if callable(close_store):
                 with suppress(Exception):
@@ -451,14 +453,26 @@ def create_app(
         snapshot = converter.snapshot()
         return store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
 
+    def _root_response(request: Request) -> Response:
+        funnel = _cached_funnel()
+        document = build_root_index(settings, funnel)
+        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        if prefers_html(request.headers.get("accept")):
+            return Response(
+                content=build_landing_page(settings, funnel),
+                media_type="text/html; charset=utf-8",
+                headers=headers,
+            )
+        return JSONResponse(content=document, headers=headers)
+
     @app.get("/", tags=["discovery"], summary="Service index, price list and public counters")
-    async def root() -> dict[str, Any]:
-        return build_root_index(settings, _cached_funnel())
+    async def root(request: Request) -> Response:
+        return _root_response(request)
 
     # HEAD returns the same headers as GET with an empty body (Starlette suppresses the body).
     @app.api_route("/", methods=["HEAD"], include_in_schema=False)
-    async def root_head() -> dict[str, Any]:
-        return build_root_index(settings, _cached_funnel())
+    async def root_head(request: Request) -> Response:
+        return _root_response(request)
 
     favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
@@ -597,6 +611,10 @@ def create_app(
         normalized = payment_hash.strip().lower()
         if not _HEX64_RE.fullmatch(normalized):
             raise HTTPException(status_code=400, detail="payment_hash must be 64 hexadecimal characters.")
+        try:
+            store.record_metric("topup_status_polled")
+        except StateStoreError:
+            pass
         try:
             status = await backend.get_payment_status(normalized)
         except Exception as exc:
@@ -752,7 +770,10 @@ def create_app(
     )
     async def web_search_endpoint(payload: WebSearchRequest, request: Request) -> WebSearchResponse:
         service = request.app.state.search
-        hits, backend_used = await service.search_with_backend(payload.query, payload.max_results)
+        allow_paid_providers = request.scope.get("l402_auth") != "free"
+        hits, backend_used = await service.search_with_backend(
+            payload.query, payload.max_results, allow_paid_providers=allow_paid_providers
+        )
         results = [
             SearchResult(title=hit.title, url=hit.url, snippet=hit.snippet, rank=hit.rank)
             for hit in hits
