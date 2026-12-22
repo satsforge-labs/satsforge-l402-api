@@ -25,19 +25,22 @@ class EndpointSpec:
 
 # Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
 # generated FastAPI schema and the catalog schema served to agents cannot drift apart.
+MAX_SELECTOR_KEYS = 10
+MAX_SELECTORS_PER_KEY = 5
 RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "maxProperties": 20,
+    "maxProperties": MAX_SELECTOR_KEYS,
     "additionalProperties": {
         "oneOf": [
             {"type": "string", "maxLength": 200},
-            {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 20},
+            {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": MAX_SELECTORS_PER_KEY},
         ]
     },
     "description": (
-        "Optional map of output keys to CSS selectors. A string selector returns the text of "
-        "the first matching element (or null). A list of selectors returns a list with the "
-        "text of every matching element, in order."
+        "Optional map of output keys to CSS selectors. At most 10 keys and 5 selectors per "
+        "key (50 selectors total). A string selector returns the text of the first matching "
+        "element (or null). A list of selectors returns a list with the text of every matching "
+        "element, in order."
     ),
 }
 
@@ -226,15 +229,49 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
 ENDPOINTS_BY_PATH: dict[str, EndpointSpec] = {spec.path: spec for spec in ENDPOINTS}
 ENDPOINTS_BY_ID: dict[str, EndpointSpec] = {spec.id: spec for spec in ENDPOINTS}
 
-# Prepaid credit: one multi-use macaroon per top-up.
+# Prepaid credit: one multi-use macaroon per top-up. The 5,000-sat hero bundle is listed first.
 TOPUP_PATH = "/v1/topup"
-TOPUP_AMOUNTS: tuple[int, ...] = (100, 500, 5000)
+HERO_TOPUP_SATS = 5000
+TOPUP_AMOUNTS: tuple[int, ...] = (5000, 500, 100)
 
 
 def format_topup_amounts() -> str:
-    """Return the allowed top-up amounts as human-readable text, e.g. "100, 500 or 5000"."""
+    """Return the allowed top-up amounts as human-readable text, e.g. "5000, 500 or 100"."""
     amounts = [str(amount) for amount in TOPUP_AMOUNTS]
     return ", ".join(amounts[:-1]) + " or " + amounts[-1]
+
+
+def topup_value_breakdown(amount_sats: int = HERO_TOPUP_SATS) -> dict[str, int]:
+    """Return how many calls of each tool a prepaid bundle pays for, cheapest first."""
+    return {
+        spec.mcp_tool: int(amount_sats) // spec.price_sats
+        for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
+    }
+
+
+def topup_hero_bundle() -> dict[str, Any]:
+    """Canonical description of the recommended 5,000-sat prepaid bundle."""
+    return {
+        "amount_sats": HERO_TOPUP_SATS,
+        "recommended": True,
+        "calls": topup_value_breakdown(HERO_TOPUP_SATS),
+        "summary": format_topup_value(HERO_TOPUP_SATS),
+    }
+
+
+def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
+    """Human-readable sentence for the bundle value, shared by docs and pages."""
+    labels = {
+        "extract_metadata": "metadata calls (5 sats)",
+        "clean_markdown": "clean-markdown calls (10 sats)",
+        "dns_ssl_audit": "DNS/TLS audits (15 sats)",
+        "web_search": "web searches (20 sats)",
+        "render_extract": "JS-renders (35 sats)",
+    }
+    calls = topup_value_breakdown(amount_sats)
+    ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
+    parts = [f"{calls[spec.mcp_tool]:,} {labels[spec.mcp_tool]}" for spec in ordered]
+    return f"{int(amount_sats):,} sats pays for " + ", ".join(parts[:-1]) + " or " + parts[-1] + "."
 
 
 TOPUP_SPEC = EndpointSpec(
@@ -251,7 +288,7 @@ TOPUP_SPEC = EndpointSpec(
         "endpoint's price (5, 10, 15, 20 or 35 sats)."
     ),
     input_field="amount_sats",
-    input_example={"amount_sats": 100},
+    input_example={"amount_sats": 5000},
     input_schema={
         "type": "object",
         "properties": {
@@ -271,6 +308,7 @@ TOPUP_SPEC = EndpointSpec(
 
 SERVICE_TAGLINE = (
     "Pay-per-call web tools for AI agents: live web search, JavaScript rendering with structured "
-    "extraction, clean Markdown, page metadata and DNS/TLS security audits. Five free calls per IP "
-    "every 24 hours, then pay per call with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit."
+    "extraction, clean Markdown, page metadata and DNS/TLS security audits. Five free light calls "
+    "and one free render per IP every 24 hours, then pay per call with Bitcoin Lightning via L402 "
+    "(HTTP 402) or prepaid credit (5,000 sats recommended)."
 )

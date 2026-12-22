@@ -8,12 +8,15 @@ from typing import Any
 
 from .catalog import (
     ENDPOINTS,
+    HERO_TOPUP_SATS,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
     TOPUP_SPEC,
     EndpointSpec,
     format_topup_amounts,
+    format_topup_value,
+    topup_hero_bundle,
 )
 from .config import Settings
 from .eur import sats_to_eur
@@ -26,9 +29,22 @@ L402_DISCOVERY_PATH = "/.well-known/l402.json"
 ROBOTS_PATH = "/robots.txt"
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
+SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
+MCP_CARD_PATH = "/mcp.json"
+MCP_DOT_PATH = "/.mcp.json"
+ABOUT_PATH = "/about"
+TOPUP_PAGE_PATH = "/topup"
+ECONOMICS_PATH = "/economics"
+TERMS_PATH = "/terms"
+PRIVACY_PATH = "/privacy"
+LEGAL_PATH = "/legal"
+CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
+REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 PROVIDER_NAME = "SatsForge Labs"
-PROVIDER_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
+PROVIDER_URL = REPOSITORY_URL
 AGENT_CARD_NAME = "SatsForge L402 Web Tools API"
+GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
+EFFECTIVE_DATE = "2026-12-22"
 
 
 def _discovery_links(settings: Settings) -> dict[str, str]:
@@ -38,10 +54,17 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "openapi": f"{base}/openapi.json",
         "ai_plugin": f"{base}/.well-known/ai-plugin.json",
         "mcp_manifest": f"{base}/.well-known/mcp.json",
+        "server_card": f"{base}{SERVER_CARD_PATH}",
         "agent_card": f"{base}{AGENT_CARD_PATH}",
         "pricing": f"{base}{PRICING_PATH}",
         "l402_discovery": f"{base}{L402_DISCOVERY_PATH}",
         "x402_discovery": f"{base}{X402_DISCOVERY_PATH}",
+        "topup_page": f"{base}{TOPUP_PAGE_PATH}",
+        "about": f"{base}{ABOUT_PATH}",
+        "economics": f"{base}{ECONOMICS_PATH}",
+        "terms": f"{base}{TERMS_PATH}",
+        "privacy": f"{base}{PRIVACY_PATH}",
+        "legal": f"{base}{LEGAL_PATH}",
         "health": f"{base}/healthz",
     }
 
@@ -63,8 +86,12 @@ def _window_label(seconds: int) -> str:
 def _free_tier_summary(settings: Settings) -> dict[str, Any]:
     return {
         "calls_per_window": settings.free_calls_per_window,
+        "render_calls_per_window": settings.free_render_daily_limit,
+        "global_daily_limit": settings.free_global_daily_limit,
+        "web_search_daily_limit": settings.free_web_search_daily_limit,
+        "per_domain_hourly_limit": settings.free_domain_hourly_limit,
         "window_seconds": settings.free_tier_window_seconds,
-        "scope": "per client IP (IPv4 /32, IPv6 /64)",
+        "scope": "per client IP (IPv4 /32, IPv6 /48)",
         "header_remaining": "X-Free-Calls-Remaining",
         "header_limit": "X-Free-Calls-Limit",
         "header_reset": "X-Free-Calls-Reset",
@@ -76,6 +103,8 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
     return {
         "topup_endpoint": f"{base}{TOPUP_PATH}",
         "amounts_sats": list(TOPUP_AMOUNTS),
+        "recommended_sats": HERO_TOPUP_SATS,
+        "hero_bundle": topup_hero_bundle(),
         "balance_header": "X-L402-Balance-Remaining",
         "multi_use": True,
         "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
@@ -104,17 +133,29 @@ def openapi_description(settings: Settings) -> str:
         "clean Markdown from static pages.\n"
         "4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.\n\n"
         "## Free tier\n"
-        f"Each client IP gets {settings.free_calls_per_window} free calls per rolling {window} across the paid "
-        "endpoints. Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and "
-        "`X-Free-Calls-Reset`. Input validation and SSRF checks run on free calls too; invalid input or a "
-        "failed upstream call does not use a free call. When the free calls are used up, the API returns "
-        "HTTP 402 with `reason: free_tier_exhausted`.\n\n"
+        f"Each client IP gets {settings.free_calls_per_window} free calls per rolling {window} on each of the four "
+        f"light endpoints and {settings.free_render_daily_limit} free call per rolling {window} on "
+        "`POST /v1/render-extract`. Global caps protect the service: at most "
+        f"{settings.free_global_daily_limit} free calls per 24 hours, {settings.free_web_search_daily_limit} free "
+        f"web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain. "
+        "Requests with an empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, "
+        "`go-http-client/`, `wget/`) skip the free tier and receive HTTP 402 directly. Free responses include "
+        "`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`. Input validation and SSRF "
+        "checks run on free calls too; invalid input or a failed upstream call does not use a free call. When "
+        "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
-        f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": 100}}` (allowed: {format_topup_amounts()} sats) returns HTTP 402 "
-        "with a prepaid macaroon and a Lightning invoice. Pay the invoice and repeat the same request with "
+        f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": {HERO_TOPUP_SATS}}}` (recommended; allowed: "
+        f"{format_topup_amounts()} sats) returns HTTP 402 with a prepaid macaroon and a Lightning invoice. "
+        f"{format_topup_value()} Pay the invoice and repeat the same request with "
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
-        "`X-L402-Balance-Remaining`. A prepaid macaroon is valid until `expires_at` (default 30 days).\n\n"
+        "`X-L402-Balance-Remaining`. A prepaid macaroon is valid until `expires_at` (default 30 days). "
+        f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
+        f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
+        "IP, endpoint and amount is reused instead of creating a new one; invoice creation is limited to "
+        f"{settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new "
+        f"invoices per hour per IP and {settings.max_invoices_global_per_hour} new invoices per hour globally "
+        "(HTTP 429 when exceeded).\n\n"
         "## L402 payment flow (single-use token)\n"
         "1. Send the request with JSON body and no `Authorization` header. The API replies with HTTP 402, "
         "the header `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"`, and a JSON body containing "
@@ -140,29 +181,38 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
         f"- {base}/openapi.json: this OpenAPI 3.1 schema (operation extensions `x-price-sats`).\n"
         f"- {base}/.well-known/ai-plugin.json: AI plugin manifest.\n"
-        f"- {base}/.well-known/mcp.json: MCP server and tool manifest.\n"
+        f"- {base}/.well-known/mcp.json, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}: MCP server and tool manifest.\n"
+        f"- {base}{SERVER_CARD_PATH}: MCP server card.\n"
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
+        f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code (no external scripts or trackers).\n"
+        f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
+        f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
+        f"- {base}{TERMS_PATH}, {base}{PRIVACY_PATH} and {base}{LEGAL_PATH}: terms, privacy statement and fair-billing/refund policy.\n"
         f"- {base}{X402_DISCOVERY_PATH}, {base}{X402_DISCOVERY_JSON_PATH} and {base}{L402_DISCOVERY_PATH}: "
         "HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid credit and live euro prices.\n"
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
         f"- {base}/v1/models: OpenAI-compatible capability catalog.\n\n"
         "## Limits and security\n"
         "- Maximum request body: 1 MiB. Requests are rate-limited per client IP (IPv4 /32; IPv6 addresses "
-        "are grouped by their /64 network prefix).\n"
+        "are grouped by their /48 network prefix).\n"
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
         "link-local and reserved addresses are blocked before every request and on every redirect "
-        "(DNS pinning prevents rebinding). The fetch and search endpoints do not execute JavaScript.\n"
+        "(DNS pinning prevents rebinding). The whole fetch (DNS, connect, redirects and body) has a hard "
+        "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline and a 1.5 MB input "
+        "cap. The fetch and search endpoints do not execute JavaScript.\n"
         "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, "
         "isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard "
         "per-session proxy byte cap. Every browser request (sub-resources, XHR/fetch, redirects) goes "
-        "through a local proxy that checks the URL and pins the validated public IP; WebSockets, WebRTC "
-        "and non-http(s) schemes are blocked.\n"
+        "through a local proxy that checks the URL and pins the validated public IP; WebSockets, WebRTC, "
+        "SharedWorker, page workers and non-http(s) schemes are blocked. Selectors are limited to 10 keys "
+        "and 5 selectors per key (50 total).\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
-        "(Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
+        "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs.\n"
         "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
         "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
-        "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer."
+        "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy "
+        "peer. Tailscale CGNAT hops (100.64.0.0/10) are skipped only when that socket peer is local/private."
     )
 
 
@@ -181,9 +231,16 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}/llms.txt]({base}/llms.txt): this file.",
         f"- [{base}/robots.txt]({base}/robots.txt): crawler policy welcoming AI crawlers and agents.",
         f"- [{base}/openapi.json]({base}/openapi.json): OpenAPI schema with `x-price-sats` extensions and the `L402` security scheme.",
-        f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest.",
-        f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices.",
+        f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest (paid endpoints require L402).",
+        f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices (aliases: {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}).",
+        f"- [{base}{SERVER_CARD_PATH}]({base}{SERVER_CARD_PATH}): MCP server card with one-command start, tools, prices and auth.",
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
+        f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code and ready-to-copy L402 header.",
+        f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
+        f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
+        f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
+        f"- [{base}{PRIVACY_PATH}]({base}{PRIVACY_PATH}): privacy statement (zero-signup, no tracking cookies, no permanent IP storage).",
+        f"- [{base}{LEGAL_PATH}]({base}{LEGAL_PATH}): fair-billing and refund policy. Contact: {CONTACT_URL}",
         f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
         f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
@@ -198,12 +255,14 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     if settings.free_calls_per_window > 0:
         lines.extend(
             [
-                f"- Every client IP gets {settings.free_calls_per_window} free calls per rolling {window} across the paid endpoints.",
+                f"- Every client IP gets {settings.free_calls_per_window} free calls per rolling {window} on each of the four light endpoints and {settings.free_render_daily_limit} free call per rolling {window} on `POST /v1/render-extract`.",
+                f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
+                "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
                 "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
-                "- IPv6 clients are grouped by their /64 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
-                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer.",
+                "- IPv6 clients are grouped by their /48 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
+                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer. Tailscale CGNAT hops (100.64.0.0/10) are skipped only when that socket peer is local/private.",
                 "",
             ]
         )
@@ -235,7 +294,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "## Prepaid credit (multi-use macaroon)",
             "",
-            f"1. Send `POST {base}{TOPUP_PATH}` with JSON body `{{\"amount_sats\": 100}}`. Allowed amounts: {format_topup_amounts()} sats.",
+            f"1. Send `POST {base}{TOPUP_PATH}` with JSON body `{{\"amount_sats\": {HERO_TOPUP_SATS}}}`. Allowed amounts: {format_topup_amounts()} sats (5,000 sats is the recommended bundle).",
+            f"   {format_topup_value()} Or open {base}{TOPUP_PAGE_PATH} for a Lightning QR code and copy-ready L402 header.",
             "2. You receive HTTP 402 with a prepaid macaroon and a BOLT-11 invoice for the top-up amount.",
             "3. Pay the invoice and repeat the same request with `Authorization: L402 <macaroon>:<preimage>`. "
             "The API returns HTTP 200 with `balance_sats` and the header `X-L402-Balance-Remaining`.",
@@ -250,14 +310,6 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
         ]
     )
-    if settings.demo_mode:
-        lines.extend(
-            [
-                "In demo mode, use `demo_preimage` from the 402 response as `<preimage>` for both the top-up and the paid endpoints.",
-                "",
-            ]
-        )
-
     if settings.demo_mode:
         body_fields = (
             "   and a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at`, "
@@ -285,6 +337,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "Rules:",
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
             "- Missing, invalid, expired, reused or wrong-endpoint tokens receive a new HTTP 402 challenge.",
+            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new invoices per hour per IP and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same IP, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
             "## Fair billing",
@@ -301,7 +354,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 "## Demo mode",
                 "",
                 "DEMO_MODE=true is active on this deployment. No real sats are collected. The invoice is a test invoice. "
-                "Every HTTP 402 JSON body includes `demo_preimage`; use that value as `<preimage>` in the `Authorization` header.",
+                "Every HTTP 402 JSON body includes `demo_preimage`; use that value as `<preimage>` in the `Authorization` header "
+                "for both top-ups and paid endpoints.",
                 "",
             ]
         )
@@ -321,18 +375,20 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "The repository ships `mcp_server.py` (MCP over stdio) with five tools: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`.",
             mcp_payment_line,
-            f"Machine-readable manifest: {base}/.well-known/mcp.json",
+            f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
+            f"One-command MCP start from the repository: `L402_API_BASE_URL={base} python mcp_server.py`.",
             "",
             "## Limits and security",
             "",
             f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`).",
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
-            "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP.",
+            "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline.",
+            "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB.",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
-            "- IPv6 clients are grouped by their /64 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
+            "- IPv6 clients are grouped by their /48 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
-            "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). All browser requests (sub-resources, XHR/fetch, redirects) pass a local proxy that enforces the SSRF blocklist, pins the validated public IP and closes plain HTTP connections after one response. WebSockets, WebRTC (UDP), `file://` and other non-http(s) schemes are blocked.",
-            "- `POST /v1/web-search` tries the configured providers in order (Brave Search, Tavily, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
+            "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). All browser requests (sub-resources, XHR/fetch, redirects) pass a local proxy that enforces the SSRF blocklist, pins the validated public IP and closes plain HTTP connections after one response. WebSockets, WebRTC (UDP), SharedWorker, page workers, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 10 keys and 5 selectors per key (50 total).",
+            "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
             "- Payments, tokens, prepaid balances and free-tier usage are stored in SQLite (WAL mode). Preimages and secrets are never stored or logged.",
             "",
         ]
@@ -352,8 +408,9 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
         "description_for_human": (
             "Live web search, JavaScript rendering with structured extraction, clean Markdown, structured metadata "
             "and DNS/TLS security audits for AI agents. "
-            f"{settings.free_calls_per_window} free calls per IP every {window}, then pay per call with Bitcoin "
-            "Lightning via L402 or prepaid credit."
+            f"{settings.free_calls_per_window} free light calls and {settings.free_render_daily_limit} free render "
+            f"per IP every {window}, then pay per call with Bitcoin Lightning via L402 or prepaid credit. "
+            f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats ({format_topup_value()})."
         ),
         "description_for_model": (
             "Five pay-per-call web tools for AI agents: POST /v1/web-search (20 sats) returns ranked live web search "
@@ -362,18 +419,27 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "from a 'selectors' map; POST /v1/clean-markdown (10 sats) returns clean LLM-ready Markdown, title and "
             "word count; POST /v1/extract-metadata (5 sats) returns OpenGraph tags, JSON-LD, canonical URL, language "
             "and external links; POST /v1/dns-ssl-audit (15 sats) returns DNS (A, AAAA, MX, TXT, SPF, DMARC) and TLS "
-            f"certificate findings as JSON. Each client IP gets {settings.free_calls_per_window} free calls per "
-            f"rolling {window}; free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
+            f"certificate findings as JSON. Each client IP gets {settings.free_calls_per_window} free light calls and "
+            f"{settings.free_render_daily_limit} free render per rolling {window}; free responses include "
+            "X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
-            f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats) and reuse one macaroon; each "
+            f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats; {HERO_TOPUP_SATS} sats recommended: {format_topup_value()}) and reuse one macaroon; each "
             "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Failed upstream calls are "
             f"not charged. Read {base}/llms.txt or {base}/openapi.json for full instructions. An MCP server is "
             f"described at {base}/.well-known/mcp.json."
         ),
-        "auth": {"type": "none"},
+        "auth": {
+            "type": "user_http",
+            "authorization_type": "custom",
+            "custom_auth_header": "Authorization",
+            "description": (
+                "Free discovery routes need no authentication. Every paid endpoint requires L402: "
+                "Authorization: L402 <macaroon>:<preimage>."
+            ),
+        },
         "api": {"type": "openapi", "url": links["openapi"]},
-        "legal_info_url": links["llms_txt"],
+        "legal_info_url": links["terms"],
         "x-l402": {
             "protocol": "L402",
             "challenge_status": 402,
@@ -410,7 +476,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             }
         )
     free_line = (
-        f"The first {settings.free_calls_per_window} calls per IP every {window} are free and need no payment. "
+        f"The first {settings.free_calls_per_window} calls per IP every {window} on each light endpoint and "
+        f"{settings.free_render_daily_limit} render per {window} are free and need no payment. "
         if settings.free_calls_per_window > 0
         else ""
     )
@@ -421,7 +488,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             + "In demo mode it uses the demo_preimage from the 402 response. For real payments set "
             "L402_MCP_NWC_URL to a Nostr Wallet Connect connection string; L402_MCP_MAX_PRICE_SATS caps the price per call "
             "and L402_MCP_MAX_SESSION_SATS caps cumulative spend per session. Before paying, the client decodes "
-            "the BOLT-11 invoice and verifies its amount is positive, matches the advertised endpoint price and obeys both caps."
+            "the BOLT-11 invoice with a BIP-0173 Bech32 checksum check, verifies its prefix, amount, advertised "
+            "endpoint price and both caps."
         )
     else:
         automatic_payment = (
@@ -430,7 +498,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             + "For real payments set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string; "
             "L402_MCP_MAX_PRICE_SATS caps the price per call and L402_MCP_MAX_SESSION_SATS caps cumulative spend "
             "per session. Before paying, the client decodes the BOLT-11 invoice and verifies its amount is positive, "
-            "matches the advertised endpoint price and obeys both caps. The client validates tool input before it requests an invoice."
+            "matches the advertised endpoint price and obeys both caps. The invoice must pass the BIP-0173 Bech32 "
+            "checksum and lnbc/lntb/lnbcrt prefix check. The client validates tool input before it requests an invoice."
         )
     return {
         "schema_version": "1.0",
@@ -498,6 +567,7 @@ def build_robots_txt(settings: Settings) -> str:
         f"# LLM instructions: {base}/llms.txt",
         f"# OpenAPI schema: {base}/openapi.json",
         f"# MCP manifest: {base}/.well-known/mcp.json",
+        f"# MCP server card: {base}{SERVER_CARD_PATH}",
         f"# A2A Agent Card: {base}{AGENT_CARD_PATH}",
         f"# A2A Agent Card alias: {base}{AGENT_CARD_ALIAS_PATH}",
         f"# HTTP 402 payment discovery: {base}{X402_DISCOVERY_PATH}",
@@ -505,6 +575,13 @@ def build_robots_txt(settings: Settings) -> str:
         f"# L402 payment discovery: {base}{L402_DISCOVERY_PATH}",
         f"# Pricing: {base}/pricing",
         f"# Models catalog: {base}/v1/models",
+        f"# Top-up page: {base}{TOPUP_PAGE_PATH}",
+        f"# About: {base}{ABOUT_PATH}",
+        f"# Economics: {base}{ECONOMICS_PATH}",
+        f"# Terms: {base}{TERMS_PATH}",
+        f"# Privacy: {base}{PRIVACY_PATH}",
+        f"# Legal: {base}{LEGAL_PATH}",
+        f"# Contact: {CONTACT_URL}",
         "",
     ]
     return "\n".join(lines)
@@ -552,20 +629,12 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         "authentication": {
             "schemes": ["L402", "prepaid_l402"],
             "description": (
-                f"{settings.free_calls_per_window} free calls per {window} per client IP (IPv4 /32; IPv6 "
-                "grouped by /64). After the free tier, paid endpoints answer with HTTP 402 L402 Lightning "
+                f"{settings.free_calls_per_window} free calls per {window} on each light endpoint and "
+                f"{settings.free_render_daily_limit} free render per {window} per client IP (IPv4 /32; IPv6 "
+                "grouped by /48). After the free tier, paid endpoints answer with HTTP 402 L402 Lightning "
                 f"challenges, or agents can buy prepaid multi-use credit at POST {base}{TOPUP_PATH}."
             ),
-            "free_tier": {
-                "calls_per_window": settings.free_calls_per_window,
-                "window_seconds": settings.free_tier_window_seconds,
-                "scope": "per client IP (IPv4 /32, IPv6 /64)",
-                "headers": {
-                    "remaining": "X-Free-Calls-Remaining",
-                    "limit": "X-Free-Calls-Limit",
-                    "reset": "X-Free-Calls-Reset",
-                },
-            },
+            "free_tier": _free_tier_summary(settings),
             "l402": {
                 "protocol": "L402",
                 "currency": "sat",
@@ -580,9 +649,12 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "endpoint": f"{base}{TOPUP_PATH}",
                 "method": TOPUP_SPEC.method,
                 "amounts_sats": list(TOPUP_AMOUNTS),
+                "recommended_sats": HERO_TOPUP_SATS,
+                "hero_bundle": topup_hero_bundle(),
                 "multi_use": True,
                 "balance_header": "X-L402-Balance-Remaining",
                 "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
+                "invoice_expiry_seconds": settings.invoice_expiry_seconds,
             },
         },
         "securitySchemes": {
@@ -642,6 +714,9 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
             "endpoint": prepaid["topup_endpoint"],
             "method": TOPUP_SPEC.method,
             "amounts_sats": prepaid["amounts_sats"],
+            "recommended_sats": prepaid["recommended_sats"],
+            "hero_bundle": prepaid["hero_bundle"],
+            "topup_page": f"{base}{TOPUP_PAGE_PATH}",
             "tiers": _topup_tiers(rate),
             "balance_header": prepaid["balance_header"],
             "multi_use": prepaid["multi_use"],
@@ -717,6 +792,9 @@ def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str =
         "endpoint": f"{base}{TOPUP_PATH}",
         "method": TOPUP_SPEC.method,
         "amounts_sats": list(TOPUP_AMOUNTS),
+        "recommended_sats": HERO_TOPUP_SATS,
+        "hero_bundle": topup_hero_bundle(),
+        "topup_page": f"{base}{TOPUP_PAGE_PATH}",
         "tiers": _topup_tiers(rate),
         "macaroon_validity_seconds": settings.prepaid_macaroon_expiry_seconds,
         "macaroon_validity_days": round(settings.prepaid_macaroon_expiry_seconds / 86400, 2),
@@ -725,7 +803,8 @@ def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str =
         "authorization_header": "Authorization: L402 <topup-macaroon>:<preimage>",
         "multi_use": True,
         "how_to_initiate": [
-            f"1. POST {base}{TOPUP_PATH} with a JSON body {{\"amount_sats\": 100|500|5000}} and no Authorization header.",
+            f"1. POST {base}{TOPUP_PATH} with a JSON body {{\"amount_sats\": {HERO_TOPUP_SATS}}} "
+            f"(allowed: {format_topup_amounts()}) and no Authorization header.",
             "2. The API returns HTTP 402 with a top-up macaroon, BOLT-11 invoice, payment_hash and instructions.",
             "3. Pay the invoice and POST the same amount to /v1/topup with 'Authorization: L402 <topup-macaroon>:<preimage>' to activate the balance.",
             "4. Send the same Authorization header to any paid endpoint; each HTTP 200 response shows the remaining balance in X-L402-Balance-Remaining.",
@@ -758,8 +837,48 @@ def build_models_catalog(settings: Settings) -> dict[str, Any]:
     return {"object": "list", "data": data}
 
 
-def build_root_index(settings: Settings) -> dict[str, Any]:
+def _public_stats(settings: Settings, funnel: dict[str, Any] | None = None) -> dict[str, Any]:
+    goal_eur = float(settings.revenue_goal_eur)
+    if funnel:
+        totals = funnel.get("totals", {})
+
+        def _count(value: Any) -> int:
+            if isinstance(value, dict):
+                return sum(int(item) for item in value.values())
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        return {
+            "goal_eur": funnel.get("goal_eur", goal_eur),
+            "goal_purpose": funnel.get("goal_purpose", GOAL_PURPOSE),
+            "total_sats": funnel.get("total_sats", 0),
+            "total_eur": funnel.get("total_eur", 0.0),
+            "distance_to_goal_eur": funnel.get("distance_to_goal_eur", goal_eur),
+            "free_calls_total": _count(totals.get("free_calls")),
+            "challenges_402_total": _count(totals.get("challenges_402")),
+            "topup_invoices_created_total": _count(totals.get("topup_invoices_created")),
+            "topup_activations_total": _count(totals.get("topup_activations")),
+            "paid_calls_total": _count(totals.get("paid_calls")),
+        }
+    return {
+        "goal_eur": goal_eur,
+        "goal_purpose": GOAL_PURPOSE,
+        "total_sats": 0,
+        "total_eur": 0.0,
+        "distance_to_goal_eur": goal_eur,
+        "free_calls_total": 0,
+        "challenges_402_total": 0,
+        "topup_invoices_created_total": 0,
+        "topup_activations_total": 0,
+        "paid_calls_total": 0,
+    }
+
+
+def build_root_index(settings: Settings, funnel: dict[str, Any] | None = None) -> dict[str, Any]:
     base = settings.public_base_url
+    prepaid = _prepaid_summary(settings)
     return {
         "name": settings.app_name,
         "version": settings.api_version,
@@ -778,11 +897,14 @@ def build_root_index(settings: Settings) -> dict[str, Any]:
         ],
         "free_tier": _free_tier_summary(settings),
         "prepaid_topup": {
-            "endpoint": f"{base}{TOPUP_PATH}",
+            "endpoint": prepaid["topup_endpoint"],
             "method": TOPUP_SPEC.method,
-            "amounts_sats": list(TOPUP_AMOUNTS),
+            "amounts_sats": prepaid["amounts_sats"],
+            "recommended_sats": prepaid["recommended_sats"],
+            "hero_bundle": prepaid["hero_bundle"],
+            "topup_page": f"{base}{TOPUP_PAGE_PATH}",
             "summary": TOPUP_SPEC.summary,
-            "balance_header": "X-L402-Balance-Remaining",
+            "balance_header": prepaid["balance_header"],
         },
         "fair_billing": True,
         "payment": {
@@ -792,5 +914,302 @@ def build_root_index(settings: Settings) -> dict[str, Any]:
             "authorization_header": "Authorization: L402 <macaroon>:<preimage>",
             "single_use": True,
         },
+        "public_stats": _public_stats(settings, funnel),
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
+    manifest = build_mcp_manifest(settings)
+    return {
+        "schema_version": "1.0",
+        "name": "l402-web-tools",
+        "version": settings.api_version,
+        "description": SERVICE_TAGLINE,
+        "homepage": settings.public_base_url,
+        "repository": REPOSITORY_URL,
+        "license": "MIT",
+        "transport": "stdio",
+        "one_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
+        "mcpServers": manifest["mcpServers"],
+        "tools": manifest["tools"],
+        "authentication": {
+            "free_tier": manifest["payment"]["free_tier"],
+            "l402": {
+                "protocol": "L402",
+                "challenge_status": 402,
+                "challenge_header": 'WWW-Authenticate: L402 macaroon="...", invoice="..."',
+                "authorization_header": "Authorization: L402 <macaroon>:<preimage>",
+                "single_use": True,
+            },
+            "paid_endpoints_require_l402": True,
+        },
+        "pricing": {
+            "currency": "sat",
+            "prices_sats": {spec.path: spec.price_sats for spec in ENDPOINTS},
+            "prepaid_topup": manifest["payment"]["prepaid"],
+        },
+        "payment": manifest["payment"],
+        "discovery": _discovery_links(settings),
+    }
+
+
+def _cost_model() -> dict[str, Any]:
+    return {
+        "current_hosting": {
+            "monthly_eur": 0.0,
+            "description": "Free Tailscale host as permanent fallback option",
+        },
+        "domain": {"annual_eur_range": [10.0, 15.0]},
+        "vps": {"monthly_eur_range": [3.0, 6.0]},
+    }
+
+
+def build_economics(
+    settings: Settings,
+    btc_eur_rate: float,
+    rate_source: str = "fallback",
+    funnel: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    goal_eur = float(settings.revenue_goal_eur)
+    if funnel:
+        revenue = {
+            "total_sats": funnel.get("total_sats", 0),
+            "total_eur": funnel.get("total_eur", 0.0),
+            "distance_to_goal_eur": funnel.get("distance_to_goal_eur", goal_eur),
+            "goal_reached": bool(funnel.get("goal_reached", False)),
+        }
+    else:
+        revenue = {
+            "total_sats": 0,
+            "total_eur": 0.0,
+            "distance_to_goal_eur": goal_eur,
+            "goal_reached": False,
+        }
+    return {
+        "currency": "EUR",
+        "btc_eur_rate": float(btc_eur_rate),
+        "btc_eur_rate_source": rate_source,
+        "effective_date": EFFECTIVE_DATE,
+        "goal_eur": goal_eur,
+        "goal_purpose": GOAL_PURPOSE,
+        "current_monthly_cost_eur": 0.0,
+        "cost_model": _cost_model(),
+        "cash_rule": {
+            "go_threshold_eur": goal_eur,
+            "go_rule": (
+                f"EUR {goal_eur:.2f} net revenue is the starting budget for the domain and one month of VPS testing."
+            ),
+            "recurring_cost_rule": (
+                "Only take on fixed monthly costs at >= EUR 10.00 recurring net revenue per month."
+            ),
+            "annual_contract_rule": "No annual contracts without 12 months of cash coverage.",
+            "no_go_rule": (
+                f"Stay on the free Tailscale host while net revenue is below EUR {goal_eur:.2f}."
+            ),
+        },
+        "revenue": revenue,
+        "public_stats": _public_stats(settings, funnel),
+        "funnel": funnel,
+        "contact": CONTACT_URL,
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_about(settings: Settings, funnel: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = settings.public_base_url
+    return {
+        "name": settings.app_name,
+        "version": settings.api_version,
+        "description": SERVICE_TAGLINE,
+        "base_url": base,
+        "provider": PROVIDER_NAME,
+        "repository": REPOSITORY_URL,
+        "prices_sats": {spec.path: spec.price_sats for spec in ENDPOINTS},
+        "free_tier": _free_tier_summary(settings),
+        "prepaid_topup": topup_hero_bundle(),
+        "prepaid_topup_summary": format_topup_value(),
+        "prices_note": "Prices stay fixed at 5, 10, 15, 20 and 35 sats.",
+        "economics": {
+            "endpoint": f"{base}{ECONOMICS_PATH}",
+            "goal_eur": float(settings.revenue_goal_eur),
+            "goal_purpose": GOAL_PURPOSE,
+        },
+        "public_stats": _public_stats(settings, funnel),
+        "legal": {
+            "terms": f"{base}{TERMS_PATH}",
+            "privacy": f"{base}{PRIVACY_PATH}",
+            "legal": f"{base}{LEGAL_PATH}",
+        },
+        "contact": CONTACT_URL,
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_terms(settings: Settings) -> dict[str, Any]:
+    base = settings.public_base_url
+    return {
+        "title": "Terms of Service",
+        "version": settings.api_version,
+        "effective_date": EFFECTIVE_DATE,
+        "base_url": base,
+        "contact": CONTACT_URL,
+        "summary": (
+            "Pay-per-call web tools for AI agents paid with Bitcoin Lightning via L402 or prepaid credit."
+        ),
+        "terms": [
+            {
+                "heading": "Service",
+                "text": (
+                    "This API provides web search, JavaScript rendering, clean Markdown, metadata extraction "
+                    "and DNS/TLS audits. Discovery routes are free. Paid endpoints require L402 payment or "
+                    "prepaid credit."
+                ),
+            },
+            {
+                "heading": "Prices and payment",
+                "text": (
+                    "Prices are fixed in satoshis: clean-markdown 10, extract-metadata 5, dns-ssl-audit 15, "
+                    "web-search 20 and render-extract 35 sats. Prepaid top-ups are available in "
+                    f"{format_topup_amounts()} sats (5,000 sats recommended: {format_topup_value()}). "
+                    f"Lightning payments are final; see the fair-billing policy at {base}{LEGAL_PATH}."
+                ),
+            },
+            {
+                "heading": "Acceptable use",
+                "text": (
+                    "Do not use the service for unlawful activity, to overload the service, to evade rate limits "
+                    "or free-tier limits, or to attack targets through the fetch or render tools. Automated "
+                    "abuse, invoice flooding and IP spoofing are blocked."
+                ),
+            },
+            {
+                "heading": "Availability",
+                "text": (
+                    "The service is provided as-is without warranty of availability or fitness for a particular "
+                    "purpose. Upstream sites may fail or block requests; failed paid calls are not charged."
+                ),
+            },
+            {
+                "heading": "Changes",
+                "text": (
+                    "Features and limits may change to protect stability and security. Prices for existing "
+                    "endpoints stay fixed at 5, 10, 15, 20 and 35 sats."
+                ),
+            },
+            {
+                "heading": "Liability and contact",
+                "text": (
+                    "Liability is limited to the amount paid for the affected call. Questions, abuse reports "
+                    f"and refund requests: {CONTACT_URL}."
+                ),
+            },
+        ],
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_privacy(settings: Settings) -> dict[str, Any]:
+    base = settings.public_base_url
+    return {
+        "title": "Privacy Statement",
+        "version": settings.api_version,
+        "effective_date": EFFECTIVE_DATE,
+        "base_url": base,
+        "contact": CONTACT_URL,
+        "summary": "Zero-signup API with no tracking cookies, no ads and no permanent IP storage.",
+        "practices": [
+            {
+                "heading": "No accounts or cookies",
+                "text": "There is no sign-up, no login, no tracking cookie and no advertising or analytics script.",
+            },
+            {
+                "heading": "IP addresses",
+                "text": (
+                    "Client IP addresses are processed transiently for rate limiting, the free tier column and "
+                    "invoice-abuse limits, and for target-domain free-tier limits. IPv6 addresses are grouped "
+                    "by /48 and IPv4 stays /32. Free-tier rows keep that truncated IP bucket for the 24-hour "
+                    "free-tier window and invoice challenge rows for 1 hour; a periodic cleanup task "
+                    "deletes expired rows. IP addresses are not stored permanently, and Uvicorn access "
+                    "logging is disabled so application logs do not record client IP addresses."
+                ),
+            },
+            {
+                "heading": "Aggregate metrics",
+                "text": (
+                    "Daily counters store only aggregate numbers per day and per endpoint: free calls, 402 "
+                    "challenges, top-up invoices created, top-up activations, paid calls and revenue in sats. "
+                    "These counters contain no IP addresses, no user identifiers and no personal data."
+                ),
+            },
+            {
+                "heading": "Payment data",
+                "text": (
+                    "Lightning invoices, macaroons, payment hashes and payment status are processed to deliver "
+                    "paid calls. Preimages and wallet secrets are never stored or logged. The API never asks "
+                    "for an email address."
+                ),
+            },
+            {
+                "heading": "Target data and retention",
+                "text": (
+                    "URLs requested through the tools are processed to deliver the result and are kept only "
+                    "inside transient rate-limit and free-tier windows. Request bodies and results are not "
+                    "sold or shared. Public counters at / and /economics are aggregate and anonymous."
+                ),
+            },
+        ],
+        "discovery": _discovery_links(settings),
+    }
+
+
+def build_legal(settings: Settings) -> dict[str, Any]:
+    base = settings.public_base_url
+    return {
+        "title": "Fair Billing and Refund Policy",
+        "version": settings.api_version,
+        "effective_date": EFFECTIVE_DATE,
+        "base_url": base,
+        "contact": CONTACT_URL,
+        "policy": [
+            {
+                "heading": "Pay only for successful calls",
+                "text": (
+                    "A single-use L402 token is marked spent only after the request returns HTTP 200. If the "
+                    "target fails, times out or returns an upstream error, the token stays unused until it expires."
+                ),
+            },
+            {
+                "heading": "Prepaid balance",
+                "text": (
+                    "A prepaid balance is deducted only after a request returns HTTP 200. Failed calls leave "
+                    "the balance untouched. Each successful call deducts the fixed endpoint price and returns "
+                    "X-L402-Balance-Remaining."
+                ),
+            },
+            {
+                "heading": "Validation and browser failures",
+                "text": (
+                    "Input validation runs before any token is spent or balance is deducted. If a render or "
+                    "upstream step fails, the reserved balance is released."
+                ),
+            },
+            {
+                "heading": "Invoices and expiry",
+                "text": (
+                    f"Lightning invoices expire after {settings.invoice_expiry_seconds} seconds. A still-open "
+                    "invoice for the same IP, endpoint and amount is reused instead of creating a new one."
+                ),
+            },
+            {
+                "heading": "Refunds",
+                "text": (
+                    "Lightning payments are final. If a paid call fails after your token or balance was charged, "
+                    "or you were charged twice for the same request, open an issue with the payment hash and "
+                    f"request details at {CONTACT_URL}. Valid claims are refunded in sats via Lightning or "
+                    "credited to the prepaid balance."
+                ),
+            },
+        ],
         "discovery": _discovery_links(settings),
     }

@@ -1,0 +1,93 @@
+# L402 Web Tools API
+
+> Pay-per-call web tools for AI agents: live web search, JavaScript rendering, clean Markdown, page metadata and
+> DNS/TLS audits. Paid endpoints use Bitcoin Lightning L402 (HTTP 402) or prepaid credit.
+
+Base URL: https://satsforge.tail55ceab.ts.net
+Version: 1.1.3
+
+## Authentication
+
+Free discovery routes need no authentication. Every paid endpoint requires `Authorization: L402 <macaroon>:<preimage>`.
+Free tier responses do not need a header but are limited per client IP.
+
+## Prices (fixed, sats)
+
+- `POST /v1/extract-metadata`: 5 sats. Title, language, canonical URL, OpenGraph, JSON-LD, external links.
+- `POST /v1/clean-markdown`: 10 sats. Clean Markdown, title, word count.
+- `POST /v1/dns-ssl-audit`: 15 sats. DNS records, SPF, DMARC, TLS certificate, findings, score.
+- `POST /v1/web-search`: 20 sats. Ranked live search results (title, URL, snippet, rank).
+- `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors`.
+
+## Recommended bundle: 5,000 sats
+
+`POST /v1/topup` accepts 5000, 500 or 100 sats. 5,000 sats pays for 1,000 metadata calls (5 sats),
+500 clean-markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or
+142 JS-renders (35 sats). Buyer page with QR code: https://satsforge.tail55ceab.ts.net/topup
+
+Top-up flow:
+1. POST /v1/topup with `{"amount_sats": 5000}` and no Authorization header. You get HTTP 402 with a top-up macaroon
+   and a BOLT-11 invoice (valid 300 seconds).
+2. Pay the invoice, then repeat the request with `Authorization: L402 <macaroon>:<preimage>` to activate the balance.
+3. Use the same header on any paid endpoint. Each HTTP 200 deducts that endpoint's price and returns
+   `X-L402-Balance-Remaining`. The macaroon is valid for 30 days.
+
+## Single-use L402 flow
+
+1. POST a paid endpoint without Authorization. You get HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`
+   and a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.
+2. Pay the BOLT-11 invoice and keep the 64-hex preimage.
+3. Retry with `Authorization: L402 <macaroon>:<preimage>`. On HTTP 200 the response includes `X-L402-Paid-Sats`.
+   Tokens are single-use, bound to one endpoint and price, and expire with the invoice.
+
+Fair billing: tokens, balances and free-tier slots are charged only on HTTP 200. Failed upstream calls are not charged.
+Invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the
+cap); an open invoice for the same IP, endpoint and amount is reused instead of creating a new one.
+
+## Free tier
+
+Every client IP gets 5 free light calls (metadata, Markdown, search, DNS/TLS) and 1 free render-extract call per
+24 hours. IPv4 is grouped by /32, IPv6 by /48. Global caps: 250 free calls per 24 hours, 50 free web searches per
+24 hours and 3 free calls per hour per target domain. Empty User-Agent or scripting agents (`curl/`,
+`python-requests/`, `go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include
+`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`. Invalid input and failed upstream calls
+do not consume a free call.
+
+## Discovery (free)
+
+- https://satsforge.tail55ceab.ts.net/llms.txt: this file.
+- https://satsforge.tail55ceab.ts.net/openapi.json: OpenAPI 3.1 schema with L402 security and 402 responses.
+- https://satsforge.tail55ceab.ts.net/.well-known/l402.json: L402 payment discovery (aliases /.well-known/x402,
+  /.well-known/x402.json).
+- https://satsforge.tail55ceab.ts.net/.well-known/mcp.json: MCP manifest (aliases /mcp.json, /.mcp.json).
+- https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json: MCP server card.
+- https://satsforge.tail55ceab.ts.net/.well-known/agent.json: A2A Agent Card (alias /.well-known/agent-card.json).
+- https://satsforge.tail55ceab.ts.net/.well-known/ai-plugin.json: AI plugin manifest.
+- https://satsforge.tail55ceab.ts.net/pricing: live sats and EUR price sheet (alias /api/pricing).
+- https://satsforge.tail55ceab.ts.net/v1/models: OpenAI-compatible tool catalog (alias /api/models).
+- https://satsforge.tail55ceab.ts.net/v1/topup: top-up information (GET is free).
+- https://satsforge.tail55ceab.ts.net/about: about, prices and public counters.
+- https://satsforge.tail55ceab.ts.net/economics: cost model, cash rule and public funnel counters.
+- https://satsforge.tail55ceab.ts.net/terms, /privacy, /legal: terms, privacy statement, fair billing and refunds.
+- https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
+
+## MCP server
+
+The repository ships `mcp_server.py` over stdio with five tools: `web_search`, `render_extract`, `clean_markdown`,
+`extract_metadata`, `dns_ssl_audit`. One-command start:
+`L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`.
+Set `L402_MCP_NWC_URL` for automatic payments, or `L402_MCP_AUTHORIZATION` to an active `L402 <macaroon>:<preimage>`
+to spend prepaid credit. The client verifies the BOLT-11 Bech32 checksum and amount before paying, enforces
+`L402_MCP_MAX_PRICE_SATS` and `L402_MCP_MAX_SESSION_SATS`, and does not follow redirects.
+
+## Notes and limits
+
+- Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys.
+  With no keys, search depends on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge.
+- Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated and DNS is pinned. HTML
+  parsing runs in a bounded process pool (2 workers, 4.0 s deadline, 1.5 MB input, selectors max 10 keys x 5).
+- `POST /v1/render-extract` uses sandboxed headless Chromium with isolated contexts, a per-session byte cap, worker,
+  SharedWorker, WebRTC and WebSocket blocks, and a fail-closed DOM size check.
+- The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Goal:
+  EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).
+- Privacy: no signup, no tracking cookies, no permanent IP storage. Terms apply: https://satsforge.tail55ceab.ts.net/terms

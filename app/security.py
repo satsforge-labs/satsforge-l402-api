@@ -21,6 +21,7 @@ import re
 import socket
 import ssl
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -212,9 +213,23 @@ class SafeResolver:
         self,
         timeout: float = 5.0,
         resolve_fn: Callable[[str, int], Any] | None = None,
+        *,
+        max_workers: int = 4,
     ) -> None:
         self._timeout = timeout
         self._resolve_fn = resolve_fn
+        # Bounded DNS worker pool: a burst of lookups can never spawn unbounded
+        # default-executor threads or block the event loop.
+        self._dns_executor = ThreadPoolExecutor(
+            max_workers=max(1, int(max_workers)), thread_name_prefix="l402-dns"
+        )
+
+    def close(self) -> None:
+        self._dns_executor.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _system_getaddrinfo(host: str, port: int) -> list[Any]:
+        return socket.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
 
     async def _lookup(self, host: str, port: int) -> list[str]:
         if self._resolve_fn is not None:
@@ -238,7 +253,7 @@ class SafeResolver:
         loop = asyncio.get_running_loop()
         try:
             infos = await asyncio.wait_for(
-                loop.getaddrinfo(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM),
+                loop.run_in_executor(self._dns_executor, self._system_getaddrinfo, host, port),
                 timeout=self._timeout,
             )
         except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -534,12 +549,22 @@ class SafeFetcher:
         headers: dict[str, str] | None = None,
         payload: dict[str, Any] | None = None,
     ) -> RawResponse:
-        """Call a public JSON API through the same DNS-pinned, SSRF-validated pool.
+        """Call a public JSON API through the same DNS-pinned, SSRF-validated pool."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await self._request_json_once(method, url, headers=headers, payload=payload)
+        except TimeoutError as exc:
+            raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
 
-        Redirects are not followed for API calls: the raw status is returned so the caller
-        can decide whether to fall back to another provider. Response size and time are
-        bounded like every other outbound fetch.
-        """
+    async def _request_json_once(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> RawResponse:
+        """Perform one bounded JSON request. Redirects are not followed."""
         verb = method.upper()
         if verb not in ("GET", "POST"):
             raise FetchError("Unsupported upstream request method.")
@@ -610,6 +635,14 @@ class SafeFetcher:
             raise FetchError("The upstream request failed.") from exc
 
     async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+        """Fetch a page with one hard deadline covering DNS, connect, redirects and body."""
+        try:
+            async with asyncio.timeout(self._timeout):
+                return await self._fetch_follow(url, require_html=require_html)
+        except TimeoutError as exc:
+            raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
+
+    async def _fetch_follow(self, url: str, *, require_html: bool = True) -> FetchedPage:
         target = parse_and_validate_url(url)
         redirects = 0
         while True:
@@ -657,3 +690,6 @@ class SafeFetcher:
 
     async def close(self) -> None:
         await self._pool.aclose()
+        close_resolver = getattr(self._resolver, "close", None)
+        if callable(close_resolver):
+            close_resolver()

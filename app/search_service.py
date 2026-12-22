@@ -1,8 +1,8 @@
 """SSRF-safe multi-provider live web search for POST /v1/web-search.
 
 Provider order in ``auto`` mode:
-1. Brave Search API (``BRAVE_SEARCH_API_KEY``), through the DNS-pinned SafeFetcher.
-2. Tavily Search API (``TAVILY_API_KEY``), through the DNS-pinned SafeFetcher.
+1. Tavily Search API (``TAVILY_API_KEY``), through the DNS-pinned SafeFetcher.
+2. Brave Search API (``BRAVE_SEARCH_API_KEY`` or ``BRAVE_API_KEY``), through the DNS-pinned SafeFetcher.
 3. DuckDuckGo Lite, then DuckDuckGo HTML, through the same SafeFetcher.
 
 The explicit backends ``duckduckgo_lite`` and ``duckduckgo_html`` keep their old
@@ -252,7 +252,7 @@ def parse_tavily_results(payload: Any, max_results: int) -> tuple[list[SearchHit
 class WebSearchService:
     """Run a live web search with automatic provider fallback.
 
-    In ``auto`` mode Brave is used when an API key is configured, then Tavily when its
+    In ``auto`` mode Tavily is used when its key is configured, then Brave when its
     key is configured, then DuckDuckGo Lite and DuckDuckGo HTML. An upstream HTTP
     429/5xx, a network error/timeout or an unusable response from one provider falls
     through to the next provider. Explicit DuckDuckGo backends keep the old
@@ -285,10 +285,10 @@ class WebSearchService:
 
     def _auto_providers(self) -> tuple[str, ...]:
         providers: list[str] = []
-        if self._brave_api_key:
-            providers.append("brave")
         if self._tavily_api_key:
             providers.append("tavily")
+        if self._brave_api_key:
+            providers.append("brave")
         providers.extend(DUCKDUCKGO_ORDER)
         return tuple(providers)
 

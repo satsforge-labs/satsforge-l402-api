@@ -8,8 +8,8 @@ Tools exposed to MCP clients:
 - extract_metadata(url)
 - dns_ssl_audit(domain)
 
-The API gives every client IP 5 free calls per rolling 24 hours. After that the
-client handles HTTP 402 automatically:
+The API gives every client IP 5 free light calls and 1 free render-extract call per
+rolling 24 hours. After that the client handles HTTP 402 automatically:
 - In demo mode it uses the demo_preimage returned in the 402 JSON body.
 - For real payments, set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string.
   L402_MCP_MAX_PRICE_SATS (default 100) caps what the client will pay per call and
@@ -17,8 +17,10 @@ client handles HTTP 402 automatically:
   Before any payment, the invoice itself is decoded as BOLT-11 and must be positive and
   match the endpoint price and both spend caps.
 
-Agents that make many calls can buy prepaid credit at POST /v1/topup (100, 500 or
-5,000 sats) and reuse one multi-use macaroon on any paid endpoint.
+Agents that make many calls can buy prepaid credit at POST /v1/topup (5,000, 500 or
+100 sats; 5,000 sats is recommended) and reuse one multi-use macaroon on any paid endpoint.
+Set L402_MCP_AUTHORIZATION to 'L402 <macaroon>:<preimage>' to spend that prepaid balance
+from MCP tool calls. The /topup page generates a ready-to-copy config.
 
 Environment:
     L402_API_BASE_URL       Base URL of the API (default: https://satsforge.tail55ceab.ts.net)
@@ -27,6 +29,7 @@ Environment:
     L402_MCP_MAX_SESSION_SATS Cumulative Lightning spend cap for the MCP session in sats
                             (default: 500, integer >= 0)
     L402_MCP_DEMO_PREIMAGE  Optional demo preimage override (normally taken from the 402 body)
+    L402_MCP_AUTHORIZATION  Optional prepaid header value 'L402 <macaroon>:<preimage>'
 """
 
 from __future__ import annotations
@@ -34,7 +37,6 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-import threading
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -42,6 +44,13 @@ import httpx
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
+from app.bolt11 import (
+    SessionSpendTracker,
+    decode_bolt11_amount_sats,
+    encode_bolt11,
+    parse_bolt11_amount_sats,
+    verify_bech32,
+)
 from app.catalog import ENDPOINTS_BY_PATH
 from app.errors import AppError
 from app.request_validation import prevalidate_paid_payload
@@ -60,76 +69,8 @@ DEFAULT_MAX_SESSION_SATS = 500
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
 _INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')
-_BOLT11_PREFIXES = ("lnbcrt", "lnbc", "lntb")
-_BOLT11_SAT_MULTIPLIERS = {"m": (100_000, 1), "u": (100, 1), "n": (1, 10), "p": (1, 10_000)}
-
-
-def decode_bolt11_amount_sats(invoice: str) -> int:
-    """Decode the human-readable BOLT-11 amount into exact satoshis.
-
-    Pure Python from scratch. Supports lnbc, lntb and lnbcrt with the BOLT-11
-    m (milli), u (micro), n (nano) and p (pico) BTC multipliers before the '1'
-    separator. Zero-amount invoices return 0. Malformed invoices, mixed-case
-    invoices and fractional sub-satoshi amounts raise ValueError.
-    """
-    if not isinstance(invoice, str) or not invoice:
-        raise ValueError("invoice must be a non-empty string.")
-    if len(invoice) > 8192:
-        raise ValueError("invoice is too long.")
-    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in invoice):
-        raise ValueError("invoice contains whitespace, control or non-ASCII characters.")
-    has_lower = any("a" <= ch <= "z" for ch in invoice)
-    has_upper = any("A" <= ch <= "Z" for ch in invoice)
-    if has_lower and has_upper:
-        raise ValueError("invoice mixes upper-case and lower-case letters.")
-    normalized = invoice.lower()
-    separator = normalized.rfind("1")
-    if separator <= 0:
-        raise ValueError("invoice is missing the '1' separator.")
-    hrp = normalized[:separator]
-    data = normalized[separator + 1 :]
-    if not data:
-        raise ValueError("invoice has no data part after the '1' separator.")
-
-    prefix = next((candidate for candidate in _BOLT11_PREFIXES if hrp.startswith(candidate)), None)
-    if prefix is None:
-        raise ValueError("invoice must start with lnbc, lntb or lnbcrt.")
-    amount_part = hrp[len(prefix) :]
-    if not amount_part:
-        return 0
-    # BOLT-11 data parts are alphanumeric; reject punctuation/obvious garbage before
-    # any wallet call. (The amount is still verified against the 402 and catalog.)
-    if not data.isalnum():
-        raise ValueError("invoice data part contains non-alphanumeric characters.")
-
-    multiplier = ""
-    digits_part = amount_part
-    if amount_part[-1].isalpha():
-        multiplier = amount_part[-1]
-        digits_part = amount_part[:-1]
-        if multiplier not in _BOLT11_SAT_MULTIPLIERS:
-            raise ValueError("invoice has an unsupported amount multiplier.")
-    if not digits_part or not digits_part.isascii() or not digits_part.isdigit():
-        raise ValueError("invoice has an invalid amount.")
-    if len(digits_part) > 20:
-        raise ValueError("invoice amount is too large.")
-    if digits_part.startswith("0"):
-        # A zero-amount invoice has an empty amount part before the '1' separator;
-        # an explicit "0" (with or without a multiplier) is malformed leading zeros.
-        raise ValueError("invoice amount has leading zeros.")
-
-    value = int(digits_part)
-    if not multiplier:
-        return value * 100_000_000
-    factor, divisor = _BOLT11_SAT_MULTIPLIERS[multiplier]
-    sats, remainder = divmod(value * factor, divisor)
-    if remainder:
-        raise ValueError("invoice amount is fractional and below one satoshi.")
-    return sats
-
-
-# Convenience alias for callers that prefer the parser name.
-parse_bolt11_amount_sats = decode_bolt11_amount_sats
+# The BOLT-11 decoder, Bech32 verifier and spend tracker live in app.bolt11 and are
+# re-exported here so existing imports keep working.
 
 
 def _non_negative_int(value: Any, default: int) -> int:
@@ -141,49 +82,6 @@ def _non_negative_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(0, parsed)
-
-
-class SessionSpendTracker:
-    """Thread-safe cumulative sats tracker with reservations for concurrent calls."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._spent_sats = 0
-        self._reserved_sats = 0
-
-    @property
-    def spent_sats(self) -> int:
-        with self._lock:
-            return self._spent_sats
-
-    @property
-    def reserved_sats(self) -> int:
-        with self._lock:
-            return self._reserved_sats
-
-    def reserve(self, amount_sats: int, max_session_sats: int) -> bool:
-        """Atomically reserve sats if spent + reserved + amount stays within the cap."""
-        if amount_sats <= 0:
-            return False
-        with self._lock:
-            if self._spent_sats + self._reserved_sats + amount_sats > max_session_sats:
-                return False
-            self._reserved_sats += amount_sats
-            return True
-
-    def release(self, amount_sats: int) -> None:
-        with self._lock:
-            self._reserved_sats = max(0, self._reserved_sats - amount_sats)
-
-    def commit(self, amount_sats: int) -> None:
-        with self._lock:
-            self._reserved_sats = max(0, self._reserved_sats - amount_sats)
-            self._spent_sats += amount_sats
-
-    def reset(self) -> None:
-        with self._lock:
-            self._spent_sats = 0
-            self._reserved_sats = 0
 
 
 # One tracker shared by all MCP tool calls for the lifetime of this stdio server process.
@@ -318,6 +216,7 @@ class L402Client:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         demo_preimage: str | None = None,
+        prepaid_authorization: str | None = None,
         nwc_url: str | None = None,
         max_price_sats: int | None = None,
         max_session_sats: int | None = None,
@@ -333,6 +232,11 @@ class L402Client:
         env_preimage = os.getenv("L402_MCP_DEMO_PREIMAGE") or None
         chosen_preimage = demo_preimage if demo_preimage is not None else env_preimage
         self.demo_preimage = _normalize_preimage(chosen_preimage, "environment") if chosen_preimage else None
+
+        raw_authorization = prepaid_authorization
+        if raw_authorization is None:
+            raw_authorization = os.getenv("L402_MCP_AUTHORIZATION") or None
+        self.prepaid_authorization = self._parse_prepaid_authorization(raw_authorization)
 
         env_nwc = os.getenv("L402_MCP_NWC_URL") or None
         self.nwc_url = nwc_url if nwc_url is not None else env_nwc
@@ -355,6 +259,26 @@ class L402Client:
         self.invoice_payer = invoice_payer
         self.timeout = float(timeout)
         self._transport = transport
+
+    @staticmethod
+    def _parse_prepaid_authorization(value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        raw = str(value).strip()
+        if raw.lower().startswith("l402 "):
+            raw = raw[5:].strip()
+        macaroon, separator, preimage = raw.partition(":")
+        if not separator or not macaroon or ":" in preimage:
+            raise ValueError(
+                "L402_MCP_AUTHORIZATION must be 'L402 <macaroon>:<64-hex-preimage>'."
+            )
+        try:
+            normalized_preimage = _normalize_preimage(preimage, "prepaid configuration")
+        except PaymentRequiredError as exc:
+            raise ValueError(
+                "L402_MCP_AUTHORIZATION must be 'L402 <macaroon>:<64-hex-preimage>'."
+            ) from exc
+        return f"L402 {macaroon}:{normalized_preimage}"
 
     @property
     def session_spent_sats(self) -> int:
@@ -484,9 +408,12 @@ class L402Client:
             raise ValueError("path must start with '/'")
         self._prevalidate_input(path, payload)
         url = f"{self.base_url}{path}"
+        request_headers = {"Accept": "application/json"}
+        if self.prepaid_authorization:
+            request_headers["Authorization"] = self.prepaid_authorization
         async with self._http_client() as client:
             try:
-                response = await client.post(url, json=payload, headers={"Accept": "application/json"})
+                response = await client.post(url, json=payload, headers=request_headers)
             except httpx.HTTPError as exc:
                 raise ApiError(f"Could not reach the API at {self.base_url} ({type(exc).__name__}).") from exc
 
@@ -497,6 +424,14 @@ class L402Client:
                 return data
             if response.status_code != 402:
                 raise ApiError(f"API request failed with {_describe_error(response)}.")
+
+            if self.prepaid_authorization:
+                detail = _safe_json_object(response) or {}
+                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else "payment_required"
+                raise PaymentRequiredError(
+                    f"Prepaid L402 token was not accepted (reason: {reason}). Buy a new balance at /topup "
+                    "and update L402_MCP_AUTHORIZATION."
+                )
 
             challenge = _extract_challenge(response)
             preimage = await self._obtain_preimage(challenge, path=path)
@@ -539,11 +474,12 @@ mcp = MCPServer(
         "'selectors' map (35 sats). clean_markdown returns clean LLM-ready Markdown, a title and word count for "
         "a public URL (10 sats). extract_metadata returns OpenGraph tags, JSON-LD, canonical URL, language and "
         "external links (5 sats). dns_ssl_audit returns DNS records (A, AAAA, MX, TXT, SPF, DMARC), TLS "
-        "certificate details and security findings for a domain (15 sats). Every client IP gets 5 free calls "
-        "per rolling 24 hours; after that, calls are paid with Bitcoin Lightning via L402 (HTTP 402). This MCP "
-        "server handles 402 automatically: demo mode uses demo_preimage; real payments use L402_MCP_NWC_URL "
-        "(Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Failed upstream calls are not charged. "
-        "Agents can also buy prepaid credit at POST /v1/topup (100, 500 or 5,000 sats) and reuse one macaroon."
+        "certificate details and security findings for a domain (15 sats). Every client IP gets 5 free light calls "
+        "and 1 free render-extract call per rolling 24 hours; after that, calls are paid with Bitcoin Lightning via "
+        "L402 (HTTP 402). This MCP server handles 402 automatically: demo mode uses demo_preimage; real payments "
+        "use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Failed upstream "
+        "calls are not charged. Agents can also buy prepaid credit at POST /v1/topup (5,000, 500 or 100 sats) and "
+        "reuse one macaroon, or set L402_MCP_AUTHORIZATION to spend an active prepaid balance."
     ),
 )
 
@@ -558,7 +494,7 @@ async def _call_paid(path: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @mcp.tool()
 async def clean_markdown(url: str) -> dict[str, Any]:
-    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402; the first 5 calls per IP every 24 hours are free).
+    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402; 5 free light calls per IP every 24 hours).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
@@ -568,7 +504,7 @@ async def clean_markdown(url: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def extract_metadata(url: str) -> dict[str, Any]:
-    """Fetch a public web page and extract OpenGraph tags, JSON-LD, canonical URL, language and external links (5 sats via L402; the first 5 calls per IP every 24 hours are free).
+    """Fetch a public web page and extract OpenGraph tags, JSON-LD, canonical URL, language and external links (5 sats via L402; 5 free light calls per IP every 24 hours).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
@@ -578,7 +514,7 @@ async def extract_metadata(url: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
-    """Search the live web and return ranked results with title, URL, snippet and rank (20 sats via L402; the first 5 calls per IP every 24 hours are free).
+    """Search the live web and return ranked results with title, URL, snippet and rank (20 sats via L402; 5 free light calls per IP every 24 hours).
 
     Args:
         query: Search query, 1-200 printable characters.
@@ -589,7 +525,7 @@ async def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
 
 @mcp.tool()
 async def render_extract(url: str, selectors: dict[str, str | list[str]] | None = None) -> dict[str, Any]:
-    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; the first 5 calls per IP every 24 hours are free).
+    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; 1 free render per IP every 24 hours).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
@@ -603,7 +539,7 @@ async def render_extract(url: str, selectors: dict[str, str | list[str]] | None 
 
 @mcp.tool()
 async def dns_ssl_audit(domain: str) -> dict[str, Any]:
-    """Audit a public domain's DNS records, SPF, DMARC and TLS certificate, returning a JSON security report (15 sats via L402; the first 5 calls per IP every 24 hours are free).
+    """Audit a public domain's DNS records, SPF, DMARC and TLS certificate, returning a JSON security report (15 sats via L402; 5 free light calls per IP every 24 hours).
 
     Args:
         domain: Bare public domain name without scheme, path or port, for example example.com.

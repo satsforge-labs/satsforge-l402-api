@@ -4,7 +4,7 @@ Two token kinds share the same wire format ``Authorization: L402 <macaroon>:<pre
 
 - Single-use token: bound to one endpoint and its price. It unlocks exactly one
   successful request.
-- Prepaid token: created by ``POST /v1/topup`` for 100, 500 or 5,000 sats. After
+- Prepaid token: created by ``POST /v1/topup`` for 5,000, 500 or 100 sats. After
   the invoice is paid and the token is activated, it can be reused on any paid
   endpoint. Each successful call deducts that endpoint's price from the balance.
 
@@ -119,6 +119,10 @@ class L402Service:
     @property
     def backend(self) -> LightningBackend:
         return self._backend
+
+    def now(self) -> int:
+        """Current Unix time in seconds using the configured clock."""
+        return int(self._now())
 
     def _create_macaroon(self, payment_id: str, caveats: dict[str, str]) -> str:
         macaroon = Macaroon(

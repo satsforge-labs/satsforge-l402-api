@@ -27,10 +27,10 @@ services:
       # process environment). Defaults mirror app/config.py so the stack also starts
       # in demo mode without a .env file.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://satsforge.tail55ceab.ts.net}
-      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_MODE: ${DEMO_MODE:-false}
       DEMO_PREIMAGE: ${DEMO_PREIMAGE:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
       L402_SECRET_KEY: ${L402_SECRET_KEY:-demo-only-insecure-secret-change-me-0000000000000000000000000000}
-      INVOICE_EXPIRY_SECONDS: ${INVOICE_EXPIRY_SECONDS:-600}
+      INVOICE_EXPIRY_SECONDS: ${INVOICE_EXPIRY_SECONDS:-300}
       LIGHTNING_PROVIDER: ${LIGHTNING_PROVIDER:-lnbits}
       LNBITS_URL: ${LNBITS_URL:-}
       LNBITS_INVOICE_KEY: ${LNBITS_INVOICE_KEY:-}
@@ -44,6 +44,14 @@ services:
       STATE_DB_PATH: /app/data/api_state.db
       FREE_CALLS_PER_WINDOW: ${FREE_CALLS_PER_WINDOW:-5}
       FREE_TIER_WINDOW_SECONDS: ${FREE_TIER_WINDOW_SECONDS:-86400}
+      FREE_GLOBAL_DAILY_LIMIT: ${FREE_GLOBAL_DAILY_LIMIT:-250}
+      FREE_WEB_SEARCH_DAILY_LIMIT: ${FREE_WEB_SEARCH_DAILY_LIMIT:-50}
+      FREE_DOMAIN_HOURLY_LIMIT: ${FREE_DOMAIN_HOURLY_LIMIT:-3}
+      FREE_RENDER_DAILY_LIMIT: ${FREE_RENDER_DAILY_LIMIT:-1}
+      MAX_OPEN_INVOICES_PER_IP: ${MAX_OPEN_INVOICES_PER_IP:-3}
+      MAX_INVOICES_PER_IP_PER_HOUR: ${MAX_INVOICES_PER_IP_PER_HOUR:-6}
+      MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-30}
+      INVOICE_CONCURRENCY: ${INVOICE_CONCURRENCY:-2}
       PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-2592000}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
@@ -67,12 +75,14 @@ services:
       RENDER_MAX_SESSION_BYTES: ${RENDER_MAX_SESSION_BYTES:-15000000}
       RENDER_MAX_CONCURRENCY: ${RENDER_MAX_CONCURRENCY:-2}
       RENDER_MAX_USES: ${RENDER_MAX_USES:-25}
-      # Multi-provider search: auto = Brave -> Tavily -> DuckDuckGo Lite -> DuckDuckGo HTML.
+      # Multi-provider search: auto = Tavily -> Brave -> DuckDuckGo Lite -> DuckDuckGo HTML.
       SEARCH_BACKEND: ${SEARCH_BACKEND:-auto}
-      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
     volumes:
-      - api_data:/app/data
+      # noexec,nosuid,nodev keeps the data volume from ever executing files.
+      - api_data:/app/data:noexec,nosuid,nodev
     expose:
       - "8000"
     ports:
@@ -83,10 +93,12 @@ services:
     # proxied bytes. These limits bound the whole container as a second layer.
     mem_limit: 768m
     pids_limit: 256
+    # ProcessPoolExecutor uses POSIX semaphores in /dev/shm; 64 MB is ample for two workers.
+    shm_size: 64m
     read_only: true
     tmpfs:
-      # Chromium needs writable scratch space. --disable-dev-shm-usage keeps it off /dev/shm.
-      - /tmp:size=64m,mode=1777
+      # Chromium needs writable scratch space. noexec,nosuid,nodev blocks execution from /tmp.
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:

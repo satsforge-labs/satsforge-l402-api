@@ -185,7 +185,14 @@ class AlbyNwcBackend:
 
     provider_name = "alby_nwc"
 
-    def __init__(self, nwc_url: str, *, sdk: Any | None = None, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        nwc_url: str,
+        *,
+        sdk: Any | None = None,
+        timeout_seconds: float = 10.0,
+        max_concurrent_invoices: int = 2,
+    ) -> None:
         if sdk is None:
             try:
                 sdk = importlib.import_module("nostr_sdk")
@@ -196,6 +203,7 @@ class AlbyNwcBackend:
             raise ValueError("NWC timeout must be a positive number of seconds.")
         self._timeout_seconds = timeout
         self._sdk = sdk
+        self._invoice_semaphore = asyncio.Semaphore(max(1, int(max_concurrent_invoices)))
         try:
             uri = sdk.NostrWalletConnectUri.parse(nwc_url)
             self._nwc = sdk.NostrWalletConnectBuilder(uri).build()
@@ -218,7 +226,8 @@ class AlbyNwcBackend:
             expiry=int(expiry_seconds),
         )
         try:
-            result = await asyncio.wait_for(self._nwc.make_invoice(request), timeout=self._timeout_seconds)
+            async with self._invoice_semaphore:
+                result = await asyncio.wait_for(self._nwc.make_invoice(request), timeout=self._timeout_seconds)
         except asyncio.TimeoutError as exc:
             await self._shutdown_client()
             logger.warning("NWC make_invoice timed out after %.1f seconds.", self._timeout_seconds)
@@ -272,5 +281,6 @@ def create_lightning_backend(settings: Settings) -> LightningBackend:
         return AlbyNwcBackend(
             settings.alby_nwc_url.get_secret_value().strip(),
             timeout_seconds=settings.nwc_timeout_seconds,
+            max_concurrent_invoices=settings.invoice_concurrency,
         )
     raise ValueError(f"Unsupported LIGHTNING_PROVIDER: {settings.lightning_provider!r}")
