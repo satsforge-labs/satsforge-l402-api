@@ -184,7 +184,78 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         PRIMARY KEY (day, metric, endpoint)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS metric_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at REAL NOT NULL,
+        metric TEXT NOT NULL,
+        endpoint TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_metric_events_created ON metric_events(created_at, metric)",
 )
+
+
+def _digest_block(
+    counts: dict[str, int], revenue_sats: int, revenue_by_endpoint: dict[str, int], rate: float
+) -> dict[str, Any]:
+    """Build one 24-hour or total block for the local revenue digest."""
+    total = int(revenue_sats)
+    return {
+        "free_calls": counts.get("free_call", 0),
+        "challenges_402": counts.get("challenge_402", 0),
+        "topup_invoices_created": counts.get("topup_invoice", 0),
+        "topup_activations": counts.get("topup_activation", 0),
+        "paid_calls": counts.get("paid_call", 0),
+        "revenue_sats": total,
+        "revenue_eur": round(sats_to_eur(total, rate), 4),
+        "revenue_sats_by_endpoint": dict(revenue_by_endpoint),
+        "revenue_share_by_endpoint": {
+            endpoint: round((sats / total) * 100.0, 2) if total > 0 else 0.0
+            for endpoint, sats in revenue_by_endpoint.items()
+        },
+    }
+
+
+def _build_revenue_digest(
+    report: dict[str, Any],
+    metric_totals: dict[str, int],
+    events_24h: dict[str, int],
+    revenue_24h_by_endpoint: dict[str, int],
+    active_balance: int,
+) -> dict[str, Any]:
+    """Compose the digest from existing report totals and the rolling event rows."""
+    funnel = report["conversion_funnel"]
+    last_revenue = sum(revenue_24h_by_endpoint.values())
+    total_block = {
+        "free_calls": funnel["free_calls"],
+        "challenges_402": funnel["challenges_402"],
+        "topup_invoices_created": metric_totals.get("topup_invoice", 0),
+        "topup_activations": funnel["prepaid_topup_activations"],
+        "paid_calls": funnel["first_paid_calls"],
+        "revenue_sats": report["total_sats"],
+        "revenue_eur": report["total_eur"],
+        "revenue_sats_by_endpoint": {
+            endpoint: int(entry["sats"]) for endpoint, entry in report["per_endpoint"].items()
+        },
+        "revenue_share_by_endpoint": dict(report["revenue_share_by_endpoint"]),
+    }
+    goal_exceeded = bool(report["goal_exceeded"])
+    return {
+        "window_hours": 24,
+        "last_24h": _digest_block(
+            events_24h, last_revenue, revenue_24h_by_endpoint, float(report["eur_rate"])
+        ),
+        "total": total_block,
+        "goal": {
+            "goal_eur": report["goal_eur"],
+            "goal_purpose": report["goal_purpose"],
+            "total_eur": report["total_eur"],
+            "distance_to_goal_eur": 0.0 if goal_exceeded else max(0.0, float(report["eur_remaining_to_goal"])),
+            "goal_exceeded": goal_exceeded,
+        },
+        "prepaid_concentration": {**report["prepaid_concentration"], "active_balance_sats": active_balance},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -569,10 +640,15 @@ class StateStore:
     @staticmethod
     def _increment_metric_in_tx(conn: sqlite3.Connection, metric: str, endpoint: str, now: float) -> None:
         day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        endpoint = endpoint or ""
         conn.execute(
             "INSERT INTO daily_metrics(day, metric, endpoint, count) VALUES(?, ?, ?, 1) "
             "ON CONFLICT(day, metric, endpoint) DO UPDATE SET count = count + 1",
-            (day, metric, endpoint or ""),
+            (day, metric, endpoint),
+        )
+        conn.execute(
+            "INSERT INTO metric_events(created_at, metric, endpoint) VALUES(?, ?, ?)",
+            (now, metric, endpoint),
         )
 
     def record_metric(self, metric: str, endpoint: str = "") -> None:
@@ -1223,6 +1299,7 @@ class StateStore:
                 conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
                 conn.execute("DELETE FROM rate_limits WHERE hit_at <= ?", (now - 86_400.0,))
                 conn.execute("DELETE FROM invalid_requests WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute("DELETE FROM metric_events WHERE created_at <= ?", (now - 7 * 86_400.0,))
 
         self._run("clean up expired transient rows", op)
 
@@ -1378,6 +1455,7 @@ class StateStore:
         rate = self._resolve_rate(btc_eur_rate)
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
             total = self._total_sats_in_tx(conn)
             total_eur = sats_to_eur(total, rate)
             payments = int(conn.execute("SELECT COUNT(*) AS count FROM payments").fetchone()["count"])
@@ -1405,7 +1483,7 @@ class StateStore:
             free_used = int(
                 conn.execute(
                     "SELECT COUNT(*) AS count FROM free_calls WHERE status = 'used' AND used_at > ?",
-                    (self._now() - float(self._free_window_seconds),),
+                    (now - float(self._free_window_seconds),),
                 ).fetchone()["count"]
             )
             outstanding_sats = int(prepaid["outstanding"])
@@ -1447,7 +1525,7 @@ class StateStore:
             balance_rows = conn.execute(
                 "SELECT balance_sats FROM prepaid_macaroons "
                 "WHERE balance_sats > 0 AND (expires_at IS NULL OR expires_at >= ?)",
-                (int(self._now()),),
+                (int(now),),
             ).fetchall()
             active_macaroons = len(balance_rows)
             active_balance = sum(int(row["balance_sats"]) for row in balance_rows)
@@ -1456,7 +1534,21 @@ class StateStore:
                 "active_macaroons": active_macaroons,
                 "largest_share_pct": round((largest_balance / active_balance) * 100.0, 2) if active_balance > 0 else 0.0,
             }
-            return {
+            cutoff_24h = now - 86_400.0
+            events_24h: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT metric, COUNT(*) AS n FROM metric_events WHERE created_at > ? GROUP BY metric",
+                (cutoff_24h,),
+            ):
+                events_24h[str(row["metric"])] = int(row["n"])
+            revenue_24h_by_endpoint: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT endpoint, COALESCE(SUM(amount_sats), 0) AS sats FROM payments "
+                "WHERE created_at > ? GROUP BY endpoint ORDER BY endpoint",
+                (cutoff_24h,),
+            ):
+                revenue_24h_by_endpoint[str(row["endpoint"])] = int(row["sats"])
+            report: dict[str, Any] = {
                 "database": str(self._db_path),
                 "payments": payments,
                 "total_sats": total,
@@ -1480,6 +1572,14 @@ class StateStore:
                 "revenue_share_by_endpoint": revenue_share_by_endpoint,
                 "prepaid_concentration": prepaid_concentration,
             }
+            report["digest"] = _build_revenue_digest(
+                report=report,
+                metric_totals=metric_totals,
+                events_24h=events_24h,
+                revenue_24h_by_endpoint=revenue_24h_by_endpoint,
+                active_balance=active_balance,
+            )
+            return report
 
         return self._run("build the revenue report", op)
 

@@ -4,7 +4,7 @@
 > DNS/TLS audits. Paid endpoints use Bitcoin Lightning L402 (HTTP 402) or prepaid credit.
 
 Base URL: https://satsforge.tail55ceab.ts.net
-Version: 1.1.3
+Version: 1.1.4
 
 ## Authentication
 
@@ -23,7 +23,8 @@ Free tier responses do not need a header but are limited per client network.
 
 `POST /v1/topup` accepts 5000, 500 or 100 sats. 5,000 sats pays for 1,000 metadata calls (5 sats),
 500 clean-markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or
-142 JS-renders (35 sats). Buyer page with QR code: https://satsforge.tail55ceab.ts.net/topup
+142 JS-renders (35 sats). Buyer page with QR code, 1-Minute Agent Quickstart and one-click header copy:
+https://satsforge.tail55ceab.ts.net/topup
 
 Top-up flow:
 1. POST /v1/topup with `{"amount_sats": 5000}` and no Authorization header. You get HTTP 402 with a top-up macaroon
@@ -35,7 +36,9 @@ Top-up flow:
 ## Single-use L402 flow
 
 1. POST a paid endpoint without Authorization. You get HTTP 402 with `WWW-Authenticate: L402 macaroon="...", invoice="..."`
-   and a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.
+   and a JSON body with `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at`, `instructions`
+   and `quick_topup` (`POST /v1/topup` with `{"amount_sats": 5000}`; 5,000 sats covers up to 1,000 calls
+   without one Lightning invoice per call).
 2. Pay the BOLT-11 invoice and keep the 64-hex preimage.
 3. Retry with `Authorization: L402 <macaroon>:<preimage>`. On HTTP 200 the response includes `X-L402-Paid-Sats`.
    Tokens are single-use, bound to one endpoint and price, and expire with the invoice. Verification is local:
@@ -55,8 +58,8 @@ prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` an
 TextPart `text` is that JSON object as a string. The bridge uses the same five tools, free tier, Fair Billing,
 validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats and `render_extract` is always paid. Free
 responses return a completed A2A Task and keep `X-Free-Calls-Remaining`. A 402 keeps `WWW-Authenticate` and returns a
-JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`) and
-`payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. Strict `extra="forbid"`,
+JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`),
+`quick_topup` and `payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. Strict `extra="forbid"`,
 null-byte/control-character rejection and fuzzing cooldown apply. The agent card points `url` at `/a2a` and lists
 `/v1/message:send` and `/v1/topup`.
 
@@ -87,7 +90,9 @@ upstream calls do not consume a free call.
 - https://satsforge.tail55ceab.ts.net/v1/topup: top-up information (GET is free).
 - https://satsforge.tail55ceab.ts.net/about and https://satsforge.tail55ceab.ts.net/economics: prices, cost model and public aggregate counters.
 - https://satsforge.tail55ceab.ts.net/terms, https://satsforge.tail55ceab.ts.net/privacy and https://satsforge.tail55ceab.ts.net/legal: terms, privacy statement, fair billing and refunds.
-- https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
+- https://satsforge.tail55ceab.ts.net/contact: project contact, security reporting (`/legal`, SECURITY.md) and discovery links.
+- https://satsforge.tail55ceab.ts.net/sitemap.xml: XML sitemap of public pages and discovery endpoints.
+- https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy and sitemap reference. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
 
 ## MCP server and reference agents
 
@@ -118,6 +123,7 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
 - Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
   buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and `/healthz`
   run SQLite `PRAGMA quick_check`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).
-- The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Goal:
-  EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).
+- The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Local
+  `python -m app.revenue --digest` prints last-24-hour and total counters, revenue share and prepaid concentration;
+  there is no public /metrics endpoint. Goal: EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).
 - Privacy: no signup, no tracking cookies, no permanent IP storage. Terms apply: https://satsforge.tail55ceab.ts.net/terms

@@ -105,6 +105,11 @@ def build_topup_page(settings: Settings) -> str:
   .status {{ margin: 10px 0; font-weight: 600; min-height: 1.5em; }}
   .ok {{ color: #0a6b2d; }}
   .err {{ color: #a01818; }}
+  .steps {{ margin: 8px 0 12px; padding-left: 20px; }}
+  .steps li {{ margin: 4px 0; }}
+  .quick-grid {{ display: grid; gap: 8px; margin-top: 12px; }}
+  .quick-grid strong {{ display: block; margin-top: 6px; }}
+  .quick-grid pre {{ margin: 4px 0 0; }}
   footer {{ margin-top: 32px; font-size: 0.85rem; color: #55554f; }}
 </style>
 </head>
@@ -113,6 +118,24 @@ def build_topup_page(settings: Settings) -> str:
   <h1>Top up prepaid credit</h1>
   <p>Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie.</p>
   <p class="muted">Recommended bundle: {hero_summary}</p>
+  <section class="card" id="quickstart">
+    <h2>1-Minute Agent Quickstart</h2>
+    <ol class="steps">
+      <li><strong>Human buyer:</strong> choose 5,000 sats below and scan the Lightning invoice QR code with any wallet.</li>
+      <li>Paste the 64-character preimage from the wallet to activate the prepaid balance.</li>
+      <li><strong>MCP, A2A or Python agent:</strong> copy the <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> header with one click and send it with each paid request.</li>
+    </ol>
+    <div class="quick-grid">
+      <div><strong>MCP</strong><pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
+      <div><strong>A2A</strong><pre id="quick-a2a">POST {base}/a2a
+Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
+      <div><strong>Python</strong><pre id="quick-python">headers = {{"Authorization": "L402 &lt;macaroon&gt;:&lt;preimage&gt;"}}</pre></div>
+    </div>
+    <div class="buttons">
+      <button type="button" id="copy-auth" disabled>Copy Authorization header</button>
+    </div>
+    <p class="muted" id="copy-status">Activate a balance to enable one-click copy of the full header.</p>
+  </section>
   <div class="card">
     <div class="buttons" id="amounts">
         {buttons_html}
@@ -158,6 +181,9 @@ def build_topup_page(settings: Settings) -> str:
   var preimageInput = document.getElementById("preimage");
   var activateBtn = document.getElementById("activate");
   var paymentStatusEl = document.getElementById("payment-status");
+  var copyAuthBtn = document.getElementById("copy-auth");
+  var copyStatusEl = document.getElementById("copy-status");
+  var HEADER_PLACEHOLDER = "L402 <macaroon>:<preimage>";
 
   function setStatus(text, css) {{
     statusEl.textContent = text || "";
@@ -166,6 +192,61 @@ def build_topup_page(settings: Settings) -> str:
 
   function stopPolling() {{
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+  }}
+
+  function setQuickstart(authValue) {{
+    var header = authValue || HEADER_PLACEHOLDER;
+    document.getElementById("quick-mcp").textContent = "L402_MCP_AUTHORIZATION=" + header;
+    document.getElementById("quick-a2a").textContent = "POST " + API_BASE + "/a2a\\nAuthorization: " + header;
+    document.getElementById("quick-python").textContent = 'headers = {{"Authorization": "' + header + '"}}';
+  }}
+
+  function resetResult() {{
+    document.getElementById("auth-header").textContent = "";
+    document.getElementById("curl-example").textContent = "";
+    document.getElementById("mcp-config").textContent = "";
+    setQuickstart(HEADER_PLACEHOLDER);
+    copyAuthBtn.disabled = true;
+    copyStatusEl.textContent = "Activate a balance to enable one-click copy of the full header.";
+    copyStatusEl.className = "muted";
+  }}
+
+  async function copyAuthorization() {{
+    var headerEl = document.getElementById("auth-header");
+    var value = headerEl ? headerEl.textContent : "";
+    if (!value) return;
+    var copied = false;
+    if (navigator.clipboard && window.isSecureContext) {{
+      try {{
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      }} catch (err) {{
+        copied = false;
+      }}
+    }}
+    if (!copied) {{
+      var helper = document.createElement("textarea");
+      helper.value = value;
+      helper.setAttribute("readonly", "");
+      helper.style.position = "absolute";
+      helper.style.left = "-9999px";
+      document.body.appendChild(helper);
+      try {{
+        helper.select();
+        copied = document.execCommand("copy") === true;
+      }} catch (err) {{
+        copied = false;
+      }} finally {{
+        document.body.removeChild(helper);
+      }}
+    }}
+    if (copied) {{
+      copyStatusEl.textContent = "Copied Authorization header.";
+      copyStatusEl.className = "muted ok";
+    }} else {{
+      copyStatusEl.textContent = "Copy failed. Select the header and copy it manually.";
+      copyStatusEl.className = "muted err";
+    }}
   }}
 
   async function refreshStatus() {{
@@ -188,6 +269,7 @@ def build_topup_page(settings: Settings) -> str:
     state = {{ amount: amount, macaroon: "", paymentHash: "", invoice: "", activated: false }};
     invoiceBox.hidden = true;
     resultBox.hidden = true;
+    resetResult();
     qrEl.textContent = "";
     preimageInput.value = "";
     activateBtn.disabled = true;
@@ -271,6 +353,10 @@ def build_topup_page(settings: Settings) -> str:
       var authValue = "L402 " + state.macaroon + ":" + preimage;
       document.getElementById("balance-line").textContent = "Balance active: " + remaining + " sats available.";
       document.getElementById("auth-header").textContent = "Authorization: " + authValue;
+      setQuickstart(authValue);
+      copyAuthBtn.disabled = false;
+      copyStatusEl.textContent = "Copy the header, then use it with MCP, A2A or Python.";
+      copyStatusEl.className = "muted";
       var bs = String.fromCharCode(92);
       var dq = String.fromCharCode(34);
       var sq = String.fromCharCode(39);
@@ -304,6 +390,7 @@ def build_topup_page(settings: Settings) -> str:
   }}
 
   activateBtn.addEventListener("click", activate);
+  copyAuthBtn.addEventListener("click", copyAuthorization);
   document.getElementById("amounts").addEventListener("click", function (event) {{
     var target = event.target.closest("button[data-amount]");
     if (!target) return;

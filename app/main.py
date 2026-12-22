@@ -41,6 +41,7 @@ from .discovery import (
     ABOUT_PATH,
     AGENT_CARD_ALIAS_PATH,
     AGENT_CARD_PATH,
+    CONTACT_PATH,
     ECONOMICS_PATH,
     L402_DISCOVERY_PATH,
     LEGAL_PATH,
@@ -51,6 +52,7 @@ from .discovery import (
     PRIVACY_PATH,
     ROBOTS_PATH,
     SERVER_CARD_PATH,
+    SITEMAP_PATH,
     TERMS_PATH,
     TOPUP_PAGE_PATH,
     X402_DISCOVERY_JSON_PATH,
@@ -58,6 +60,7 @@ from .discovery import (
     build_about,
     build_agent_card,
     build_ai_plugin,
+    build_contact,
     build_economics,
     build_legal,
     build_llms_txt,
@@ -69,9 +72,11 @@ from .discovery import (
     build_privacy,
     build_robots_txt,
     build_root_index,
+    build_sitemap,
     build_terms,
     build_topup_info,
     openapi_description,
+    prefers_html,
 )
 from .dns_ssl_service import DnsSslAuditor, SystemDnsClient
 from .errors import AppError
@@ -508,25 +513,20 @@ def create_app(
     async def about() -> dict[str, Any]:
         return build_about(settings, _cached_funnel())
 
-    def _wants_html(request: Request) -> bool:
-        accept = request.headers.get("accept", "").lower()
-        return "text/html" in accept and "application/json" not in accept
-
     def _document_response(request: Request, title: str, document: dict[str, Any]) -> Response:
-        if _wants_html(request):
+        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        if prefers_html(request.headers.get("accept")):
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+                "script-src 'none'; connect-src 'self'; frame-ancestors 'none'; "
+                "base-uri 'none'; form-action 'none'"
+            )
             return Response(
                 content=build_document_page(settings, title, document),
                 media_type="text/html; charset=utf-8",
-                headers={
-                    "Cache-Control": "no-store",
-                    "Content-Security-Policy": (
-                        "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                        "script-src 'none'; connect-src 'self'; frame-ancestors 'none'; "
-                        "base-uri 'none'; form-action 'none'"
-                    ),
-                },
+                headers=headers,
             )
-        return JSONResponse(content=document)
+        return JSONResponse(content=document, headers=headers)
 
     @app.get(ECONOMICS_PATH, tags=["discovery"], summary="Cost model, cash rule and revenue counters")
     @app.api_route(ECONOMICS_PATH, methods=["HEAD"], include_in_schema=False)
@@ -552,6 +552,11 @@ def create_app(
     @app.api_route(LEGAL_PATH, methods=["HEAD"], include_in_schema=False)
     async def legal(request: Request) -> Any:
         return _document_response(request, "Fair billing and refund policy", build_legal(settings))
+
+    @app.get(CONTACT_PATH, tags=["discovery"], summary="Project contact, security reporting and discovery links")
+    @app.api_route(CONTACT_PATH, methods=["HEAD"], include_in_schema=False)
+    async def contact(request: Request) -> Any:
+        return _document_response(request, "Contact", build_contact(settings))
 
     @app.get(TOPUP_PAGE_PATH, tags=["discovery"], summary="Prepaid top-up page with Lightning QR code")
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
@@ -609,6 +614,25 @@ def create_app(
     @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and agents")
     async def robots_txt() -> PlainTextResponse:
         return PlainTextResponse(build_robots_txt(settings), media_type="text/plain; charset=utf-8")
+
+    def _sitemap_response(*, include_body: bool = True) -> Response:
+        body = build_sitemap(settings).encode("utf-8")
+        headers = {"Cache-Control": "public, max-age=300"}
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="application/xml; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(SITEMAP_PATH, tags=["discovery"], summary="XML sitemap of public pages and discovery endpoints")
+    async def sitemap_xml() -> Response:
+        return _sitemap_response()
+
+    @app.api_route(SITEMAP_PATH, methods=["HEAD"], include_in_schema=False)
+    async def sitemap_xml_head() -> Response:
+        return _sitemap_response(include_body=False)
 
     @app.get(AGENT_CARD_PATH, tags=["discovery"], summary="A2A Agent Card")
     @app.get(AGENT_CARD_ALIAS_PATH, tags=["discovery"], summary="A2A Agent Card (alias)")
@@ -825,7 +849,7 @@ def create_app(
             "required": [
                 "error", "reason", "message", "endpoint", "method", "price_sats", "currency",
                 "payment_hash", "invoice", "macaroon", "expires_at", "expires_in_seconds",
-                "demo_mode", "discovery", "instructions",
+                "demo_mode", "discovery", "topup", "quick_topup", "instructions",
             ],
             "properties": {
                 "error": {"type": "string", "example": "payment_required"},
@@ -868,7 +892,24 @@ def create_app(
                         "terms": {"type": "string"},
                         "privacy": {"type": "string"},
                         "legal": {"type": "string"},
+                        "contact": {"type": "string"},
+                        "sitemap": {"type": "string"},
                         "health": {"type": "string"},
+                    },
+                },
+                "quick_topup": {
+                    "type": "object",
+                    "description": "Direct prepaid top-up request that avoids one Lightning invoice per call.",
+                    "required": ["method", "url", "body", "description"],
+                    "properties": {
+                        "method": {"type": "string", "example": "POST"},
+                        "url": {"type": "string", "format": "uri"},
+                        "body": {
+                            "type": "object",
+                            "properties": {"amount_sats": {"type": "integer", "example": 5000}},
+                            "required": ["amount_sats"],
+                        },
+                        "description": {"type": "string"},
                     },
                 },
                 "topup": {

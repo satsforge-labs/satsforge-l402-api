@@ -2,6 +2,21 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.4] - 2026-12-22
+
+### Crawlers, conversion and operator tooling
+- Added `GET` and `HEAD` `/sitemap.xml` (`application/xml`, `Cache-Control: public, max-age=300`) with the public pages and discovery endpoints; `/robots.txt` now lists `Sitemap: <PUBLIC_BASE_URL>/sitemap.xml`.
+- Added `GET` and `HEAD` `/contact` with JSON/HTML negotiation, the project issues URL, `/legal` and `SECURITY.md` security links and discovery links.
+- HTTP 402 JSON bodies on `/v1/*` (including `/v1/topup` challenges) and `/a2a` / `/v1/message:send` include `quick_topup` with `method: POST`, `url: <PUBLIC_BASE_URL>/v1/topup`, `body: {"amount_sats": 5000}` and a short explanation that 5,000 sats covers up to 1,000 calls without a new Lightning invoice per call. Prices stay 5/10/15/20/35 sats.
+- `/topup` adds a 1-Minute Agent Quickstart for QR-scan buyers and MCP/A2A/Python agents, with a one-click copy button for the `Authorization: L402 <macaroon>:<preimage>` header. It keeps the SHA-256 script hash CSP and loads no external assets.
+- `python -m app.revenue --digest` prints a compact last-24-hours and total summary: free calls, 402 challenges, top-up invoices, activations, paid calls, revenue in sats and EUR, distance to the EUR 15.00 goal, revenue share per endpoint and active prepaid concentration. There is no public `/metrics` endpoint.
+- Added local `metric_events` rows for rolling 24-hour digest counts (7-day retention); totals remain in `daily_metrics`.
+- Version 1.1.4 uses `app.__version__` as the central version source. README adds the Glama listing link; SECURITY.md and llms.txt are updated.
+
+### Tests
+- The OpenAI-compatible models test checks `abs(created - now) <= 2` to avoid a one-second boundary flake.
+- Added tests for `/sitemap.xml`, `/contact`, `quick_topup` on 402 responses, the `/topup` quickstart and CSP, `python -m app.revenue --digest`, and an A2A prepaid macaroon + key-rotation regression.
+
 ## [1.1.3] - 2026-12-22
 
 ### A2A JSON-RPC 2.0 bridge

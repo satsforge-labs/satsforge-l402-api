@@ -259,6 +259,21 @@ def topup_hero_bundle() -> dict[str, Any]:
     }
 
 
+def build_quick_topup(base_url: str) -> dict[str, Any]:
+    """Return the directly executable 5,000-sat prepaid top-up action for 402 responses."""
+    metadata = ENDPOINTS_BY_ID["extract-metadata"]
+    calls = topup_value_breakdown(HERO_TOPUP_SATS)[metadata.mcp_tool]
+    return {
+        "method": "POST",
+        "url": f"{base_url}{TOPUP_PATH}",
+        "body": {"amount_sats": HERO_TOPUP_SATS},
+        "description": (
+            f"One request for {HERO_TOPUP_SATS:,} sats covers up to {calls:,} calls "
+            f"(metadata at {metadata.price_sats} sats) and avoids waiting for a separate Lightning invoice per call."
+        ),
+    }
+
+
 def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
     """Human-readable sentence for the bundle value, shared by docs and pages."""
     labels = {

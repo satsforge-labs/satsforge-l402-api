@@ -140,7 +140,7 @@ class L402Agent:
             timeout=httpx.Timeout(90.0, connect=10.0),
             headers={
                 "Accept": "application/json",
-                "User-Agent": "l402-prepaid-agent/1.1.3",
+                "User-Agent": "l402-prepaid-agent/1.1.4",
             },
             transport=transport,
         )

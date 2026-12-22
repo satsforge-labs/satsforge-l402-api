@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from . import __version__
+
 # Fake values used ONLY while DEMO_MODE=true. Production startup rejects placeholder secrets.
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
 DEFAULT_L402_SECRET_KEY = "demo-only-insecure-secret-change-me-0000000000000000000000000000"
@@ -29,7 +31,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = "1.1.3"
+    api_version: str = __version__
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode

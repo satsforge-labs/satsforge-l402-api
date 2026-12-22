@@ -35,6 +35,7 @@ from .catalog import (
     TOPUP_PATH,
     TOPUP_SPEC,
     EndpointSpec,
+    build_quick_topup,
     topup_hero_bundle,
 )
 from .config import Settings
@@ -108,6 +109,7 @@ def build_payment_required_body(
             "hero_bundle": topup_hero_bundle(),
             "balance_header": "X-L402-Balance-Remaining",
         },
+        "quick_topup": build_quick_topup(base),
     }
     if challenge.kind == "prepaid":
         body["token_kind"] = "prepaid"
