@@ -34,7 +34,7 @@ Every client network gets 5 free light calls (shared across metadata, Markdown, 
 
 Single-use L402: call a paid endpoint without `Authorization` to get HTTP 402 with `WWW-Authenticate`, `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and a directly executable `quick_topup` action (`POST /v1/topup`, `{"amount_sats": 5000}`; up to 1,000 calls without one Lightning invoice per call). Pay the BOLT-11 invoice, then retry with `Authorization: L402 <macaroon>:<preimage>`. Each token works once and expires with its invoice. Verification is local: `SHA256(preimage) == payment_hash`. All rejected L402 credentials get the same HTTP 401 response.
 
-Prepaid credit: `POST /v1/topup` with `{"amount_sats": 5000}` returns a top-up macaroon and invoice. Pay it and repeat the request with `Authorization: L402 <topup-macaroon>:<preimage>` to activate the balance. Use the same header on any paid endpoint; every HTTP 200 deducts that endpoint's price and returns `X-L402-Balance-Remaining`. Activation also returns `X-L402-Paid-Sats`. Full buyer flow: `GET /topup`. Open invoices for the same IP, endpoint and amount are reused for 300 seconds; invoice slots are reserved atomically in SQLite before the Lightning call, stale pending slots are purged after 30 seconds and failed invoice creation removes its slot. Invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the cap).
+Prepaid credit: `POST /v1/topup` with `{"amount_sats": 5000}` returns a top-up macaroon and invoice. Pay it and repeat the request with `Authorization: L402 <topup-macaroon>:<preimage>` to activate the balance. Use the same header on any paid endpoint; every HTTP 200 deducts that endpoint's price and returns `X-L402-Balance-Remaining`. Activation also returns `X-L402-Paid-Sats`. Full buyer flow: `GET /topup`. At most 2 requests per prepaid macaroon run at the same time; a single-use token rejects a concurrent duplicate with HTTP 401. Open invoices for the same client network, endpoint and amount are reused for 300 seconds; invoice slots are reserved atomically in SQLite before the Lightning call, stale pending slots are purged after 30 seconds and failed invoice creation removes its slot. Invoice creation is capped at 3 open invoices per client network, 6 per client network per hour and 30 per hour globally (HTTP 429 above the cap).
 
 Key rotation: comma-separated verify-only keys in `L402_PREVIOUS_SECRET_KEYS` and revoked 8-hex key ids in `L402_REVOKED_KEY_IDS`; existing prepaid macaroons keep working during rotation. Optional LNbits (`LNBITS_URL` plus `LNBITS_API_KEY` or `LNBITS_INVOICE_KEY`) acts as backup for Alby NWC; after 3 consecutive NWC invoice failures a 60-second circuit breaker returns HTTP 503 with `Retry-After: 30` for new invoices while prepaid balances keep working.
 
@@ -98,18 +98,22 @@ starts at `/legal`; the XML sitemap is at `/sitemap.xml`.
 ## Security and limits
 
 - Outbound fetches allow only public `http`/`https` URLs on ports 80 and 443, at most 3 redirects, a 20:1
-  decompression ratio cap and a total deadline. Every DNS answer is validated and pinned. HTML parsing runs in a
+  decompression ratio cap and a total deadline. Every DNS answer is validated and pinned; NAT64 prefixes
+  (`64:ff9b::/96` and `64:ff9b:1::/48`) are always blocked. HTML parsing runs in a
   bounded process pool (2 workers, 4.0 s deadline, 1.5 MB input; fetch and render downloads abort at 1,500,000 bytes).
   URLs and domains are NFC-normalized; mixed-script IDNs, homographs and control characters are rejected. Scraped
   Markdown and metadata strip HTML comments, zero-width and bidi characters, hidden DOM nodes (including `opacity:0`
   and transparent text) and fake tool/system delimiters (including bracket role tags and XML-style context/instruction
   tags).
 - `render-extract` uses a pooled sandboxed headless Chromium with isolated contexts, a 6-second deadline, at most 2
-  parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, no charge), a per-session proxy byte cap, a
-  256 MB JS heap, image/media/font aborts, blocked `blob:`/`filesystem:`/`javascript:`/`mailto:`/`tel:` schemes,
-  window.open/popup creation, worker/SharedWorker/WebRTC/WebSocket/sendBeacon/prefetch blocks and a fail-closed CDP
-  `page.content()` DOM size check (1,500,000 bytes). Every Chromium request, including loopback, passes through the validating proxy
-  without a proxy bypass list. Timed-out extraction workers are killed immediately. The browser recycles after 25 renders.
+  parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, no charge), a 15 MB per-session proxy byte
+  cap, a 256 KiB outbound request cap (`RENDER_MAX_OUTBOUND_BYTES`), a 256 MB JS heap, image/media/font aborts, blocked
+  `blob:`/`filesystem:`/`javascript:`/`mailto:`/`tel:` schemes, window.open/popup creation, worker/SharedWorker/WebRTC/
+  WebSocket/sendBeacon/prefetch blocks and a fail-closed CDP `page.content()` DOM size check (1,500,000 bytes). Every
+  Chromium request, including loopback, passes through the validating proxy without a proxy bypass list. The request
+  guard pins each validated public `(host, port)` IP and the proxy connects to that IP without a second DNS lookup;
+  `Alt-Svc` response headers are stripped. Timed-out extraction workers are killed immediately. The browser recycles
+  after 25 renders.
 - Proxy headers are used only when `TRUST_PROXY_HEADERS=true` and the socket peer is loopback/private. The single
   configured `TRUSTED_PROXY_HEADER` is read and `X-Forwarded-For` uses the hop at `TRUSTED_PROXY_HOPS` from the right.
   Tailscale CGNAT hops (`100.64.0.0/10`) are skipped only behind a local/private peer.

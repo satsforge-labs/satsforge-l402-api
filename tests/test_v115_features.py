@@ -201,7 +201,7 @@ def test_item4_atomic_invoice_slots_quota_promotion_and_migration(tmp_path: Path
     }
     store.save_challenge(record, pending_id=first.pending_id)
     rows = sqlite3.connect(str(db_path)).execute(
-        "SELECT payment_id, status FROM challenges WHERE client_ip = ?", ("203.0.113.9",)
+        "SELECT payment_id, status FROM challenges WHERE client_ip = ?", ("203.0.113.0/24",)
     ).fetchall()
     assert rows == [("pay-1", "open")]
     reused = store.reserve_invoice_slot(

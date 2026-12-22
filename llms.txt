@@ -46,8 +46,10 @@ Top-up flow:
    A successful single-use 200 includes `X-L402-Topup-Hint`; 5,000 sats of prepaid credit is cheaper for repeated calls.
 
 Fair billing: tokens, balances and free-tier slots are charged only on HTTP 200. Failed upstream calls are not charged.
-Invoice creation is capped at 3 open invoices per IP, 6 per IP per hour and 30 per hour globally (HTTP 429 above the
-cap); an open invoice for the same IP, endpoint and amount is reused instead of creating a new one. After 3
+Invoice creation is capped at 3 open invoices per client network (IPv4 /24, IPv6 /48), 6 per network per hour and 30
+per hour globally (HTTP 429 above the cap); an open invoice for the same network, endpoint and amount is reused
+instead of creating a new one. At most 2 requests per prepaid macaroon run concurrently; a concurrent duplicate of a
+single-use token gets HTTP 401. After 3
 consecutive NWC invoice failures a 60-second breaker returns HTTP 503 + `Retry-After: 30` for new invoices while
 prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` and `L402_REVOKED_KEY_IDS`.
 
@@ -117,7 +119,7 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
   on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge. More than 5 upstream 502/504
   failures from one network in 10 minutes trigger an HTTP 429 cooldown (15 s up to 300 s).
 - Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated (max 3 hops) and DNS is
-  pinned; compression ratios above 20:1 are rejected. HTML parsing runs in a bounded process pool (2 workers, 4.0 s
+  pinned; NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) are blocked; compression ratios above 20:1 are rejected. HTML parsing runs in a bounded process pool (2 workers, 4.0 s
   deadline, 1.5 MB input; fetch and render downloads abort at 1,500,000 bytes). Extracted Markdown and metadata strip
   HTML comments, zero-width/bidi characters, hidden DOM nodes (opacity:0, transparent text) and fake tool/system
   delimiters (bracket role tags and XML context/instruction/prompt/observation tags). Selectors allow at most 6
@@ -127,7 +129,9 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
   parallel renders, a 2-second queue timeout (503 `Retry-After: 5`), a per-session byte cap, image/media/font aborts,
   blocked OOB schemes, window.open popups, worker, SharedWorker, WebRTC and WebSocket blocks, sendBeacon/prefetch
   removal and a fail-closed DOM size check. Every browser request including loopback passes through the validating
-  proxy without a bypass list. Timed-out extraction workers are killed immediately. The browser recycles every 25 renders.
+  proxy without a bypass list; the guard and proxy share a pinned public IP cache (no second DNS lookup), `Alt-Svc`
+  headers are stripped and outbound request bytes are capped at 256 KiB per session. Timed-out extraction workers are
+  killed immediately. The browser recycles every 25 renders.
 - Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
   buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and `/healthz`
   run SQLite `PRAGMA quick_check`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).

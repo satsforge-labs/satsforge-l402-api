@@ -5,9 +5,11 @@ Every browser network request is checked twice:
 1. ``BrowserRequestGuard`` runs inside a Playwright route handler and validates the
    request URL and its DNS answers before the request can leave the browser.
 2. ``SafeBrowserProxy`` is the local HTTP/CONNECT proxy a browser context is pointed
-   at. It re-resolves every target and connects only to a validated public IP. Plain
-   HTTP port 80 is forwarded only through the inspecting HTTP handler. CONNECT tunnels
-   are allowed only to port 443 (HTTPS), never to port 80 or any other port.
+   at. It connects only to validated public IPs, reusing the request guard's per-session
+   pinned IP cache for targets that were already checked and falling back to the
+   validating resolver only for uncached targets. Plain HTTP port 80 is forwarded only
+   through the inspecting HTTP handler. CONNECT tunnels are allowed only to port 443
+   (HTTPS), never to port 80 or any other port.
 
 Hardening added in v1.1.1:
 
@@ -20,6 +22,11 @@ Hardening added in v1.1.1:
 - Every byte relayed for one render session (both directions) is counted. When the
   cumulative total exceeds ``max_session_bytes`` (``RENDER_MAX_SESSION_BYTES``) the
   proxy marks the session as exceeded and closes the sockets immediately.
+- Outbound request bytes are also capped separately at ``max_outbound_bytes``
+  (``RENDER_MAX_OUTBOUND_BYTES``, 256 KiB by default) on plain HTTP and CONNECT.
+- The request guard and proxy share a per-session ``(host, port) -> IP`` pin cache so
+  the proxy connects to the exact public address validated for that request instead
+  of resolving the hostname a second time.
 
 Hardening added in v1.1.2:
 
@@ -35,7 +42,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .errors import AppError, HostResolutionError
-from .security import SafeResolver, validate_target
+from .security import SafeResolver, is_ip_blocked, validate_target
 
 logger = logging.getLogger("app.render")
 
@@ -45,6 +52,7 @@ _PROXY_ALLOWED_PORTS = frozenset({80, 443})
 _CONNECT_ALLOWED_PORTS = frozenset({443})
 _STREAM_CHUNK = 65_536
 DEFAULT_MAX_SESSION_BYTES = 15_000_000
+DEFAULT_MAX_OUTBOUND_BYTES = 262_144
 
 # Hop-by-hop headers that are never forwarded to a plain HTTP upstream. Headers named in
 # the client's Connection header are removed as well.
@@ -60,6 +68,9 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "expect",
     }
 )
+# Response-only hop-by-hop headers plus HTTP/3 discovery, which Chromium would otherwise
+# try to upgrade to over UDP outside the validated TCP proxy path.
+_STRIPPED_RESPONSE_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({"alt-svc"})
 
 
 # ---------------------------------------------------------------------------
@@ -67,11 +78,23 @@ _HOP_BY_HOP_HEADERS = frozenset(
 # ---------------------------------------------------------------------------
 
 
+def _validated_cache_key(host: str, port: int) -> tuple[str, int]:
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    return normalized.rstrip("."), int(port)
+
+
 class BrowserRequestGuard:
     """Validate every browser request URL against the SSRF host and IP blocklist."""
 
-    def __init__(self, resolver: SafeResolver) -> None:
+    def __init__(
+        self,
+        resolver: SafeResolver,
+        validated_ips: dict[tuple[str, int], str] | None = None,
+    ) -> None:
         self._resolver = resolver
+        self._validated_ips = validated_ips if validated_ips is not None else {}
 
     async def check_http_url(self, url: str) -> tuple[bool, str]:
         """Return (allowed, reason) for a document, sub-resource, XHR or redirect URL."""
@@ -86,11 +109,14 @@ class BrowserRequestGuard:
         except AppError as exc:
             return False, exc.error_code
         try:
-            await self._resolver.resolve_public_ips(target.host, target.port)
+            ip = await self._resolver.resolve_public_ip(target.host, target.port)
         except AppError as exc:
             return False, exc.error_code
         except HostResolutionError:
             return False, "host_unresolved"
+        if is_ip_blocked(ip):
+            return False, "ssrf_blocked"
+        self._validated_ips[_validated_cache_key(target.host, target.port)] = ip
         return True, "ok"
 
 
@@ -112,15 +138,23 @@ class SafeBrowserProxy:
         *,
         connect_timeout: float = 5.0,
         max_session_bytes: int = DEFAULT_MAX_SESSION_BYTES,
+        max_outbound_bytes: int = DEFAULT_MAX_OUTBOUND_BYTES,
+        validated_ips: dict[tuple[str, int], str] | None = None,
     ) -> None:
         self._resolver = resolver
         self._connect_timeout = float(connect_timeout)
         limit = int(max_session_bytes)
         if limit <= 0:
             raise ValueError("max_session_bytes must be positive.")
+        outbound_limit = int(max_outbound_bytes)
+        if outbound_limit <= 0:
+            raise ValueError("max_outbound_bytes must be positive.")
         self._max_session_bytes = limit
+        self._max_outbound_bytes = outbound_limit
         self._bytes_relayed = 0
+        self._outbound_bytes_relayed = 0
         self._exceeded = False
+        self._validated_ips = validated_ips if validated_ips is not None else {}
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -143,6 +177,18 @@ class SafeBrowserProxy:
     @property
     def max_session_bytes(self) -> int:
         return self._max_session_bytes
+
+    @property
+    def max_outbound_bytes(self) -> int:
+        return self._max_outbound_bytes
+
+    @property
+    def outbound_bytes_relayed(self) -> int:
+        return self._outbound_bytes_relayed
+
+    def set_validated_ips(self, validated_ips: dict[tuple[str, int], str]) -> None:
+        """Share the request guard's per-session (host, port) -> public IP pin cache."""
+        self._validated_ips = validated_ips
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(
@@ -179,6 +225,18 @@ class SafeBrowserProxy:
             return False
         return True
 
+    def _account_outbound(self, size: int) -> bool:
+        """Count client-to-upstream bytes. Returns False when the outbound cap is exceeded."""
+        if size <= 0:
+            return not self._exceeded
+        if self._exceeded:
+            return False
+        self._outbound_bytes_relayed += size
+        if self._outbound_bytes_relayed > self._max_outbound_bytes:
+            self._exceeded = True
+            return False
+        return True
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         if task is not None:
@@ -203,6 +261,13 @@ class SafeBrowserProxy:
     async def _resolve_public(self, host: str, port: int) -> str | None:
         if port not in _PROXY_ALLOWED_PORTS:
             return None
+        key = _validated_cache_key(host, port)
+        cached = self._validated_ips.get(key)
+        if cached is not None:
+            if isinstance(cached, str) and not is_ip_blocked(cached):
+                return cached
+            # Fail closed on a malformed or private cache entry; resolve again safely.
+            self._validated_ips.pop(key, None)
         try:
             return await self._resolver.resolve_public_ip(host, port)
         except (AppError, HostResolutionError):
@@ -256,14 +321,18 @@ class SafeBrowserProxy:
         except Exception:
             pass
 
-    async def _pump(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Relay bytes in one direction until EOF, error or the session byte limit."""
+    async def _pump(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, outbound: bool = False
+    ) -> None:
+        """Relay bytes in one direction until EOF, error or a session/outbound cap."""
         try:
             while True:
                 chunk = await reader.read(_STREAM_CHUNK)
                 if not chunk:
                     break
                 if not self._account(len(chunk)):
+                    break
+                if outbound and not self._account_outbound(len(chunk)):
                     break
                 writer.write(chunk)
                 await writer.drain()
@@ -282,7 +351,7 @@ class SafeBrowserProxy:
         upstream_writer: asyncio.StreamWriter,
     ) -> None:
         tasks = [
-            asyncio.create_task(self._pump(client_reader, upstream_writer)),
+            asyncio.create_task(self._pump(client_reader, upstream_writer, outbound=True)),
             asyncio.create_task(self._pump(upstream_reader, client_writer)),
         ]
         try:
@@ -370,11 +439,12 @@ class SafeBrowserProxy:
         *,
         size_error: str,
         incomplete_error: str,
+        outbound: bool = False,
     ) -> bool:
         """Relay one chunked HTTP body (request or response). False when over budget."""
         while True:
             line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
-            if not self._account(len(line)):
+            if not self._account(len(line)) or (outbound and not self._account_outbound(len(line))):
                 return False
             writer.write(line)
             await writer.drain()
@@ -388,7 +458,9 @@ class SafeBrowserProxy:
             if size == 0:
                 while True:
                     trailer = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
-                    if not self._account(len(trailer)):
+                    if not self._account(len(trailer)) or (
+                        outbound and not self._account_outbound(len(trailer))
+                    ):
                         return False
                     writer.write(trailer)
                     await writer.drain()
@@ -399,7 +471,7 @@ class SafeBrowserProxy:
                 chunk = await asyncio.wait_for(reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT)
                 if not chunk:
                     raise _PlainHttpError(incomplete_error)
-                if not self._account(len(chunk)):
+                if not self._account(len(chunk)) or (outbound and not self._account_outbound(len(chunk))):
                     return False
                 writer.write(chunk)
                 await writer.drain()
@@ -420,6 +492,7 @@ class SafeBrowserProxy:
                 upstream_writer,
                 size_error="Invalid chunk size.",
                 incomplete_error="Incomplete request body.",
+                outbound=True,
             )
         if content_length is not None and content_length > 0:
             remaining = content_length
@@ -429,7 +502,7 @@ class SafeBrowserProxy:
                 )
                 if not chunk:
                     raise _PlainHttpError("Incomplete request body.")
-                if not self._account(len(chunk)):
+                if not self._account(len(chunk)) or not self._account_outbound(len(chunk)):
                     return False
                 upstream_writer.write(chunk)
                 await upstream_writer.drain()
@@ -486,7 +559,7 @@ class SafeBrowserProxy:
                 normalized = name.strip().lower()
                 if not normalized:
                     continue
-                if normalized in _HOP_BY_HOP_HEADERS or normalized in connection_tokens:
+                if normalized in _STRIPPED_RESPONSE_HEADERS or normalized in connection_tokens:
                     continue
                 if normalized == "content-length":
                     for token in value.split(","):
@@ -601,7 +674,7 @@ class SafeBrowserProxy:
         except _PlainHttpError:
             await self._send_error(writer, 400, "Bad Request")
             return
-        if not self._account(len(request_head)):
+        if not self._account(len(request_head)) or not self._account_outbound(len(request_head)):
             await self._send_error(writer, 502, "Bad Gateway")
             return
         try:

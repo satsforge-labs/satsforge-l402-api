@@ -75,8 +75,9 @@ services:
       RENDER_QUEUE_TIMEOUT_SECONDS: ${RENDER_QUEUE_TIMEOUT_SECONDS:-2}
       RENDER_WAIT_UNTIL: ${RENDER_WAIT_UNTIL:-networkidle}
       RENDER_MAX_HTML_BYTES: ${RENDER_MAX_HTML_BYTES:-1500000}
-      # Per-render proxy byte cap (15 MB), warm browser pool size and recycle threshold.
+      # Per-render proxy byte cap (15 MB), outbound request cap (256 KiB), warm browser pool size and recycle threshold.
       RENDER_MAX_SESSION_BYTES: ${RENDER_MAX_SESSION_BYTES:-15000000}
+      RENDER_MAX_OUTBOUND_BYTES: ${RENDER_MAX_OUTBOUND_BYTES:-262144}
       RENDER_MAX_CONCURRENCY: ${RENDER_MAX_CONCURRENCY:-2}
       RENDER_MAX_USES: ${RENDER_MAX_USES:-25}
       # Multi-provider search: auto = Tavily -> Brave -> DuckDuckGo Lite -> DuckDuckGo HTML.

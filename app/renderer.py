@@ -13,11 +13,13 @@ Security layers
    limits, no local DNS resolution, no QUIC/HTTP3, no DNS prefetch, no background
    networking and no non-proxied WebRTC UDP traffic.
 4. Every render session gets its own local validating proxy (``SafeBrowserProxy``) wired
-   to its ``BrowserContext``: it re-resolves each CONNECT/HTTP target, connects only to a
-   validated public IP on port 80 or 443, forces ``Connection: close`` for plain HTTP and
-   caps the total bytes relayed for that session (``RENDER_MAX_SESSION_BYTES``). Chromium
-   uses no proxy bypass list, so loopback literals are proxied and validated like any
-   other target.
+   to its ``BrowserContext``: it connects only to a validated public IP on port 80 or 443,
+   reusing the request guard's pinned IP cache and resolving through the validating
+   resolver only for uncached targets. `Alt-Svc` response headers are stripped, plain
+   HTTP forces ``Connection: close``, outbound request bytes are capped at 256 KiB
+   (``RENDER_MAX_OUTBOUND_BYTES``) and the total relayed bytes are capped for that
+   session (``RENDER_MAX_SESSION_BYTES``). Chromium uses no proxy bypass list, so
+   loopback literals are proxied and validated like any other target.
 5. A Playwright route guard checks every document, sub-resource and redirect request
    against the same blocklist before it leaves the browser. Media streams and obvious
    streaming audio/video extensions are aborted immediately to protect the 768 MB
@@ -278,8 +280,10 @@ class PlaywrightRenderer:
                 r,
                 connect_timeout=settings.fetch_connect_timeout_seconds,
                 max_session_bytes=settings.render_max_session_bytes,
+                max_outbound_bytes=settings.render_max_outbound_bytes,
             )
         )
+        self._popup_tasks: set[asyncio.Task[Any]] = set()
         self._pool_lock = asyncio.Lock()
         # Hard product cap: at most 2 parallel renders per process.
         self._semaphore = asyncio.Semaphore(min(2, max(1, int(settings.render_max_concurrency))))
@@ -497,9 +501,11 @@ class PlaywrightRenderer:
                     pass
 
             try:
-                asyncio.get_running_loop().create_task(close_popup())
+                task = asyncio.get_running_loop().create_task(close_popup())
             except RuntimeError:
-                pass
+                return
+            self._popup_tasks.add(task)
+            task.add_done_callback(self._popup_tasks.discard)
 
         try:
             on("page", handle_page)
@@ -607,8 +613,13 @@ class PlaywrightRenderer:
         timeout: float,
     ) -> RenderedPage:
         started = time.monotonic()
-        guard = BrowserRequestGuard(self._resolver)
+        pinned_ips: dict[tuple[str, int], str] = {}
+        guard = BrowserRequestGuard(self._resolver, pinned_ips)
         proxy = self._proxy_factory(self._resolver)
+        share_pins = getattr(proxy, "set_validated_ips", None)
+        if not callable(share_pins):
+            raise RenderUnavailableError("The browser proxy cannot share the validated IP cache.")
+        share_pins(pinned_ips)
         await proxy.start()
         context: Any = None
         browser: Any = None

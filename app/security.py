@@ -44,6 +44,8 @@ from .errors import (
 
 ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+NAT64_WELL_KNOWN_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+NAT64_LOCAL_USE_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 
 BLOCKED_HOSTNAMES = frozenset(
@@ -72,6 +74,10 @@ _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True unless the address is a normal, globally routable unicast address."""
     if isinstance(ip, ipaddress.IPv6Address):
+        # NAT64 translates IPv4 destinations, including private ones, inside IPv6 space.
+        # RFC 6052 well-known and RFC 8215 local-use prefixes are never valid outbound targets.
+        if ip in NAT64_WELL_KNOWN_NETWORK or ip in NAT64_LOCAL_USE_NETWORK:
+            return True
         mapped = ip.ipv4_mapped
         if mapped is not None:
             return _is_blocked_ip(mapped)

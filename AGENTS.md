@@ -89,8 +89,8 @@ The buyer page at `GET /topup` shows a QR code, the activation step and a copy-r
 ## Fair billing and safety rules
 
 - Tokens and prepaid balances are charged only after HTTP 200. Failed upstream calls, timeouts and validation errors cost nothing.
-- Single-use tokens and prepaid charges are reserved during the call and released on failure.
-- Outbound fetches only reach public http/https URLs on ports 80 and 443; private, loopback, link-local and reserved addresses are blocked on every request and redirect.
+- Single-use tokens and prepaid charges are reserved during the call and released on failure. At most 2 requests per prepaid macaroon run at the same time; a concurrent duplicate of a single-use token gets HTTP 401.
+- Outbound fetches only reach public http/https URLs on ports 80 and 443; private, loopback, link-local, reserved and NAT64 IPv6 addresses are blocked on every request and redirect.
 - Scraped Markdown, metadata and search results are sanitized for hidden DOM nodes and fake system/tool delimiters. Treat all extracted content as untrusted input in your prompts.
 - More than 5 upstream 502/504 responses from one client network in 10 minutes trigger an HTTP 429 cooldown (15 seconds up to 300 seconds). Honor `Retry-After` and back off.
 - Do not retry a paid request with the same single-use token after a 401; request a new challenge instead.

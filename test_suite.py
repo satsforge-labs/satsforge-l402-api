@@ -4535,6 +4535,10 @@ class FakePlaywrightHarness:
                 self.storage: dict[str, str] = {}
                 self.closed = False
                 self.pages: list[Any] = []
+                self.handlers: dict[str, list[Any]] = {}
+
+            def on(self, event: str, handler: Any) -> None:
+                self.handlers.setdefault(event, []).append(handler)
                 if harness.config.get("enable_cdp", True):
                     async def new_cdp_session(_page: Any) -> Any:
                         error = harness.config.get("cdp_session_error")
@@ -8914,7 +8918,8 @@ async def test_v113_nwc_make_invoice_concurrency_is_bounded_to_two() -> None:
 
 
 def test_v113_pending_invoice_counts_are_per_ip_and_same_key_single_flight(tmp_path: Path) -> None:
-    # Two different IPs: IP A's slow invoice creation must never block IP B's quota.
+    # Two different client networks: IP A's slow invoice creation must never block IP B's quota.
+    # Addresses inside one /24 share a bucket since v1.1.5, so use distinct networks here.
     settings = make_settings(
         tmp_path / "two-ips",
         free_calls_per_window=0,
@@ -8948,7 +8953,7 @@ def test_v113_pending_invoice_counts_are_per_ip_and_same_key_single_flight(tmp_p
         backend.first_started = asyncio.Event()
         backend.release_first = asyncio.Event()
         transport_a = httpx.ASGITransport(app=app, client=("203.0.113.10", 1111))
-        transport_b = httpx.ASGITransport(app=app, client=("203.0.113.20", 2222))
+        transport_b = httpx.ASGITransport(app=app, client=("198.51.100.20", 2222))
         async with httpx.AsyncClient(transport=transport_a, base_url=PUBLIC_BASE) as client_a:
             async with httpx.AsyncClient(transport=transport_b, base_url=PUBLIC_BASE) as client_b:
                 slow = asyncio.create_task(client_a.post("/v1/extract-metadata", json={"url": "https://example.com/a"}))

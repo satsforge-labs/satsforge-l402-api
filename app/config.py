@@ -72,7 +72,8 @@ class Settings(BaseSettings):
     # Legacy compatibility only: render is always paid and the effective limit is 0.
     free_render_daily_limit: int = Field(default=0, ge=0, le=100)
 
-    # Invoice anti-flooding: per-IP open/unsettled invoices, hourly invoices per IP and
+    # Invoice anti-flooding: per client network (IPv4 /24, IPv6 /48) open/unsettled invoices,
+    # hourly invoices per client network and
     # globally, plus the NWC make_invoice concurrency limit.
     max_open_invoices_per_ip: int = Field(default=3, ge=1, le=100)
     max_invoices_per_ip_per_hour: int = Field(default=6, ge=1, le=1000)
@@ -113,6 +114,8 @@ class Settings(BaseSettings):
     render_max_html_bytes: int = Field(default=1_500_000, ge=65_536, le=10_000_000)
     # Hard cap on all bytes relayed by the per-render validating proxy (request + response).
     render_max_session_bytes: int = Field(default=15_000_000, ge=1, le=200_000_000)
+    # Hard cap on client-to-upstream request bytes per render session (256 KiB default).
+    render_max_outbound_bytes: int = Field(default=262_144, ge=1024, le=10_000_000)
     # Maximum concurrent render sessions against the pooled warm Chromium browser.
     render_max_concurrency: int = Field(default=2, ge=1, le=2)
     # Recycled Chromium browser process after this many BrowserContexts (hard max 25).

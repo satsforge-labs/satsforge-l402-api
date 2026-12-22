@@ -191,11 +191,12 @@ def openapi_description(settings: Settings) -> str:
         "`X-L402-Balance-Remaining`. A prepaid macaroon is valid until `expires_at` (default 30 days). "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
         f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
-        "IP, endpoint and amount is reused instead of creating a new one; invoice slots are reserved atomically "
-        "in SQLite before the Lightning call, pending slots older than 30 seconds are purged and failed invoice "
-        "creation removes its slot. Invoice creation is limited to "
-        f"{settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new "
-        f"invoices per hour per IP and {settings.max_invoices_global_per_hour} new invoices per hour globally "
+        "client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one; "
+        "invoice slots are reserved atomically in SQLite before the Lightning call, pending slots older than "
+        "30 seconds are purged and failed invoice creation removes its slot. Invoice creation is limited to "
+        f"{settings.max_open_invoices_per_ip} open invoices per client network, "
+        f"{settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and "
+        f"{settings.max_invoices_global_per_hour} new invoices per hour globally "
         "(HTTP 429 when exceeded).\n\n"
         "## L402 payment flow (single-use token)\n"
         "1. Send the request with JSON body and no `Authorization` header. The API replies with HTTP 402, "
@@ -244,7 +245,7 @@ def openapi_description(settings: Settings) -> str:
         "- Maximum request body: 1 MiB. Burst rate limits use per-client buckets (IPv4 /32; IPv6 /48). "
         "Free-tier and fuzzing/abuse limits use network blocks (IPv4 /24; IPv6 /48).\n"
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
-        "link-local and reserved addresses are blocked before every request and on every redirect "
+        "link-local, reserved and NAT64 IPv6 addresses are blocked before every request and on every redirect "
         "(DNS pinning prevents rebinding). The whole fetch (DNS, connect, redirects and body) has a hard "
         "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline and a 1.5 MB input "
         "cap. The fetch and search endpoints do not execute JavaScript.\n"
@@ -253,7 +254,9 @@ def openapi_description(settings: Settings) -> str:
         "2-second queue timeout (HTTP 503 with `Retry-After: 5`). Image, media and font requests are aborted, "
         "as are blob/filesystem/javascript/mailto/tel schemes, sendBeacon, prefetch links and WebSockets. "
         "Every browser request goes through a local proxy that checks the URL and pins the validated public "
-        "IP, including loopback without a Chromium proxy bypass; redirect chains are capped at 3 hops and "
+        "IP, including loopback without a Chromium proxy bypass; the request guard and proxy share the "
+        "pinned IP cache without a second DNS lookup, Alt-Svc headers are stripped and outbound request "
+        "bytes are capped at 256 KiB per session; redirect chains are capped at 3 hops and "
         "the browser recycles after 25 renders. Selectors are limited to 5 keys and 3 selectors per key "
         "(15 total), at most 6 combinator segments and 3 attribute brackets per selector; nested "
         ":has()/:not() pseudo-selectors are rejected. Extracted Markdown and metadata strip HTML comments, "
@@ -405,8 +408,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
             "- Free-tier and fuzzing/abuse limits group IPv4 clients by /24 and IPv6 clients by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
-            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
-            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new invoices per hour per IP and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same IP, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts, a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`) and a 256 KiB outbound request cap (`RENDER_MAX_OUTBOUND_BYTES`). Every request goes through a validating proxy with a shared pinned IP cache and `Alt-Svc` stripped. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
+            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same network, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
             "## Fair billing",
@@ -1312,8 +1315,8 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
             {
                 "heading": "IP addresses",
                 "text": (
-                    "Client IP addresses are processed transiently for per-IP burst rate limiting and invoice-abuse "
-                    "limits. Free-tier and schema-fuzzing limits store only network buckets: IPv4 /24 and IPv6 /48. "
+                    "Client IP addresses are processed transiently for per-IP burst rate limiting. Invoice quotas, "
+                    "free-tier and schema-fuzzing limits store only network buckets: IPv4 /24 and IPv6 /48. "
                     "Free-tier rows keep that network bucket for the 24-hour free-tier window and invoice challenge "
                     "rows for 1 hour; a periodic cleanup task deletes expired rows. IP addresses are not stored "
                     "permanently, and Uvicorn access logging is disabled. The application writes one structured "
@@ -1385,7 +1388,7 @@ def build_legal(settings: Settings) -> dict[str, Any]:
                 "heading": "Invoices and expiry",
                 "text": (
                     f"Lightning invoices expire after {settings.invoice_expiry_seconds} seconds. A still-open "
-                    "invoice for the same IP, endpoint and amount is reused instead of creating a new one."
+                    "invoice for the same client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one."
                 ),
             },
             {

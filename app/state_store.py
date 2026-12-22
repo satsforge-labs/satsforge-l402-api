@@ -502,6 +502,17 @@ class StateStore:
                             conn.execute("DROP TABLE challenges_legacy")
                             for index_statement in _CHALLENGES_INDEX_STATEMENTS:
                                 conn.execute(index_statement)
+                        # Normalize legacy raw client IP values to their /24 or /48 network bucket.
+                        for challenge_row in conn.execute(
+                            "SELECT payment_id, client_ip FROM challenges WHERE client_ip != ''"
+                        ).fetchall():
+                            raw_bucket = str(challenge_row["client_ip"])
+                            normalized_bucket = normalize_network_ip(raw_bucket)
+                            if normalized_bucket and normalized_bucket != raw_bucket:
+                                conn.execute(
+                                    "UPDATE challenges SET client_ip = ? WHERE payment_id = ?",
+                                    (normalized_bucket, str(challenge_row["payment_id"])),
+                                )
                         conn.execute(
                             "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint "
                             "ON free_calls(fingerprint, status, created_at)"
@@ -1388,8 +1399,8 @@ class StateStore:
     def reusable_challenge(
         self, *, client_ip: str, endpoint: str, amount_sats: int, kind: str
     ) -> dict[str, Any] | None:
-        """Return an open, unexpired challenge for the same IP, endpoint and amount."""
-        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        """Return an open, unexpired challenge for the same client network, endpoint and amount."""
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
         now_epoch = int(self._now())
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
@@ -1409,7 +1420,7 @@ class StateStore:
         pending_global_hour: int = 0,
     ) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds) for creating a new invoice."""
-        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
 
         def op(conn: sqlite3.Connection) -> tuple[bool, int]:
             return self._invoice_quota_in_tx(
@@ -1467,7 +1478,7 @@ class StateStore:
         quotas are checked and a pending row is inserted before the Lightning backend
         is called. All workers share the same SQLite WAL state.
         """
-        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
         max_open = max(1, int(max_open))
         max_per_ip_hour = max(1, int(max_per_ip_hour))
         max_global_hour = max(1, int(max_global_hour))
@@ -1518,7 +1529,7 @@ class StateStore:
 
     def save_challenge(self, record: dict[str, Any], *, pending_id: str | None = None) -> None:
         """Persist a freshly created invoice challenge, promoting its pending slot."""
-        bucket = normalize_client_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
+        bucket = normalize_network_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
 
         def op(conn: sqlite3.Connection) -> None:
             now = self._now()
@@ -1561,6 +1572,11 @@ class StateStore:
                         ),
                     ).rowcount
                     if updated:
+                        return
+                    if pending_id is not None:
+                        # The reserved pending slot was purged after 30 seconds (or deleted on
+                        # failure). A late Lightning response must not create an untracked
+                        # open row above the quota; reject the promotion instead of inserting.
                         return
                 conn.execute(
                     "INSERT OR REPLACE INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "

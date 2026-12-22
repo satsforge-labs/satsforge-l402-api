@@ -419,6 +419,16 @@ def _target_domain(spec: EndpointSpec, body: bytes) -> str:
     return host
 
 
+class _PrepaidGate:
+    """Per-payment in-process concurrency gate for prepaid tokens."""
+
+    __slots__ = ("semaphore", "users")
+
+    def __init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(2)
+        self.users = 0
+
+
 class L402Middleware:
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
@@ -439,6 +449,10 @@ class L402Middleware:
         self._invoice_lock = asyncio.Lock()
         # In-process coalescing only; all invoice quotas and pending slots live in SQLite.
         self._inflight_invoices: dict[tuple[str, str, int, str], asyncio.Event] = {}
+        # Bounded in-process gates: prepaid tokens run at most two handlers per payment_id
+        # and a single-use payment_id is rejected while another request still owns it.
+        self._prepaid_gates: dict[str, _PrepaidGate] = {}
+        self._single_use_active: set[str] = set()
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -530,7 +544,7 @@ class L402Middleware:
             429,
             {
                 "error": "invoice_rate_limited",
-                "message": "Too many open or new Lightning invoices from this IP address. Retry later.",
+                "message": "Too many open or new Lightning invoices from this client network. Retry later.",
                 "retry_after_seconds": retry,
             },
             headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
@@ -1164,10 +1178,29 @@ class L402Middleware:
         if not token.valid:
             await self._send_unauthorized(scope, receive, send)
             return
+        payment_id = token.payment_id or ""
         if token.kind == "prepaid":
-            await self._handle_prepaid_paid(scope, receive, send, spec, token)
+            gate = self._prepaid_gates.get(payment_id)
+            if gate is None:
+                gate = _PrepaidGate()
+                self._prepaid_gates[payment_id] = gate
+            gate.users += 1
+            try:
+                async with gate.semaphore:
+                    await self._handle_prepaid_paid(scope, receive, send, spec, token)
+            finally:
+                gate.users -= 1
+                if gate.users == 0 and self._prepaid_gates.get(payment_id) is gate:
+                    self._prepaid_gates.pop(payment_id, None)
             return
-        await self._handle_single_use_paid(scope, receive, send, spec, token)
+        if payment_id in self._single_use_active:
+            await self._send_unauthorized(scope, receive, send)
+            return
+        self._single_use_active.add(payment_id)
+        try:
+            await self._handle_single_use_paid(scope, receive, send, spec, token)
+        finally:
+            self._single_use_active.discard(payment_id)
 
     async def _handle_single_use_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
