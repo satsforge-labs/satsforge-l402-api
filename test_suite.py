@@ -5540,7 +5540,7 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     assert card.headers["content-type"].startswith("application/json")
     assert data["name"] == "SatsForge L402 Web Tools API"
     assert data["version"] == "1.1.3"
-    assert data["url"] == PUBLIC_BASE
+    assert data["url"] == f"{PUBLIC_BASE}/a2a"
     assert data["provider"] == {
         "organization": "SatsForge Labs",
         "url": "https://github.com/satsforge-labs/satsforge-l402-api",

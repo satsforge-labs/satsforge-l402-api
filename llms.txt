@@ -48,6 +48,18 @@ cap); an open invoice for the same IP, endpoint and amount is reused instead of 
 consecutive NWC invoice failures a 60-second breaker returns HTTP 503 + `Retry-After: 30` for new invoices while
 prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` and `L402_REVOKED_KEY_IDS`.
 
+## A2A JSON-RPC 2.0 bridge
+
+`POST /a2a` (alias `POST /v1/message:send`) accepts JSON-RPC 2.0 envelopes with `message/send`, `tasks/send`,
+`tools/call` or a direct tool name. DataPart data is a flat JSON object such as `{"tool":"clean_markdown","url":"..."}`;
+TextPart `text` is that JSON object as a string. The bridge uses the same five tools, free tier, Fair Billing,
+validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats and `render_extract` is always paid. Free
+responses return a completed A2A Task and keep `X-Free-Calls-Remaining`. A 402 keeps `WWW-Authenticate` and returns a
+JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`) and
+`payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. Strict `extra="forbid"`,
+null-byte/control-character rejection and fuzzing cooldown apply. The agent card points `url` at `/a2a` and lists
+`/v1/message:send` and `/v1/topup`.
+
 ## Free tier
 
 Every client network gets 5 free light calls (metadata, Markdown, search, DNS/TLS) per 24 hours. IPv4 networks are
@@ -68,6 +80,7 @@ upstream calls do not consume a free call.
 - https://satsforge.tail55ceab.ts.net/.well-known/mcp.json: MCP manifest (aliases /mcp.json, /.mcp.json).
 - https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json: MCP server card.
 - https://satsforge.tail55ceab.ts.net/.well-known/agent.json: A2A Agent Card (alias /.well-known/agent-card.json).
+- https://satsforge.tail55ceab.ts.net/a2a: A2A JSON-RPC 2.0 bridge (alias https://satsforge.tail55ceab.ts.net/v1/message:send).
 - https://satsforge.tail55ceab.ts.net/.well-known/ai-plugin.json: AI plugin manifest.
 - https://satsforge.tail55ceab.ts.net/pricing: live sats and EUR price sheet (alias /api/pricing).
 - https://satsforge.tail55ceab.ts.net/v1/models: OpenAI-compatible tool catalog (alias /api/models).

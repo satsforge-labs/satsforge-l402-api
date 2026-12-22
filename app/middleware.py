@@ -19,6 +19,14 @@ from pymacaroons import Macaroon
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
+from .a2a import (
+    A2A_PATHS,
+    A2AEndpointBridge,
+    A2ARequestError,
+    A2AResponseBridge,
+    parse_a2a_request,
+    send_jsonrpc_response,
+)
 from .billing import BillingState, build_billing_send_wrapper
 from .catalog import (
     ENDPOINTS_BY_PATH,
@@ -596,12 +604,22 @@ class L402Middleware:
     # Entry point
     # ------------------------------------------------------------------
 
+    async def _call_downstream_app(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        bridge = scope.get("a2a_endpoint_bridge")
+        if bridge is not None:
+            await bridge(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
+        if method == "POST" and path in A2A_PATHS:
+            await self._handle_a2a(scope, receive, send, path)
+            return
         if method == TOPUP_SPEC.method and path == TOPUP_SPEC.path:
             await self._handle_topup(scope, receive, send)
             return
@@ -610,6 +628,45 @@ class L402Middleware:
             await self.app(scope, receive, send)
             return
         await self._handle_paid(scope, receive, send, spec)
+
+    # ------------------------------------------------------------------
+    # A2A JSON-RPC 2.0 bridge: POST /a2a and POST /v1/message:send
+    # ------------------------------------------------------------------
+
+    async def _handle_a2a(
+        self, scope: dict[str, Any], receive: Any, send: Any, path: str
+    ) -> None:
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        try:
+            a2a_request = parse_a2a_request(body, endpoint_path=path)
+        except A2ARequestError as exc:
+            scope["l402_auth"] = "a2a"
+            scope["l402_context"] = f"a2a_error:{exc.code}"
+            await send_jsonrpc_response(
+                scope, receive, send, exc.status_code, exc.payload(), headers={"Cache-Control": "no-store"}
+            )
+            return
+        settings = self._service.settings
+        bridge = A2AResponseBridge(send, request=a2a_request, settings=settings)
+        endpoint_bridge = A2AEndpointBridge(self.app, request=a2a_request, settings=settings)
+        # Route the canonical tool body through the same paid endpoint, free tier,
+        # Fair Billing wrapper, validators and service function as POST /v1/*.
+        # The inner scope keeps the outer request path intact for logs and errors.
+        inner_scope = dict(scope)
+        inner_scope["path"] = a2a_request.spec.path
+        inner_scope["raw_path"] = a2a_request.spec.path.encode("ascii")
+        inner_scope["a2a_original_path"] = path
+        inner_scope["a2a_endpoint_bridge"] = endpoint_bridge
+        try:
+            await self._handle_paid(
+                inner_scope, _replay_body(a2a_request.arguments_body), bridge, a2a_request.spec
+            )
+        finally:
+            for key in ("l402_auth", "l402_context"):
+                if key in inner_scope:
+                    scope[key] = inner_scope[key]
 
     # ------------------------------------------------------------------
     # Prepaid top-up: POST /v1/topup
@@ -966,7 +1023,7 @@ class L402Middleware:
             ),
         )
         try:
-            await self.app(scope, _replay_body(body), send_wrapper)
+            await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
                 self._release_free_safely(reservation.reservation_id)
@@ -1107,7 +1164,7 @@ class L402Middleware:
             ),
         )
         try:
-            await self.app(scope, _replay_body(body), send_wrapper)
+            await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
                 self._release_token_safely(payment_id)
@@ -1222,7 +1279,7 @@ class L402Middleware:
             ),
         )
         try:
-            await self.app(scope, _replay_body(body), send_wrapper)
+            await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
                 self._release_prepaid_hold_safely(hold_id)

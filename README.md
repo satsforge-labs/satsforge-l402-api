@@ -40,6 +40,10 @@ Key rotation: comma-separated verify-only keys in `L402_PREVIOUS_SECRET_KEYS` an
 Fair billing: tokens and prepaid balances are reserved during the request and charged only on HTTP 200. Failed
 upstream calls leave the token or balance untouched. Single-use tokens return `X-L402-Paid-Sats` on success.
 
+## A2A JSON-RPC 2.0 bridge
+
+`POST /a2a` and `POST /v1/message:send` accept JSON-RPC 2.0 envelopes with method `message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart is `{"kind":"data","data":{"tool":"clean_markdown","url":"..."}}` (legacy `type` alias and omitted `kind` are accepted); TextPart `text` is that inner payload object as a JSON string. Requests route through the same five services, free tier, Fair Billing, validators and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats and `render_extract` is always paid. HTTP 402 keeps `WWW-Authenticate: L402 macaroon="...", invoice="..."` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended, `/topup`) and `payment_options`; retry the same request with `Authorization: L402 <macaroon>:<preimage>`. `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) points `url` at `/a2a` and lists `/v1/message:send` and `/v1/topup` plus all five skills.
+
 ## MCP server
 
 One-command start from a clone (Python 3.11+; the Docker image uses Python 3.14; run `pip install -r requirements.txt` once):
@@ -103,8 +107,10 @@ refunds). Contact: `https://github.com/satsforge-labs/satsforge-l402-api/issues`
   Tailscale CGNAT hops (`100.64.0.0/10`) are skipped only behind a local/private peer.
 - Responses carry a strict CSP (API: `default-src 'none'`; HTML pages: no inline scripts except a SHA-256 hash on
   `/topup`), HSTS on HTTPS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`;
-  `/v1/*` and 402 responses use `Cache-Control: no-store`. Request models forbid unknown fields and duplicate JSON
-  keys; control characters are rejected. Unexpected errors return `{"error": "internal_error", "request_id": "..."}`.
+  `/v1/*`, `/a2a`, `/v1/message:send` and 402 responses use `Cache-Control: no-store`. Request models, the A2A
+  envelope and tool arguments forbid unknown fields and duplicate JSON keys; null bytes and control characters are
+  rejected. A2A invalid requests share the fuzzing cooldown, and output is sanitized for indirect prompt injection.
+  Unexpected errors return `{"error": "internal_error", "request_id": "..."}`.
 - State lives in shared SQLite in WAL mode with `BEGIN IMMEDIATE` transactions, including the rate limiter and free
   tier. Startup runs `PRAGMA quick_check`, takes a verified hot-backup into `data/backups/` and repeats every 6 hours
   (last 14 kept). `/healthz` also runs `PRAGMA quick_check`. Preimages, wallet secrets and raw request headers are

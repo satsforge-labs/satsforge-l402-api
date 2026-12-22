@@ -18,6 +18,14 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic_core import PydanticSerializationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .a2a import (
+    A2A_METHODS,
+    A2A_MESSAGE_SEND_PATH,
+    A2A_PATH,
+    A2A_PATHS,
+    build_a2a_payment_error_openapi_schema,
+    build_a2a_request_openapi_schema,
+)
 from .catalog import (
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
@@ -140,6 +148,10 @@ def _configure_logging() -> None:
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
     _logging_configured = True
+
+
+def _request_log_path(request: Request) -> str:
+    return str(request.scope.get("a2a_original_path") or request.url.path)
 
 
 def create_app(
@@ -340,7 +352,7 @@ def create_app(
 
     @app.exception_handler(RecursionError)
     async def recursion_error_handler(request: Request, exc: RecursionError) -> JSONResponse:
-        logger.warning("RecursionError while processing %s %s", request.method, request.url.path)
+        logger.warning("RecursionError while processing %s %s", request.method, _request_log_path(request))
         return JSONResponse(
             status_code=422,
             content={
@@ -352,7 +364,7 @@ def create_app(
 
     @app.exception_handler(PydanticSerializationError)
     async def serialization_error_handler(request: Request, exc: PydanticSerializationError) -> JSONResponse:
-        logger.warning("Serialization error while processing %s %s", request.method, request.url.path)
+        logger.warning("Serialization error while processing %s %s", request.method, _request_log_path(request))
         return JSONResponse(
             status_code=422,
             content={
@@ -364,7 +376,7 @@ def create_app(
 
     @app.exception_handler(ExtractionTimeoutError)
     async def extraction_timeout_handler(request: Request, exc: ExtractionTimeoutError) -> JSONResponse:
-        logger.warning("Extraction deadline exceeded on %s %s", request.method, request.url.path)
+        logger.warning("Extraction deadline exceeded on %s %s", request.method, _request_log_path(request))
         return JSONResponse(
             status_code=504,
             content={
@@ -381,7 +393,7 @@ def create_app(
             "Unhandled error request_id=%s while processing %s %s: %s",
             request_id,
             request.method,
-            request.url.path,
+            _request_log_path(request),
             type(exc).__name__,
             exc_info=True,
         )
@@ -742,6 +754,27 @@ def create_app(
         return DnsSslReport.model_validate(report)
 
     @app.post(
+        A2A_PATH,
+        tags=["paid"],
+        summary="A2A JSON-RPC 2.0 bridge (L402)",
+        description=(
+            "JSON-RPC 2.0 bridge for A2A agents. Accepts message/send, tasks/send, tools/call or a direct "
+            "tool name with DataPart or TextPart input and runs the same five L402 tools, free tier and "
+            "Fair Billing rules as /v1/*. HTTP 402 carries a JSON-RPC -32002 error with L402 fields."
+        ),
+    )
+    @app.post(
+        A2A_MESSAGE_SEND_PATH,
+        tags=["paid"],
+        summary="A2A message/send bridge (L402)",
+        description="Alias of POST /a2a for A2A message/send JSON-RPC 2.0 requests.",
+    )
+    async def a2a_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        # L402Middleware handles /a2a and /v1/message:send before routing. The route exists
+        # so the endpoints and L402 security requirement appear in the OpenAPI schema.
+        raise HTTPException(status_code=500, detail="A2A requests are handled by the payment layer.")
+
+    @app.post(
         TOPUP_PATH,
         tags=["paid"],
         summary=f"Prepaid credit top-up ({format_topup_amounts()} sats)",
@@ -889,6 +922,33 @@ def create_app(
             responses["503"] = {
                 "description": "Lightning backend or state database temporarily unavailable.",
             }
+
+        a2a_error_schema = build_a2a_payment_error_openapi_schema(payment_required_schema["properties"])
+        for a2a_path in A2A_PATHS:
+            a2a_operation = paths.get(a2a_path, {}).get("post")
+            if not isinstance(a2a_operation, dict):
+                continue
+            a2a_operation["security"] = [{"L402": []}]
+            a2a_operation["x-a2a-protocol"] = "JSON-RPC 2.0"
+            a2a_operation["x-a2a-methods"] = list(A2A_METHODS)
+            a2a_operation["requestBody"] = {
+                "required": True,
+                "content": {"application/json": {"schema": build_a2a_request_openapi_schema()}},
+            }
+            a2a_responses = a2a_operation.setdefault("responses", {})
+            a2a_responses["402"] = {
+                "description": "Payment required: pay via L402 and retry the same A2A request with Authorization.",
+                "headers": {
+                    "WWW-Authenticate": {
+                        "description": 'L402 macaroon="...", invoice="..."',
+                        "schema": {"type": "string"},
+                    },
+                    "X-L402-Price-Sats": {"schema": {"type": "integer"}},
+                    "X-L402-Topup-Url": {"schema": {"type": "string", "format": "uri"}},
+                },
+                "content": {"application/json": {"schema": a2a_error_schema}},
+            }
+            a2a_responses["503"] = {"description": "Lightning backend or state database temporarily unavailable."}
 
         topup_operation = paths.get(TOPUP_PATH, {}).get("post")
         if isinstance(topup_operation, dict):
