@@ -4,7 +4,7 @@ One SQLite database (default ``data/api_state.db``) keeps all durable state:
 
 - single-use L402 tokens: in-flight reservations and spent tokens
 - prepaid macaroon balances, activation locks, in-flight holds and charges
-- free-tier usage per client IP in a rolling window
+- free-tier usage per client network (IPv4 /24, IPv6 /48) in a rolling window
 - settled payments and the EUR 15.00 Level 1 revenue milestone
 
 Concurrency model
@@ -40,11 +40,14 @@ from typing import Any, Callable, Iterator, TypeVar
 from .catalog import ENDPOINTS, TOPUP_PATH
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
-from .http_guards import normalize_client_ip
+from .http_guards import RateLimitResult, normalize_client_ip, normalize_network_ip
 
 logger = logging.getLogger("app.revenue")
 
 IN_FLIGHT_TTL_SECONDS = 600.0
+FREE_FINGERPRINT_LIMIT_PER_MINUTE = 5
+INVALID_REQUEST_WINDOW_SECONDS = 60.0
+INVALID_REQUEST_THRESHOLD = 10
 
 _EUR_GOAL_EPSILON = 1e-9
 GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
@@ -91,7 +94,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         balance_sats INTEGER NOT NULL CHECK (balance_sats >= 0),
         provider TEXT NOT NULL,
         created_at REAL NOT NULL,
-        activated_at REAL NOT NULL
+        activated_at REAL NOT NULL,
+        expires_at INTEGER
     )
     """,
     """
@@ -126,9 +130,24 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL,
         used_at REAL,
         endpoint TEXT NOT NULL DEFAULT '',
-        target_domain TEXT NOT NULL DEFAULT ''
+        target_domain TEXT NOT NULL DEFAULT '',
+        fingerprint TEXT NOT NULL DEFAULT ''
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        key TEXT NOT NULL,
+        hit_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_rate_limits_key ON rate_limits(key, hit_at)",
+    """
+    CREATE TABLE IF NOT EXISTS invalid_requests (
+        network TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_invalid_requests_network ON invalid_requests(network, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_free_calls_ip ON free_calls(client_ip, status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_free_calls_used ON free_calls(client_ip, status, used_at)",
     "CREATE INDEX IF NOT EXISTS idx_free_calls_status_used ON free_calls(status, used_at)",
@@ -240,7 +259,6 @@ class StateStore:
         free_global_daily_limit: int = 250,
         free_web_search_daily_limit: int = 50,
         free_domain_hourly_limit: int = 3,
-        free_render_daily_limit: int = 1,
     ) -> None:
         self._db_path = Path(db_path)
         self._goal_eur = float(goal_eur)
@@ -252,7 +270,6 @@ class StateStore:
         self._free_global_daily_limit = max(0, int(free_global_daily_limit))
         self._free_web_search_daily_limit = max(0, int(free_web_search_daily_limit))
         self._free_domain_hourly_limit = max(0, int(free_domain_hourly_limit))
-        self._free_render_daily_limit = max(0, int(free_render_daily_limit))
         self._init_lock = threading.Lock()
         self._initialized = False
 
@@ -340,6 +357,20 @@ class StateStore:
                             conn.execute(
                                 "ALTER TABLE free_calls ADD COLUMN target_domain TEXT NOT NULL DEFAULT ''"
                             )
+                        if "fingerprint" not in free_columns:
+                            conn.execute(
+                                "ALTER TABLE free_calls ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''"
+                            )
+                        prepaid_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(prepaid_macaroons)").fetchall()
+                        }
+                        if "expires_at" not in prepaid_columns:
+                            conn.execute("ALTER TABLE prepaid_macaroons ADD COLUMN expires_at INTEGER")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint "
+                            "ON free_calls(fingerprint, status, created_at)"
+                        )
                         total = self._total_sats_in_tx(conn)
                         total_eur = sats_to_eur(total, self._fallback_rate)
                         exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
@@ -364,6 +395,128 @@ class StateStore:
                 logger.error("Could not initialize the SQLite state database %s: %s", self._db_path, exc)
                 raise StateStoreError("Could not initialize the state database.") from exc
             self._initialized = True
+
+    def quick_check(self) -> bool:
+        """Run PRAGMA quick_check. Returns False when the database is corrupt."""
+        try:
+            self.initialize()
+            conn = self._connect()
+            try:
+                self._verify_integrity(conn)
+            finally:
+                conn.close()
+            return True
+        except (StateStoreError, sqlite3.Error, OSError):
+            return False
+
+    def backup_database(self, backups_dir: Path | None = None, *, keep: int = 14) -> Path:
+        """Create a verified online hot backup using SQLite's Connection.backup()."""
+        self.initialize()
+        target_dir = Path(backups_dir) if backups_dir is not None else self._db_path.parent / "backups"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        target_path = target_dir / f"{self._db_path.stem}-{stamp}.sqlite3"
+        source = self._connect()
+        destination: sqlite3.Connection | None = None
+        try:
+            destination = sqlite3.connect(str(target_path), timeout=15.0)
+            source.backup(destination)
+            destination.commit()
+            rows = destination.execute("PRAGMA quick_check").fetchall()
+            problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
+            if not rows or problems:
+                raise StateStoreError("The hot backup failed PRAGMA quick_check.")
+        except (sqlite3.Error, OSError, StateStoreError):
+            if destination is not None:
+                destination.close()
+                destination = None
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise StateStoreError("Could not create a verified hot backup.")
+        finally:
+            source.close()
+            if destination is not None:
+                destination.close()
+        self._prune_backups(target_dir, keep=max(1, int(keep)))
+        logger.info("SQLite hot backup verified: %s", target_path)
+        return target_path
+
+    @staticmethod
+    def _prune_backups(backups_dir: Path, *, keep: int) -> None:
+        snapshots = sorted(
+            (path for path in backups_dir.glob("*.sqlite3") if path.is_file()),
+            key=lambda path: (path.stat().st_mtime_ns, path.name),
+        )
+        for stale in snapshots[:-keep]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove old SQLite backup %s", stale)
+
+    def check_rate_limit(
+        self, key: str, *, limit: int, window_seconds: float
+    ) -> RateLimitResult:
+        """Sliding-window limiter shared through SQLite (WAL) across workers/restarts."""
+        limit = int(limit)
+        window = float(window_seconds)
+
+        def op(conn: sqlite3.Connection) -> RateLimitResult:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM rate_limits WHERE key = ? AND hit_at <= ?", (key, now - window))
+                rows = conn.execute(
+                    "SELECT hit_at FROM rate_limits WHERE key = ? ORDER BY hit_at ASC", (key,)
+                ).fetchall()
+                if limit <= 0:
+                    return RateLimitResult(False, 0, 0, max(1.0, window), max(1.0, window))
+                if len(rows) >= limit:
+                    retry = max(0.001, float(rows[0]["hit_at"]) + window - now)
+                    return RateLimitResult(False, limit, 0, retry, retry)
+                conn.execute("INSERT INTO rate_limits(key, hit_at) VALUES(?, ?)", (key, now))
+                remaining = limit - len(rows) - 1
+                oldest = float(rows[0]["hit_at"]) if rows else now
+                reset = max(0.0, oldest + window - now)
+                return RateLimitResult(True, limit, remaining, 0.0, reset)
+
+        return self._run("apply the shared rate limit", op)
+
+    def invalid_request_cooldown(self, client_ip: str) -> int:
+        """Return an exponential Retry-After cooldown after more than 10 parser errors in 60s."""
+        network = normalize_network_ip(client_ip) or str(client_ip)
+
+        def op(conn: sqlite3.Connection) -> int:
+            now = self._now()
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM invalid_requests WHERE network = ? AND created_at > ?",
+                (network, now - INVALID_REQUEST_WINDOW_SECONDS),
+            ).fetchone()
+            count = int(row["n"])
+            if count <= INVALID_REQUEST_THRESHOLD:
+                return 0
+            exponent = min(count - INVALID_REQUEST_THRESHOLD - 1, 10)
+            return min(300, 5 * (2**exponent))
+
+        return self._run("read the fuzzing cooldown", op)
+
+    def record_invalid_request(self, client_ip: str) -> None:
+        """Count one 400/405/422 parser or validation error for the client network block."""
+        network = normalize_network_ip(client_ip) or str(client_ip)
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM invalid_requests WHERE created_at <= ?",
+                    (now - max(3600.0, INVALID_REQUEST_WINDOW_SECONDS),),
+                )
+                conn.execute(
+                    "INSERT INTO invalid_requests(network, created_at) VALUES(?, ?)",
+                    (network, now),
+                )
+
+        self._run("record an invalid request", op)
 
     def checkpoint(self) -> tuple[int, int, int] | None:
         """Run PRAGMA wal_checkpoint(PASSIVE). Returns (busy, log, checkpointed) or None."""
@@ -647,6 +800,7 @@ class StateStore:
         amount_sats: int,
         provider: str,
         btc_eur_rate: float | None = None,
+        expires_at: int | None = None,
     ) -> PrepaidActivation:
         """Credit a paid top-up once. A repeated activation returns the current balance."""
         rate = self._resolve_rate(btc_eur_rate)
@@ -670,8 +824,8 @@ class StateStore:
                     )
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
-                    "provider, created_at, activated_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), provider, now, now),
+                    "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), provider, now, now, expires_at),
                 )
                 conn.execute(
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
@@ -779,7 +933,7 @@ class StateStore:
         self._run("release the prepaid hold", op)
 
     # ------------------------------------------------------------------
-    # Free tier: rolling window per client IP and endpoint
+    # Free tier: rolling window per client network (IPv4 /24, IPv6 /48) and endpoint
     # ------------------------------------------------------------------
 
     RENDER_ENDPOINT = "/v1/render-extract"
@@ -787,16 +941,17 @@ class StateStore:
 
     def _free_endpoint_limit(self, endpoint: str) -> int:
         if endpoint == self.RENDER_ENDPOINT:
-            return min(self._free_limit, self._free_render_daily_limit)
+            # Render is always paid: the 5 free calls cover only the 4 light endpoints.
+            return 0
         return self._free_limit
 
     def _free_counts_in_tx(
         self, conn: sqlite3.Connection, client_ip: str, now: float, endpoint: str = ""
     ) -> tuple[int, float | None]:
-        """Count active free calls for one IP bucket.
+        """Count active free calls for one client network bucket.
 
-        The four light endpoints share one 5-call rolling bucket per client IP. The
-        heavy render endpoint has its own separate 1-call rolling bucket.
+        The four light endpoints share one 5-call rolling bucket per client
+        network (IPv4 /24, IPv6 /48). Render never has a free bucket.
         """
         window_start = now - float(self._free_window_seconds)
         lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
@@ -841,8 +996,8 @@ class StateStore:
         )
 
     def free_quota(self, client_ip: str, endpoint: str = "") -> FreeQuota:
-        """Read the free-tier quota for a client IP and endpoint without changing it."""
-        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        """Read the free-tier quota for a client network and endpoint without changing it."""
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
         limit = self._free_endpoint_limit(endpoint)
 
         def op(conn: sqlite3.Connection) -> FreeQuota:
@@ -868,14 +1023,19 @@ class StateStore:
         return int(row["n"])
 
     def reserve_free_call(
-        self, client_ip: str, endpoint: str = "", target_domain: str = ""
+        self,
+        client_ip: str,
+        endpoint: str = "",
+        target_domain: str = "",
+        fingerprint: str = "",
     ) -> FreeCallReservation | None:
         """Reserve one free call atomically, enforcing every anti-abuse limit."""
-        bucket = normalize_client_ip(client_ip) or str(client_ip)
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
         domain = (target_domain or "").strip().lower().rstrip(".")
         if domain.startswith("www."):
             domain = domain[4:]
         limit = self._free_endpoint_limit(endpoint)
+        fingerprint = (fingerprint or "").strip().lower()[:64]
 
         def op(conn: sqlite3.Connection) -> FreeCallReservation | None:
             now = self._now()
@@ -912,10 +1072,19 @@ class StateStore:
                     ).fetchone()
                     if int(row["n"]) >= self._free_domain_hourly_limit:
                         return None
+                if fingerprint:
+                    lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
+                    fp_row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM free_calls WHERE fingerprint = ? AND "
+                        "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
+                        (fingerprint, now - 60.0, lock_cutoff),
+                    ).fetchone()
+                    if int(fp_row["n"]) >= FREE_FINGERPRINT_LIMIT_PER_MINUTE:
+                        return None
                 cursor = conn.execute(
-                    "INSERT INTO free_calls(client_ip, status, created_at, used_at, endpoint, target_domain) "
-                    "VALUES(?, 'reserved', ?, NULL, ?, ?)",
-                    (bucket, now, endpoint or "", domain),
+                    "INSERT INTO free_calls(client_ip, status, created_at, used_at, endpoint, target_domain, fingerprint) "
+                    "VALUES(?, 'reserved', ?, NULL, ?, ?, ?)",
+                    (bucket, now, endpoint or "", domain, fingerprint),
                 )
                 return FreeCallReservation(reservation_id=int(cursor.lastrowid))
 
@@ -1052,6 +1221,8 @@ class StateStore:
                     (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
                 )
                 conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute("DELETE FROM rate_limits WHERE hit_at <= ?", (now - 86_400.0,))
+                conn.execute("DELETE FROM invalid_requests WHERE created_at <= ?", (now - 3600.0,))
 
         self._run("clean up expired transient rows", op)
 
@@ -1239,6 +1410,52 @@ class StateStore:
             )
             outstanding_sats = int(prepaid["outstanding"])
             goal_exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
+            metric_totals: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT metric, COALESCE(SUM(count), 0) AS n FROM daily_metrics GROUP BY metric"
+            ):
+                metric_totals[str(row["metric"])] = int(row["n"])
+            free_total = metric_totals.get("free_call", 0)
+            challenges_total = metric_totals.get("challenge_402", 0)
+            paid_total = metric_totals.get("paid_call", 0)
+            topup_5000 = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM payments WHERE kind = 'prepaid_topup' AND amount_sats = 5000"
+                ).fetchone()["n"]
+            )
+            topup_total = metric_totals.get("topup_activation", 0) or topup_5000
+
+            def pct(next_value: int, previous_value: int) -> float:
+                if previous_value <= 0:
+                    return 0.0
+                return round((next_value / previous_value) * 100.0, 2)
+
+            conversion_funnel = {
+                "free_calls": free_total,
+                "challenges_402": challenges_total,
+                "first_paid_calls": paid_total,
+                "prepaid_topup_activations": topup_total,
+                "prepaid_topup_5000_sats": topup_5000,
+                "free_to_402_pct": pct(challenges_total, free_total),
+                "402_to_paid_pct": pct(paid_total, challenges_total),
+                "paid_to_topup_pct": pct(topup_5000, paid_total),
+            }
+            revenue_share_by_endpoint = {
+                endpoint: (round((int(entry["sats"]) / total * 100.0), 2) if total > 0 else 0.0)
+                for endpoint, entry in per_endpoint.items()
+            }
+            balance_rows = conn.execute(
+                "SELECT balance_sats FROM prepaid_macaroons "
+                "WHERE balance_sats > 0 AND (expires_at IS NULL OR expires_at >= ?)",
+                (int(self._now()),),
+            ).fetchall()
+            active_macaroons = len(balance_rows)
+            active_balance = sum(int(row["balance_sats"]) for row in balance_rows)
+            largest_balance = max((int(row["balance_sats"]) for row in balance_rows), default=0)
+            prepaid_concentration = {
+                "active_macaroons": active_macaroons,
+                "largest_share_pct": round((largest_balance / active_balance) * 100.0, 2) if active_balance > 0 else 0.0,
+            }
             return {
                 "database": str(self._db_path),
                 "payments": payments,
@@ -1259,6 +1476,9 @@ class StateStore:
                 "prepaid_charges": int(charges["charges"]),
                 "prepaid_charged_sats": int(charges["sats"]),
                 "free_calls_last_24h": free_used,
+                "conversion_funnel": conversion_funnel,
+                "revenue_share_by_endpoint": revenue_share_by_endpoint,
+                "prepaid_concentration": prepaid_concentration,
             }
 
         return self._run("build the revenue report", op)

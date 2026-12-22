@@ -86,15 +86,16 @@ def _window_label(seconds: int) -> str:
 def _free_tier_summary(settings: Settings) -> dict[str, Any]:
     return {
         "calls_per_window": settings.free_calls_per_window,
-        "render_calls_per_window": settings.free_render_daily_limit,
+        "render_calls_per_window": 0,  # render-extract is always paid
         "global_daily_limit": settings.free_global_daily_limit,
         "web_search_daily_limit": settings.free_web_search_daily_limit,
         "per_domain_hourly_limit": settings.free_domain_hourly_limit,
         "window_seconds": settings.free_tier_window_seconds,
-        "scope": "per client IP (IPv4 /32, IPv6 /48)",
+        "scope": "per client network (IPv4 /24, IPv6 /48)",
         "header_remaining": "X-Free-Calls-Remaining",
         "header_limit": "X-Free-Calls-Limit",
         "header_reset": "X-Free-Calls-Reset",
+        "header_topup_hint": "X-L402-Topup-Hint",
     }
 
 
@@ -133,14 +134,16 @@ def openapi_description(settings: Settings) -> str:
         "clean Markdown from static pages.\n"
         "4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.\n\n"
         "## Free tier\n"
-        f"Each client IP gets {settings.free_calls_per_window} free calls per rolling {window} on each of the four "
-        f"light endpoints and {settings.free_render_daily_limit} free call per rolling {window} on "
-        "`POST /v1/render-extract`. Global caps protect the service: at most "
+        f"Each client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling "
+        f"{window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Global "
+        "caps protect the service: at most "
         f"{settings.free_global_daily_limit} free calls per 24 hours, {settings.free_web_search_daily_limit} free "
         f"web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain. "
-        "Requests with an empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, "
+        "Identical endpoint + target-URL fingerprints are capped at 5 free calls per minute globally. Requests "
+        "with an empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, "
         "`go-http-client/`, `wget/`) skip the free tier and receive HTTP 402 directly. Free responses include "
-        "`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`. Input validation and SSRF "
+        "`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five also "
+        "return `X-L402-Topup-Hint` pointing at /topup. Input validation and SSRF "
         "checks run on free calls too; invalid input or a failed upstream call does not use a free call. When "
         "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
@@ -162,9 +165,10 @@ def openapi_description(settings: Settings) -> str:
         "`macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.\n"
         "2. Pay the BOLT-11 invoice and keep the 32-byte preimage (64 hex characters) from your wallet.\n"
         "3. Retry the same request with the header `Authorization: L402 <macaroon>:<preimage>`.\n\n"
-        "Tokens are single-use and expire at `expires_at`. A missing, invalid, expired, reused or "
-        "wrong-endpoint token receives a new HTTP 402 challenge. A successful paid request returns HTTP 200 "
-        "and the header `X-L402-Paid-Sats`.\n\n"
+        "Tokens are single-use and expire at `expires_at`. A missing token receives HTTP 402; every invalid, "
+        "expired, revoked, reused or wrong-endpoint token receives one uniform HTTP 401 response. A successful "
+        "paid request returns HTTP 200, the header `X-L402-Paid-Sats` and an `X-L402-Topup-Hint` for prepaid "
+        "credit.\n\n"
         "## Fair billing\n"
         "A single-use token is marked spent, or a prepaid balance is deducted, only after the request "
         "succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token "
@@ -193,19 +197,22 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
         f"- {base}/v1/models: OpenAI-compatible capability catalog.\n\n"
         "## Limits and security\n"
-        "- Maximum request body: 1 MiB. Requests are rate-limited per client IP (IPv4 /32; IPv6 addresses "
-        "are grouped by their /48 network prefix).\n"
+        "- Maximum request body: 1 MiB. Burst rate limits use per-client buckets (IPv4 /32; IPv6 /48). "
+        "Free-tier and fuzzing/abuse limits use network blocks (IPv4 /24; IPv6 /48).\n"
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
         "link-local and reserved addresses are blocked before every request and on every redirect "
         "(DNS pinning prevents rebinding). The whole fetch (DNS, connect, redirects and body) has a hard "
         "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline and a 1.5 MB input "
         "cap. The fetch and search endpoints do not execute JavaScript.\n"
         "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, "
-        "isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard "
-        "per-session proxy byte cap. Every browser request (sub-resources, XHR/fetch, redirects) goes "
-        "through a local proxy that checks the URL and pins the validated public IP; WebSockets, WebRTC, "
-        "SharedWorker, page workers and non-http(s) schemes are blocked. Selectors are limited to 10 keys "
-        "and 5 selectors per key (50 total).\n"
+        "isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders and a "
+        "2-second queue timeout (HTTP 503 with `Retry-After: 5`). Image, media and font requests are aborted, "
+        "as are blob/filesystem/javascript/mailto/tel schemes, sendBeacon, prefetch links and WebSockets. "
+        "Every browser request goes through a local proxy that checks the URL and pins the validated public "
+        "IP; redirect chains are capped at 3 hops and the browser recycles after 25 renders. Selectors are "
+        "limited to 5 keys and 3 selectors per key (15 total); nested :has()/:not() pseudo-selectors are "
+        "rejected. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM "
+        "nodes and fake system/tool delimiters to block indirect prompt injection.\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
         "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs.\n"
@@ -255,13 +262,13 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     if settings.free_calls_per_window > 0:
         lines.extend(
             [
-                f"- Every client IP gets {settings.free_calls_per_window} free calls per rolling {window} on each of the four light endpoints and {settings.free_render_daily_limit} free call per rolling {window} on `POST /v1/render-extract`.",
+                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint`.",
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
                 "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
-                "- IPv6 clients are grouped by their /48 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
+                "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
                 "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer. Tailscale CGNAT hops (100.64.0.0/10) are skipped only when that socket peer is local/private.",
                 "",
             ]
@@ -336,7 +343,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "Rules:",
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
-            "- Missing, invalid, expired, reused or wrong-endpoint tokens receive a new HTTP 402 challenge.",
+            "- Free-tier and fuzzing/abuse limits group IPv4 clients by /24 and IPv6 clients by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
+            "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total).",
             f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per IP, {settings.max_invoices_per_ip_per_hour} new invoices per hour per IP and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same IP, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
@@ -385,9 +394,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline.",
             "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB.",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
-            "- IPv6 clients are grouped by their /48 network prefix for free-tier and rate-limit buckets; IPv4 stays /32.",
+            "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
-            "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, memory and time limits, media-stream aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). All browser requests (sub-resources, XHR/fetch, redirects) pass a local proxy that enforces the SSRF blocklist, pins the validated public IP and closes plain HTTP connections after one response. WebSockets, WebRTC (UDP), SharedWorker, page workers, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 10 keys and 5 selectors per key (50 total).",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total).",
             "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs.",
             "- Payments, tokens, prepaid balances and free-tier usage are stored in SQLite (WAL mode). Preimages and secrets are never stored or logged.",
             "",
@@ -408,8 +417,8 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
         "description_for_human": (
             "Live web search, JavaScript rendering with structured extraction, clean Markdown, structured metadata "
             "and DNS/TLS security audits for AI agents. "
-            f"{settings.free_calls_per_window} free light calls and {settings.free_render_daily_limit} free render "
-            f"per IP every {window}, then pay per call with Bitcoin Lightning via L402 or prepaid credit. "
+            f"{settings.free_calls_per_window} free light calls per network every {window} (render is always paid), "
+            "then pay per call with Bitcoin Lightning via L402 or prepaid credit. "
             f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats ({format_topup_value()})."
         ),
         "description_for_model": (
@@ -419,9 +428,9 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "from a 'selectors' map; POST /v1/clean-markdown (10 sats) returns clean LLM-ready Markdown, title and "
             "word count; POST /v1/extract-metadata (5 sats) returns OpenGraph tags, JSON-LD, canonical URL, language "
             "and external links; POST /v1/dns-ssl-audit (15 sats) returns DNS (A, AAAA, MX, TXT, SPF, DMARC) and TLS "
-            f"certificate findings as JSON. Each client IP gets {settings.free_calls_per_window} free light calls and "
-            f"{settings.free_render_daily_limit} free render per rolling {window}; free responses include "
-            "X-Free-Calls-Remaining. After that, every paid endpoint requires "
+            f"certificate findings as JSON. Each client network (IPv4 /24, IPv6 /48) gets "
+            f"{settings.free_calls_per_window} free light calls per rolling {window}; render-extract is always paid. "
+            "Free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
             f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats; {HERO_TOPUP_SATS} sats recommended: {format_topup_value()}) and reuse one macaroon; each "
@@ -476,8 +485,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             }
         )
     free_line = (
-        f"The first {settings.free_calls_per_window} calls per IP every {window} on each light endpoint and "
-        f"{settings.free_render_daily_limit} render per {window} are free and need no payment. "
+        f"The first {settings.free_calls_per_window} calls per client network (IPv4 /24, IPv6 /48) every {window} "
+        "on the light endpoints are free and need no payment. render-extract is always paid. "
         if settings.free_calls_per_window > 0
         else ""
     )
@@ -629,10 +638,10 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         "authentication": {
             "schemes": ["L402", "prepaid_l402"],
             "description": (
-                f"{settings.free_calls_per_window} free calls per {window} on each light endpoint and "
-                f"{settings.free_render_daily_limit} free render per {window} per client IP (IPv4 /32; IPv6 "
-                "grouped by /48). After the free tier, paid endpoints answer with HTTP 402 L402 Lightning "
-                f"challenges, or agents can buy prepaid multi-use credit at POST {base}{TOPUP_PATH}."
+                f"{settings.free_calls_per_window} free light calls per {window} per client network "
+                "(IPv4 /24; IPv6 /48). POST /v1/render-extract is always paid. After the free tier, paid "
+                "endpoints answer with HTTP 402 L402 Lightning challenges, or agents can buy prepaid "
+                f"multi-use credit at POST {base}{TOPUP_PATH}."
             ),
             "free_tier": _free_tier_summary(settings),
             "l402": {
@@ -775,6 +784,11 @@ def build_payment_discovery(
         },
         "free_tier": pricing["free_tier"],
         "prepaid_topup": pricing["prepaid_topup"],
+        "topup_hint": {
+            "endpoint": f"{settings.public_base_url}{TOPUP_PATH}",
+            "page": f"{settings.public_base_url}{TOPUP_PAGE_PATH}",
+            "message": "A successful single-use 200 OK L402 call is one-off. Top up 5,000 sats of prepaid credit at /topup for repeated calls.",
+        },
         "endpoints": endpoints,
         "discovery": _discovery_links(settings),
     }
@@ -1126,12 +1140,13 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
             {
                 "heading": "IP addresses",
                 "text": (
-                    "Client IP addresses are processed transiently for rate limiting, the free tier column and "
-                    "invoice-abuse limits, and for target-domain free-tier limits. IPv6 addresses are grouped "
-                    "by /48 and IPv4 stays /32. Free-tier rows keep that truncated IP bucket for the 24-hour "
-                    "free-tier window and invoice challenge rows for 1 hour; a periodic cleanup task "
-                    "deletes expired rows. IP addresses are not stored permanently, and Uvicorn access "
-                    "logging is disabled so application logs do not record client IP addresses."
+                    "Client IP addresses are processed transiently for per-IP burst rate limiting and invoice-abuse "
+                    "limits. Free-tier and schema-fuzzing limits store only network buckets: IPv4 /24 and IPv6 /48. "
+                    "Free-tier rows keep that network bucket for the 24-hour free-tier window and invoice challenge "
+                    "rows for 1 hour; a periodic cleanup task deletes expired rows. IP addresses are not stored "
+                    "permanently, and Uvicorn access logging is disabled. The application writes one structured "
+                    "line per request with only the IPv4 /24 or IPv6 /48 network bucket (never the raw client IP) "
+                    "and skips successful GET /healthz requests."
                 ),
             },
             {

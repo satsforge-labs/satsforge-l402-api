@@ -21,14 +21,25 @@ _MAX_SELECTORS_PER_KEY = MAX_SELECTORS_PER_KEY
 _MAX_SELECTOR_LENGTH = 200
 
 
+def _reject_control_chars(value: str, label: str) -> None:
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain null bytes.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} must not contain control characters.")
+    if any(0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069 for ch in value):
+        raise ValueError(f"{label} must not contain Unicode bidi control characters.")
+
+
 def _validate_css_selector(selector: str, key: str) -> str:
     cleaned = selector.strip()
     if not cleaned:
         raise ValueError(f"Selector for '{key}' must not be empty.")
     if len(cleaned) > _MAX_SELECTOR_LENGTH:
         raise ValueError(f"Selector for '{key}' is too long (maximum {_MAX_SELECTOR_LENGTH} characters).")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError(f"Selector for '{key}' must not contain control characters.")
+    _reject_control_chars(cleaned, f"Selector for '{key}'")
+    lowered = cleaned.lower().replace(" ", "")
+    if lowered.count(":has(") > 1 or lowered.count(":not(") > 1:
+        raise ValueError(f"Selector for '{key}' must not use nested :has() or :not() pseudo-selectors.")
     try:
         BeautifulSoup("", "html.parser").select(cleaned)
     except Exception as exc:
@@ -52,7 +63,10 @@ class UrlRequest(BaseModel):
     @field_validator("url", mode="before")
     @classmethod
     def _strip_url(cls, value: Any) -> Any:
-        return value.strip() if isinstance(value, str) else value
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
 
 
 class DomainRequest(BaseModel):
@@ -71,7 +85,10 @@ class DomainRequest(BaseModel):
     @field_validator("domain", mode="before")
     @classmethod
     def _strip_domain(cls, value: Any) -> Any:
-        return value.strip() if isinstance(value, str) else value
+        if isinstance(value, str):
+            _reject_control_chars(value, "The domain")
+            return value.strip()
+        return value
 
 
 class TopupRequest(BaseModel):
@@ -119,15 +136,18 @@ class RenderExtractRequest(BaseModel):
         description=(
             "Optional map of output keys to CSS selectors. A string selector returns the text of the first "
             "matching element (or null). A list of selectors returns a list with the text of every matching "
-            "element, in order. At most 10 keys and 5 selectors per key (50 selectors total), 200 characters "
-            "per selector."
+            "element, in order. At most 5 keys and 3 selectors per key (15 selectors total), 200 characters "
+            "per selector. Nested pseudo-selectors such as :has(:has(...)) or :not(:not(...)) are rejected."
         ),
     )
 
     @field_validator("url", mode="before")
     @classmethod
     def _strip_url(cls, value: Any) -> Any:
-        return value.strip() if isinstance(value, str) else value
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
 
     @field_validator("selectors", mode="after")
     @classmethod
@@ -170,8 +190,7 @@ class WebSearchRequest(BaseModel):
         if not isinstance(value, str):
             return value
         stripped = value.strip()
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
-            raise ValueError("The query must not contain control characters.")
+        _reject_control_chars(stripped, "The query")
         return stripped
 
 

@@ -79,6 +79,15 @@ class RenderUnavailableError(AppError):
     error_code = "render_unavailable"
 
 
+class RenderBusyError(RenderUnavailableError):
+    """The render queue is full; retry shortly."""
+
+    error_code = "render_busy"
+
+    def __init__(self, message: str = "The render queue is busy. Retry shortly.") -> None:
+        super().__init__(message, headers={"Retry-After": "5"})
+
+
 class SearchError(AppError):
     status_code = 502
     error_code = "search_upstream_failed"
@@ -91,9 +100,16 @@ class HostResolutionError(Exception):
 class LightningError(Exception):
     """The configured Lightning backend could not create or verify an invoice."""
 
-    def __init__(self, message: str, *, reason: str = "lightning_unavailable") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "lightning_unavailable",
+        retry_after_seconds: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
 
 
 class LightningTimeoutError(LightningError):
@@ -101,6 +117,13 @@ class LightningTimeoutError(LightningError):
 
     def __init__(self, message: str = "The Lightning backend timed out.") -> None:
         super().__init__(message, reason="lightning_backend_timeout")
+
+
+class LightningCircuitOpenError(LightningError):
+    """Repeated invoice failures opened the backend circuit breaker."""
+
+    def __init__(self, message: str = "The Lightning backend is temporarily paused.") -> None:
+        super().__init__(message, reason="lightning_circuit_open", retry_after_seconds=30)
 
 
 class StateStoreError(Exception):

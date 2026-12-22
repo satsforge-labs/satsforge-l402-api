@@ -36,12 +36,16 @@ class Settings(BaseSettings):
     demo_mode: bool = True
     demo_preimage: SecretStr = SecretStr(DEFAULT_DEMO_PREIMAGE)
     l402_secret_key: SecretStr = SecretStr(DEFAULT_L402_SECRET_KEY)
+    # Optional comma-separated previous keys (verify-only) and revoked 8-char key ids.
+    l402_previous_secret_keys: str = ""
+    l402_revoked_key_ids: str = ""
     invoice_expiry_seconds: int = Field(default=300, ge=60, le=86400)
 
     # Real Lightning backend (used only when demo_mode is false)
     lightning_provider: Literal["lnbits", "alby_nwc"] = "lnbits"
     lnbits_url: str = ""
     lnbits_invoice_key: SecretStr = SecretStr("")
+    lnbits_api_key: SecretStr = SecretStr("")
     alby_nwc_url: SecretStr = SecretStr("")
     # Hard timeout for every outbound Alby/NWC wallet call (make_invoice, lookup_invoice).
     nwc_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
@@ -53,15 +57,18 @@ class Settings(BaseSettings):
     btc_eur_ticker_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     state_db_path: Path = Path("data/api_state.db")
 
-    # Free tier: successful calls per client IP in a rolling window
+    # Free tier: successful calls per client network (IPv4 /24, IPv6 /48) in a rolling window;
+    # /v1/render-extract is always paid.
     free_calls_per_window: int = Field(default=5, ge=0, le=1000)
     free_tier_window_seconds: int = Field(default=86_400, ge=60, le=86_400)
-    # Anti-abuse limits: global daily cap, web-search daily cap, per-domain hourly cap
-    # and the separate 1-call daily limit for the heavy /v1/render-extract endpoint.
+    # Anti-abuse limits: global daily cap, web-search daily cap and per-domain hourly cap.
+    # /v1/render-extract is always paid; free_render_daily_limit is accepted for legacy
+    # .env compatibility but has no effect (render free calls are hard-coded to 0).
     free_global_daily_limit: int = Field(default=250, ge=0, le=100_000)
     free_web_search_daily_limit: int = Field(default=50, ge=0, le=100_000)
     free_domain_hourly_limit: int = Field(default=3, ge=0, le=1000)
-    free_render_daily_limit: int = Field(default=1, ge=0, le=100)
+    # Legacy compatibility only: render is always paid and the effective limit is 0.
+    free_render_daily_limit: int = Field(default=0, ge=0, le=100)
 
     # Invoice anti-flooding: per-IP open/unsettled invoices, hourly invoices per IP and
     # globally, plus the NWC make_invoice concurrency limit.
@@ -88,21 +95,22 @@ class Settings(BaseSettings):
     fetch_timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
     fetch_connect_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     fetch_max_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
-    fetch_max_redirects: int = Field(default=5, ge=0, le=10)
+    fetch_max_redirects: int = Field(default=3, ge=0, le=10)
     dns_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
     tls_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
     user_agent: str = ""
 
     # Headless browser rendering (POST /v1/render-extract)
-    render_timeout_seconds: float = Field(default=20.0, ge=3.0, le=60.0)
+    render_timeout_seconds: float = Field(default=6.0, ge=1.0, le=6.0)
+    render_queue_timeout_seconds: float = Field(default=2.0, ge=0.1, le=2.0)
     render_wait_until: Literal["domcontentloaded", "load", "networkidle"] = "networkidle"
     render_max_html_bytes: int = Field(default=2_000_000, ge=65_536, le=10_000_000)
     # Hard cap on all bytes relayed by the per-render validating proxy (request + response).
     render_max_session_bytes: int = Field(default=15_000_000, ge=1, le=200_000_000)
     # Maximum concurrent render sessions against the pooled warm Chromium browser.
-    render_max_concurrency: int = Field(default=2, ge=1, le=32)
-    # Recycled Chromium browser process after this many BrowserContexts.
-    render_max_uses: int = Field(default=25, ge=1, le=100_000)
+    render_max_concurrency: int = Field(default=2, ge=1, le=2)
+    # Recycled Chromium browser process after this many BrowserContexts (hard max 25).
+    render_max_uses: int = Field(default=25, ge=1, le=25)
 
     # Web search backend (POST /v1/web-search). "auto" uses Tavily (when configured), then
     # Brave (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. The DuckDuckGo
@@ -141,6 +149,28 @@ class Settings(BaseSettings):
     def _strip_user_agent(cls, value: str) -> str:
         return value.strip()
 
+    @field_validator("l402_previous_secret_keys")
+    @classmethod
+    def _validate_previous_keys(cls, value: str) -> str:
+        keys = [part.strip() for part in value.split(",") if part.strip()]
+        for key in keys:
+            if len(key) < 32:
+                raise ValueError("Each L402_PREVIOUS_SECRET_KEYS entry must be at least 32 characters long.")
+        return ",".join(keys)
+
+    @field_validator("l402_revoked_key_ids")
+    @classmethod
+    def _validate_revoked_kids(cls, value: str) -> str:
+        kids = [part.strip().lower() for part in value.split(",") if part.strip()]
+        if any(not re.fullmatch(r"[0-9a-f]{8}", kid) for kid in kids):
+            raise ValueError("L402_REVOKED_KEY_IDS entries must be 8 hexadecimal characters.")
+        return ",".join(dict.fromkeys(kids))
+
+    @field_validator("lnbits_api_key", "lnbits_invoice_key")
+    @classmethod
+    def _strip_lnbits_key(cls, value: SecretStr) -> SecretStr:
+        return SecretStr(value.get_secret_value().strip())
+
     @field_validator("brave_api_key", "brave_search_api_key", "tavily_api_key")
     @classmethod
     def _strip_api_key(cls, value: SecretStr) -> SecretStr:
@@ -175,9 +205,9 @@ class Settings(BaseSettings):
                     raise ValueError("LNBITS_URL is not a valid URL.") from exc
                 if parts.scheme not in ("http", "https") or not parts.hostname:
                     raise ValueError("LNBITS_URL must start with http:// or https:// and include a host.")
-                if not self.lnbits_invoice_key.get_secret_value().strip():
+                if not self.resolved_lnbits_key:
                     raise ValueError(
-                        "LNBITS_INVOICE_KEY is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false."
+                        "LNBITS_API_KEY or LNBITS_INVOICE_KEY is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false."
                     )
             elif self.lightning_provider == "alby_nwc":
                 nwc_url = self.alby_nwc_url.get_secret_value().strip()
@@ -189,6 +219,11 @@ class Settings(BaseSettings):
                 self.alby_nwc_url = SecretStr(nwc_url)
 
         return self
+
+    @property
+    def resolved_lnbits_key(self) -> str:
+        """Return the LNbits key from LNBITS_INVOICE_KEY or LNBITS_API_KEY."""
+        return self.lnbits_invoice_key.get_secret_value().strip() or self.lnbits_api_key.get_secret_value().strip()
 
     @property
     def resolved_user_agent(self) -> str:

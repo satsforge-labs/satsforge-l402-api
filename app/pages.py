@@ -2,10 +2,61 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
+import json
+import re
 
 from .catalog import HERO_TOPUP_SATS, TOPUP_AMOUNTS, format_topup_value
 from .config import Settings
+
+
+# The browser hashes the exact script element text, including its leading/trailing newlines.
+_INLINE_SCRIPT_RE = re.compile(r"<script>(.*?)</script>", re.DOTALL)
+
+
+def topup_script_sha256(settings: Settings) -> str:
+    """Return the CSP SHA-256 hash source for the inline script on /topup."""
+    page = build_topup_page(settings)
+    match = _INLINE_SCRIPT_RE.search(page)
+    script = match.group(1) if match else ""
+    digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    return f"sha256-{digest}"
+
+
+def build_document_page(settings: Settings, title: str, document: dict | str) -> str:
+    """Render a strict-CSP, script-free HTML page for discovery documents."""
+    if isinstance(document, str):
+        body = document
+    else:
+        body = json.dumps(document, indent=2, ensure_ascii=False)
+    safe_title = html.escape(title, quote=True)
+    safe_body = html.escape(body, quote=False)
+    base = html.escape(settings.public_base_url, quote=True)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title} - {html.escape(settings.app_name, quote=True)}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
+  main {{ max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }}
+  h1 {{ font-size: 1.5rem; margin: 0 0 12px; }}
+  pre {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; }}
+  a {{ color: #0b57d0; }}
+</style>
+</head>
+<body>
+<main>
+<h1>{safe_title}</h1>
+<pre>{safe_body}</pre>
+<p><a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a></p>
+</main>
+</body>
+</html>
+"""
 
 
 def build_topup_page(settings: Settings) -> str:

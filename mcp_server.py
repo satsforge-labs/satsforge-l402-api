@@ -8,7 +8,7 @@ Tools exposed to MCP clients:
 - extract_metadata(url)
 - dns_ssl_audit(domain)
 
-The API gives every client IP 5 free light calls and 1 free render-extract call per
+The API gives every client network (IPv4 /24, IPv6 /48) 5 free light calls per
 rolling 24 hours. After that the client handles HTTP 402 automatically:
 - In demo mode it uses the demo_preimage returned in the 402 JSON body.
 - For real payments, set L402_MCP_NWC_URL to a Nostr Wallet Connect connection string.
@@ -422,12 +422,14 @@ class L402Client:
                 if data is None:
                     raise ApiError("The API returned HTTP 200 with a non-JSON body.")
                 return data
-            if response.status_code != 402:
+            if response.status_code not in (401, 402):
                 raise ApiError(f"API request failed with {_describe_error(response)}.")
 
             if self.prepaid_authorization:
                 detail = _safe_json_object(response) or {}
-                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else "payment_required"
+                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
+                    "unauthorized" if response.status_code == 401 else "payment_required"
+                )
                 raise PaymentRequiredError(
                     f"Prepaid L402 token was not accepted (reason: {reason}). Buy a new balance at /topup "
                     "and update L402_MCP_AUTHORIZATION."
@@ -453,12 +455,14 @@ class L402Client:
                 if data is None:
                     raise ApiError("The API returned HTTP 200 with a non-JSON body.")
                 return data
-            if retry.status_code == 402:
+            if retry.status_code in (401, 402):
                 detail = _safe_json_object(retry) or {}
-                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else "payment_required"
+                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
+                    "unauthorized" if retry.status_code == 401 else "payment_required"
+                )
                 hint = ""
-                if reason == "token_already_used":
-                    hint = " The token was already redeemed; call the tool again to request a new challenge."
+                if reason == "token_already_used" or retry.status_code == 401:
+                    hint = " The token is invalid, expired, or already redeemed; call the tool again to request a new challenge."
                 raise PaymentRequiredError(
                     f"The API did not accept the L402 payment (reason: {reason}).{hint}"
                 )
@@ -474,8 +478,8 @@ mcp = MCPServer(
         "'selectors' map (35 sats). clean_markdown returns clean LLM-ready Markdown, a title and word count for "
         "a public URL (10 sats). extract_metadata returns OpenGraph tags, JSON-LD, canonical URL, language and "
         "external links (5 sats). dns_ssl_audit returns DNS records (A, AAAA, MX, TXT, SPF, DMARC), TLS "
-        "certificate details and security findings for a domain (15 sats). Every client IP gets 5 free light calls "
-        "and 1 free render-extract call per rolling 24 hours; after that, calls are paid with Bitcoin Lightning via "
+        "certificate details and security findings for a domain (15 sats). Every client network (IPv4 /24, IPv6 /48) "
+        "gets 5 free light calls per rolling 24 hours; render-extract is always paid. After that, calls are paid with Bitcoin Lightning via "
         "L402 (HTTP 402). This MCP server handles 402 automatically: demo mode uses demo_preimage; real payments "
         "use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Failed upstream "
         "calls are not charged. Agents can also buy prepaid credit at POST /v1/topup (5,000, 500 or 100 sats) and "
@@ -525,7 +529,7 @@ async def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
 
 @mcp.tool()
 async def render_extract(url: str, selectors: dict[str, str | list[str]] | None = None) -> dict[str, Any]:
-    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; 1 free render per IP every 24 hours).
+    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; always paid, no free tier).
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).

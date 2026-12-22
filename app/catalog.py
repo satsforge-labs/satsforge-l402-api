@@ -25,8 +25,8 @@ class EndpointSpec:
 
 # Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
 # generated FastAPI schema and the catalog schema served to agents cannot drift apart.
-MAX_SELECTOR_KEYS = 10
-MAX_SELECTORS_PER_KEY = 5
+MAX_SELECTOR_KEYS = 5
+MAX_SELECTORS_PER_KEY = 3
 RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "maxProperties": MAX_SELECTOR_KEYS,
@@ -37,8 +37,8 @@ RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
         ]
     },
     "description": (
-        "Optional map of output keys to CSS selectors. At most 10 keys and 5 selectors per "
-        "key (50 selectors total). A string selector returns the text of the first matching "
+        "Optional map of output keys to CSS selectors. At most 5 keys and 3 selectors per "
+        "key (15 selectors total). A string selector returns the text of the first matching "
         "element (or null). A list of selectors returns a list with the text of every matching "
         "element, in order."
     ),
@@ -309,6 +309,6 @@ TOPUP_SPEC = EndpointSpec(
 SERVICE_TAGLINE = (
     "Pay-per-call web tools for AI agents: live web search, JavaScript rendering with structured "
     "extraction, clean Markdown, page metadata and DNS/TLS security audits. Five free light calls "
-    "and one free render per IP every 24 hours, then pay per call with Bitcoin Lightning via L402 "
+    "per client network (IPv4 /24, IPv6 /48) every 24 hours (render is always paid), then pay per call with Bitcoin Lightning via L402 "
     "(HTTP 402) or prepaid credit (5,000 sats recommended)."
 )

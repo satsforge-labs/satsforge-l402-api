@@ -1,14 +1,12 @@
 # Publishes server.json to the official MCP Registry (registry.modelcontextprotocol.io).
+# Runs only for version tags (v*) or a manual workflow_dispatch, never on main pushes.
 # Safe to re-run: if server.json name + version already exist in the registry, the job skips.
-# To publish an update, bump "version" in server.json and push to main.
 name: Publish to MCP Registry
 
 on:
   push:
-    branches: [main]
-    paths:
-      - server.json
-      - .github/workflows/publish-mcp.yml
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:

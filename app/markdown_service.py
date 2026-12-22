@@ -10,6 +10,7 @@ import trafilatura
 from bs4 import BeautifulSoup, Comment, Tag
 
 from .errors import ContentExtractionError, UpstreamTooLargeError
+from .extractor import is_hidden_element, sanitize_extracted_text
 from .html_utils import extract_title, make_soup, normalize_whitespace
 
 MAX_PARSE_HTML_BYTES = 1_500_000
@@ -189,6 +190,15 @@ def _clean_document(soup: BeautifulSoup) -> None:
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         comment.extract()
 
+    # Hidden page-level roots must not leak their subtree into extracted Markdown.
+    html_tag = soup.find("html")
+    body_tag = soup.find("body")
+    if isinstance(html_tag, Tag) and is_hidden_element(html_tag):
+        html_tag.clear()
+        return
+    if isinstance(body_tag, Tag) and is_hidden_element(body_tag):
+        body_tag.clear()
+
     for tag in list(soup.find_all(_REMOVE_TAGS)):
         tag.decompose()
 
@@ -215,7 +225,11 @@ def _clean_document(soup: BeautifulSoup) -> None:
             tag.decompose()
             continue
         inline_style = str(tag.get("style", "")).lower().replace(" ", "")
-        if "display:none" in inline_style or "visibility:hidden" in inline_style:
+        if (
+            "display:none" in inline_style
+            or "visibility:hidden" in inline_style
+            or "font-size:0" in inline_style
+        ):
             tag.decompose()
             continue
         if any(_is_boilerplate_token(token) for token in _class_id_tokens(tag)):
@@ -299,9 +313,13 @@ def extract_clean_markdown(html: str, url: str) -> dict[str, object]:
         markdown = _fallback_markdown(soup)
     if not markdown:
         raise ContentExtractionError("No readable content could be extracted from the page.")
+    markdown = sanitize_extracted_text(markdown)
+    if not markdown.strip():
+        raise ContentExtractionError("No readable content could be extracted from the page.")
+    clean_title = sanitize_extracted_text(title) if title else None
 
     return {
-        "title": title,
+        "title": clean_title,
         "markdown": markdown,
         "word_count": count_words(markdown),
     }
