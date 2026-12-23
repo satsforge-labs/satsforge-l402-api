@@ -38,6 +38,7 @@ MCP_CARD_PATH = "/mcp.json"
 MCP_DOT_PATH = "/.mcp.json"
 ABOUT_PATH = "/about"
 TOPUP_PAGE_PATH = "/topup"
+PLAYGROUND_PAGE_PATH = "/playground"
 ECONOMICS_PATH = "/economics"
 TERMS_PATH = "/terms"
 PRIVACY_PATH = "/privacy"
@@ -51,6 +52,7 @@ GLAMA_URL = "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api"
 SITEMAP_PATHS: tuple[str, ...] = (
     "/",
     "/topup",
+    "/playground",
     "/pricing",
     "/economics",
     "/about",
@@ -84,6 +86,7 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "l402_discovery": f"{base}{L402_DISCOVERY_PATH}",
         "x402_discovery": f"{base}{X402_DISCOVERY_PATH}",
         "topup_page": f"{base}{TOPUP_PAGE_PATH}",
+        "playground_page": f"{base}{PLAYGROUND_PAGE_PATH}",
         "about": f"{base}{ABOUT_PATH}",
         "economics": f"{base}{ECONOMICS_PATH}",
         "terms": f"{base}{TERMS_PATH}",
@@ -246,6 +249,7 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
         f"- {base}/: JSON service index, or a self-contained HTML landing page when Accept prefers HTML (no external assets or trackers).\n"
         f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code (no external scripts or trackers).\n"
+        f"- {base}{PLAYGROUND_PAGE_PATH}: live browser test page for metadata and DNS/TLS calls (free tier, strict CSP, no external assets).\n"
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
         f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
         f"- {base}{TERMS_PATH}, {base}{PRIVACY_PATH} and {base}{LEGAL_PATH}: terms, privacy statement and fair-billing/refund policy.\n"
@@ -308,6 +312,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
         f"- [{base}{A2A_PATH}]({base}{A2A_PATH}): A2A JSON-RPC 2.0 bridge (also at [{base}{A2A_MESSAGE_SEND_PATH}]({base}{A2A_MESSAGE_SEND_PATH})).",
         f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code and ready-to-copy L402 header.",
+        f"- [{base}{PLAYGROUND_PAGE_PATH}]({base}{PLAYGROUND_PAGE_PATH}): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.",
         f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
         f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
         f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
@@ -679,6 +684,7 @@ def build_robots_txt(settings: Settings) -> str:
         f"# Pricing: {base}/pricing",
         f"# Models catalog: {base}/v1/models",
         f"# Top-up page: {base}{TOPUP_PAGE_PATH}",
+        f"# Playground page: {base}{PLAYGROUND_PAGE_PATH}",
         f"# About: {base}{ABOUT_PATH}",
         f"# Economics: {base}{ECONOMICS_PATH}",
         f"# Terms: {base}{TERMS_PATH}",

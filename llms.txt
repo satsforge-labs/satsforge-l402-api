@@ -101,6 +101,7 @@ consume a free call.
 - https://satsforge.tail55ceab.ts.net/pricing: live sats and EUR price sheet (alias /api/pricing).
 - https://satsforge.tail55ceab.ts.net/v1/models: OpenAI-compatible tool catalog (alias /api/models).
 - https://satsforge.tail55ceab.ts.net/v1/topup: top-up information (GET is free).
+- https://satsforge.tail55ceab.ts.net/playground: live browser test page for `/v1/extract-metadata` (5 sats) and `/v1/dns-ssl-audit` (15 sats) using the free tier; shows the Lightning invoice and a 5,000-sat `/topup` link on HTTP 402 (strict SHA-256 CSP, no external assets).
 - https://satsforge.tail55ceab.ts.net/about and https://satsforge.tail55ceab.ts.net/economics: prices, cost model and public aggregate counters.
 - https://satsforge.tail55ceab.ts.net/terms, https://satsforge.tail55ceab.ts.net/privacy and https://satsforge.tail55ceab.ts.net/legal: terms, privacy statement, fair billing and refunds.
 - https://satsforge.tail55ceab.ts.net/contact: project contact, security reporting (`/legal`, SECURITY.md) and discovery links.

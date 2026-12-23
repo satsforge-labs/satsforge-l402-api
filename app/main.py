@@ -39,6 +39,7 @@ from .catalog import (
 )
 from .config import Settings
 from .discovery import (
+    _discovery_links,
     ABOUT_PATH,
     AGENT_CARD_ALIAS_PATH,
     AGENT_CARD_PATH,
@@ -49,6 +50,7 @@ from .discovery import (
     MCP_CARD_PATH,
     MCP_DOT_PATH,
     MODELS_PATH,
+    PLAYGROUND_PAGE_PATH,
     PRICING_PATH,
     PRIVACY_PATH,
     ROBOTS_PATH,
@@ -100,7 +102,14 @@ from .http_guards import (
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
 )
-from .pages import build_document_page, build_landing_page, build_topup_page, topup_script_sha256
+from .page_security import strict_page_csp
+from .pages import (
+    build_document_page,
+    build_landing_page,
+    build_topup_page,
+    topup_script_sha256,
+)
+from .playground import build_playground_page, playground_script_sha256
 from .qr import invoice_qr_svg
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -626,12 +635,7 @@ def create_app(
     @app.get(TOPUP_PAGE_PATH, tags=["discovery"], summary="Prepaid top-up page with Lightning QR code")
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def topup_page() -> Response:
-        script_hash = topup_script_sha256(settings)
-        csp = (
-            "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-            f"script-src '{script_hash}'; connect-src 'self'; frame-ancestors 'none'; "
-            "base-uri 'none'; form-action 'none'"
-        )
+        csp = strict_page_csp(topup_script_sha256(settings))
         return Response(
             content=build_topup_page(settings),
             media_type="text/html; charset=utf-8",
@@ -641,6 +645,34 @@ def create_app(
                 "Referrer-Policy": "no-referrer",
             },
         )
+
+    def _playground_response(*, include_body: bool = True) -> Response:
+        csp = strict_page_csp(playground_script_sha256(settings), form_action="self")
+        body = build_playground_page(settings).encode("utf-8")
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": csp,
+            "Referrer-Policy": "no-referrer",
+        }
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(
+        PLAYGROUND_PAGE_PATH,
+        tags=["discovery"],
+        summary="Live browser test page for metadata and DNS/TLS calls",
+    )
+    async def playground_page() -> Response:
+        return _playground_response()
+
+    @app.api_route(PLAYGROUND_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
+    async def playground_page_head() -> Response:
+        return _playground_response(include_body=False)
 
     @app.get("/topup/qr.svg", tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
     async def topup_qr(invoice: str) -> Response:
@@ -953,26 +985,7 @@ def create_app(
                 "discovery": {
                     "type": "object",
                     "description": "Canonical discovery links shared by GET /, the payment discovery document and HTTP 402 responses.",
-                    "properties": {
-                        "llms_txt": {"type": "string"},
-                        "openapi": {"type": "string"},
-                        "ai_plugin": {"type": "string"},
-                        "mcp_manifest": {"type": "string"},
-                        "server_card": {"type": "string"},
-                        "agent_card": {"type": "string"},
-                        "pricing": {"type": "string"},
-                        "l402_discovery": {"type": "string"},
-                        "x402_discovery": {"type": "string"},
-                        "topup_page": {"type": "string"},
-                        "about": {"type": "string"},
-                        "economics": {"type": "string"},
-                        "terms": {"type": "string"},
-                        "privacy": {"type": "string"},
-                        "legal": {"type": "string"},
-                        "contact": {"type": "string"},
-                        "sitemap": {"type": "string"},
-                        "health": {"type": "string"},
-                    },
+                    "properties": {key: {"type": "string"} for key in _discovery_links(settings)},
                 },
                 "quick_topup": {
                     "type": "object",

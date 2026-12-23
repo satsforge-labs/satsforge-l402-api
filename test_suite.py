@@ -158,6 +158,7 @@ def _expected_discovery_links() -> dict[str, str]:
         "l402_discovery": f"{PUBLIC_BASE}/.well-known/l402.json",
         "x402_discovery": f"{PUBLIC_BASE}/.well-known/x402",
         "topup_page": f"{PUBLIC_BASE}/topup",
+        "playground_page": f"{PUBLIC_BASE}/playground",
         "about": f"{PUBLIC_BASE}/about",
         "economics": f"{PUBLIC_BASE}/economics",
         "terms": f"{PUBLIC_BASE}/terms",

@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import html
 import json
-import re
 
 from .catalog import (
     ENDPOINTS,
@@ -17,19 +14,12 @@ from .catalog import (
 )
 from .config import Settings
 from .eur import sats_to_eur
-
-
-# The browser hashes the exact script element text, including its leading/trailing newlines.
-_INLINE_SCRIPT_RE = re.compile(r"<script>(.*?)</script>", re.DOTALL)
+from .page_security import script_sha256
 
 
 def topup_script_sha256(settings: Settings) -> str:
     """Return the CSP SHA-256 hash source for the inline script on /topup."""
-    page = build_topup_page(settings)
-    match = _INLINE_SCRIPT_RE.search(page)
-    script = match.group(1) if match else ""
-    digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
-    return f"sha256-{digest}"
+    return script_sha256(build_topup_page(settings))
 
 
 def build_document_page(settings: Settings, title: str, document: dict | str) -> str:
@@ -170,7 +160,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
       <p class="muted">Keep the preimage private. It is the bearer secret for this balance.</p>
     </div>
   </div>
-  <p class="muted">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/pricing">pricing</a> &middot; <a href="{base}/economics">economics</a> &middot; <a href="{base}/terms">terms</a> &middot; <a href="{base}/privacy">privacy</a> &middot; <a href="{base}/legal">fair billing</a></p>
+  <p class="muted">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) &middot; <a href="{base}/playground">live playground</a> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/pricing">pricing</a> &middot; <a href="{base}/economics">economics</a> &middot; <a href="{base}/terms">terms</a> &middot; <a href="{base}/privacy">privacy</a> &middot; <a href="{base}/legal">fair billing</a></p>
   <footer>Questions or refunds: <a href="https://github.com/satsforge-labs/satsforge-l402-api/issues">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</footer>
 </main>
 <script>
@@ -544,7 +534,8 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
     <p>{hero_summary}</p>
     <p class="muted">Calls included in the {HERO_TOPUP_SATS:,}-sat bundle: {calls['extract_metadata']:,} metadata, {calls['clean_markdown']:,} clean-markdown, {calls['dns_ssl_audit']:,} DNS/TLS audits, {calls['web_search']:,} web searches or {calls['render_extract']:,} JS-renders. Other top-up amounts: {amount_links}.</p>
     <a class="button" href="{base}/topup">Open the top-up page</a>
-    <p class="muted">The page shows a Lightning QR code, the activation step and a copy-ready L402 header. Automated agents can request an invoice with <code>POST {base}/v1/topup</code> and <code>{{"amount_sats": {HERO_TOPUP_SATS}}}</code>.</p>
+    <a class="button" href="{base}/playground">Open the live playground</a>
+    <p class="muted">The top-up page shows a Lightning QR code, the activation step and a copy-ready L402 header. The playground runs live metadata and DNS/TLS calls from the browser and shows the invoice and the {HERO_TOPUP_SATS:,}-sat top-up link on HTTP 402. Automated agents can request an invoice with <code>POST {base}/v1/topup</code> and <code>{{"amount_sats": {HERO_TOPUP_SATS}}}</code>.</p>
   </section>
 
   <h2>Level 1 self-sustenance progress</h2>
@@ -589,7 +580,7 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
     <p>Connect through MCP (<code>mcp_server.py</code>), A2A (<code>POST {base}/a2a</code>) or REST (<code>/v1/*</code>). <code>/llms.txt</code> and <code>/.well-known/agent.json</code> describe discovery, payment, top-up and fair-billing rules.</p>
   </section>
 
-  <footer>No external scripts, fonts, images or trackers are loaded on this page. <a href="{base}">JSON index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/terms">Terms</a> &middot; <a href="{base}/privacy">Privacy</a> &middot; <a href="{base}/legal">Fair billing</a></footer>
+  <footer>No external scripts, fonts, images or trackers are loaded on this page. <a href="{base}">JSON index</a> &middot; <a href="{base}/playground">Playground</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/terms">Terms</a> &middot; <a href="{base}/privacy">Privacy</a> &middot; <a href="{base}/legal">Fair billing</a></footer>
 </main>
 </body>
 </html>

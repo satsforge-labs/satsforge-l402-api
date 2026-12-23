@@ -79,6 +79,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
     assert set(locs) == {
         f"{PUBLIC_BASE}/",
         f"{PUBLIC_BASE}/topup",
+        f"{PUBLIC_BASE}/playground",
         f"{PUBLIC_BASE}/pricing",
         f"{PUBLIC_BASE}/economics",
         f"{PUBLIC_BASE}/about",
