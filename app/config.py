@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 from typing import Literal
@@ -96,9 +97,12 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
     max_payload_bytes: int = Field(default=MAX_PAYLOAD_LIMIT_BYTES, ge=1024, le=MAX_PAYLOAD_LIMIT_BYTES)
     trust_proxy_headers: bool = False
-    # When TRUST_PROXY_HEADERS=true: read only this single header from a loopback/private
-    # proxy peer. "X-Forwarded-For" is the Tailscale Funnel default; the hop count selects
-    # the entry counted from the right (1 = the hop appended by the local proxy).
+    # When TRUST_PROXY_HEADERS=true: read proxy headers only from peers inside these
+    # comma-separated CIDR networks. Default is loopback only (Tailscale Funnel reaches
+    # the API through 127.0.0.1:8000); other private/Docker ranges are not trusted.
+    trusted_proxy_ips: str = "127.0.0.1/32,::1/128"
+    # "X-Forwarded-For" is the Tailscale Funnel default; the hop count selects the entry
+    # counted from the right (1 = the hop appended by the local proxy).
     trusted_proxy_header: Literal["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"] = "X-Forwarded-For"
     trusted_proxy_hops: int = Field(default=1, ge=1, le=20)
 
@@ -206,6 +210,21 @@ class Settings(BaseSettings):
         if parts.username is not None or parts.password is not None:
             raise ValueError("ALERT_WEBHOOK_URL must not contain credentials.")
         return value
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def _validate_trusted_proxy_ips(cls, value: str) -> str:
+        entries = [part.strip() for part in value.split(",") if part.strip()]
+        if not entries:
+            raise ValueError("TRUSTED_PROXY_IPS must list at least one IP or CIDR network.")
+        normalized: list[str] = []
+        for entry in entries:
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"TRUSTED_PROXY_IPS entry {entry!r} is not valid IP/CIDR.") from exc
+            normalized.append(str(network))
+        return ",".join(normalized)
 
     @field_validator("user_agent")
     @classmethod

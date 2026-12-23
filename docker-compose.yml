@@ -3,10 +3,11 @@
 # Security properties:
 # - Publishes ONLY the API on loopback (127.0.0.1:8000), never on LAN or public interfaces.
 # - The API container runs read-only, without Linux capabilities and as non-root.
-# - Headless Chromium runs in the separate secret-less l402-renderer container. The API
-#   reaches it only over the internal Docker network internal_renderer with a shared
-#   header token (POST /internal/render). The renderer has no /app/data, no .env and no
-#   wallet or signing secrets.
+# - Headless Chromium runs in the separate secret-less l402-renderer container on the
+#   internal Docker network internal_renderer. A one-way renderer-gateway bridges
+#   l402_net to renderer:8000; the API is not attached to internal_renderer and sends
+#   POST /internal/render through the gateway with a shared header token. The renderer
+#   has no route to api:8000, no /app/data, no .env and no wallet or signing secrets.
 # - The API container receives ONLY its own settings (explicit allowlist below).
 #   Host-side secrets and MCP wallet credentials are never injected into it.
 # - Tailscale Funnel routes https://satsforge.tail55ceab.ts.net to the loopback port
@@ -67,9 +68,12 @@ services:
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
       # The API is bound only to 127.0.0.1 behind Tailscale Funnel. Only the configured
-      # header is read, only from a loopback/private proxy peer, and X-Forwarded-For
-      # uses the rightmost proxy-appended hop (TRUSTED_PROXY_HOPS=1).
+      # header is read, and only when the socket peer matches TRUSTED_PROXY_IPS
+      # (loopback by default), so the renderer container cannot spoof X-Forwarded-For.
       TRUST_PROXY_HEADERS: "true"
+      # 172.30.0.1 is the pinned l402_net gateway: Docker NAT presents host-published
+      # Funnel traffic from that address. The renderer is never on l402_net.
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1/32,::1/128,172.30.0.1/32}
       TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-X-Forwarded-For}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
       FETCH_TIMEOUT_SECONDS: ${FETCH_TIMEOUT_SECONDS:-15}
@@ -79,8 +83,9 @@ services:
       DNS_TIMEOUT_SECONDS: ${DNS_TIMEOUT_SECONDS:-5}
       TLS_TIMEOUT_SECONDS: ${TLS_TIMEOUT_SECONDS:-8}
       USER_AGENT: ${USER_AGENT:-}
-      # Renderer sidecar RPC. The token is shared with l402-renderer; an empty token fails closed.
-      RENDERER_URL: http://renderer:8000
+      # Renderer sidecar RPC via the one-way gateway. The token is shared with l402-renderer;
+      # an empty token fails closed. The API is not attached to the renderer network.
+      RENDERER_URL: http://renderer-gateway:8000
       RENDERER_INTERNAL_TOKEN: ${RENDERER_INTERNAL_TOKEN:-}
       RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-6}
       RENDER_QUEUE_TIMEOUT_SECONDS: ${RENDER_QUEUE_TIMEOUT_SECONDS:-2}
@@ -130,7 +135,47 @@ services:
     # The container health check is inherited from the image HEALTHCHECK in the Dockerfile.
     networks:
       - l402_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  renderer-gateway:
+    # One-way TCP gateway between l402_net and the internal renderer network. It always
+    # connects to renderer:8000, so l402-renderer has no route to api:8000.
+    image: l402-web-tools-api:local
+    restart: unless-stopped
+    init: true
+    command: ["python", "-m", "app.renderer_gateway"]
+    environment:
+      RENDERER_TARGET_HOST: renderer
+      RENDERER_TARGET_PORT: "8000"
+    expose:
+      - "8000"
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-chrome.json
+    networks:
+      - l402_net
       - internal_renderer
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging:
       driver: json-file
       options:
@@ -189,6 +234,8 @@ services:
       retries: 3
       start_period: 15s
     # No volumes: /app/data, .env and wallet credentials do not exist in this container.
+    # The renderer shares only internal_renderer (internal, no gateway) with the one-way
+    # renderer-gateway and has no route to l402_net where the API's public port and state live.
     networks:
       - internal_renderer
       - renderer_egress
@@ -201,6 +248,10 @@ services:
 networks:
   l402_net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1
   internal_renderer:
     driver: bridge
     internal: true

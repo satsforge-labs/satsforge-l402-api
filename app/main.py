@@ -118,7 +118,8 @@ from .qr import invoice_qr_svg
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
 BACKUP_INTERVAL_SECONDS = 6 * 3600.0
-INTEGRITY_INTERVAL_SECONDS = 600.0
+INTEGRITY_INTERVAL_SECONDS = 60.0
+QUICK_CHECK_INTERVAL_SECONDS = 600.0
 FUNNEL_CACHE_TTL_SECONDS = 20.0
 HOT_BACKUP_KEEP = 14
 
@@ -140,6 +141,7 @@ from .models import (
 )
 from .alerts import AlertNotifier
 from .badge import BADGE_CSP, build_sustainability_svg
+from .drill import run_recovery_drill
 from .remote_renderer import RemoteRenderer
 from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
@@ -223,6 +225,9 @@ def create_app(
         prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
         alert_callback=notifier.emit,
         ledger_hmac_key=settings.l402_secret_key.get_secret_value(),
+        ledger_previous_hmac_keys=tuple(
+            key for key in settings.l402_previous_secret_keys.split(",") if key
+        ),
         invoice_global_burst=settings.max_invoices_global_burst,
         invoice_global_refill_per_hour=settings.max_invoices_global_per_hour,
     )
@@ -337,10 +342,17 @@ def create_app(
             )
 
         async def _integrity_loop() -> None:
+            last_quick_check = time.monotonic()
             while True:
                 await asyncio.sleep(INTEGRITY_INTERVAL_SECONDS)
                 try:
-                    state = await asyncio.to_thread(store.run_integrity_check)
+                    now_mono = time.monotonic()
+                    include_quick = (now_mono - last_quick_check) >= QUICK_CHECK_INTERVAL_SECONDS
+                    state = await asyncio.to_thread(
+                        store.run_integrity_check, include_quick_check=include_quick
+                    )
+                    if include_quick:
+                        last_quick_check = now_mono
                     if not state.get("ok"):
                         logger.error(
                             "Periodic integrity verification failed: %s", state.get("reason")
@@ -367,8 +379,21 @@ def create_app(
                     await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
                 except StateStoreError as exc:
                     logger.warning("Periodic SQLite hot backup failed: %s", exc)
+                    continue
                 except Exception as exc:  # pragma: no cover - defensive background task
                     logger.warning("Periodic SQLite hot backup error: %s", type(exc).__name__)
+                    continue
+                try:
+                    drill = await asyncio.to_thread(
+                        run_recovery_drill,
+                        settings.state_db_path,
+                        backups_dir=settings.state_db_path.parent / "backups",
+                        ledger_secret=settings.l402_secret_key.get_secret_value(),
+                    )
+                    if not drill.get("ok"):
+                        logger.error("Periodic SQLite recovery drill failed: %s", drill.get("errors"))
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Periodic SQLite recovery drill error: %s", type(exc).__name__)
 
         background_tasks = [
             asyncio.create_task(_integrity_loop()),
@@ -776,6 +801,7 @@ def create_app(
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
         )
         service: TopupStatusService = request.app.state.topup_status
         response.headers["Cache-Control"] = "no-store"
@@ -1231,6 +1257,7 @@ def create_app(
         trust_proxy_headers=settings.trust_proxy_headers,
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
+        trusted_proxy_ips=settings.trusted_proxy_ips,
     )
     app.add_middleware(
         SecurityHeadersMiddleware,
@@ -1241,6 +1268,7 @@ def create_app(
         trust_proxy_headers=settings.trust_proxy_headers,
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
+        trusted_proxy_ips=settings.trusted_proxy_ips,
     )
 
     return app

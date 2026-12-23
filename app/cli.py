@@ -27,6 +27,9 @@ def _store(settings: Settings) -> StateStore:
         fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
         prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
         ledger_hmac_key=settings.l402_secret_key.get_secret_value(),
+        ledger_previous_hmac_keys=tuple(
+            key for key in settings.l402_previous_secret_keys.split(",") if key
+        ),
     )
 
 
@@ -97,10 +100,12 @@ def _load_report() -> dict[str, Any]:
     snapshot = asyncio.run(converter.refresh())
     store = _store(settings)
     _verify_or_exit(store, settings)
-    return store.report(
+    report = store.report(
         btc_eur_rate=snapshot.rate,
         rate_source=snapshot.source,
     )
+    report["integrity"] = store.integrity_report()
+    return report
 
 
 def _export_csv() -> None:
@@ -228,6 +233,13 @@ def _print_digest() -> None:
             "self-sustenance goal"
         )
     print(f"Goal           : {goal_text}")
+    integrity = report.get("integrity", {})
+    print(
+        f"Integrity      : last check {integrity.get('last_check_at') or 'never'} | "
+        f"events {integrity.get('integrity_events', 0)} | "
+        f"triggers {'ok' if integrity.get('triggers_intact') else 'MISSING'} | "
+        f"revision age {integrity.get('revision_age_seconds')}s"
+    )
 
     def share_line(block: dict[str, Any]) -> str:
         endpoint_sats = block["revenue_sats_by_endpoint"]
@@ -251,15 +263,45 @@ def _print_digest() -> None:
     )
 
 
+def _print_integrity() -> None:
+    settings = Settings()
+    store = _store(settings)
+    report = store.run_integrity_check()
+    print(f"Integrity check : {'OK' if report.get('ok') else 'FAILED'} ({report.get('reason')})")
+    print(f"Last check      : {report.get('checked_at')}")
+    print(f"Integrity events: {report.get('integrity_events', 0)}")
+    print(f"Triggers        : {'intact' if report.get('triggers_intact') else 'MISSING/CHANGED'}")
+    print(f"Revision        : present={report.get('revision_present')} age={report.get('revision_age_seconds')}s")
+    if not report.get("ok"):
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m app.revenue", description="Show local revenue metrics.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--digest", action="store_true", help="Show the last 24 hours and total digest.")
     group.add_argument("--export-csv", action="store_true", help="Export the hash-chained financial ledger as CSV.")
     group.add_argument("--verify", action="store_true", help="Verify the SHA-256 audit hash chain.")
+    group.add_argument("--integrity", action="store_true", help="Show local ledger integrity status.")
+    group.add_argument(
+        "--reset-integrity-events",
+        action="store_true",
+        help="Clear integrity_events after investigation (requires --confirm).",
+    )
     group.add_argument("--drill", action="store_true", help="Restore the newest backup and verify it.")
+    parser.add_argument("--confirm", action="store_true", help="Required for --reset-integrity-events.")
     args = parser.parse_args(argv)
-    if args.export_csv:
+    if args.reset_integrity_events:
+        if not args.confirm:
+            print("--reset-integrity-events requires --confirm.", file=sys.stderr)
+            raise SystemExit(2)
+        settings = Settings()
+        store = _store(settings)
+        cleared = store.reset_integrity_events()
+        print(f"Cleared {cleared} integrity_events row(s).")
+        _verify_or_exit(store, settings)
+        print("Audit hash chain: OK")
+    elif args.export_csv:
         _export_csv()
     elif args.drill:
         _run_drill()
@@ -268,6 +310,8 @@ def main(argv: list[str] | None = None) -> None:
         store = _store(settings)
         _verify_or_exit(store, settings)
         print("Audit hash chain: OK")
+    elif args.integrity:
+        _print_integrity()
     elif args.digest:
         _print_digest()
     else:

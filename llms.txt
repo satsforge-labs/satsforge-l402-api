@@ -135,11 +135,13 @@ parser, session spend cap and `CLIENT_VERSION` matching `app.__version__`): `dom
   has a daily paid cap (`PAID_WEB_SEARCH_DAILY_CAP`, default 500 per 24 hours); over-limit calls return HTTP 429
   before any token or prepaid hold is reserved.
 - Every payment, top-up and prepaid charge appends to an HMAC-SHA256 hash-chained SQLite ledger (key derived from
-  `L402_SECRET_KEY`; legacy SHA-256 rows keep verifying) with EUR amount at receipt time. `ledger_revision` enables
-  incremental checks and immediate deletion detection inside one read snapshot. `python -m app.revenue` separates
-  collected cash, deferred revenue and realized revenue; `--digest` shows the split, `--export-csv` exports the
-  ledger, `--verify` checks the chain and `--drill` restores and verifies the newest backup with its SHA-256 manifest.
-  No raw IPs are stored in the ledger.
+  `L402_SECRET_KEY`; legacy SHA-256 rows keep verifying) with EUR amount at receipt time. Required `ledger_revision`
+  binds the full ledger, payments and prepaid_charges dataset behind an HMAC, so incremental checks detect deletion,
+  in-place edits and unlinked rows inside one read snapshot. Missing or changed integrity triggers fail closed without
+  automatic repair; any `integrity_events` row fails until an operator runs `--reset-integrity-events --confirm`.
+  `python -m app.revenue` separates collected cash, deferred revenue and realized revenue; `--digest` shows the split,
+  `--export-csv` exports the ledger, `--verify` checks the chain, `--integrity` shows local status and `--drill`
+  restores and verifies the newest backup with its SHA-256 manifest. No raw IPs are stored in the ledger.
 - Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys
   and are skipped on the free tier. Titles and snippets are sanitized before truncation. With no keys, search depends
   on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge. More than 5 upstream 502/504
@@ -153,7 +155,7 @@ parser, session spend cap and `CLIENT_VERSION` matching `app.__version__`): `dom
   JSON-LD at 128 KB and 1,500 nodes, and external links at 100 entries with bounded field sizes. Selectors allow at most 6
   combinator segments and 3 attribute brackets. URLs/domains are NFC-normalized; mixed-script IDNs and control
   characters are rejected; request models forbid unknown fields and duplicate JSON keys.
-- `POST /v1/render-extract` uses sandboxed headless Chromium in a separate secret-less renderer container with isolated contexts, a 6-second deadline, max 2
+- `POST /v1/render-extract` uses sandboxed headless Chromium in a separate secret-less renderer container reachable only through a one-way `renderer-gateway` on the internal network (the API is not attached to that network and the renderer has no route to `api:8000`), with isolated contexts, a 6-second deadline, max 2
   parallel renders. The API uses one pooled HTTP client, DNS-based least-busy replica selection, failover and a circuit
   breaker; every internal request carries HMAC-SHA256 replay headers (timestamp, nonce, body hash) and the sidecar
   rejects timestamps older than 30 seconds and replayed nonces. Queue saturation is tracked as `render_busy`, and
@@ -166,11 +168,12 @@ the renderer enforces a 2-second queue timeout (503 `Retry-After: 5`), a per-ses
   recycles every 25 renders. Plain `http://` render URLs without a port are upgraded to `https://` before validation;
   explicit non-standard ports stay rejected.
 - Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
-  buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and a 10-minute
-  background worker run SQLite `PRAGMA quick_check` and `verify_audit_chain()` via a worker thread; `GET /healthz` is
-  O(1) and DB-free and returns the cached integrity result and timestamp (HTTP 503 on failure). Verified hot-backups
-  are kept in `data/backups/` (last 14, every 6 hours) with a SHA-256 manifest per backup; old transient rows archive
-  to `data/archive.sqlite3`.
+  buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Proxy headers are read
+  only when the socket peer matches `TRUSTED_PROXY_IPS` (app default loopback `127.0.0.1/32,::1/128`; Compose adds the pinned `l402_net` gateway `172.30.0.1/32` for Docker NAT Funnel traffic). A background
+  worker runs `verify_audit_chain()` every 60 seconds and SQLite `PRAGMA quick_check` every 10 minutes via a worker
+  thread; `GET /healthz` is O(1) and DB-free and returns the cached integrity result and timestamp (HTTP 503 on
+  failure). Verified hot-backups are kept in `data/backups/` (last 14, every 6 hours) with a SHA-256 manifest per
+  backup and the recovery drill runs in the same loop; old transient rows archive to `data/archive.sqlite3`.
 - The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Local
   `python -m app.revenue --digest` prints last-24-hour and total counters, revenue share and prepaid concentration;
   there is no public /metrics endpoint. Goal: EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).

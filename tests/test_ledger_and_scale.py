@@ -1,12 +1,13 @@
-"""Regression tests for the independent Ultra audit (H-1, M-1..M-5, L-1..L-5)
-and the EUR 0.00 security/upscaling recommendations.
-"""
+"""Regression tests for ledger integrity, top-up status caching, scaling and deployment hardening."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
+import hashlib
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -49,6 +50,7 @@ from app.ledger import (
     compute_row_hash,
     derive_ledger_key,
     hmac_start_mac,
+    sign_ledger_revision_legacy,
 )
 from app.lightning import PaymentStatus
 from app.markdown_service import MAX_MARKDOWN_OUTPUT_BYTES, extract_clean_markdown
@@ -102,7 +104,7 @@ from test_suite import (
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "adversarial_html"
 UNKNOWN_HASH = "ab" * 32
-OLD_SECRET = "old-secret-for-ultra-audit-tests-0123456789abcdef"
+OLD_SECRET = "old-secret-for-ledger-tests-0123456789abcdef"
 
 
 def _fixture(name: str) -> str:
@@ -158,7 +160,7 @@ def _legacy_store_row(
 
 
 # ---------------------------------------------------------------------------
-# H-1 / M-1 / L-3: healthz, snapshots, HMAC and incremental audit verification
+# Health status, snapshots, HMAC and incremental ledger verification
 # ---------------------------------------------------------------------------
 
 
@@ -173,7 +175,8 @@ def test_healthz_is_db_free_and_reports_cached_background_integrity(
         auditor=FakeAuditor(),
         renderer=FakeRenderer(),
     )
-    assert main_module.INTEGRITY_INTERVAL_SECONDS == 600.0
+    assert main_module.INTEGRITY_INTERVAL_SECONDS == 60.0
+    assert main_module.QUICK_CHECK_INTERVAL_SECONDS == 600.0
     store = app_instance.state.store
     with TestClient(app_instance) as client:
         healthy = client.get("/healthz")
@@ -210,7 +213,7 @@ def test_hmac_legacy_incremental_and_direct_deletion_detection(
 ) -> None:
     events: list[tuple[str, str, dict[str, Any]]] = []
     db = tmp_path / "state.db"
-    key = "ultra-audit-ledger-secret-" + "x" * 16
+    key = "ledger-secret-" + "x" * 36
     store = StateStore(db, ledger_hmac_key=key, alert_callback=lambda e, m, d: events.append((e, m, d)))
     store.initialize()
     for index in range(2):
@@ -330,16 +333,12 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
         provider="demo",
     ) == "reserved"
     assert store.settle_token("snap-1") is not None
-    conn = sqlite3.connect(str(db))
-    conn.execute("DELETE FROM meta WHERE key = ?", (REVISION_META_KEY,))
-    conn.commit()
-    conn.close()
-
-    original_verify = state_store_module.verify_chain_in_connection
+    original_dataset_mac = store._dataset_mac_in_connection
     injected = {"done": False}
 
-    def concurrent_writer_verify(conn_arg: sqlite3.Connection, ledger_key: bytes, **kwargs: Any) -> Any:
-        if not injected["done"]:
+    def concurrent_writer_dataset_mac(conn_arg: sqlite3.Connection, max_id: int | None = None) -> str:
+        value = original_dataset_mac(conn_arg, max_id)
+        if max_id is None and not injected["done"]:
             injected["done"] = True
             # Another connection commits a new payment while this read snapshot is open.
             assert second_store.reserve_token(
@@ -350,9 +349,9 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
                 provider="demo",
             ) == "reserved"
             assert second_store.settle_token("snap-2") is not None
-        return original_verify(conn_arg, ledger_key, **kwargs)
+        return value
 
-    monkeypatch.setattr(state_store_module, "verify_chain_in_connection", concurrent_writer_verify)
+    monkeypatch.setattr(store, "_dataset_mac_in_connection", concurrent_writer_dataset_mac)
     events: list[tuple[str, str, dict[str, Any]]] = []
     store._alert_callback = lambda e, m, d: events.append((e, m, d))
     assert store.verify_audit_chain() is True
@@ -369,7 +368,7 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
 
 
 # ---------------------------------------------------------------------------
-# M-3 / M-5: SQL aggregates, TTL cache, SQLite pragmas, indexes, archive, threads
+# SQL aggregates, TTL cache, SQLite pragmas, indexes, archive and threads
 # ---------------------------------------------------------------------------
 
 
@@ -481,7 +480,7 @@ def test_pragmas_indexes_archive_maintenance_and_threaded_store(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# M-2 / M-4 / L-1: invoice bucket, top-up status hardening, expiry recovery
+# Invoice bucket, top-up status caching and expiry recovery
 # ---------------------------------------------------------------------------
 
 
@@ -752,7 +751,7 @@ def test_l1_expired_topup_settlement_recovery_and_unsettled_401(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# L-2 / L-4: kid revocation without caveat and DOMParser top-up fix
+# Key-id revocation without caveat and DOMParser top-up fix
 # ---------------------------------------------------------------------------
 
 
@@ -819,14 +818,16 @@ def test_renderer_replay_hmac_timestamp_nonce_and_body_binding() -> None:
     now = 1_800_000_000.0
     settings = RendererSettings(
         _env_file=None,
-        renderer_internal_token=SecretStr("ultra-sidecar-token"),
+        renderer_internal_token=SecretStr("sidecar-test-token"
+),
     )
     renderer_app = create_renderer_app(settings, renderer=FakeRenderer(), clock=lambda: now)
     body = b'{"url":"https://example.com/page"}'
 
     def headers(timestamp: str, nonce: str, signature: str) -> dict[str, str]:
         return {
-            RENDERER_TOKEN_HEADER: "ultra-sidecar-token",
+            RENDERER_TOKEN_HEADER: "sidecar-test-token"
+,
             "Content-Type": "application/json",
             HEADER_TIMESTAMP: timestamp,
             HEADER_NONCE: nonce,
@@ -836,21 +837,25 @@ def test_renderer_replay_hmac_timestamp_nonce_and_body_binding() -> None:
     with TestClient(renderer_app) as client:
         ts = str(int(now))
         nonce = "nonce-12345678"
-        sig = sign_render_request("ultra-sidecar-token", ts, nonce, body)
+        sig = sign_render_request("sidecar-test-token"
+, ts, nonce, body)
         ok = client.post("/internal/render", content=body, headers=headers(ts, nonce, sig))
         assert ok.status_code == 200, ok.text
         replay = client.post("/internal/render", content=body, headers=headers(ts, nonce, sig))
         assert replay.status_code == 401
 
         fresh_nonce = "nonce-abcdefgh"
-        fresh_sig = sign_render_request("ultra-sidecar-token", ts, fresh_nonce, body)
+        fresh_sig = sign_render_request("sidecar-test-token"
+, ts, fresh_nonce, body)
         old_ts = str(int(now) - 31)
-        old_sig = sign_render_request("ultra-sidecar-token", old_ts, fresh_nonce, body)
+        old_sig = sign_render_request("sidecar-test-token"
+, old_ts, fresh_nonce, body)
         assert client.post(
             "/internal/render", content=body, headers=headers(old_ts, fresh_nonce, old_sig)
         ).status_code == 401
         future_ts = str(int(now) + 31)
-        future_sig = sign_render_request("ultra-sidecar-token", future_ts, fresh_nonce, body)
+        future_sig = sign_render_request("sidecar-test-token"
+, future_ts, fresh_nonce, body)
         assert client.post(
             "/internal/render", content=body, headers=headers(future_ts, fresh_nonce, future_sig)
         ).status_code == 401
@@ -1335,7 +1340,7 @@ def test_slow_operation_thresholds_lock_wait_and_threadsafe_notifier(tmp_path: P
 
     emitted: list[httpx.Request] = []
     notifier = AlertNotifier(
-        "https://hooks.example/ultra",
+        "https://hooks.example/alerts",
         transport=httpx.MockTransport(
             lambda request: emitted.append(request) or httpx.Response(204)
         ),
@@ -1422,7 +1427,7 @@ def test_docker_compose_hardening_and_seccomp_validator() -> None:
 
 
 # ---------------------------------------------------------------------------
-# L-5: standalone examples version sync and contract freeze
+# Standalone examples version sync and contract freeze
 # ---------------------------------------------------------------------------
 
 
@@ -1431,7 +1436,7 @@ def test_examples_standalone_version_sync_without_app_import() -> None:
 
     client_path = ROOT / "examples" / "l402_client.py"
     agent_path = ROOT / "examples" / "python_prepaid_agent.py"
-    spec = importlib.util.spec_from_file_location("ultra_examples_client", client_path)
+    spec = importlib.util.spec_from_file_location("standalone_examples_client", client_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1514,7 +1519,7 @@ def test_ledger_marker_deletion_downgrade_and_trigger_loss_fail_closed(tmp_path:
     events: list[tuple[str, str, dict[str, Any]]] = []
     reopened._alert_callback = lambda e, m, d: events.append((e, m, d))
     assert reopened.verify_audit_chain() is False
-    assert events and events[-1][2]["reason"] == "ledger integrity marker missing"
+    assert events and events[-1][2]["reason"] == "ledger integrity tampering recorded"
     raw = sqlite3.connect(str(downgrade_db))
     assert raw.execute("SELECT value FROM meta WHERE key = ?", (HMAC_START_META_KEY,)).fetchone() is None
     raw.close()
@@ -1565,6 +1570,320 @@ def test_ledger_marker_deletion_downgrade_and_trigger_loss_fail_closed(tmp_path:
     reopened = StateStore(edit_db, ledger_hmac_key=key)
     assert reopened.verify_audit_chain() is False
     reopened.close()
+
+
+def _recreate_triggers(conn: sqlite3.Connection) -> None:
+    for table_name in state_store_module._INTEGRITY_TRIGGER_TABLES:
+        for action in state_store_module._INTEGRITY_TRIGGER_ACTIONS:
+            conn.execute(state_store_module._integrity_trigger_sql(table_name, action))
+
+
+def test_tamper_trigger_recreate_in_place_update_fails_closed(tmp_path: Path) -> None:
+    key = "tamper-recreate-secret-" + "r" * 32
+    db = tmp_path / "recreate.db"
+    store = _seed_two_settlements(db, key)
+    store.close()
+    conn = sqlite3.connect(str(db))
+    for trigger in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {trigger[0]}")
+    conn.execute("UPDATE ledger_events SET sats = 999 WHERE id = 1")
+    conn.execute(
+        "UPDATE payments SET amount_sats = 999, amount_eur = 0.749925 WHERE payment_id = 'pay-0'"
+    )
+    _recreate_triggers(conn)
+    conn.commit()
+    conn.close()
+    reopened = StateStore(db, ledger_hmac_key=key)
+    assert reopened.verify_audit_chain() is False
+    reopened.close()
+
+
+def test_tamper_tail_delete_with_triggers_intact_fails_closed(tmp_path: Path) -> None:
+    key = "tamper-tail-secret-" + "t" * 32
+    db = tmp_path / "tail.db"
+    store = _seed_two_settlements(db, key)
+    store.close()
+    conn = sqlite3.connect(str(db))
+    conn.execute("DELETE FROM ledger_events WHERE id = 2")
+    conn.execute("DELETE FROM payments WHERE payment_id = 'pay-1'")
+    conn.commit()
+    conn.close()
+    reopened = StateStore(db, ledger_hmac_key=key)
+    assert reopened.verify_audit_chain() is False
+    reopened.close()
+
+
+def test_tamper_tail_delete_after_trigger_drop_and_reopen_fails_closed(tmp_path: Path) -> None:
+    key = "tamper-reopen-secret-" + "o" * 32
+    db = tmp_path / "reopen.db"
+    store = _seed_two_settlements(db, key)
+    store.close()
+    conn = sqlite3.connect(str(db))
+    for trigger in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {trigger[0]}")
+    conn.execute("DELETE FROM ledger_events WHERE id = 2")
+    conn.execute("DELETE FROM payments WHERE payment_id = 'pay-1'")
+    conn.commit()
+    conn.close()
+    reopened = StateStore(db, ledger_hmac_key=key)
+    reopened.initialize()
+    assert reopened.verify_audit_chain() is False
+    raw = sqlite3.connect(str(db))
+    trigger_names = {
+        str(row[0]) for row in raw.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    }
+    raw.close()
+    assert not any(name.startswith("trg_") for name in trigger_names)
+    reopened.close()
+
+
+def test_forwarded_for_spoof_from_private_renderer_peer_is_ignored() -> None:
+    scope = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.99")],
+        "client": ("172.20.0.5", 40000),
+    }
+    from app.http_guards import get_client_ip
+
+    assert get_client_ip(scope, True) == "172.20.0.5"
+    assert get_client_ip(
+        scope, True, trusted_proxy_ips="127.0.0.1/32,::1/128,172.30.0.1/32"
+    ) == "172.20.0.5"
+    gateway_scope = {
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"203.0.113.7")],
+        "client": ("172.30.0.1", 40000),
+    }
+    assert get_client_ip(
+        gateway_scope, True, trusted_proxy_ips="127.0.0.1/32,::1/128,172.30.0.1/32"
+    ) == "203.0.113.7"
+    settings = Settings()
+    assert settings.trusted_proxy_ips == "127.0.0.1/32,::1/128"
+
+
+def test_csp_script_hashes_match_rendered_pages(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app_instance) as client:
+        for path in ("/playground", "/topup"):
+            response = client.get(path)
+            assert response.status_code == 200, path
+            csp = response.headers["content-security-policy"]
+            script_src = next(
+                part.strip() for part in csp.split(";") if part.strip().startswith("script-src")
+            )
+            assert "script-src" in csp
+            assert "unsafe-inline" not in script_src and "'self'" not in script_src
+            scripts = re.findall(r"<script>(.*?)</script>", response.text, re.DOTALL | re.IGNORECASE)
+            assert scripts, path
+            for script in scripts:
+                digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+                assert f"'sha256-{digest}'" in script_src, path
+
+
+def _stress_worker(db_path: str, key: str, worker_id: int, iterations: int) -> None:
+    store = StateStore(Path(db_path), ledger_hmac_key=key)
+    try:
+        store.initialize()
+        prepaid_payment = f"prepaid-{worker_id}"
+        store.activate_prepaid(
+            payment_id=prepaid_payment,
+            payment_hash=f"{worker_id + 10:064x}",
+            amount_sats=5000,
+            provider="demo",
+        )
+        for index in range(iterations):
+            store.reserve_free_call(
+                f"198.51.{worker_id + 1}.{index + 1}",
+                endpoint="/v1/clean-markdown",
+                target_domain=f"d{worker_id}-{index}.example",
+                fingerprint=f"fp-{worker_id}-{index}",
+            )
+            payment_id = f"pay-{worker_id}-{index}"
+            assert store.reserve_token(
+                payment_id=payment_id,
+                payment_hash=f"{worker_id * 1000 + index + 100:064x}",
+                endpoint="/v1/clean-markdown",
+                amount_sats=10,
+                provider="demo",
+            ) == "reserved"
+            assert store.settle_token(payment_id) is not None
+            hold = store.reserve_prepaid_hold(
+                payment_id=prepaid_payment, endpoint="/v1/clean-markdown", amount_sats=5
+            )
+            assert hold.allowed and hold.hold_id
+            assert store.settle_prepaid_hold(hold.hold_id) is not None
+            store.reserve_invoice_slot(
+                f"203.0.113.{worker_id + 1}",
+                "/v1/clean-markdown",
+                10 + index,
+                "single",
+                max_open=3,
+                max_per_ip_hour=100,
+                max_global_hour=1000,
+                global_burst=100,
+                global_refill_per_hour=1000,
+            )
+    finally:
+        store.close()
+
+
+def test_two_process_state_store_stress_shared_sqlite(tmp_path: Path) -> None:
+    db = tmp_path / "multiprocess.db"
+    key = "multiprocess-secret-" + "m" * 32
+    iterations = 15
+    context = multiprocessing.get_context("spawn")
+    processes = [
+        context.Process(target=_stress_worker, args=(str(db), key, worker_id, iterations))
+        for worker_id in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=90)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=10)
+    assert [process.exitcode for process in processes] == [0, 0]
+    store = StateStore(db, ledger_hmac_key=key)
+    try:
+        assert store.verify_audit_chain() is True
+        assert store.payment_count == 2 * iterations + 2
+    finally:
+        store.close()
+
+
+def test_append_after_tamper_cannot_reseal_revision(tmp_path: Path) -> None:
+    key = "append-tamper-secret-" + "a" * 32
+    db = tmp_path / "append_tamper.db"
+    store = _seed_two_settlements(db, key)
+    raw = sqlite3.connect(str(db))
+    for trigger in raw.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        raw.execute(f"DROP TRIGGER {trigger[0]}")
+    raw.execute("DELETE FROM ledger_events WHERE id = 2")
+    raw.execute("DELETE FROM payments WHERE payment_id = 'pay-1'")
+    raw.commit()
+    raw.close()
+    assert store.verify_audit_chain() is False
+    assert store.reserve_token(
+        payment_id="pay-new",
+        payment_hash="9" * 64,
+        endpoint="/v1/clean-markdown",
+        amount_sats=10,
+        provider="demo",
+    ) == "reserved"
+    with pytest.raises(StateStoreError):
+        store.settle_token("pay-new")
+    conn = sqlite3.connect(str(db))
+    _recreate_triggers(conn)
+    conn.commit()
+    conn.close()
+    assert store.verify_audit_chain() is False
+    store.close()
+
+
+def test_legacy_signed_revision_migrates_to_dataset_mac(tmp_path: Path) -> None:
+    key = "legacy-revision-secret-" + "g" * 32
+    db = tmp_path / "legacy_revision.db"
+    store = _seed_two_settlements(db, key)
+    store.close()
+    conn = sqlite3.connect(str(db))
+    raw = conn.execute("SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)).fetchone()[0]
+    revision = json.loads(raw)
+    revision.pop("dataset_mac", None)
+    revision.pop("revision_mac", None)
+    revision["revision_mac"] = sign_ledger_revision_legacy(derive_ledger_key(key), revision)
+    conn.execute(
+        "UPDATE meta SET value = ? WHERE key = ?",
+        (json.dumps(revision, sort_keys=True, separators=(",", ":")), REVISION_META_KEY),
+    )
+    conn.commit()
+    conn.close()
+    reopened = StateStore(db, ledger_hmac_key=key)
+    assert reopened.verify_audit_chain() is True
+    conn = sqlite3.connect(str(db))
+    migrated = json.loads(
+        conn.execute("SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)).fetchone()[0]
+    )
+    conn.close()
+    assert isinstance(migrated.get("dataset_mac"), str) and len(migrated["dataset_mac"]) == 64
+    assert reopened.verify_audit_chain() is True
+    reopened.close()
+
+
+def test_pre_ledger_database_backfill_creates_revision_and_verifies(tmp_path: Path) -> None:
+    key = "pre-ledger-secret-" + "p" * 32
+    db = tmp_path / "pre_ledger.db"
+    store = _seed_two_settlements(db, key)
+    store.close()
+    conn = sqlite3.connect(str(db))
+    for trigger in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {trigger[0]}")
+    conn.execute("DROP TABLE ledger_events")
+    for table in ("integrity_events", "fingerprint_cooldowns", "invoice_bucket"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.execute(
+        "DELETE FROM meta WHERE key IN (?, ?, ?)",
+        (HMAC_START_META_KEY, HMAC_MAC_META_KEY, REVISION_META_KEY),
+    )
+    conn.commit()
+    conn.close()
+    upgraded = StateStore(db, ledger_hmac_key=key)
+    upgraded.initialize()
+    assert upgraded.verify_audit_chain() is True
+    assert upgraded.payment_count == 2
+    upgraded.close()
+
+
+def test_rate_limit_middleware_converts_state_store_error_to_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(tmp_path)
+    app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    limiter = app_instance.state.rate_limiter
+
+    async def broken_check(key: str) -> Any:
+        raise StateStoreError("state store temporarily unavailable")
+
+    monkeypatch.setattr(limiter, "check", broken_check)
+    with TestClient(app_instance) as client:
+        response = client.get("/robots.txt")
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert response.json()["error"] == "state_unavailable"
+
+
+def test_topup_status_cache_bounds_lru_and_ttls() -> None:
+    class CacheStore:
+        def check_rate_limit(self, key: str, *, limit: int, window_seconds: float) -> Any:
+            return SimpleNamespace(allowed=True, retry_after_seconds=0.0)
+
+        def payment_hash_known(self, payment_hash: str) -> bool:
+            return True
+
+    class PaidBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
+            self.calls += 1
+            return PaymentStatus(paid=True)
+
+    async def scenario() -> None:
+        clock = [1_000.0]
+        backend = PaidBackend()
+        service = TopupStatusService(CacheStore(), backend, clock=lambda: clock[0])
+        for index in range(2_100):
+            assert await service.check(f"{index:064x}", "198.51.100.7") is True
+        assert len(service._cache) == 2_048
+        calls_before = backend.calls
+        assert await service.check(f"{2099:064x}", "198.51.100.7") is True
+        assert backend.calls == calls_before
+        clock[0] += 3_601.0
+        assert await service.check(f"{2099:064x}", "198.51.100.7") is True
+        assert backend.calls == calls_before + 1
+
+    asyncio.run(scenario())
 
 
 def test_economics_route_uses_ttl_funnel_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1691,5 +2010,46 @@ def test_topup_status_runtime_errors_trip_circuit_without_unhandled_futures() ->
         assert all(isinstance(item, TopupStatusUnavailableError) for item in results)
         await asyncio.sleep(0)
         assert seen == []
+
+    asyncio.run(scenario())
+
+
+def test_renderer_gateway_pipes_and_rejects_over_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.renderer_gateway as gateway_module
+
+    async def scenario() -> None:
+        async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            data = await reader.read(100)
+            writer.write(b"echo:" + data)
+            await writer.drain()
+            writer.close()
+
+        target = await asyncio.start_server(echo, "127.0.0.1", 0)
+        target_port = target.sockets[0].getsockname()[1]
+        monkeypatch.setattr(gateway_module, "TARGET_HOST", "127.0.0.1")
+        monkeypatch.setattr(gateway_module, "TARGET_PORT", target_port)
+        monkeypatch.setattr(gateway_module, "_connection_slots", asyncio.Semaphore(2))
+        gateway = await asyncio.start_server(gateway_module.handle_client, "127.0.0.1", 0)
+        gateway_port = gateway.sockets[0].getsockname()[1]
+
+        reader, writer = await asyncio.open_connection("127.0.0.1", gateway_port)
+        writer.write(b"ping")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(100), 5) == b"echo:ping"
+        writer.close()
+        await writer.wait_closed()
+
+        monkeypatch.setattr(gateway_module, "_connection_slots", asyncio.Semaphore(0))
+        reader, writer = await asyncio.open_connection("127.0.0.1", gateway_port)
+        writer.write(b"blocked")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(100), 5) == b""
+        writer.close()
+        await writer.wait_closed()
+
+        gateway.close()
+        await gateway.wait_closed()
+        target.close()
+        await target.wait_closed()
 
     asyncio.run(scenario())

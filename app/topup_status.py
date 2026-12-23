@@ -1,10 +1,11 @@
-"""Cached, coalesced and rate-limited top-up status lookups (M-4)."""
+"""Cached, coalesced and rate-limited top-up status lookups."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 
 from .http_guards import normalize_network_ip
@@ -14,6 +15,8 @@ logger = logging.getLogger(__name__)
 TOPUP_STATUS_RATE_LIMIT = 10
 TOPUP_STATUS_RATE_WINDOW_SECONDS = 60.0
 TOPUP_STATUS_NEGATIVE_TTL_SECONDS = 5.0
+TOPUP_STATUS_PAID_TTL_SECONDS = 3600.0
+TOPUP_STATUS_CACHE_MAX_ENTRIES = 2048
 TOPUP_STATUS_FAILURE_THRESHOLD = 3
 TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS = 30.0
 
@@ -49,7 +52,7 @@ class TopupStatusService:
         self._backend = backend
         self._alert_callback = alert_callback
         self._clock = clock or time.monotonic
-        self._cache: dict[str, tuple[bool, float | None]] = {}
+        self._cache: OrderedDict[str, tuple[bool, float]] = OrderedDict()
         self._inflight: dict[str, asyncio.Future[tuple[bool | None, BaseException | None]]] = {}
         self._lock = asyncio.Lock()
         self._consecutive_failures = 0
@@ -85,24 +88,18 @@ class TopupStatusService:
         if cached is None:
             return None
         paid, expires_at = cached
-        if paid or expires_at is None:
-            return True
-        if self._clock() < expires_at:
-            return False
-        self._cache.pop(payment_hash, None)
-        return None
+        if self._clock() >= expires_at:
+            self._cache.pop(payment_hash, None)
+            return None
+        self._cache.move_to_end(payment_hash)
+        return paid
 
     def _store_value(self, payment_hash: str, paid: bool) -> None:
-        if paid:
-            self._cache[payment_hash] = (True, None)
-        else:
-            self._cache[payment_hash] = (False, self._clock() + TOPUP_STATUS_NEGATIVE_TTL_SECONDS)
-        if len(self._cache) > 4096:
-            # Paid entries are kept forever; only stale negative entries are evicted.
-            now = self._clock()
-            for key, (value, expires_at) in list(self._cache.items()):
-                if not value and (expires_at is None or expires_at <= now):
-                    self._cache.pop(key, None)
+        ttl = TOPUP_STATUS_PAID_TTL_SECONDS if paid else TOPUP_STATUS_NEGATIVE_TTL_SECONDS
+        self._cache[payment_hash] = (paid, self._clock() + ttl)
+        self._cache.move_to_end(payment_hash)
+        while len(self._cache) > TOPUP_STATUS_CACHE_MAX_ENTRIES:
+            self._cache.popitem(last=False)
 
     async def check(self, payment_hash: str, client_ip: str | None) -> bool:
         network = normalize_network_ip(client_ip or "") or "unknown"

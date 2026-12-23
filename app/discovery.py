@@ -286,8 +286,9 @@ def openapi_description(settings: Settings) -> str:
         "and use DuckDuckGo only. Titles and snippets are sanitized before truncation.\n"
         "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
         "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
-        "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy "
-        "peer. Tailscale CGNAT hops (100.64.0.0/10) are skipped only when that socket peer is local/private."
+        "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read, and only when the socket peer "
+        "matches `TRUSTED_PROXY_IPS` (loopback `127.0.0.1/32,::1/128` by default). Tailscale CGNAT hops "
+        "(100.64.0.0/10) are skipped only behind a trusted proxy peer."
     )
 
 
@@ -342,7 +343,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
                 "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
-                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a loopback/private proxy peer. Tailscale CGNAT hops (100.64.0.0/10) are skipped only when that socket peer is local/private.",
+                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are skipped only behind a trusted proxy peer.",
                 "",
             ]
         )

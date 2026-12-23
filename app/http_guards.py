@@ -13,6 +13,8 @@ from typing import Any, Callable
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
+from .errors import StateStoreError
+
 logger = logging.getLogger("app.api")
 
 
@@ -153,14 +155,7 @@ def normalize_network_ip(value: str | None) -> str | None:
 _TRUSTED_PROXY_HEADERS = frozenset({"x-forwarded-for", "cf-connecting-ip", "x-real-ip"})
 
 
-_TRUSTED_PROXY_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-)
+DEFAULT_TRUSTED_PROXY_IPS = "127.0.0.1/32,::1/128"
 # Tailscale's CGNAT range. These addresses are accepted only as proxy hops inside
 # X-Forwarded-For when the direct socket peer is a local/Docker-bridge proxy.
 _TAILSCALE_PROXY_NETWORK = ipaddress.ip_network("100.64.0.0/10")
@@ -178,8 +173,27 @@ def _is_tailscale_hop(value: str | None) -> bool:
     return ip in _TAILSCALE_PROXY_NETWORK
 
 
-def _is_trusted_proxy_peer(peer_host: str) -> bool:
-    """Return True when the socket peer is a loopback/private proxy process."""
+def parse_trusted_proxy_networks(value: str | None) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Parse TRUSTED_PROXY_IPS. Invalid entries are ignored; an empty list trusts nothing."""
+    if value is None:
+        value = DEFAULT_TRUSTED_PROXY_IPS
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in str(value).split(","):
+        text = entry.strip()
+        if not text:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            continue
+    return tuple(networks)
+
+
+def _is_trusted_proxy_peer(
+    peer_host: str,
+    trusted_proxy_ips: str | None = None,
+) -> bool:
+    """Return True when the socket peer matches an explicitly trusted proxy network."""
     text = (peer_host or "").strip()
     if not text:
         return False
@@ -188,7 +202,8 @@ def _is_trusted_proxy_peer(peer_host: str) -> bool:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return any(ip.version == network.version and ip in network for network in _TRUSTED_PROXY_NETWORKS)
+    networks = parse_trusted_proxy_networks(trusted_proxy_ips)
+    return any(ip.version == network.version and ip in network for network in networks)
 
 
 def get_client_ip(
@@ -197,18 +212,20 @@ def get_client_ip(
     *,
     trusted_proxy_header: str = "X-Forwarded-For",
     trusted_proxy_hops: int = 1,
+    trusted_proxy_ips: str | None = None,
 ) -> str:
     """Return the client IP. Proxy headers are used only when explicitly trusted.
 
     When enabled, only the single configured proxy header is read, and only when the
-    socket peer is a loopback/private proxy. For X-Forwarded-For the hop counted from
-    the right (TRUSTED_PROXY_HOPS) is used; leftmost client-controlled entries and all
-    other proxy headers are ignored. Invalid or missing values fall back to the peer.
+    socket peer matches TRUSTED_PROXY_IPS (loopback only by default). For X-Forwarded-For
+    the hop counted from the right (TRUSTED_PROXY_HOPS) is used; leftmost client-controlled
+    entries and all other proxy headers are ignored. Invalid or missing values fall back
+    to the peer.
     """
     client = scope.get("client")
     peer_host = str(client[0]) if client and client[0] else "unknown"
     peer_ip = normalize_client_ip(peer_host) or peer_host
-    if trust_proxy_headers and _is_trusted_proxy_peer(peer_host):
+    if trust_proxy_headers and _is_trusted_proxy_peer(peer_host, trusted_proxy_ips):
         headers = Headers(scope=scope)
         header_name = (trusted_proxy_header or "").strip().lower()
         if header_name not in _TRUSTED_PROXY_HEADERS:
@@ -325,6 +342,7 @@ class RateLimitMiddleware:
         trust_proxy_headers: bool = False,
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
+        trusted_proxy_ips: str | None = None,
     ) -> None:
         self.app = app
         self._limiter = limiter
@@ -332,6 +350,7 @@ class RateLimitMiddleware:
         self._trust_proxy_headers = trust_proxy_headers
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
+        self._trusted_proxy_ips = trusted_proxy_ips
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -348,44 +367,57 @@ class RateLimitMiddleware:
             self._trust_proxy_headers,
             trusted_proxy_header=self._trusted_proxy_header,
             trusted_proxy_hops=self._trusted_proxy_hops,
+            trusted_proxy_ips=self._trusted_proxy_ips,
         )
-        if self._store is not None:
-            cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, client_ip)
-            if cooldown > 0:
-                # Blocked requests do not extend the cooldown, so one actor cannot lock a /24 forever.
-                retry_after = max(1, int(cooldown))
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    429,
-                    {
-                        "error": "rate_limit_exceeded",
-                        "message": "Too many invalid requests. Slow down and retry later.",
-                        "retry_after_seconds": retry_after,
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
-                return
-            failure_cooldown = await asyncio.to_thread(self._store.upstream_failure_cooldown, client_ip)
-            if failure_cooldown > 0:
-                # Uncharged upstream failures must not become a free stress test for Chromium
-                # or search providers. Blocked requests do not extend the cooldown.
-                retry_after = max(1, int(failure_cooldown))
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    429,
-                    {
-                        "error": "rate_limit_exceeded",
-                        "message": "Too many upstream failures from this network. Slow down and retry later.",
-                        "retry_after_seconds": retry_after,
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
-                return
-        result = await self._limiter.check(client_ip)
+        try:
+            if self._store is not None:
+                cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, client_ip)
+                if cooldown > 0:
+                    # Blocked requests do not extend the cooldown, so one actor cannot lock a /24 forever.
+                    retry_after = max(1, int(cooldown))
+                    await _send_json(
+                        scope,
+                        receive,
+                        send,
+                        429,
+                        {
+                            "error": "rate_limit_exceeded",
+                            "message": "Too many invalid requests. Slow down and retry later.",
+                            "retry_after_seconds": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+                failure_cooldown = await asyncio.to_thread(self._store.upstream_failure_cooldown, client_ip)
+                if failure_cooldown > 0:
+                    # Uncharged upstream failures must not become a free stress test for Chromium
+                    # or search providers. Blocked requests do not extend the cooldown.
+                    retry_after = max(1, int(failure_cooldown))
+                    await _send_json(
+                        scope,
+                        receive,
+                        send,
+                        429,
+                        {
+                            "error": "rate_limit_exceeded",
+                            "message": "Too many upstream failures from this network. Slow down and retry later.",
+                            "retry_after_seconds": retry_after,
+                        },
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+            result = await self._limiter.check(client_ip)
+        except StateStoreError:
+            logger.warning("Rate limit state store unavailable; returning 503.")
+            await _send_json(
+                scope,
+                receive,
+                send,
+                503,
+                {"error": "state_unavailable", "message": "State storage is temporarily unavailable.", "retry_after_seconds": 5},
+                headers={"Retry-After": "5"},
+            )
+            return
         rate_headers = {
             "X-RateLimit-Limit": str(result.limit),
             "X-RateLimit-Remaining": str(result.remaining),
@@ -447,11 +479,13 @@ class RequestLogMiddleware:
         trust_proxy_headers: bool = False,
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
+        trusted_proxy_ips: str | None = None,
     ) -> None:
         self.app = app
         self._trust_proxy_headers = trust_proxy_headers
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
+        self._trusted_proxy_ips = trusted_proxy_ips
 
     @staticmethod
     def _clean(value: str, limit: int = 100) -> str:
@@ -474,6 +508,7 @@ class RequestLogMiddleware:
             self._trust_proxy_headers,
             trusted_proxy_header=self._trusted_proxy_header,
             trusted_proxy_hops=self._trusted_proxy_hops,
+            trusted_proxy_ips=self._trusted_proxy_ips,
         )
         net_bucket = normalize_network_ip(client_ip) or "unknown"
 

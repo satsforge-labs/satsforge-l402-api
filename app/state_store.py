@@ -52,12 +52,14 @@ from .ledger import (
     HMAC_START_META_KEY,
     REVISION_META_KEY,
     AuditResult,
+    compute_dataset_mac,
     compute_row_hash,
     derive_ledger_key,
     hmac_start_mac,
     ledger_revision_key_id,
     linked_row_matches,
     sign_ledger_revision,
+    sign_ledger_revision_legacy,
     verify_chain_in_connection,
 )
 
@@ -93,6 +95,27 @@ _FUNNEL_ENDPOINTS = tuple(spec.path for spec in ENDPOINTS)
 _PAID_ENDPOINTS = (*_FUNNEL_ENDPOINTS, TOPUP_PATH)
 
 T = TypeVar("T")
+
+_INTEGRITY_TRIGGER_TABLES = ("ledger_events", "payments", "prepaid_charges")
+_INTEGRITY_TRIGGER_ACTIONS = ("update", "delete")
+
+
+def _integrity_trigger_name(table_name: str, action: str) -> str:
+    return f"trg_{table_name}_{action}"
+
+
+def _integrity_trigger_sql(table_name: str, action: str) -> str:
+    name = _integrity_trigger_name(table_name, action)
+    return (
+        f"CREATE TRIGGER {name} AFTER {action.upper()} ON {table_name} "
+        f"BEGIN INSERT INTO integrity_events(table_name, action, at) "
+        f"VALUES('{table_name}', '{action}', CAST(strftime('%s','now') AS REAL)); END"
+    )
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join((sql or "").lower().split())
+
 
 _CHALLENGES_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS challenges (
@@ -385,6 +408,7 @@ class StateStore:
         prepaid_expiry_seconds: int = 31_536_000,
         alert_callback: Callable[[str, str, dict[str, Any]], Any] | None = None,
         ledger_hmac_key: str | None = None,
+        ledger_previous_hmac_keys: tuple[str, ...] | list[str] = (),
         invoice_global_burst: int = 60,
         invoice_global_refill_per_hour: float = 120.0,
         archive_path: Path | None = None,
@@ -404,6 +428,9 @@ class StateStore:
         self._alert_callback = alert_callback
         self._ledger_key = derive_ledger_key(ledger_hmac_key)
         self._revision_key_id = ledger_revision_key_id(self._ledger_key)
+        self._ledger_previous_keys = tuple(
+            derive_ledger_key(key) for key in ledger_previous_hmac_keys if key
+        )
         self._invoice_global_burst = max(1, int(invoice_global_burst))
         self._invoice_refill_per_hour = max(0.01, float(invoice_global_refill_per_hour))
         self._archive_path = Path(archive_path) if archive_path is not None else self._db_path.parent / "archive.sqlite3"
@@ -608,7 +635,9 @@ class StateStore:
         )
         return prev_hash, row_hash
 
-    def _backfill_ledger_in_tx(self, conn: sqlite3.Connection) -> None:
+    def _backfill_ledger_in_tx(
+        self, conn: sqlite3.Connection, *, allow_initial_revision: bool = False
+    ) -> None:
         """Migrate legacy payments and prepaid charges into the hash-chained ledger once."""
         existing = conn.execute("SELECT COUNT(*) AS n FROM ledger_events").fetchone()
         if int(existing["n"]) > 0:
@@ -684,6 +713,8 @@ class StateStore:
                     "eur_amount = COALESCE(eur_amount, ?), prev_hash = ?, row_hash = ? WHERE id = ?",
                     (rate, round(eur, 8), prev_hash, row_hash, int(row["id"])),
                 )
+        if pending:
+            self._refresh_ledger_revision_in_tx(conn, allow_initial=allow_initial_revision)
 
     def _verify_integrity(self, conn: sqlite3.Connection) -> None:
         """Fail fast when PRAGMA quick_check reports a corrupt state database."""
@@ -710,6 +741,31 @@ class StateStore:
             )
             raise StateStoreError("The state database failed its integrity check.")
 
+    def _select_existing_ledger_key(self, conn: sqlite3.Connection) -> None:
+        """Keep using the previous ledger key that signed the stored revision."""
+        if not self._ledger_previous_keys:
+            return
+        try:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)
+            ).fetchone()
+        except sqlite3.Error:
+            return
+        if row is None:
+            return
+        try:
+            parsed = json.loads(str(row["value"]))
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict):
+            return
+        stored_key_id = parsed.get("key_id")
+        for candidate in self._ledger_previous_keys:
+            if stored_key_id == ledger_revision_key_id(candidate):
+                self._ledger_key = candidate
+                self._revision_key_id = stored_key_id
+                return
+
     def initialize(self) -> None:
         """Create the database file, tables and WAL mode once per process."""
         with self._init_lock:
@@ -721,6 +777,7 @@ class StateStore:
                 try:
                     conn.execute("PRAGMA journal_mode = WAL")
                     self._verify_integrity(conn)
+                    self._select_existing_ledger_key(conn)
                     had_ledger_table = (
                         conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_events'"
@@ -734,20 +791,6 @@ class StateStore:
                         ).fetchone()
                         is not None
                         for table_name in ("integrity_events", "fingerprint_cooldowns", "invoice_bucket")
-                    )
-                    existing_trigger_names = {
-                        str(row["name"])
-                        for row in conn.execute(
-                            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
-                        ).fetchall()
-                    }
-                    expected_trigger_names = {
-                        f"trg_{table_name}_{action}"
-                        for table_name in ("ledger_events", "payments", "prepaid_charges")
-                        for action in ("update", "delete")
-                    }
-                    triggers_were_missing = had_v115_schema and not expected_trigger_names.issubset(
-                        existing_trigger_names
                     )
                     with self._write_transaction(conn):
                         for statement in _SCHEMA_STATEMENTS:
@@ -838,7 +881,12 @@ class StateStore:
                                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                                     (HMAC_MAC_META_KEY, hmac_start_mac(self._ledger_key, start_id)),
                                 )
-                        self._backfill_ledger_in_tx(conn)
+                        pre_ledger_database = not had_ledger_table and not had_v115_schema
+                        self._backfill_ledger_in_tx(
+                            conn, allow_initial_revision=pre_ledger_database
+                        )
+                        if not had_ledger_table and self._read_revision(conn) is None:
+                            self._refresh_ledger_revision_in_tx(conn, allow_initial=True)
                         challenge_row = conn.execute(
                             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'challenges'"
                         ).fetchone()
@@ -876,22 +924,10 @@ class StateStore:
                             "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint "
                             "ON free_calls(fingerprint, status, created_at)"
                         )
-                        for table_name in ("ledger_events", "payments", "prepaid_charges"):
-                            for action in ("update", "delete"):
-                                trigger_name = f"trg_{table_name}_{action}"
-                                conn.execute(
-                                    f"CREATE TRIGGER IF NOT EXISTS {trigger_name} AFTER {action.upper()} "
-                                    f"ON {table_name} BEGIN INSERT INTO integrity_events(table_name, action, at) "
-                                    f"VALUES('{table_name}', '{action}', CAST(strftime('%s','now') AS REAL)); END"
-                                )
-                        if triggers_were_missing:
-                            # A v1.1.5 database lost its integrity triggers. Record a
-                            # tamper event so the cached revision is not trusted again.
-                            conn.execute(
-                                "INSERT INTO integrity_events(table_name, action, at) "
-                                "VALUES('integrity_triggers', 'drop', ?)",
-                                (self._now(),),
-                            )
+                        if not had_ledger_table:
+                            for table_name in _INTEGRITY_TRIGGER_TABLES:
+                                for action in _INTEGRITY_TRIGGER_ACTIONS:
+                                    conn.execute(_integrity_trigger_sql(table_name, action))
                         accounting = compute_accounting(conn, self._fallback_rate, self._now())
                         exceeded, _ = goal_progress(self._goal_eur, float(accounting["realized_revenue_eur"]))
                         row = conn.execute(
@@ -1360,6 +1396,7 @@ class StateStore:
                     ),
                 )
                 self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
+                self._refresh_ledger_revision_in_tx(conn)
                 conn.execute(
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
                     (payment_id,),
@@ -1528,6 +1565,7 @@ class StateStore:
                 )
                 self._increment_metric_in_tx(conn, "topup_activation", TOPUP_PATH, now)
                 self._increment_metric_in_tx(conn, "paid_call", TOPUP_PATH, now)
+                self._refresh_ledger_revision_in_tx(conn)
                 # A top-up is collected cash, not realized revenue; the milestone only
                 # moves when prepaid credit is consumed or a single-use call settles.
                 total = self._total_sats_in_tx(conn)
@@ -1627,6 +1665,7 @@ class StateStore:
                     (payment_id, endpoint, amount, now, rate, exact_eur, prev_hash, row_hash),
                 )
                 self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
+                self._refresh_ledger_revision_in_tx(conn)
                 realized_sats, realized_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return PrepaidChargeResult(
                     payment_id=payment_id,
@@ -2307,7 +2346,7 @@ class StateStore:
             return None
         if not isinstance(parsed, dict):
             return None
-        required_ints = ("max_id", "row_count", "payment_count", "charge_count", "tamper_max_id")
+        required_ints = ("max_id", "row_count", "payment_count", "charge_count")
         if any(not isinstance(parsed.get(key), int) for key in required_ints):
             return None
         if not isinstance(parsed.get("row_hash"), str):
@@ -2315,19 +2354,180 @@ class StateStore:
         if parsed.get("key_id") != self._revision_key_id:
             return None
         stored_mac = parsed.get("revision_mac")
-        if not isinstance(stored_mac, str) or not hmac.compare_digest(
-            stored_mac, sign_ledger_revision(self._ledger_key, parsed)
-        ):
+        if not isinstance(stored_mac, str):
             return None
-        return parsed
+        dataset_mac = parsed.get("dataset_mac")
+        if not (isinstance(dataset_mac, str) and len(dataset_mac) == 64):
+            if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(self._ledger_key, parsed)):
+                parsed["legacy_signature"] = True
+                return parsed
+            return None
+        if hmac.compare_digest(stored_mac, sign_ledger_revision(self._ledger_key, parsed)):
+            return parsed
+        if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(self._ledger_key, parsed)):
+            parsed["legacy_signature"] = True
+            return parsed
+        return None
+
+    @staticmethod
+    def _dataset_rows(conn: sqlite3.Connection, max_id: int | None = None) -> tuple[list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]]:
+        """Read the complete ledger, payment and charge dataset in a stable order."""
+        ledger_columns = (
+            "id, created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, "
+            "payment_id, prev_hash, row_hash"
+        )
+        payment_columns = (
+            "payment_id, payment_hash, endpoint, amount_sats, provider, kind, created_at, "
+            "btc_eur_rate, amount_eur, prev_hash, row_hash"
+        )
+        charge_columns = (
+            "id, payment_id, endpoint, amount_sats, created_at, btc_eur_rate, "
+            "eur_amount, prev_hash, row_hash"
+        )
+        if max_id is None:
+            ledger_rows = conn.execute(
+                f"SELECT {ledger_columns} FROM ledger_events ORDER BY id ASC"
+            ).fetchall()
+            payment_rows = conn.execute(
+                f"SELECT {payment_columns} FROM payments ORDER BY payment_id ASC"
+            ).fetchall()
+            charge_rows = conn.execute(
+                f"SELECT {charge_columns} FROM prepaid_charges ORDER BY id ASC"
+            ).fetchall()
+            return ledger_rows, payment_rows, charge_rows
+        ledger_rows = conn.execute(
+            f"SELECT {ledger_columns} FROM ledger_events WHERE id <= ? ORDER BY id ASC",
+            (max_id,),
+        ).fetchall()
+        payment_rows = conn.execute(
+            f"SELECT {payment_columns} FROM payments WHERE row_hash IN "
+            "(SELECT row_hash FROM ledger_events WHERE id <= ?) ORDER BY payment_id ASC",
+            (max_id,),
+        ).fetchall()
+        charge_rows = conn.execute(
+            f"SELECT {charge_columns} FROM prepaid_charges WHERE row_hash IN "
+            "(SELECT row_hash FROM ledger_events WHERE id <= ?) ORDER BY id ASC",
+            (max_id,),
+        ).fetchall()
+        return ledger_rows, payment_rows, charge_rows
+
+    @staticmethod
+    def _dataset_counts(conn: sqlite3.Connection) -> tuple[int, int]:
+        payment_count = int(conn.execute("SELECT COUNT(*) AS n FROM payments").fetchone()["n"])
+        charge_count = int(conn.execute("SELECT COUNT(*) AS n FROM prepaid_charges").fetchone()["n"])
+        return payment_count, charge_count
+
+    def _dataset_mac_in_connection(self, conn: sqlite3.Connection, max_id: int | None = None) -> str:
+        ledger_rows, payment_rows, charge_rows = self._dataset_rows(conn, max_id)
+        return compute_dataset_mac(self._ledger_key, ledger_rows, payment_rows, charge_rows)
+
+    def _seal_revision(self, revision: dict[str, Any]) -> str:
+        sealed = dict(revision)
+        sealed.pop("legacy_signature", None)
+        sealed["revision_mac"] = sign_ledger_revision(self._ledger_key, sealed)
+        return json.dumps(sealed, sort_keys=True, separators=(",", ":"))
+
+    def _build_revision(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        max_id: int,
+        row_hash: str,
+        row_count: int,
+        payment_count: int,
+        charge_count: int,
+    ) -> dict[str, Any]:
+        return {
+            "max_id": int(max_id),
+            "row_hash": row_hash if max_id else GENESIS_HASH,
+            "row_count": int(row_count),
+            "key_id": self._revision_key_id,
+            "payment_count": int(payment_count),
+            "charge_count": int(charge_count),
+            "dataset_mac": self._dataset_mac_in_connection(conn),
+            "verified_at": self._now(),
+        }
+
+    def _write_revision_in_tx(self, conn: sqlite3.Connection, revision: dict[str, Any]) -> None:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (REVISION_META_KEY, self._seal_revision(revision)),
+        )
+
+    def _verify_previous_revision_before_append(
+        self, conn: sqlite3.Connection, existing: dict[str, Any], max_id: int, row_count: int
+    ) -> bool:
+        """Return True only when the previous signed revision matches the pre-append rows."""
+        old_max = int(existing["max_id"])
+        old_rows = int(existing["row_count"])
+        if max_id < old_max or row_count < old_rows:
+            return False
+        if max_id > old_max and row_count != old_rows + (max_id - old_max):
+            return False
+        boundary_ok = old_max == 0
+        if old_max > 0:
+            boundary = conn.execute(
+                "SELECT row_hash FROM ledger_events WHERE id = ?", (old_max,)
+            ).fetchone()
+            boundary_ok = boundary is not None and hmac.compare_digest(
+                str(boundary["row_hash"]), str(existing["row_hash"])
+            )
+        if not boundary_ok:
+            return False
+        if existing.get("legacy_signature"):
+            return verify_chain_in_connection(conn, self._ledger_key).ok
+        old_dataset = self._dataset_mac_in_connection(conn, old_max)
+        return hmac.compare_digest(old_dataset, str(existing["dataset_mac"]))
+
+    def _refresh_ledger_revision_in_tx(
+        self, conn: sqlite3.Connection, *, allow_initial: bool = False
+    ) -> None:
+        """Recompute and sign the revision inside the caller's write transaction."""
+        existing = self._read_revision(conn)
+        counts = conn.execute(
+            "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
+        ).fetchone()
+        row_count = int(counts["n"])
+        max_id = int(counts["max_id"])
+        if existing is None and not allow_initial:
+            if row_count > 0:
+                # Never mint a fresh trusted revision over unverified ledger rows.
+                raise StateStoreError("Ledger revision missing; refusing to append unverified rows.")
+        elif existing is not None and not allow_initial:
+            if not self._verify_previous_revision_before_append(conn, existing, max_id, row_count):
+                # Roll back the caller's append transaction. A compromised ledger must not
+                # be re-sealed into a fresh trusted revision by a later payment.
+                raise StateStoreError("Ledger integrity check failed; refusing to append.")
+        last = conn.execute(
+            "SELECT row_hash FROM ledger_events ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        payment_count, charge_count = self._dataset_counts(conn)
+        revision = self._build_revision(
+            conn,
+            max_id=max_id,
+            row_hash=str(last["row_hash"]) if last is not None else GENESIS_HASH,
+            row_count=row_count,
+            payment_count=payment_count,
+            charge_count=charge_count,
+        )
+        self._write_revision_in_tx(conn, revision)
 
     def _save_ledger_revision(self, revision: dict[str, Any]) -> None:
-        sealed = dict(revision)
-        sealed["revision_mac"] = sign_ledger_revision(self._ledger_key, sealed)
-        payload = json.dumps(sealed, sort_keys=True, separators=(",", ":"))
+        payload = self._seal_revision(revision)
 
         def op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
+                existing = self._read_revision(conn)
+                if existing is not None:
+                    if int(existing["max_id"]) > int(revision["max_id"]):
+                        return
+                    if (
+                        not existing.get("legacy_signature")
+                        and int(existing["max_id"]) == int(revision["max_id"])
+                        and str(existing.get("dataset_mac", "")) != str(revision.get("dataset_mac", ""))
+                    ):
+                        return
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES(?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2342,32 +2542,51 @@ class StateStore:
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
         ).fetchall()
         triggers = {
-            str(row["name"]): " ".join(str(row["sql"] or "").lower().split()) for row in rows
+            str(row["name"]): _normalize_sql(str(row["sql"] or "")) for row in rows
         }
-        for table_name in ("ledger_events", "payments", "prepaid_charges"):
-            for action in ("update", "delete"):
-                trigger_sql = triggers.get(f"trg_{table_name}_{action}")
-                if (
-                    trigger_sql is None
-                    or f"after {action} on {table_name}" not in trigger_sql
-                    or "insert into integrity_events" not in trigger_sql
-                    or f"values('{table_name}', '{action}'" not in trigger_sql
-                ):
+        for table_name in _INTEGRITY_TRIGGER_TABLES:
+            for action in _INTEGRITY_TRIGGER_ACTIONS:
+                name = _integrity_trigger_name(table_name, action)
+                if triggers.get(name) != _normalize_sql(_integrity_trigger_sql(table_name, action)):
                     return False
         return True
 
     def _verify_chain_snapshot(self, conn: sqlite3.Connection) -> tuple[AuditResult, dict[str, Any] | None, bool]:
         """Verify inside one read transaction. Returns (result, revision, revision_changed)."""
         revision = self._read_revision(conn)
-        tamper_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS n FROM integrity_events").fetchone()
-        tamper_max = int(tamper_row["n"])
+        tamper_row = conn.execute("SELECT COUNT(*) AS n FROM integrity_events").fetchone()
+        tamper_count = int(tamper_row["n"])
         counts = conn.execute(
             "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
         ).fetchone()
         row_count = int(counts["n"])
         max_id = int(counts["max_id"])
 
-        if revision is not None and revision.get("tamper_max_id") == tamper_max:
+        if tamper_count > 0:
+            return (
+                AuditResult(
+                    ok=False,
+                    reason="ledger integrity tampering recorded",
+                    row_id=max_id or None,
+                    last_hash=str(revision["row_hash"]) if revision is not None else GENESIS_HASH,
+                    ledger_count=row_count,
+                ),
+                revision,
+                False,
+            )
+        if row_count > 0 and revision is None:
+            return (
+                AuditResult(
+                    ok=False,
+                    reason="ledger revision missing or invalid",
+                    row_id=max_id or None,
+                    last_hash=GENESIS_HASH,
+                    ledger_count=row_count,
+                ),
+                None,
+                False,
+            )
+        if revision is not None:
             rev_max = int(revision["max_id"])
             rev_hash = str(revision["row_hash"])
             rev_rows = int(revision["row_count"])
@@ -2395,18 +2614,26 @@ class StateStore:
                 revision,
                 False,
             )
-        if revision is not None and revision.get("tamper_max_id") == tamper_max:
+        if revision is not None:
             rev_max = int(revision["max_id"])
             rev_hash = str(revision["row_hash"])
             rev_rows = int(revision["row_count"])
-            if max_id == rev_max:
-                boundary_ok = rev_max == 0
-                if rev_max > 0:
-                    boundary = conn.execute(
-                        "SELECT row_hash FROM ledger_events WHERE id = ?", (rev_max,)
-                    ).fetchone()
-                    boundary_ok = boundary is not None and str(boundary["row_hash"]) == rev_hash
-                if boundary_ok and row_count == rev_rows:
+            if revision.get("legacy_signature"):
+                result = verify_chain_in_connection(conn, self._ledger_key)
+                if not result.ok:
+                    return result, revision, False
+                revision_new = self._build_revision(
+                    conn,
+                    max_id=max_id,
+                    row_hash=result.last_hash,
+                    row_count=max(row_count, result.ledger_count),
+                    payment_count=result.payment_count,
+                    charge_count=result.charge_count,
+                )
+                return result, revision_new, True
+            current_dataset = self._dataset_mac_in_connection(conn)
+            if max_id == rev_max and row_count == rev_rows:
+                if hmac.compare_digest(current_dataset, str(revision["dataset_mac"])):
                     return (
                         AuditResult(
                             ok=True,
@@ -2418,14 +2645,32 @@ class StateStore:
                         revision,
                         False,
                     )
-            elif row_count == rev_rows + (max_id - rev_max):
+                result = verify_chain_in_connection(conn, self._ledger_key)
+                if not result.ok:
+                    return result, revision, False
+                return (
+                    AuditResult(
+                        ok=False,
+                        reason="ledger dataset mismatch",
+                        row_id=max_id or None,
+                        last_hash=rev_hash,
+                        ledger_count=row_count,
+                    ),
+                    revision,
+                    False,
+                )
+            if row_count == rev_rows + (max_id - rev_max):
                 boundary_ok = rev_max == 0 or (
                     (boundary := conn.execute(
                         "SELECT row_hash FROM ledger_events WHERE id = ?", (rev_max,)
                     ).fetchone()) is not None
                     and str(boundary["row_hash"]) == rev_hash
                 )
-                if boundary_ok:
+                old_dataset = (
+                    self._dataset_mac_in_connection(conn, rev_max) if boundary_ok else ""
+                )
+                old_dataset_ok = hmac.compare_digest(old_dataset, str(revision["dataset_mac"]))
+                if boundary_ok and old_dataset_ok:
                     new_rows = conn.execute(
                         "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, "
                         "payment_id, prev_hash, row_hash FROM ledger_events WHERE id > ? ORDER BY id ASC",
@@ -2453,22 +2698,22 @@ class StateStore:
                             break
                         previous = str(row["row_hash"])
                     if incremental_ok and new_rows:
-                        hashes = [str(row["row_hash"]) for row in new_rows]
-                        placeholders = ",".join("?" for _ in hashes)
                         payments = {
                             str(row["row_hash"]): row
                             for row in conn.execute(
                                 "SELECT payment_id, endpoint, amount_sats, kind, created_at, btc_eur_rate, "
-                                f"amount_eur, prev_hash, row_hash FROM payments WHERE row_hash IN ({placeholders})",
-                                hashes,
+                                "amount_eur, prev_hash, row_hash FROM payments WHERE row_hash IN "
+                                "(SELECT row_hash FROM ledger_events WHERE id > ?)",
+                                (rev_max,),
                             ).fetchall()
                         }
                         charges = {
                             str(row["row_hash"]): row
                             for row in conn.execute(
                                 "SELECT payment_id, endpoint, amount_sats, created_at, btc_eur_rate, "
-                                f"eur_amount, prev_hash, row_hash FROM prepaid_charges WHERE row_hash IN ({placeholders})",
-                                hashes,
+                                "eur_amount, prev_hash, row_hash FROM prepaid_charges WHERE row_hash IN "
+                                "(SELECT row_hash FROM ledger_events WHERE id > ?)",
+                                (rev_max,),
                             ).fetchall()
                         }
                         new_payment_rows = 0
@@ -2495,31 +2740,24 @@ class StateStore:
                                 incremental_ok = False
                                 break
                         if incremental_ok:
-                            total_payments_row = conn.execute(
-                                "SELECT COUNT(*) AS n FROM payments"
-                            ).fetchone()
-                            total_charges_row = conn.execute(
-                                "SELECT COUNT(*) AS n FROM prepaid_charges"
-                            ).fetchone()
+                            total_payments, total_charges = self._dataset_counts(conn)
                             expected_payments = int(revision["payment_count"]) + new_payment_rows
                             expected_charges = int(revision["charge_count"]) + new_charge_rows
                             if (
-                                int(total_payments_row["n"]) != expected_payments
-                                or int(total_charges_row["n"]) != expected_charges
+                                total_payments != expected_payments
+                                or total_charges != expected_charges
                                 or expected_payments + expected_charges != row_count
                             ):
                                 incremental_ok = False
                         if incremental_ok:
-                            new_revision = {
-                                "max_id": max_id,
-                                "row_hash": previous,
-                                "row_count": row_count,
-                                "key_id": self._revision_key_id,
-                                "payment_count": int(revision["payment_count"]) + new_payment_rows,
-                                "charge_count": int(revision["charge_count"]) + new_charge_rows,
-                                "tamper_max_id": tamper_max,
-                                "verified_at": self._now(),
-                            }
+                            new_revision = self._build_revision(
+                                conn,
+                                max_id=max_id,
+                                row_hash=previous,
+                                row_count=row_count,
+                                payment_count=int(revision["payment_count"]) + new_payment_rows,
+                                charge_count=int(revision["charge_count"]) + new_charge_rows,
+                            )
                             return (
                                 AuditResult(
                                     ok=True,
@@ -2535,16 +2773,14 @@ class StateStore:
         result = verify_chain_in_connection(conn, self._ledger_key)
         if not result.ok:
             return result, revision, False
-        revision_new = {
-            "max_id": max_id,
-            "row_hash": result.last_hash if max_id else GENESIS_HASH,
-            "row_count": max(row_count, result.ledger_count),
-            "key_id": self._revision_key_id,
-            "payment_count": result.payment_count,
-            "charge_count": result.charge_count,
-            "tamper_max_id": tamper_max,
-            "verified_at": self._now(),
-        }
+        revision_new = self._build_revision(
+            conn,
+            max_id=max_id,
+            row_hash=result.last_hash,
+            row_count=max(row_count, result.ledger_count),
+            payment_count=result.payment_count,
+            charge_count=result.charge_count,
+        )
         return result, revision_new, True
 
     def verify_audit_chain(self) -> bool:
@@ -2582,38 +2818,120 @@ class StateStore:
             )
             return False
 
-    def run_integrity_check(self) -> dict[str, Any]:
-        """Run PRAGMA quick_check and verify_audit_chain for the background worker."""
+    def _integrity_report_in_connection(self, conn: sqlite3.Connection) -> dict[str, Any]:
         now = self._now()
-        quick_ok = False
+        events_row = conn.execute("SELECT COUNT(*) AS n FROM integrity_events").fetchone()
+        counts = conn.execute(
+            "SELECT COUNT(*) AS rows, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
+        ).fetchone()
+        revision = self._read_revision(conn)
+        revision_age: float | None = None
+        if revision is not None:
+            verified_at = revision.get("verified_at")
+            if isinstance(verified_at, (int, float)):
+                revision_age = round(max(0.0, now - float(verified_at)), 3)
+        return {
+            "integrity_events": int(events_row["n"]),
+            "triggers_intact": self._integrity_triggers_intact(conn),
+            "ledger_rows": int(counts["rows"]),
+            "ledger_max_id": int(counts["max_id"]),
+            "revision_present": revision is not None,
+            "revision_age_seconds": revision_age,
+        }
+
+    def run_integrity_check(self, *, include_quick_check: bool = True) -> dict[str, Any]:
+        """Run PRAGMA quick_check (optional) and verify_audit_chain for the worker."""
+        started = time.perf_counter()
+        now = self._now()
+        previous_state = self.integrity_state()
+        quick_ok = bool(previous_state.get("quick_check", True)) if previous_state else True
+        quick_checked = False
+        quick_checked_at = previous_state.get("quick_check_at_epoch") if previous_state else None
         chain_ok = False
         reason: str | None = None
-        try:
-            self.initialize()
-            conn = self._connect()
-            try:
-                self._verify_integrity(conn)
-            finally:
-                conn.close()
-            quick_ok = True
-        except (StateStoreError, sqlite3.Error, OSError) as exc:
+        if not quick_ok:
             reason = "sqlite_quick_check_failed"
-            logger.error("Background quick_check failed: %s", type(exc).__name__)
+        if include_quick_check:
+            quick_ok = False
+            try:
+                self.initialize()
+                conn = self._connect()
+                try:
+                    self._verify_integrity(conn)
+                finally:
+                    conn.close()
+                quick_ok = True
+                quick_checked = True
+                quick_checked_at = now
+                if reason == "sqlite_quick_check_failed":
+                    reason = None
+            except (StateStoreError, sqlite3.Error, OSError) as exc:
+                reason = "sqlite_quick_check_failed"
+                logger.error("Background quick_check failed: %s", type(exc).__name__)
         if quick_ok:
             chain_ok = self.verify_audit_chain()
             if not chain_ok:
                 reason = "audit_chain_invalid"
+        details: dict[str, Any] = {}
+        try:
+            self.initialize()
+            conn = self._connect()
+            try:
+                details = self._integrity_report_in_connection(conn)
+            finally:
+                conn.close()
+        except (StateStoreError, sqlite3.Error, OSError) as exc:
+            reason = reason or "integrity_report_failed"
+            logger.error("Integrity report failed: %s", type(exc).__name__)
         state = {
             "ok": bool(quick_ok and chain_ok),
             "quick_check": quick_ok,
+            "quick_check_ran": quick_checked,
+            "quick_check_at_epoch": quick_checked_at,
             "audit_chain": chain_ok,
             "checked_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "checked_at_epoch": now,
+            "duration_seconds": round(time.perf_counter() - started, 4),
             "reason": reason or "ok",
+            **details,
         }
         with self._integrity_lock:
             self._integrity_state = state
         return dict(state)
+
+    def integrity_report(self) -> dict[str, Any]:
+        """Local operator status: last check, tamper events, triggers and revision age."""
+        self.initialize()
+        conn = self._connect()
+        try:
+            report = self._integrity_report_in_connection(conn)
+        finally:
+            conn.close()
+        state = self.integrity_state()
+        return {
+            **report,
+            "last_check_at": state.get("checked_at"),
+            "last_check_at_epoch": state.get("checked_at_epoch"),
+            "last_check_ok": state.get("ok"),
+            "last_check_reason": state.get("reason"),
+            "last_quick_check_at_epoch": state.get("quick_check_at_epoch"),
+        }
+
+    def reset_integrity_events(self) -> int:
+        """Explicit operator reset after investigation. Returns the number of cleared rows."""
+        def op(conn: sqlite3.Connection) -> int:
+            with self._write_transaction(conn):
+                row = conn.execute("SELECT COUNT(*) AS n FROM integrity_events").fetchone()
+                count = int(row["n"])
+                conn.execute("DELETE FROM integrity_events")
+                return count
+
+        cleared = self._run("reset integrity events", op)
+        logger.warning(
+            "Operator cleared %d integrity_events row(s); ledger chain must be re-verified.",
+            cleared,
+        )
+        return cleared
 
     def run_maintenance(self) -> dict[str, Any]:
         """Clean transient data, archive old rows, run PRAGMA optimize and passive checkpoint."""

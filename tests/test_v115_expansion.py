@@ -297,10 +297,15 @@ def test_compose_and_dockerfile_isolate_the_renderer() -> None:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     api_block = _compose_service_block(compose, "api")
     renderer_block = _compose_service_block(compose, "renderer")
-    for needle in ("mem_limit: 768m", "pids_limit: 256", "RENDERER_URL: http://renderer:8000", "- internal_renderer"):
+    for needle in ("mem_limit: 768m", "pids_limit: 256", "RENDERER_URL: http://renderer-gateway:8000", "- l402_net"):
         assert needle in api_block, needle
+    assert "- internal_renderer" not in api_block
+    assert "renderer-gateway:" in compose and "app.renderer_gateway" in compose
     for secret in ("L402_SECRET_KEY", "ALBY_NWC_URL", "TAVILY_API_KEY", "LNBITS", "STATE_DB_PATH"):
         assert secret not in renderer_block, secret
+    assert "subnet: 172.30.0.0/24" in compose
+    assert "gateway: 172.30.0.1" in compose
+    assert "TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1/32,::1/128,172.30.0.1/32}" in api_block
     for needle in (
         "read_only: true",
         "cap_drop:\n      - ALL",
@@ -315,6 +320,7 @@ def test_compose_and_dockerfile_isolate_the_renderer() -> None:
         assert needle in renderer_block, needle
     assert "volumes:" not in renderer_block
     assert "/app/data" not in renderer_block and ".env" not in renderer_block
+    assert "RENDERER_INTERNAL_TOKEN" not in _compose_service_block(compose, "renderer-gateway")
     assert "internal_renderer:\n    driver: bridge\n    internal: true" in compose
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -596,7 +602,7 @@ def test_audit_chain_detects_tampering_and_emits_alert(tmp_path: Path) -> None:
     conn.close()
     assert store.verify_audit_chain() is False
     assert events and events[-1][0] == "audit_chain_invalid"
-    assert events[-1][2]["reason"] == "row hash mismatch"
+    assert events[-1][2]["reason"] == "ledger integrity tampering recorded"
 
     # A payment row whose hash is not part of the ledger is rejected as well.
     db2 = tmp_path / "api_state2.db"
@@ -626,11 +632,13 @@ def test_audit_chain_detects_tampering_and_emits_alert(tmp_path: Path) -> None:
     assert store3.settle_token("amount-1", btc_eur_rate=75_000.0) is not None
     assert store3.verify_audit_chain() is True
     conn = sqlite3.connect(str(db3))
+    for trigger in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+        conn.execute(f"DROP TRIGGER {trigger[0]}")
     conn.execute("UPDATE payments SET amount_sats = 999 WHERE payment_id = 'amount-1'")
     conn.commit()
     conn.close()
     assert store3.verify_audit_chain() is False
-    assert "does not match" in events[-1][2]["reason"]
+    assert events[-1][2]["reason"] == "ledger integrity triggers missing"
 
     # PRAGMA quick_check failures raise StateStoreError and alert.
     class BrokenConn:

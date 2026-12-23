@@ -615,6 +615,7 @@ class L402Middleware:
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
         )
         pending_key = normalize_client_ip(client_ip) or client_ip
         is_prepaid = spec.kind == "prepaid"
@@ -1124,6 +1125,7 @@ class L402Middleware:
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
         )
         # Scripting clients with an empty or default User-Agent skip the free tier.
         if _is_scripting_user_agent(headers.get("user-agent")):

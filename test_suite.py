@@ -3288,7 +3288,7 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         wrong_price = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": f"L402 {inflated}:{TEST_PREIMAGE}"})
         assert wrong_price.status_code == 401 and wrong_price.json() == UNAUTHORIZED_BODY
 
-        # 10. Expired top-up token for a settled invoice is recovered once (L-1).
+        # 10. Expired top-up token for a settled invoice is recovered once.
         pending = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         clock[0] += settings.prepaid_macaroon_expiry_seconds + 1
         recovered = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(pending))
@@ -6282,13 +6282,15 @@ def test_ipv6_slash64_normalization_helpers_and_forwarded_headers() -> None:
         "headers": [(b"cf-connecting-ip", b"[2001:db8:abcd:12::9]:5555")],
         "client": ("10.0.0.1", 1234),
     }
-    assert get_client_ip(scope, True, trusted_proxy_header="CF-Connecting-IP") == "2001:db8:abcd::/48"
+    assert get_client_ip(
+        scope, True, trusted_proxy_header="CF-Connecting-IP", trusted_proxy_ips="10.0.0.0/8"
+    ) == "2001:db8:abcd::/48"
     scope_xff = {
         "type": "http",
         "headers": [(b"x-forwarded-for", b"203.0.113.1, [2001:db8:abcd:77::1]:443")],
         "client": ("10.0.0.1", 1234),
     }
-    assert get_client_ip(scope_xff, True) == "2001:db8:abcd::/48"
+    assert get_client_ip(scope_xff, True, trusted_proxy_ips="10.0.0.0/8") == "2001:db8:abcd::/48"
     # A valid X-Forwarded-For hop takes precedence over a client-supplied CF-Connecting-IP.
     scope_spoof = {
         "type": "http",
@@ -6298,13 +6300,15 @@ def test_ipv6_slash64_normalization_helpers_and_forwarded_headers() -> None:
         ],
         "client": ("10.0.0.1", 1234),
     }
-    assert get_client_ip(scope_spoof, True) == "2001:db8:abcd::/48"
+    assert get_client_ip(scope_spoof, True, trusted_proxy_ips="10.0.0.0/8") == "2001:db8:abcd::/48"
     ipv4_scope = {
         "type": "http",
         "headers": [(b"x-forwarded-for", b"10.0.0.1, 203.0.113.7:8080")],
         "client": ("10.0.0.1", 1234),
     }
-    assert get_client_ip(ipv4_scope, True) == "203.0.113.7"
+    assert get_client_ip(ipv4_scope, True, trusted_proxy_ips="10.0.0.0/8") == "203.0.113.7"
+    # The same private peer is untrusted by default (loopback only).
+    assert get_client_ip(ipv4_scope, True) == "10.0.0.1"
     untrusted = {
         "type": "http",
         "headers": [(b"cf-connecting-ip", b"203.0.113.8")],
@@ -7160,7 +7164,12 @@ def test_trusted_proxy_header_config_and_hop_peer_rules(tmp_path: Path) -> None:
     assert get_client_ip(public_peer, True, trusted_proxy_header="CF-Connecting-IP") == "198.51.100.4"
     assert get_client_ip(public_peer, True, trusted_proxy_header="X-Real-IP") == "198.51.100.4"
     private_peer = scope([(b"x-real-ip", b"203.0.113.7")], ("172.18.0.1", 443))
-    assert get_client_ip(private_peer, True, trusted_proxy_header="X-Real-IP") == "203.0.113.7"
+    assert get_client_ip(private_peer, True, trusted_proxy_header="X-Real-IP") == "172.18.0.1"
+    assert get_client_ip(
+        private_peer, True, trusted_proxy_header="X-Real-IP", trusted_proxy_ips="172.18.0.0/16"
+    ) == "203.0.113.7"
+    spoof_scope = scope([(b"x-forwarded-for", b"203.0.113.99")], ("172.20.0.5", 443))
+    assert get_client_ip(spoof_scope, True) == "172.20.0.5"
     loopback_peer = scope([(b"x-real-ip", b"203.0.113.7")], ("127.0.0.1", 443))
     assert get_client_ip(loopback_peer, True, trusted_proxy_header="X-Real-IP") == "203.0.113.7"
     # Only the configured header is read: CF-Connecting-IP mode ignores X-Forwarded-For.
@@ -8611,7 +8620,8 @@ def test_v113_tailscale_hop_ip_extraction_and_hsts(tmp_path: Path) -> None:
     # Tailscale CGNAT hops are skipped only behind a loopback/Docker-bridge proxy peer.
     xff = "203.0.113.77, 100.64.0.10"
     docker_peer = {"type": "http", "headers": [(b"x-forwarded-for", xff.encode())], "client": ("172.18.0.2", 1234)}
-    assert get_client_ip(docker_peer, True) == "203.0.113.77"
+    assert get_client_ip(docker_peer, True) == "172.18.0.2"
+    assert get_client_ip(docker_peer, True, trusted_proxy_ips="172.18.0.0/16") == "203.0.113.77"
     loopback_peer = {"type": "http", "headers": [(b"x-forwarded-for", xff.encode())], "client": ("127.0.0.1", 1234)}
     assert get_client_ip(loopback_peer, True) == "203.0.113.77"
     # Repeated Tailscale hops are skipped from the right until the public client.
@@ -8620,7 +8630,8 @@ def test_v113_tailscale_hop_ip_extraction_and_hsts(tmp_path: Path) -> None:
         "headers": [(b"x-forwarded-for", b"198.51.100.55, 100.64.0.2, [100.64.0.3]:443")],
         "client": ("172.18.0.5", 1234),
     }
-    assert get_client_ip(multi_peer, True) == "198.51.100.55"
+    assert get_client_ip(multi_peer, True) == "172.18.0.5"
+    assert get_client_ip(multi_peer, True, trusted_proxy_ips="172.18.0.0/16") == "198.51.100.55"
     # A public direct peer cannot spoof X-Forwarded-For or a Tailscale hop.
     public_peer = {"type": "http", "headers": [(b"x-forwarded-for", xff.encode())], "client": ("198.51.100.9", 1234)}
     assert get_client_ip(public_peer, True) == "198.51.100.9"

@@ -37,7 +37,22 @@ def hmac_start_mac(ledger_key: bytes, start_id: int) -> str:
 
 
 def sign_ledger_revision(ledger_key: bytes, revision: dict[str, object]) -> str:
-    """HMAC over the cached revision fields; a forged revision is ignored."""
+    """HMAC over the current revision fields; a forged revision is ignored."""
+    fields = (
+        "max_id",
+        "row_hash",
+        "row_count",
+        "key_id",
+        "payment_count",
+        "charge_count",
+        "dataset_mac",
+    )
+    payload = "|".join(str(revision.get(field, "")) for field in fields).encode("utf-8")
+    return hmac.new(ledger_key, b"ledger-revision-v2\x00" + payload, hashlib.sha256).hexdigest()
+
+
+def sign_ledger_revision_legacy(ledger_key: bytes, revision: dict[str, object]) -> str:
+    """Verify revisions written before dataset_mac was part of the signed fields."""
     fields = (
         "max_id",
         "row_hash",
@@ -49,6 +64,44 @@ def sign_ledger_revision(ledger_key: bytes, revision: dict[str, object]) -> str:
     )
     payload = "|".join(str(revision.get(field, "")) for field in fields).encode("utf-8")
     return hmac.new(ledger_key, b"ledger-revision-v1\x00" + payload, hashlib.sha256).hexdigest()
+
+
+def _format_dataset_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, float):
+        return f"{value:.8f}"
+    return str(value)
+
+
+def compute_dataset_mac(
+    ledger_key: bytes,
+    ledger_rows: list[object],
+    payment_rows: list[object],
+    charge_rows: list[object],
+) -> str:
+    """HMAC over every ledger row and every linked payment/charge row.
+
+    The digest binds the complete financial dataset to the authenticated revision, so an
+    incremental check can verify that old rows were not modified while new rows append.
+    """
+    digest = hmac.new(ledger_key, b"ledger-dataset-v1\x00", hashlib.sha256)
+
+    def feed(prefix: bytes, rows: list[object]) -> None:
+        for row in rows:
+            if isinstance(row, sqlite3.Row):
+                values = [row[index] for index in range(len(row.keys()))]
+            else:
+                values = list(row)  # type: ignore[arg-type]
+            line = "|".join(_format_dataset_value(value) for value in values)
+            digest.update(prefix + line.encode("utf-8") + b"\n")
+
+    feed(b"L|", ledger_rows)
+    feed(b"P|", payment_rows)
+    feed(b"C|", charge_rows)
+    return digest.hexdigest()
 
 
 def linked_row_matches(ledger_row: sqlite3.Row, linked: sqlite3.Row, linked_eur: object) -> bool:
@@ -189,6 +242,12 @@ def verify_chain_in_connection(conn: sqlite3.Connection, ledger_key: bytes) -> A
     keyed HMAC. A missing marker with existing rows fails closed, so an attacker
     cannot downgrade the chain to legacy hashes by deleting the marker.
     """
+    try:
+        tamper_row = conn.execute("SELECT COUNT(*) FROM integrity_events").fetchone()
+    except sqlite3.Error:
+        return AuditResult(ok=False, reason="integrity events table missing")
+    if tamper_row is not None and int(tamper_row[0]) > 0:
+        return AuditResult(ok=False, reason="ledger integrity tampering recorded")
     marker_row = conn.execute(
         "SELECT value FROM meta WHERE key = ?", (HMAC_START_META_KEY,)
     ).fetchone()
