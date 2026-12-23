@@ -1,16 +1,19 @@
 # L402 Web Tools API behind Tailscale Funnel (permanent public URL).
 #
 # Security properties:
-# - Publishes ONLY on loopback (127.0.0.1:8000), never on LAN or public interfaces.
-# - The container runs read-only, without Linux capabilities and as non-root.
+# - Publishes ONLY the API on loopback (127.0.0.1:8000), never on LAN or public interfaces.
+# - The API container runs read-only, without Linux capabilities and as non-root.
+# - Headless Chromium runs in the separate secret-less l402-renderer container. The API
+#   reaches it only over the internal Docker network internal_renderer with a shared
+#   header token (POST /internal/render). The renderer has no /app/data, no .env and no
+#   wallet or signing secrets.
 # - The API container receives ONLY its own settings (explicit allowlist below).
 #   Host-side secrets and MCP wallet credentials are never injected into it.
 # - Tailscale Funnel routes https://satsforge.tail55ceab.ts.net to the loopback port
 #   127.0.0.1:8000 with automatic TLS. No cloudflared service or tunnel token is needed.
 # - Chromium runs with its own sandbox enabled (chromium_sandbox=True). The bundled
 #   seccomp-chrome.json profile permits clone(CLONE_NEWUSER) / unshare for Chromium's
-#   user-namespace sandbox, which Docker's default seccomp profile blocks, while
-#   denying high-risk syscalls (ptrace, bpf, kernel modules, ...).
+#   user-namespace sandbox while denying high-risk syscalls and filtering ioctl/prctl.
 
 name: l402-web-tools
 
@@ -19,6 +22,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: api
     image: l402-web-tools-api:local
     restart: unless-stopped
     init: true
@@ -43,7 +47,7 @@ services:
       FALLBACK_BTC_EUR_RATE: ${FALLBACK_BTC_EUR_RATE:-75000}
       BTC_EUR_CACHE_SECONDS: ${BTC_EUR_CACHE_SECONDS:-900}
       BTC_EUR_TICKER_TIMEOUT_SECONDS: ${BTC_EUR_TICKER_TIMEOUT_SECONDS:-5}
-      # Persist the SQLite state database (tokens, prepaid balances, free tier, revenue) in the named volume.
+      # Persist the SQLite state database (tokens, prepaid balances, free tier, ledger, revenue) in the named volume.
       STATE_DB_PATH: /app/data/api_state.db
       FREE_CALLS_PER_WINDOW: ${FREE_CALLS_PER_WINDOW:-5}
       FREE_TIER_WINDOW_SECONDS: ${FREE_TIER_WINDOW_SECONDS:-86400}
@@ -55,7 +59,10 @@ services:
       MAX_INVOICES_PER_IP_PER_HOUR: ${MAX_INVOICES_PER_IP_PER_HOUR:-6}
       MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-30}
       INVOICE_CONCURRENCY: ${INVOICE_CONCURRENCY:-2}
-      PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-2592000}
+      PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-31536000}
+      PAID_PER_DOMAIN_HOURLY_LIMIT: ${PAID_PER_DOMAIN_HOURLY_LIMIT:-60}
+      PAID_WEB_SEARCH_DAILY_CAP: ${PAID_WEB_SEARCH_DAILY_CAP:-500}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
       # The API is bound only to 127.0.0.1 behind Tailscale Funnel. Only the configured
@@ -71,6 +78,9 @@ services:
       DNS_TIMEOUT_SECONDS: ${DNS_TIMEOUT_SECONDS:-5}
       TLS_TIMEOUT_SECONDS: ${TLS_TIMEOUT_SECONDS:-8}
       USER_AGENT: ${USER_AGENT:-}
+      # Renderer sidecar RPC. The token is shared with l402-renderer; an empty token fails closed.
+      RENDERER_URL: http://renderer:8000
+      RENDERER_INTERNAL_TOKEN: ${RENDERER_INTERNAL_TOKEN:-}
       RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-6}
       RENDER_QUEUE_TIMEOUT_SECONDS: ${RENDER_QUEUE_TIMEOUT_SECONDS:-2}
       RENDER_WAIT_UNTIL: ${RENDER_WAIT_UNTIL:-networkidle}
@@ -93,28 +103,70 @@ services:
     ports:
       # Loopback only: Tailscale Funnel on the host forwards to 127.0.0.1:8000.
       - "127.0.0.1:8000:8000"
-    # One pooled warm Chromium process serves fresh isolated BrowserContexts (max 2 at a
-    # time), is recycled every 25 contexts, and every session is capped at 15 MB of
-    # proxied bytes. These limits bound the whole container as a second layer.
     mem_limit: 768m
     pids_limit: 256
     # ProcessPoolExecutor uses POSIX semaphores in /dev/shm; 64 MB is ample for two workers.
     shm_size: 64m
     read_only: true
     tmpfs:
-      # Chromium needs writable scratch space. noexec,nosuid,nodev blocks execution from /tmp.
+      # noexec,nosuid,nodev blocks execution from /tmp.
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-      # Strict default-deny seccomp allowlist: full Python/Chromium runtime syscalls are
-      # allowed, socket() is limited to AF_UNIX/AF_INET/AF_INET6, clone/unshare/setns allow
-      # only user/PID/net namespaces for Chromium's sandbox, and every other syscall returns EPERM.
+      # Strict default-deny seccomp allowlist: Python/Uvicorn/SQLite syscalls are allowed,
+      # socket() is limited to AF_UNIX/AF_INET/AF_INET6, ioctl blocks TIOCSTI/TIOCLINUX,
+      # prctl is filtered to safe options, and every other syscall returns EPERM.
       - seccomp=./seccomp-chrome.json
     # The container health check is inherited from the image HEALTHCHECK in the Dockerfile.
     networks:
       - l402_net
+      - internal_renderer
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  renderer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: renderer
+    image: l402-renderer:local
+    restart: unless-stopped
+    init: true
+    environment:
+      # Secret-less allowlist: no database path, no .env, no wallet or signing keys.
+      RENDERER_INTERNAL_TOKEN: ${RENDERER_INTERNAL_TOKEN:-}
+      FETCH_CONNECT_TIMEOUT_SECONDS: ${FETCH_CONNECT_TIMEOUT_SECONDS:-5}
+      USER_AGENT: ${USER_AGENT:-}
+      RENDER_TIMEOUT_SECONDS: ${RENDER_TIMEOUT_SECONDS:-6}
+      RENDER_QUEUE_TIMEOUT_SECONDS: ${RENDER_QUEUE_TIMEOUT_SECONDS:-2}
+      RENDER_WAIT_UNTIL: ${RENDER_WAIT_UNTIL:-networkidle}
+      RENDER_MAX_HTML_BYTES: ${RENDER_MAX_HTML_BYTES:-1500000}
+      RENDER_MAX_SESSION_BYTES: ${RENDER_MAX_SESSION_BYTES:-15000000}
+      RENDER_MAX_OUTBOUND_BYTES: ${RENDER_MAX_OUTBOUND_BYTES:-262144}
+      RENDER_MAX_CONCURRENCY: ${RENDER_MAX_CONCURRENCY:-2}
+      RENDER_MAX_USES: ${RENDER_MAX_USES:-25}
+    expose:
+      - "8000"
+    mem_limit: 512m
+    pids_limit: 128
+    shm_size: 64m
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-chrome.json
+    # No volumes: /app/data, .env and wallet credentials do not exist in this container.
+    networks:
+      - internal_renderer
+      - renderer_egress
     logging:
       driver: json-file
       options:
@@ -123,6 +175,11 @@ services:
 
 networks:
   l402_net:
+    driver: bridge
+  internal_renderer:
+    driver: bridge
+    internal: true
+  renderer_egress:
     driver: bridge
 
 volumes:

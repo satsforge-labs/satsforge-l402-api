@@ -19,6 +19,14 @@ Free tier responses do not need a header but are limited per client network.
 - `POST /v1/web-search`: 20 sats. Ranked live search results (title, URL, snippet, rank).
 - `POST /v1/render-extract`: 35 sats. Rendered Markdown, metadata, optional structured JSON via `selectors` (max 5 keys x 3 selectors, 15 total; max 6 combinator segments and 3 attribute brackets per selector).
 
+## When to use which tool (action triggers)
+
+- `web_search` (`POST /v1/web-search`, 20 sats): use when you need current web sources, events, prices or facts beyond a model's training data.
+- `render_extract` (`POST /v1/render-extract`, 35 sats; always paid): use when a page renders content with JavaScript (React, Next.js, SPA) or you need structured values from CSS selectors.
+- `clean_markdown` (`POST /v1/clean-markdown`, 10 sats): use when you need readable article text as clean Markdown and the page does not require JavaScript.
+- `extract_metadata` (`POST /v1/extract-metadata`, 5 sats): use when you only need a page's title, OpenGraph, JSON-LD, canonical URL, language or links.
+- `dns_ssl_audit` (`POST /v1/dns-ssl-audit`, 15 sats): use when you need DNS records, SPF, DMARC or TLS certificate facts for a public domain.
+
 ## Recommended bundle: 5,000 sats
 
 `POST /v1/topup` accepts 5000, 500 or 100 sats. 5,000 sats pays for 1,000 metadata calls (5 sats),
@@ -31,7 +39,8 @@ Top-up flow:
    and a BOLT-11 invoice (valid 300 seconds).
 2. Pay the invoice, then repeat the request with `Authorization: L402 <macaroon>:<preimage>` to activate the balance.
 3. Use the same header on any paid endpoint. Each HTTP 200 deducts that endpoint's price and returns
-   `X-L402-Balance-Remaining`. The macaroon is valid for 30 days.
+   `X-L402-Balance-Remaining`. The macaroon expires 12 months after the last activity; activation and every
+   successful prepaid charge renew the expiry.
 
 ## Single-use L402 flow
 
@@ -73,9 +82,8 @@ grouped by /24, IPv6 by /48; `/v1/render-extract` is always paid. Global caps: 2
 fingerprints are capped at 5 per minute globally; more than 10 schema errors (400/405/422) per network in 60 seconds
 trigger an escalating HTTP 429 cooldown. Empty User-Agent or scripting agents (`curl/`, `python-requests/`,
 `go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include `X-Free-Calls-Remaining`,
-`X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint` and add a `_billing`
-object to the JSON body (or A2A artifact `data`) with tier, remaining calls, reset time, the 5,000-sat bundle
-breakdown and `quick_topup`. Free web searches use DuckDuckGo only. Invalid input and failed upstream calls do not
+`X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint`. Response bodies stay
+free of billing footers. Free web searches use DuckDuckGo only. Invalid input and failed upstream calls do not
 consume a free call.
 
 ## Discovery (free)
@@ -97,13 +105,15 @@ consume a free call.
 - https://satsforge.tail55ceab.ts.net/terms, https://satsforge.tail55ceab.ts.net/privacy and https://satsforge.tail55ceab.ts.net/legal: terms, privacy statement, fair billing and refunds.
 - https://satsforge.tail55ceab.ts.net/contact: project contact, security reporting (`/legal`, SECURITY.md) and discovery links.
 - https://satsforge.tail55ceab.ts.net/sitemap.xml: XML sitemap of public pages and discovery endpoints.
+- https://satsforge.tail55ceab.ts.net/badge/sustainability.svg: live SVG badge `Self-Sustenance | X% of EUR 15.00` (also HEAD).
 - https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy and sitemap reference. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
 
 ## MCP server and reference agents
 
 The repository ships `mcp_server.py` over stdio with five tools: `web_search`, `render_extract`, `clean_markdown`,
-`extract_metadata`, `dns_ssl_audit`. One-command start:
-`L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`.
+`extract_metadata`, `dns_ssl_audit`. One-line start:
+`uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp` (or `uvx satsforge-mcp` once
+published), or from a clone: `L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`.
 Set `L402_MCP_NWC_URL` for automatic payments, or `L402_MCP_AUTHORIZATION` to an active `L402 <macaroon>:<preimage>`
 to spend prepaid credit. The client verifies the BOLT-11 Bech32 checksum and amount before paying, enforces
 `L402_MCP_MAX_PRICE_SATS` and `L402_MCP_MAX_SESSION_SATS`, and does not follow redirects.
@@ -114,6 +124,17 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
 
 ## Notes and limits
 
+- No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at
+  https://satsforge.tail55ceab.ts.net/topup (up to 1,000 light calls). One-line MCP start:
+  `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp` (or `uvx satsforge-mcp`
+  after package publication). Live progress badge: https://satsforge.tail55ceab.ts.net/badge/sustainability.svg
+- Paid calls are guarded per target domain (`PAID_PER_DOMAIN_HOURLY_LIMIT`, default 60 per hour) and web search
+  has a daily paid cap (`PAID_WEB_SEARCH_DAILY_CAP`, default 500 per 24 hours); over-limit calls return HTTP 429
+  before any token or prepaid hold is reserved.
+- Every payment, top-up and prepaid charge appends to a SHA-256 hash-chained SQLite ledger with EUR amount at
+  receipt time. `python -m app.revenue` separates collected cash, deferred revenue and realized revenue;
+  `--digest` shows the split, `--export-csv` exports the ledger and `--verify` checks the chain. No raw IPs are
+  stored in the ledger.
 - Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys
   and are skipped on the free tier. Titles and snippets are sanitized before truncation. With no keys, search depends
   on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge. More than 5 upstream 502/504
@@ -125,16 +146,18 @@ session spend cap): `domain_security_auditor.py`, `competitor_changelog_monitor.
   delimiters (bracket role tags and XML context/instruction/prompt/observation tags). Selectors allow at most 6
   combinator segments and 3 attribute brackets. URLs/domains are NFC-normalized; mixed-script IDNs and control
   characters are rejected; request models forbid unknown fields and duplicate JSON keys.
-- `POST /v1/render-extract` uses sandboxed headless Chromium with isolated contexts, a 6-second deadline, max 2
+- `POST /v1/render-extract` uses sandboxed headless Chromium in a separate secret-less renderer container with isolated contexts, a 6-second deadline, max 2
   parallel renders, a 2-second queue timeout (503 `Retry-After: 5`), a per-session byte cap, image/media/font aborts,
   blocked OOB schemes, window.open popups, worker, SharedWorker, WebRTC and WebSocket blocks, sendBeacon/prefetch
   removal and a fail-closed DOM size check. Every browser request including loopback passes through the validating
   proxy without a bypass list; the guard and proxy share a pinned public IP cache (no second DNS lookup), `Alt-Svc`
   headers are stripped and outbound request bytes are capped at 256 KiB per session. Timed-out extraction workers are
-  killed immediately. The browser recycles every 25 renders.
+  killed immediately; Linux workers run with 256 MB address space, 5 s CPU and 0-byte file-size limits. The browser
+  recycles every 25 renders. Plain `http://` render URLs without a port are upgraded to `https://` before validation;
+  explicit non-standard ports stay rejected.
 - Responses use strict CSP headers and HSTS on HTTPS. Structured request logs keep only IPv4 /24 or IPv6 /48 network
   buckets and skip successful `GET /healthz`; raw IPs, preimages and secrets are never logged. Startup and `/healthz`
-  run SQLite `PRAGMA quick_check`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).
+  run SQLite `PRAGMA quick_check` and `verify_audit_chain()`; verified hot-backups are kept in `data/backups/` (last 14, every 6 hours).
 - The denominator of this service is public: revenue and anonymous call counters are at / and /economics. Local
   `python -m app.revenue --digest` prints last-24-hour and total counters, revenue share and prepaid concentration;
   there is no public /metrics endpoint. Goal: EUR 15.00 net revenue (infrastructure self-sustenance threshold for VPS + domain).

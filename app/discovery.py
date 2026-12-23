@@ -11,6 +11,7 @@ from .a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH
 from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
+    MCP_UVX_COMMAND,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
@@ -134,8 +135,19 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
         "balance_header": "X-L402-Balance-Remaining",
         "multi_use": True,
         "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
+        "expiry_policy": "12 months after the last activity",
+        "renewed_on": "activation and every successful prepaid charge",
         "invoice_expiry_seconds": settings.invoice_expiry_seconds,
     }
+
+
+_ACTION_TRIGGERS: dict[str, str] = {
+    "extract_metadata": "Use when you only need a page's title, OpenGraph tags, JSON-LD, canonical URL, language or links (5 sats).",
+    "clean_markdown": "Use when you need the readable article text as clean Markdown and the page does not require JavaScript (10 sats).",
+    "dns_ssl_audit": "Use when you need DNS records, SPF, DMARC or TLS certificate facts for a public domain (15 sats).",
+    "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
+    "render_extract": "Use when a page renders content with JavaScript (React, Next.js, SPA) or you need structured values from CSS selectors (35 sats; always paid).",
+}
 
 
 def openapi_description(settings: Settings) -> str:
@@ -176,9 +188,8 @@ def openapi_description(settings: Settings) -> str:
         "with an empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, "
         "`go-http-client/`, `wget/`) skip the free tier and receive HTTP 402 directly. Free responses include "
         "`X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five also "
-        "return `X-L402-Topup-Hint` pointing at /v1/topup and add a `_billing` object to the JSON response body "
-        "(or A2A task artifact `data`) with tier, remaining calls, reset time, a factual message naming the "
-        "5,000-sat bundle breakdown and `quick_topup`. Free web searches use DuckDuckGo only so paid provider "
+        "return `X-L402-Topup-Hint` pointing at /v1/topup. Response bodies stay free of billing footers, and free "
+        "web searches use DuckDuckGo only so paid provider "
         "credits stay reserved for paid calls. Input validation and SSRF "
         "checks run on free calls too; invalid input or a failed upstream call does not use a free call. When "
         "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
@@ -188,7 +199,8 @@ def openapi_description(settings: Settings) -> str:
         f"{format_topup_value()} Pay the invoice and repeat the same request with "
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
-        "`X-L402-Balance-Remaining`. A prepaid macaroon is valid until `expires_at` (default 30 days). "
+        "`X-L402-Balance-Remaining`. A prepaid macaroon expires 12 months after the last activity; "
+        "activation and every successful prepaid charge renew the expiry. "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
         f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
         "client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one; "
@@ -217,10 +229,12 @@ def openapi_description(settings: Settings) -> str:
         "to stress Chromium or search providers.\n\n"
         f"{demo_line}\n"
         "## Revenue milestone\n"
-        "Collected revenue is converted to euro at the live BTC/EUR rate (Kraken, then CoinGecko, cached for "
-        f"15 minutes; offline fallback {settings.fallback_btc_eur_rate:.2f}). The Level 1 goal is "
-        f"EUR {settings.revenue_goal_eur:.2f}. When total revenue exceeds it, the API logs a milestone line and "
-        "adds the header `X-Revenue-Milestone` to the response that crossed the goal. Run `python -m app.revenue` "
+        "Realized revenue (single-use payments plus consumed prepaid calls) is stored in euro at the "
+        f"BTC/EUR rate on receipt (Kraken, then CoinGecko, cached for 15 minutes; offline fallback "
+        f"{settings.fallback_btc_eur_rate:.2f}). The Level 1 goal is EUR {settings.revenue_goal_eur:.2f} on realized "
+        "revenue, so unspent prepaid top-ups do not count. When realized revenue exceeds it, the API logs a "
+        "milestone line and adds the header `X-Revenue-Milestone` to the response that crossed the goal. "
+        "Run `python -m app.revenue` "
         "for a CLI report in sats and euro, or `python -m app.revenue --digest` for a 24-hour and total digest.\n\n"
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
@@ -315,7 +329,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     if settings.free_calls_per_window > 0:
         lines.extend(
             [
-                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint` and add a `_billing` object to the JSON response body (or A2A task artifact `data`) with tier, remaining calls, reset time, the 5,000-sat bundle breakdown and `quick_topup`.",
+                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint`; response bodies stay free of billing footers.",
                 "- Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.",
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
@@ -330,13 +344,26 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     else:
         lines.extend(["- The free tier is disabled on this deployment.", ""])
 
-    lines.extend(["## Paid endpoints (HTTP 402 / L402)", ""])
+    lines.extend(
+        [
+            "## When to use which tool (action triggers)",
+            "",
+            *[
+                f"- `{spec.mcp_tool}` (`POST {spec.path}`, {spec.price_sats} sats): {_ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)}"
+                for spec in endpoints
+            ],
+            "",
+            "## Paid endpoints (HTTP 402 / L402)",
+            "",
+        ]
+    )
     for spec in endpoints:
         lines.extend(
             [
                 f"### POST {spec.path} - {spec.price_sats} sats ({spec.name})",
                 "",
                 spec.description,
+                f"Action trigger: {_ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)}",
                 "",
                 f"Request body: `{spec.input_example}` (JSON object, additional properties are rejected).",
                 f"Response fields: {', '.join(f'`{field}`' for field in spec.output_fields)}.",
@@ -351,7 +378,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- `POST {base}{A2A_PATH}` (alias `POST {base}{A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with `jsonrpc: \"2.0\"`, an `id`, a `method` and `params`.",
             "- Methods: `message/send`, `tasks/send`, `tools/call`, or a direct tool name (`extract_metadata`, `clean_markdown`, `dns_ssl_audit`, `web_search`, `render_extract`).",
                         "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
-            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Calls four and five include `_billing` in the artifact `data` object.",
+            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Response bodies stay free of billing footers.",
             "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
             "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too.",
             "",
@@ -373,7 +400,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "endpoint's price (5, 10, 15, 20 or 35 sats) and returns `X-L402-Balance-Remaining`.",
             "",
             "Rules:",
-            f"- A prepaid macaroon is valid until `expires_at` ({_window_label(settings.prepaid_macaroon_expiry_seconds)} by default). The invoice must be paid before `invoice_expires_at`.",
+            f"- A prepaid macaroon expires 12 months after the last activity ({_window_label(settings.prepaid_macaroon_expiry_seconds)} by default); activation and every successful prepaid charge renew the expiry. The invoice must be paid before `invoice_expires_at`.",
             "- A paid endpoint returns HTTP 402 with `reason: prepaid_not_activated` until the top-up is activated at `/v1/topup`.",
             "- When the balance is lower than the endpoint price, the API returns HTTP 402 with `reason: prepaid_insufficient_balance` and the header `X-L402-Balance-Remaining`.",
             "- Top-up requests never use a free call.",
@@ -402,7 +429,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             pay_step,
             "4. Retry the same request with the header:",
             "   `Authorization: L402 <macaroon>:<preimage>`",
-            "5. On success you receive HTTP 200 and the header `X-L402-Paid-Sats`. The response header `WWW-Authenticate` is only sent with 402 responses.",
+            "5. On success you receive HTTP 200, the header `X-L402-Paid-Sats` and an `X-L402-Topup-Hint` for prepaid credit. The response header `WWW-Authenticate` is only sent with 402 responses.",
             "",
             "Rules:",
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
@@ -448,7 +475,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "The repository ships `mcp_server.py` (MCP over stdio) with five tools: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`.",
             mcp_payment_line,
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-command MCP start from the repository: `L402_API_BASE_URL={base} python mcp_server.py`.",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or `uvx satsforge-mcp` when published); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`.",
+            "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
+            f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
             "## Limits and security",
             "",
@@ -755,14 +784,16 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     shared_skill_line = f"Available tools: {tools_line}. {free_line}{bundle_line}"
     skills: list[dict[str, Any]] = []
     for spec in ENDPOINTS:
+        trigger = _ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)
         skills.append(
             {
                 "id": spec.mcp_tool,
                 "name": spec.name,
                 "description": (
-                    f"{spec.description} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402. "
+                    f"{spec.description} {trigger} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402. "
                     f"{shared_skill_line}"
                 ),
+                "action_trigger": trigger,
                 "tags": ["l402", "web", spec.id],
                 "examples": [json.dumps(spec.input_example, separators=(",", ":"))],
                 "inputModes": ["application/json"],
@@ -837,6 +868,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "multi_use": True,
                 "balance_header": "X-L402-Balance-Remaining",
                 "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
+                "expiry_policy": "12 months after the last activity",
+                "renewed_on": "activation and every successful prepaid charge",
                 "invoice_expiry_seconds": settings.invoice_expiry_seconds,
             },
         },
@@ -848,6 +881,18 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
             }
         },
         "security": [{"l402": []}],
+        "action_triggers": _ACTION_TRIGGERS,
+        "onboarding": {
+            "account_required": False,
+            "api_key_required": False,
+            "credit_card_required": False,
+            "kyc_required": False,
+            "topup_page": f"{base}{TOPUP_PAGE_PATH}",
+            "recommended_bundle_sats": HERO_TOPUP_SATS,
+            "topup_bundle_value": format_topup_value(),
+            "mcp_command": MCP_UVX_COMMAND,
+        },
+        "badge": f"{base}/badge/sustainability.svg",
         "skills": skills,
         "pricing": {
             "currency": "sat",
@@ -1042,8 +1087,11 @@ def _public_stats(settings: Settings, funnel: dict[str, Any] | None = None) -> d
         return {
             "goal_eur": funnel.get("goal_eur", goal_eur),
             "goal_purpose": funnel.get("goal_purpose", GOAL_PURPOSE),
+            "goal_basis": "realized_revenue",
             "total_sats": funnel.get("total_sats", 0),
             "total_eur": funnel.get("total_eur", 0.0),
+            "realized_revenue_sats": funnel.get("realized_revenue_sats", 0),
+            "realized_revenue_eur": funnel.get("realized_revenue_eur", 0.0),
             "distance_to_goal_eur": funnel.get("distance_to_goal_eur", goal_eur),
             "free_calls_total": _count(totals.get("free_calls")),
             "challenges_402_total": _count(totals.get("challenges_402")),
@@ -1054,8 +1102,11 @@ def _public_stats(settings: Settings, funnel: dict[str, Any] | None = None) -> d
     return {
         "goal_eur": goal_eur,
         "goal_purpose": GOAL_PURPOSE,
+        "goal_basis": "realized_revenue",
         "total_sats": 0,
         "total_eur": 0.0,
+        "realized_revenue_sats": 0,
+        "realized_revenue_eur": 0.0,
         "distance_to_goal_eur": goal_eur,
         "free_calls_total": 0,
         "challenges_402_total": 0,
@@ -1163,15 +1214,21 @@ def build_economics(
     goal_eur = float(settings.revenue_goal_eur)
     if funnel:
         revenue = {
+            "goal_basis": "realized_revenue",
             "total_sats": funnel.get("total_sats", 0),
             "total_eur": funnel.get("total_eur", 0.0),
+            "realized_revenue_sats": funnel.get("realized_revenue_sats", 0),
+            "realized_revenue_eur": funnel.get("realized_revenue_eur", 0.0),
             "distance_to_goal_eur": funnel.get("distance_to_goal_eur", goal_eur),
             "goal_reached": bool(funnel.get("goal_reached", False)),
         }
     else:
         revenue = {
+            "goal_basis": "realized_revenue",
             "total_sats": 0,
             "total_eur": 0.0,
+            "realized_revenue_sats": 0,
+            "realized_revenue_eur": 0.0,
             "distance_to_goal_eur": goal_eur,
             "goal_reached": False,
         }
@@ -1198,6 +1255,20 @@ def build_economics(
             ),
         },
         "revenue": revenue,
+        "accounting": {
+            "collected_cash_sats": (funnel or {}).get("collected_cash_sats", 0),
+            "collected_cash_eur": (funnel or {}).get("collected_cash_eur", 0.0),
+            "deferred_revenue_sats": (funnel or {}).get("deferred_revenue_sats", 0),
+            "deferred_revenue_eur": (funnel or {}).get("deferred_revenue_eur", 0.0),
+            "realized_revenue_sats": (funnel or {}).get("realized_revenue_sats", 0),
+            "realized_revenue_eur": (funnel or {}).get("realized_revenue_eur", 0.0),
+            "note": "Collected cash includes prepaid top-ups; deferred revenue is the unspent prepaid liability; realized revenue counts single-use calls plus consumed prepaid calls.",
+        },
+        "prepaid_expiry": {
+            "policy": "12 months after the last activity",
+            "seconds": settings.prepaid_macaroon_expiry_seconds,
+            "renewed_on": "activation and every successful prepaid charge",
+        },
         "public_stats": _public_stats(settings, funnel),
         "funnel": funnel,
         "contact": CONTACT_URL,
@@ -1262,6 +1333,15 @@ def build_terms(settings: Settings) -> dict[str, Any]:
                     "web-search 20 and render-extract 35 sats. Prepaid top-ups are available in "
                     f"{format_topup_amounts()} sats (5,000 sats recommended: {format_topup_value()}). "
                     f"Lightning payments are final; see the fair-billing policy at {base}{LEGAL_PATH}."
+                ),
+            },
+            {
+                "heading": "Prepaid credit and expiry",
+                "text": (
+                    "A prepaid macaroon remains valid for 12 months after its last activity. Activation "
+                    "and every successful prepaid paid call renew the expiry to 12 months from that moment. "
+                    "If no successful activity occurs for 12 months, the macaroon expires and any remaining "
+                    "balance is no longer spendable. Prepaid credit is not redeemable for cash."
                 ),
             },
             {

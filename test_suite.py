@@ -766,7 +766,7 @@ def test_valid_production_settings_and_backend_factory(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(lightning_module, "AlbyNwcBackend", fake_nwc)
     assert create_lightning_backend(nwc_settings) == ("nwc-backend", nwc_url)
-    assert seen_kwargs == {"timeout_seconds": 7.5, "max_concurrent_invoices": 2}
+    assert seen_kwargs == {"timeout_seconds": 7.5, "max_concurrent_invoices": 2, "alert_callback": None}
 
 
 # ---------------------------------------------------------------------------
@@ -3072,7 +3072,9 @@ def test_topup_activation_balance_deductions_and_insufficient_balance(tmp_path: 
         assert challenge["expires_in_seconds"] > challenge["invoice_expires_in_seconds"]
         assert challenge["expires_in_seconds"] <= settings.prepaid_macaroon_expiry_seconds
         assert challenge["topup"]["amounts_sats"] == [5000, 500, 100]
-        assert len(challenge["instructions"]) == 3
+        assert len(challenge["instructions"]) == 4
+        assert "No account, credit card or KYC is required" in challenge["instructions"][3]
+        assert "5,000-sat" in challenge["instructions"][3] and "satsforge-mcp" in challenge["instructions"][3]
         assert f"Authorization: L402 {challenge['macaroon']}:{TEST_PREIMAGE}" in " ".join(challenge["instructions"])
         assert challenge_response.headers["www-authenticate"].startswith('L402 macaroon="')
         topup_macaroon = Macaroon.deserialize(challenge["macaroon"])
@@ -3876,9 +3878,30 @@ def test_seccomp_profile_is_strict_default_deny_allowlist() -> None:
     }
     assert not high_risk & allowed_all, sorted(high_risk & allowed_all)
     errno_rules = [r for r in profile["syscalls"] if r["action"] == "SCMP_ACT_ERRNO"]
-    assert len(errno_rules) == 1 and errno_rules[0]["names"] == ["clone3"]
-    assert errno_rules[0]["errnoRet"] == 38
+    clone3_rules = [r for r in errno_rules if r["names"] == ["clone3"]]
+    assert len(clone3_rules) == 1 and clone3_rules[0]["errnoRet"] == 38
     assert "clone3" not in allowed_all
+    # ioctl blocks TIOCSTI (0x5412) and TIOCLINUX (0x541C) with EPERM; other ioctls stay allowed.
+    ioctl_errno = [r for r in errno_rules if r["names"] == ["ioctl"]]
+    assert len(ioctl_errno) == 2
+    assert all(r["errnoRet"] == 1 for r in ioctl_errno)
+    assert sorted(int(r["args"][0]["value"]) for r in ioctl_errno) == [0x5412, 0x541C]
+    assert all(r["args"][0]["index"] == 1 and r["args"][0]["op"] == "SCMP_CMP_EQ" for r in ioctl_errno)
+    assert "ioctl" not in allowed  # no generic ioctl allow: other requests fall through to EPERM
+    # prctl is allowlisted only for safe option numbers used by glibc, Python and Chromium.
+    assert "prctl" not in allowed
+    prctl_rules = conditional.get("prctl", [])
+    assert prctl_rules
+    prctl_options = set()
+    for rule in prctl_rules:
+        assert len(rule["args"]) == 1
+        arg = rule["args"][0]
+        assert arg["index"] == 0 and arg["op"] == "SCMP_CMP_EQ"
+        prctl_options.add(int(arg["value"]))
+    assert {1, 4, 15, 22, 38, 39, 47} <= prctl_options
+    assert 0 not in prctl_options
+    for preserved in ("chroot", "fork", "execve"):
+        assert preserved in allowed_all, preserved
 
     # Socket creation is restricted by domain and type: AF_UNIX, AF_INET and AF_INET6
     # only; AF_PACKET (17), AF_NETLINK (16) and raw INET sockets are denied.
@@ -4134,20 +4157,42 @@ def test_api_uses_injected_converter_live_rate_for_milestone(tmp_path: Path) -> 
         assert report["total_sats"] == 30 and report["total_eur"] == pytest.approx(0.30)
         assert report["goal_exceeded"] is True
 
-    # Prepaid activation that crosses the EUR goal also returns the milestone header.
+    # Prepaid top-ups are deferred revenue: collected cash alone never crosses the goal.
     settings2 = make_settings(tmp_path / "topup", revenue_goal_eur=1.00, rate_limit_requests=1000)
-    converter2 = SatsEurConverter(500_000.0, tickers=())  # 100 sats = EUR 0.50
+    converter2 = SatsEurConverter(500_000.0, tickers=())  # 10 sats = EUR 0.05
     app2 = make_app(settings2, fetcher=FakeFetcher(), auditor=FakeAuditor(), eur_converter=converter2)
     with TestClient(app2) as client:
         first = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         r1 = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(first))
-        assert r1.status_code == 200 and "x-revenue-milestone" not in r1.headers  # 100 sats = 0.50
+        assert r1.status_code == 200 and "x-revenue-milestone" not in r1.headers
         second = request_challenge(client, "/v1/topup", {"amount_sats": 500})
         r2 = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(second))
-        assert r2.status_code == 200  # 600 sats * 0.005 = EUR 3.00 > 1.00
-        assert r2.headers["x-revenue-milestone"] == "level-1-1.00-eur"
+        assert r2.status_code == 200 and "x-revenue-milestone" not in r2.headers
+        # 600 sats collected = EUR 3.00, but realized revenue is still EUR 0.00.
+        report2 = app2.state.store.report(btc_eur_rate=converter2.cached_rate)
+        assert report2["collected_cash_eur"] == pytest.approx(3.00)
+        assert report2["realized_revenue_eur"] == 0.0
+        assert report2["goal_exceeded"] is False
+        assert report2["eur_remaining_to_goal"] == pytest.approx(1.00)
+
+        # Consuming prepaid credit realizes revenue: call 20 hits EUR 1.00 exactly,
+        # call 21 crosses the goal and carries the milestone header.
+        prepaid_headers = auth_headers(second)
+        payload = {"url": "https://example.com/article"}
+        for index in range(1, 22):
+            spent = client.post("/v1/clean-markdown", json=payload, headers=prepaid_headers)
+            assert spent.status_code == 200, spent.text
+            if index < 21:
+                assert "x-revenue-milestone" not in spent.headers
+            else:
+                assert spent.headers["x-revenue-milestone"] == "level-1-1.00-eur"
         assert app2.state.store.total_sats == 600
-        assert app2.state.store.prepaid_balance(macaroon_payment_id(second)) == 500
+        assert app2.state.store.prepaid_balance(macaroon_payment_id(second)) == 290
+        report3 = app2.state.store.report(btc_eur_rate=converter2.cached_rate)
+        assert report3["realized_revenue_sats"] == 210
+        assert report3["realized_revenue_eur"] == pytest.approx(1.05)
+        assert report3["goal_exceeded"] is True
+        assert report3["eur_remaining_to_goal"] == 0.0
 
 # ---------------------------------------------------------------------------
 # Red Team: browser SSRF, proxy pinning and sandbox flags
@@ -7219,7 +7264,7 @@ def test_topup_get_and_favicon_are_free_discovery_endpoints(tmp_path: Path) -> N
     for tier in data["tiers"]:
         assert tier["estimated_eur"] == pytest.approx(tier["amount_sats"] * 80_000.0 / 100_000_000.0)
     assert data["macaroon_validity_seconds"] == settings.prepaid_macaroon_expiry_seconds
-    assert data["macaroon_validity_days"] == 30.0
+    assert data["macaroon_validity_days"] == 365.0
     assert data["invoice_expiry_seconds"] == settings.invoice_expiry_seconds
     assert data["balance_header"] == "X-L402-Balance-Remaining"
     assert data["multi_use"] is True
@@ -8286,9 +8331,13 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
         "/topup",
         "/economics",
         "/terms",
+        "badge/sustainability.svg",
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp",
+        "PAID_PER_DOMAIN_HOURLY_LIMIT",
+        "ALERT_WEBHOOK_URL",
     ):
         assert needle in readme, needle
-    assert len(readme.splitlines()) <= 150
+    assert 145 <= len(readme.splitlines()) <= 165
 
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4]" in changelog and "## [1.1.3]" in changelog and "## [1.1.2]" in changelog
@@ -8296,7 +8345,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
         assert needle in changelog, needle
 
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert len(security.splitlines()) <= 45
+    assert 40 <= len(security.splitlines()) <= 55
     assert "https://github.com/satsforge-labs/satsforge-l402-api/issues" in security
     assert "SECURITY.md" not in readme  # README stays under the line budget
     repository_llms = (root / "llms.txt").read_text(encoding="utf-8")

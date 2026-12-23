@@ -57,7 +57,7 @@ from .errors import (
 )
 from .extractor import remove_hidden_dom_nodes, sanitize_extracted_text
 from .html_utils import make_soup, normalize_whitespace
-from .security import SafeResolver, validate_target
+from .security import SafeResolver, upgrade_render_url, validate_target
 
 logger = logging.getLogger("app.render")
 
@@ -573,7 +573,7 @@ class PlaywrightRenderer:
         url: str,
         selectors: dict[str, str | list[str]] | None = None,
     ) -> RenderedPage:
-        requested_url = url.strip()
+        requested_url = upgrade_render_url(url.strip())
         normalized = await self._validate_target(requested_url)
         timeout = min(float(self._settings.render_timeout_seconds), 6.0)
         queue_timeout = min(2.0, max(0.1, float(self._settings.render_queue_timeout_seconds)))

@@ -523,7 +523,7 @@ def test_item9_eur_storage_breakage_reports_cli_and_status_metric(tmp_path: Path
         assert metrics and metrics[0][1] >= 1
 
 
-def test_item10_billing_nudge_on_free_calls_4_and_5_rest_and_a2a(tmp_path: Path) -> None:
+def test_item10_free_calls_4_and_5_send_topup_hint_header_only_rest_and_a2a(tmp_path: Path) -> None:
     settings = make_free_settings(tmp_path / "rest")
     (tmp_path / "rest").mkdir()
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
@@ -536,20 +536,8 @@ def test_item10_billing_nudge_on_free_calls_4_and_5_rest_and_a2a(tmp_path: Path)
             )
             assert response.status_code == 200, response.text
             data = response.json()
+            assert "_billing" not in data
             assert response.headers["x-free-calls-remaining"] == str(5 - index)
-            if index <= 3:
-                assert "_billing" not in data
-            else:
-                nudge = data["_billing"]
-                assert nudge["tier"] == "free"
-                assert nudge["free_calls_remaining"] == 5 - index
-                assert nudge["free_calls_limit"] == 5
-                assert nudge["reset_after_seconds"] >= 1
-                message = nudge["message"]
-                for part in ("1,000 metadata", "500 clean-markdown", "333 DNS/TLS audits", "250 web searches", "142 JS-renders"):
-                    assert part in message, part
-                assert nudge["quick_topup"]["url"] == f"{PUBLIC_BASE}/v1/topup"
-                assert nudge["quick_topup"]["body"] == {"amount_sats": 5000}
             if index < 4:
                 assert "x-l402-topup-hint" not in response.headers
             else:
@@ -568,17 +556,14 @@ def test_item10_billing_nudge_on_free_calls_4_and_5_rest_and_a2a(tmp_path: Path)
             assert response.status_code == 200, response.text
             payload = response.json()
             data = payload["result"]["artifacts"][0]["parts"][0]["data"]
-            if index <= 3:
-                assert "_billing" not in data
-            else:
-                nudge = data["_billing"]
-                assert nudge["tier"] == "free" and nudge["free_calls_remaining"] == 1
-                assert "5,000" in nudge["message"] and nudge["quick_topup"]["body"] == {"amount_sats": 5000}
+            assert "_billing" not in data
+            if index == 4:
+                assert response.headers["x-l402-topup-hint"] == f"{PUBLIC_BASE}/v1/topup"
 
     openapi = app.openapi()
     schemas = openapi["components"]["schemas"]
     for name in ("CleanMarkdownResponse", "ExtractMetadataResponse", "RenderExtractResponse", "WebSearchResponse", "DnsSslReport"):
-        assert "_billing" in schemas[name]["properties"], name
+        assert "_billing" not in schemas[name]["properties"], name
     assert "_billing" not in CleanMarkdownResponse.model_validate({"requested_url": "https://e.com", "url": "https://e.com", "title": "t", "markdown": "m", "word_count": 1, "markdown_characters": 1}).model_dump(by_alias=True, exclude_unset=True)
     model = DnsSslReport.model_validate(make_dns_report())
     assert "_billing" not in model.model_dump(by_alias=True, exclude_none=True)
@@ -622,10 +607,7 @@ def test_item11_root_json_html_landing_csp_and_agents_docs(tmp_path: Path) -> No
     assert "0.0% complete" in zero_html and "EUR 15.00" in zero_html
 
     root = Path(__file__).resolve().parent.parent
-    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
-    assert "mcp_server.py" in agents and "/a2a" in agents and "/v1/*" in agents
-    assert "5,000 sats" in agents and "1,000 metadata" in agents
-    assert "Co-Authored-" + "By" not in agents and "\U0001f916" not in agents
+    assert not (root / "AGENTS.md").exists()
 
 
 def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
@@ -648,8 +630,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         assert "1.1.5" in text
     assert "## [1.1.5] - 2026-12-22" in changelog
     assert "## [1.1.4] - 2026-12-22" in changelog
-    assert 130 <= len(readme.splitlines()) <= 150
-    assert len(security.splitlines()) <= 45
+    assert 145 <= len(readme.splitlines()) <= 165
+    assert 40 <= len(security.splitlines()) <= 55
     assert HERO_TOPUP_SATS == 5000 and TOPUP_AMOUNTS == (5000, 500, 100)
     assert [spec.price_sats for spec in sorted(ENDPOINTS, key=lambda s: s.price_sats)] == [5, 10, 15, 20, 35]
     assert topup_value_breakdown(5000) == {
@@ -675,7 +657,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         assert paths[spec.path]["post"]["x-price-sats"] == spec.price_sats
     schemas = openapi["components"]["schemas"]
     for name in ("CleanMarkdownResponse", "ExtractMetadataResponse", "RenderExtractResponse", "WebSearchResponse", "DnsSslReport"):
-        assert "_billing" in schemas[name]["properties"]
+        assert "_billing" not in schemas[name]["properties"]
     with TestClient(app_instance) as client:
         manifest = client.get("/.well-known/mcp.json").json()
         card = client.get("/.well-known/mcp/server-card.json").json()
@@ -685,4 +667,4 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     assert [tool["name"] for tool in manifest["tools"]] == [spec.mcp_tool for spec in ENDPOINTS]
     assert [tool["price_sats"] for tool in manifest["tools"]] == [spec.price_sats for spec in ENDPOINTS]
     assert "Version: 1.1.5" in live_llms
-    assert "_billing" in live_llms and "DuckDuckGo" in live_llms
+    assert "X-L402-Topup-Hint" in live_llms and "DuckDuckGo" in live_llms

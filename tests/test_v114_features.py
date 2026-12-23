@@ -505,13 +505,13 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert GLAMA_URL in readme
     assert "Version 1.1.5" in readme and "version-1.1.5" in readme
-    assert 130 <= len(readme.splitlines()) <= 150
+    assert 145 <= len(readme.splitlines()) <= 165
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
     assert "Co-Authored-" + "By" not in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert "v1.1.5" in security and len(security.splitlines()) <= 45
+    assert "v1.1.5" in security and 40 <= len(security.splitlines()) <= 55
     llms = (root / "llms.txt").read_text(encoding="utf-8")
     assert "Version: 1.1.5" in llms and "/contact" in llms and "/sitemap.xml" in llms
     assert "no public `/metrics` endpoint" in readme

@@ -383,11 +383,14 @@ class L402Service:
                 return ParsedToken(valid=False, reason="invalid_macaroon")
 
         now = int(self._now())
-        if now > expires_at:
-            self._burn_timing(preimage)
-            return ParsedToken(valid=False, reason="token_expired")
-        if for_activation and kind == "prepaid" and now > invoice_expires_at:
-            # A top-up invoice that expired before activation cannot be activated any more.
+        if kind == "prepaid":
+            # Prepaid tokens expire 12 months after the last activity. The database
+            # stores and extends that sliding expiry; the caveat is the initial bound
+            # and only gates top-up invoice activation here.
+            if for_activation and now > invoice_expires_at:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="token_expired")
+        elif now > expires_at:
             self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="token_expired")
 

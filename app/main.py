@@ -124,6 +124,9 @@ from .models import (
     WebSearchRequest,
     WebSearchResponse,
 )
+from .alerts import AlertNotifier
+from .badge import BADGE_CSP, build_sustainability_svg
+from .remote_renderer import RemoteRenderer
 from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
 from .search_service import WebSearchService
@@ -181,10 +184,12 @@ def create_app(
     search_service: Any | None = None,
     eur_converter: SatsEurConverter | None = None,
     now_fn: Callable[[], float] | None = None,
+    alert_notifier: AlertNotifier | None = None,
 ) -> FastAPI:
     """Application factory. Dependencies can be injected for tests."""
     _configure_logging()
     settings = settings or Settings()
+    notifier = alert_notifier or AlertNotifier(settings.alert_webhook_url)
     store = StateStore(
         settings.state_db_path,
         settings.revenue_goal_eur,
@@ -195,13 +200,22 @@ def create_app(
         free_global_daily_limit=settings.free_global_daily_limit,
         free_web_search_daily_limit=settings.free_web_search_daily_limit,
         free_domain_hourly_limit=settings.free_domain_hourly_limit,
+        prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
+        alert_callback=notifier.emit,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
         cache_ttl_seconds=settings.btc_eur_cache_seconds,
         timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
     )
-    backend: LightningBackend = lightning_backend or create_lightning_backend(settings)
+    backend: LightningBackend = lightning_backend or create_lightning_backend(
+        settings, alert_callback=notifier.emit
+    )
+    if lightning_backend is not None:
+        for candidate in (lightning_backend, getattr(lightning_backend, "_primary", None)):
+            setter = getattr(candidate, "set_alert_callback", None)
+            if callable(setter):
+                setter(notifier.emit)
 
     fetch_resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
     if fetcher is None:
@@ -214,7 +228,10 @@ def create_app(
             resolver=fetch_resolver,
         )
     if renderer is None:
-        renderer = PlaywrightRenderer(settings, fetch_resolver)
+        if settings.renderer_url.strip():
+            renderer = RemoteRenderer(settings)
+        else:
+            renderer = PlaywrightRenderer(settings, fetch_resolver)
     if search_service is None:
         search_service = WebSearchService(
             fetcher,
@@ -235,7 +252,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        store.initialize()
+        try:
+            store.initialize()
+        except StateStoreError:
+            # A PRAGMA quick_check failure schedules a webhook alert; give it a
+            # short chance to leave before startup aborts.
+            await notifier.flush()
+            await notifier.aclose()
+            raise
+        if not store.verify_audit_chain():
+            logger.error("Financial audit hash chain verification failed at startup; /healthz will report 503.")
         try:
             store.cleanup_transient_data()
         except StateStoreError as exc:
@@ -314,6 +340,7 @@ def create_app(
                 with suppress(Exception):
                     close_store()
             shutdown_extraction_pool()
+            await notifier.aclose()
 
     app = FastAPI(
         title=settings.app_name,
@@ -345,6 +372,7 @@ def create_app(
     app.state.search = search_service
     app.state.l402 = l402_service
     app.state.rate_limiter = limiter
+    app.state.notifier = notifier
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
@@ -489,10 +517,33 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    def _badge_response(*, include_body: bool = True) -> Response:
+        snapshot = converter.snapshot()
+        funnel = store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+        body = build_sustainability_svg(settings, funnel).encode("utf-8")
+        headers = {"Cache-Control": "no-store", "Content-Security-Policy": BADGE_CSP}
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="image/svg+xml",
+            headers=headers,
+        )
+
+    @app.get("/badge/sustainability.svg", tags=["discovery"], summary="Live Level 1 sustainability badge")
+    async def sustainability_badge() -> Response:
+        return _badge_response()
+
+    @app.api_route("/badge/sustainability.svg", methods=["HEAD"], include_in_schema=False)
+    async def sustainability_badge_head() -> Response:
+        return _badge_response(include_body=False)
+
     @app.get("/healthz", tags=["discovery"], summary="Health check")
     async def healthz() -> dict[str, Any]:
         if not store.quick_check():
             raise HTTPException(status_code=503, detail="State database integrity check failed.")
+        if not store.verify_audit_chain():
+            raise HTTPException(status_code=503, detail="Audit hash chain verification failed.")
         return {
             "status": "ok",
             "service": settings.app_name,
@@ -894,6 +945,11 @@ def create_app(
                 "expires_at": {"type": "string", "format": "date-time"},
                 "expires_in_seconds": {"type": "integer"},
                 "demo_mode": {"type": "boolean"},
+                "no_account_required": {"type": "boolean"},
+                "no_credit_card_required": {"type": "boolean"},
+                "no_kyc_required": {"type": "boolean"},
+                "mcp_command": {"type": "string"},
+                "topup_page": {"type": "string", "format": "uri"},
                 "discovery": {
                     "type": "object",
                     "description": "Canonical discovery links shared by GET /, the payment discovery document and HTTP 402 responses.",

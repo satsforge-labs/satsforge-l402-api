@@ -1,5 +1,5 @@
 {
-  "comment": "Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall not explicitly allowlisted. High-risk syscalls are deliberately NOT allowlisted and fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, name_to_handle_at, acct, quotactl, settimeofday, clock_settime, adjtimex, clock_adjtime, syslog, uselib, personality, sethostname, setdomainname. The includes.arches values use Docker's Go architecture names (amd64, x32); using SCMP_ARCH_* names there makes Docker silently drop the rule. clone and unshare are allowed only with masked flags for Chromium's user/PID/net namespaces; setns is allowed only with an exact nstype of CLONE_NEWUSER (268435456), CLONE_NEWPID (536870912) or CLONE_NEWNET (1073741824) and never nstype 0; clone3 returns ENOSYS (38) so glibc and Chromium fall back to the argument-filtered clone rules. socket() is limited to AF_UNIX, AF_INET and AF_INET6; AF_INET/AF_INET6 raw, packet (AF_PACKET) and other domains are denied, and socketpair() is limited to AF_UNIX. chroot remains allowed for Chromium's namespace sandbox inside its own user namespace; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled.",
+  "comment": "Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall not explicitly allowlisted. High-risk syscalls are deliberately NOT allowlisted and fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, name_to_handle_at, acct, quotactl, settimeofday, clock_settime, adjtimex, clock_adjtime, syslog, uselib, personality, sethostname, setdomainname. The includes.arches values use Docker's Go architecture names (amd64, x32); using SCMP_ARCH_* names there makes Docker silently drop the rule. clone and unshare are allowed only with masked flags for Chromium's user/PID/net namespaces; setns is allowed only with an exact nstype of CLONE_NEWUSER (268435456), CLONE_NEWPID (536870912) or CLONE_NEWNET (1073741824) and never nstype 0; clone3 returns ENOSYS (38) so glibc and Chromium fall back to the argument-filtered clone rules. socket() is limited to AF_UNIX, AF_INET and AF_INET6; AF_INET/AF_INET6 raw, packet (AF_PACKET) and other domains are denied, and socketpair() is limited to AF_UNIX. chroot remains allowed for Chromium's namespace sandbox inside its own user namespace; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled. ioctl() has no generic allow rule: only an explicit safe request allowlist (terminal size, pgrp, non-blocking and close-on-exec descriptor ioctls) is permitted; TIOCSTI (0x5412) and TIOCLINUX (0x541C) are explicitly denied with EPERM and every other ioctl request falls through to EPERM. prctl() allows only the safe option numbers used by glibc, Python and the Chromium sandbox.",
   "defaultAction": "SCMP_ACT_ERRNO",
   "defaultErrnoRet": 1,
   "archMap": [
@@ -106,7 +106,6 @@
         "removexattr",
         "lremovexattr",
         "fremovexattr",
-        "ioctl",
         "chroot",
         "sync_file_range",
         "readahead",
@@ -202,7 +201,6 @@
         "sysinfo",
         "capget",
         "capset",
-        "prctl",
         "getcpu",
         "getrandom",
         "restart_syscall",
@@ -508,6 +506,162 @@
       "args": [
         {"index": 1, "value": 1073741824, "op": "SCMP_CMP_EQ"}
       ]
+    },
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21505, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCGETS (0x5401)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21506, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCSETS (0x5402)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21507, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCSETSW (0x5403)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21508, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCSETSF (0x5404)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21513, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCSBRK (0x5409)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21514, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCXONC (0x540A)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21515, "op": "SCMP_CMP_EQ"}], "comment": "Allow TCFLSH (0x540B)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21516, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCEXCL (0x540C)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21517, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCNXCL (0x540D)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21518, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCSCTTY (0x540E)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21519, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCGPGRP (0x540F)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21520, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCSPGRP (0x5410), used by tini."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21521, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCOUTQ (0x5411)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21523, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCGWINSZ (0x5413)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21524, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCSWINSZ (0x5414)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21531, "op": "SCMP_CMP_EQ"}], "comment": "Allow FIONREAD/TIOCINQ (0x541B)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21537, "op": "SCMP_CMP_EQ"}], "comment": "Allow FIONBIO (0x5421)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21538, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCNOTTY (0x5422)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21545, "op": "SCMP_CMP_EQ"}], "comment": "Allow TIOCGSID (0x5429)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21584, "op": "SCMP_CMP_EQ"}], "comment": "Allow FIONCLEX (0x5450)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21585, "op": "SCMP_CMP_EQ"}], "comment": "Allow FIOCLEX (0x5451)."},
+    {"names": ["ioctl"], "action": "SCMP_ACT_ALLOW", "args": [{"index": 1, "value": 21586, "op": "SCMP_CMP_EQ"}], "comment": "Allow FIOASYNC (0x5452)."},
+    {
+      "names": ["ioctl"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "comment": "Block terminal input injection: TIOCSTI (0x5412) returns EPERM.",
+      "args": [
+        {"index": 1, "value": 21522, "op": "SCMP_CMP_EQ"}
+      ]
+    },
+    {
+      "names": ["ioctl"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "comment": "Block TIOCLINUX (0x541C) console selection and paste with EPERM.",
+      "args": [
+        {"index": 1, "value": 21532, "op": "SCMP_CMP_EQ"}
+      ]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_SET_PDEATHSIG (1) and PR_GET_PDEATHSIG (2).",
+      "args": [{"index": 0, "value": 1, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 2, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_DUMPABLE (3, 4) needed by glibc and Chromium.",
+      "args": [{"index": 0, "value": 3, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 4, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_KEEPCAPS (7, 8) and PR_GET/SET_NAME (15, 16).",
+      "args": [{"index": 0, "value": 7, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 8, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 15, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 16, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET_SECCOMP (21), PR_SET_SECCOMP (22), PR_CAPBSET_READ/DROP (23, 24) for Chromium's sandbox.",
+      "args": [{"index": 0, "value": 21, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 22, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 23, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 24, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_SECUREBITS (27, 28), PR_GET/SET_TIMERSLACK (29, 30).",
+      "args": [{"index": 0, "value": 27, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 28, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 29, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 30, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_NO_NEW_PRIVS (39, 38), PR_GET_TID_ADDRESS (40), PR_GET/SET_THP_DISABLE (42, 41) and PR_CAP_AMBIENT (47).",
+      "args": [{"index": 0, "value": 38, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 39, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 40, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 41, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 42, "op": "SCMP_CMP_EQ"}]
+    },
+    {
+      "names": ["prctl"],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [{"index": 0, "value": 47, "op": "SCMP_CMP_EQ"}]
     },
     {
       "names": ["clone3"],

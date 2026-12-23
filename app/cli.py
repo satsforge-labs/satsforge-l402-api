@@ -1,18 +1,50 @@
-"""Operator CLI: print the revenue report or 24-hour digest in sats and euro.
+"""Operator CLI: revenue report, 24-hour digest, financial CSV export and audit check.
 
 Run with ``python -m app.revenue`` (backward compatible) or ``python -m app.cli``.
-Pass ``--digest`` for a compact last-24-hours and total summary.
+Pass ``--digest`` for a compact last-24-hours summary, ``--export-csv`` for the
+hash-chained ledger as CSV, or ``--verify`` for the audit chain check alone.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
+import sys
 from typing import Any
 
+from .alerts import AlertNotifier
 from .config import Settings
 from .eur import SatsEurConverter
-from .state_store import build_revenue_report
+from .state_store import StateStore
+
+
+def _store(settings: Settings) -> StateStore:
+    return StateStore(
+        settings.state_db_path,
+        settings.revenue_goal_eur,
+        fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
+        prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
+    )
+
+
+def _verify_or_exit(store: StateStore, settings: Settings) -> None:
+    if store.verify_audit_chain():
+        return
+    notifier = AlertNotifier(settings.alert_webhook_url)
+    if notifier.enabled:
+        try:
+            asyncio.run(
+                notifier.send(
+                    "audit_chain_invalid",
+                    "The financial audit hash chain failed verification.",
+                    {"database": settings.state_db_path.name, "source": "cli"},
+                )
+            )
+        except Exception:
+            pass
+    print("Audit hash chain verification failed.", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def _load_report() -> dict[str, Any]:
@@ -23,13 +55,33 @@ def _load_report() -> dict[str, Any]:
         timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
     )
     snapshot = asyncio.run(converter.refresh())
-    return build_revenue_report(
-        settings.state_db_path,
-        settings.revenue_goal_eur,
+    store = _store(settings)
+    _verify_or_exit(store, settings)
+    return store.report(
         btc_eur_rate=snapshot.rate,
         rate_source=snapshot.source,
-        fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
     )
+
+
+def _export_csv() -> None:
+    settings = Settings()
+    store = _store(settings)
+    _verify_or_exit(store, settings)
+    rows = store.ledger_export_rows()
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["timestamp", "event_type", "endpoint", "sats", "btc_eur_rate", "eur_amount", "row_hash"])
+    for row in rows:
+        writer.writerow(
+            [
+                row["timestamp"],
+                row["event_type"],
+                row["endpoint"],
+                row["sats"],
+                f"{row['btc_eur_rate']:.8f}",
+                f"{row['eur_amount']:.8f}",
+                row["row_hash"],
+            ]
+        )
 
 
 def _print_report() -> None:
@@ -39,6 +91,18 @@ def _print_report() -> None:
     print(
         f"Total revenue  : {report['total_sats']} sats "
         f"(EUR {report['total_eur']:.4f} at {report['eur_rate']:.2f} EUR/BTC, source: {report['eur_rate_source']})"
+    )
+    print(
+        f"Collected cash : {report['collected_cash_sats']} sats (EUR {report['collected_cash_eur']:.4f}) "
+        "single-use L402 + prepaid top-ups received"
+    )
+    print(
+        f"Deferred rev.  : {report['deferred_revenue_sats']} sats (EUR {report['deferred_revenue_eur']:.4f}) "
+        "outstanding prepaid top-ups (liability)"
+    )
+    print(
+        f"Realized rev.  : {report['realized_revenue_sats']} sats (EUR {report['realized_revenue_eur']:.4f}) "
+        "consumed prepaid calls + single-use L402"
     )
     print(
         f"Goal           : EUR {report['goal_eur']:.2f} "
@@ -93,6 +157,7 @@ def _print_digest() -> None:
     total = digest["total"]
     goal = digest["goal"]
     concentration = digest["prepaid_concentration"]
+    accounting = digest.get("accounting", {})
     print(f"Revenue digest (last {digest['window_hours']}h and total)")
     print(f"State database : {report['database']}")
     print(
@@ -107,6 +172,14 @@ def _print_digest() -> None:
         f"paid calls {total['paid_calls']} | revenue {total['revenue_sats']} sats "
         f"(EUR {total['revenue_eur']:.4f})"
     )
+    print(
+        f"Accounting     : collected cash {accounting.get('collected_cash_sats', 0)} sats "
+        f"(EUR {accounting.get('collected_cash_eur', 0.0):.4f}) | deferred revenue "
+        f"{accounting.get('deferred_revenue_sats', 0)} sats "
+        f"(EUR {accounting.get('deferred_revenue_eur', 0.0):.4f}) | realized revenue "
+        f"{accounting.get('realized_revenue_sats', 0)} sats "
+        f"(EUR {accounting.get('realized_revenue_eur', 0.0):.4f})"
+    )
     if goal["goal_exceeded"]:
         goal_text = f"EUR {goal['goal_eur']:.2f} self-sustenance goal reached; distance EUR 0.0000"
     else:
@@ -114,7 +187,7 @@ def _print_digest() -> None:
             f"distance EUR {goal['distance_to_goal_eur']:.4f} to EUR {goal['goal_eur']:.2f} "
             "self-sustenance goal"
         )
-        print(f"Goal           : {goal_text}")
+    print(f"Goal           : {goal_text}")
 
     def share_line(block: dict[str, Any]) -> str:
         endpoint_sats = block["revenue_sats_by_endpoint"]
@@ -140,9 +213,19 @@ def _print_digest() -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m app.revenue", description="Show local revenue metrics.")
-    parser.add_argument("--digest", action="store_true", help="Show the last 24 hours and total digest.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--digest", action="store_true", help="Show the last 24 hours and total digest.")
+    group.add_argument("--export-csv", action="store_true", help="Export the hash-chained financial ledger as CSV.")
+    group.add_argument("--verify", action="store_true", help="Verify the SHA-256 audit hash chain.")
     args = parser.parse_args(argv)
-    if args.digest:
+    if args.export_csv:
+        _export_csv()
+    elif args.verify:
+        settings = Settings()
+        store = _store(settings)
+        _verify_or_exit(store, settings)
+        print("Audit hash chain: OK")
+    elif args.digest:
         _print_digest()
     else:
         _print_report()

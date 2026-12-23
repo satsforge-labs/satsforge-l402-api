@@ -23,10 +23,6 @@ _MAX_SELECTOR_SEGMENTS = 6
 _MAX_ATTRIBUTE_BRACKETS = 3
 
 
-def _exclude_none(value: Any) -> bool:
-    return value is None
-
-
 def _selector_segment_count(selector: str) -> int:
     """Count segment starts separated by whitespace, combinators or comma lists.
 
@@ -247,13 +243,6 @@ class CleanMarkdownResponse(BaseModel):
     markdown: str = Field(description="Clean Markdown without navigation, ads, scripts or boilerplate.")
     word_count: int = Field(ge=0, description="Number of words in the returned Markdown.")
     markdown_characters: int = Field(ge=0)
-    billing: dict[str, Any] | None = Field(
-        default=None,
-        alias="_billing",
-        serialization_alias="_billing",
-        exclude_if=_exclude_none,
-        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
-    )
 
 
 class ExternalLink(BaseModel):
@@ -280,13 +269,6 @@ class ExtractMetadataResponse(BaseModel):
     )
     external_links: list[ExternalLink] = Field(
         description="Every anchor whose host differs from the page host (a leading www. is ignored)."
-    )
-    billing: dict[str, Any] | None = Field(
-        default=None,
-        alias="_billing",
-        serialization_alias="_billing",
-        exclude_if=_exclude_none,
-        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
     )
 
 
@@ -319,13 +301,6 @@ class RenderExtractResponse(BaseModel):
     )
     wait_until: str = Field(description="Page load condition used by the headless browser.")
     render_time_ms: int = Field(ge=0, description="Time spent rendering the page in milliseconds.")
-    billing: dict[str, Any] | None = Field(
-        default=None,
-        alias="_billing",
-        serialization_alias="_billing",
-        exclude_if=_exclude_none,
-        description="Free-tier top-up nudge; render-extract is always paid so this is omitted.",
-    )
 
 
 class SearchResult(BaseModel):
@@ -340,13 +315,6 @@ class WebSearchResponse(BaseModel):
     backend: str
     results: list[SearchResult]
     result_count: int = Field(ge=0)
-    billing: dict[str, Any] | None = Field(
-        default=None,
-        alias="_billing",
-        serialization_alias="_billing",
-        exclude_if=_exclude_none,
-        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
-    )
 
 
 class DnsQuerySection(BaseModel):
@@ -439,10 +407,3 @@ class DnsSslReport(BaseModel):
     findings: list[Finding]
     findings_summary: FindingsSummary
     score: int = Field(ge=0, le=100, description="Heuristic score: 100 minus severity weights.")
-    billing: dict[str, Any] | None = Field(
-        default=None,
-        alias="_billing",
-        serialization_alias="_billing",
-        exclude_if=_exclude_none,
-        description="Free-tier top-up nudge on calls 4 and 5; omitted on other responses.",
-    )

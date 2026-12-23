@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
-  "description": "L402 tools for AI agents: web-search, render-extract, Markdown, metadata and DNS/TLS audits.",
+  "description": "Agent web tools: web-search, render-extract, clean-markdown, DNS/TLS. L402 or 5,000 sats prepaid.",
   "version": "1.1.5",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
@@ -11,6 +11,15 @@
   "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt",
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
+      "mcpCommand": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp",
+      "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
+      "actionTriggers": {
+        "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",
+        "render_extract": "Use when a page renders content with JavaScript or you need structured values from CSS selectors (35 sats; always paid).",
+        "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
+        "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
+        "dns_ssl_audit": "Use when you need DNS records, SPF, DMARC or TLS certificate facts for a public domain (15 sats)."
+      },
       "environmentVariables": [
         {
           "name": "L402_API_BASE_URL",

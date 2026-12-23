@@ -422,12 +422,13 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
     rate = float(funnel.get("eur_rate") or settings.fallback_btc_eur_rate)
     goal_eur = float(funnel.get("goal_eur") or settings.revenue_goal_eur)
     total_eur = float(funnel.get("total_eur") or 0.0)
+    realized_eur = float(funnel.get("realized_revenue_eur") or 0.0)
     goal_reached = bool(funnel.get("goal_reached", False))
     if goal_reached:
         distance_eur = 0.0
     else:
-        distance_eur = max(0.0, goal_eur - total_eur)
-    progress_pct = 0.0 if goal_eur <= 0 else max(0.0, min(100.0, (total_eur / goal_eur) * 100.0))
+        distance_eur = max(0.0, goal_eur - realized_eur)
+    progress_pct = 0.0 if goal_eur <= 0 else max(0.0, min(100.0, (realized_eur / goal_eur) * 100.0))
 
     pricing_rows = []
     for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
@@ -548,8 +549,8 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
 
   <h2>Level 1 self-sustenance progress</h2>
   <div class="card">
-    <p>Goal: EUR {goal_eur:.2f} paid revenue for infrastructure (VPS and domain). Received so far: EUR {total_eur:.2f}.</p>
-    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="{goal_eur:.2f}" aria-valuenow="{min(total_eur, goal_eur):.2f}" aria-label="Level 1 revenue progress"><span style="width: {progress_pct:.1f}%"></span></div>
+    <p>Goal: EUR {goal_eur:.2f} realized revenue for infrastructure (VPS and domain). Realized so far: EUR {realized_eur:.2f} (collected cash: EUR {total_eur:.2f}).</p>
+    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="{goal_eur:.2f}" aria-valuenow="{min(realized_eur, goal_eur):.2f}" aria-label="Level 1 revenue progress"><span style="width: {progress_pct:.1f}%"></span></div>
     <p class="muted">{progress_pct:.1f}% complete &middot; {progress_label}. {status_note}</p>
   </div>
 
@@ -585,7 +586,7 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
 
   <section class="card">
     <h2 style="margin-top:0">Agent integration</h2>
-    <p>Connect through MCP (<code>mcp_server.py</code>), A2A (<code>POST {base}/a2a</code>) or REST (<code>/v1/*</code>). The repository <code>AGENTS.md</code> describes discovery, payment, top-up and fair-billing rules.</p>
+    <p>Connect through MCP (<code>mcp_server.py</code>), A2A (<code>POST {base}/a2a</code>) or REST (<code>/v1/*</code>). <code>/llms.txt</code> and <code>/.well-known/agent.json</code> describe discovery, payment, top-up and fair-billing rules.</p>
   </section>
 
   <footer>No external scripts, fonts, images or trackers are loaded on this page. <a href="{base}">JSON index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/terms">Terms</a> &middot; <a href="{base}/privacy">Privacy</a> &middot; <a href="{base}/legal">Fair billing</a></footer>

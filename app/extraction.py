@@ -12,16 +12,21 @@ import atexit
 import logging
 import multiprocessing
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any
 
+from .errors import ExtractionResourceError
 from .markdown_service import MAX_PARSE_HTML_BYTES
 
 logger = logging.getLogger("app.extract")
 
 EXTRACTION_TIMEOUT_SECONDS = 4.0
 EXTRACTION_WORKERS = 2
+WORKER_RLIMIT_AS_BYTES = 256 * 1024 * 1024
+WORKER_RLIMIT_CPU_SECONDS = 5
+WORKER_RLIMIT_FSIZE_BYTES = 0
 
 _pool: ProcessPoolExecutor | None = None
 _warmed_pool: ProcessPoolExecutor | None = None
@@ -69,6 +74,17 @@ def _structured_job(html: str, selectors: dict[str, str | list[str]]) -> dict[st
     return extract_structured_data(html, selectors)
 
 
+def _worker_initializer() -> None:
+    """Apply hard per-worker resource limits on Linux before any HTML is parsed."""
+    if not sys.platform.startswith("linux"):
+        return
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (WORKER_RLIMIT_AS_BYTES, WORKER_RLIMIT_AS_BYTES))
+    resource.setrlimit(resource.RLIMIT_CPU, (WORKER_RLIMIT_CPU_SECONDS, WORKER_RLIMIT_CPU_SECONDS))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (WORKER_RLIMIT_FSIZE_BYTES, WORKER_RLIMIT_FSIZE_BYTES))
+
+
 def _warm_job(_: None) -> int:
     """Trivial picklable task that forces a freshly spawned worker to start."""
     return os.getpid()
@@ -82,7 +98,11 @@ def _get_pool() -> ProcessPoolExecutor:
         # Spawn works on Windows and Linux containers and avoids forking a threaded
         # process. The seccomp profile allows fork/vfork/execve/wait4 for workers.
         context = multiprocessing.get_context("spawn")
-        _pool = ProcessPoolExecutor(max_workers=EXTRACTION_WORKERS, mp_context=context)
+        _pool = ProcessPoolExecutor(
+            max_workers=EXTRACTION_WORKERS,
+            mp_context=context,
+            initializer=_worker_initializer,
+        )
         _warmed_pool = None
     return _pool
 
@@ -110,6 +130,9 @@ async def _ensure_warm(loop: asyncio.AbstractEventLoop, pool: ProcessPoolExecuto
     except (TimeoutError, BrokenProcessPool) as exc:
         await _discard_pool(pool)
         raise ExtractionTimeoutError("HTML extraction workers did not start in time.") from exc
+    except MemoryError as exc:
+        await _discard_pool(pool)
+        raise ExtractionResourceError("HTML extraction exceeded its 256 MB worker memory limit.") from exc
     _warmed_pool = pool
 
 
@@ -189,6 +212,9 @@ async def _run(job: Any, *args: Any) -> Any:
             raise ExtractionTimeoutError(
                 f"HTML extraction exceeded the {EXTRACTION_TIMEOUT_SECONDS:.1f} second deadline."
             ) from exc
+        except MemoryError as exc:
+            await _discard_pool(pool)
+            raise ExtractionResourceError("HTML extraction exceeded its 256 MB worker memory limit.") from exc
         except BrokenProcessPool as exc:
             await _discard_pool(pool)
             if attempt == 0:

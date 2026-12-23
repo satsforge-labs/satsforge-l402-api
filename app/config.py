@@ -80,8 +80,15 @@ class Settings(BaseSettings):
     max_invoices_global_per_hour: int = Field(default=30, ge=1, le=10_000)
     invoice_concurrency: int = Field(default=2, ge=1, le=20)
 
-    # Prepaid L402 macaroons (multi-use credit)
-    prepaid_macaroon_expiry_seconds: int = Field(default=2_592_000, ge=600, le=31_536_000)
+    # Prepaid L402 macaroons (multi-use credit). 12 months after the last activity.
+    prepaid_macaroon_expiry_seconds: int = Field(default=31_536_000, ge=600, le=31_536_000)
+
+    # Paid-user protection: per target domain hourly limit and daily paid search cap.
+    paid_per_domain_hourly_limit: int = Field(default=60, ge=0, le=100_000)
+    paid_web_search_daily_cap: int = Field(default=500, ge=0, le=1_000_000)
+
+    # Optional webhook alert for circuit-breaker and integrity failures (empty = disabled).
+    alert_webhook_url: str = ""
 
     # Limits
     rate_limit_requests: int = Field(default=60, ge=1, le=1_000_000)
@@ -104,6 +111,10 @@ class Settings(BaseSettings):
     dns_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
     tls_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
     user_agent: str = ""
+
+    # Isolated renderer sidecar (POST /internal/render over the internal Docker network).
+    renderer_url: str = ""
+    renderer_internal_token: SecretStr = SecretStr("")
 
     # Headless browser rendering (POST /v1/render-extract)
     render_timeout_seconds: float = Field(default=6.0, ge=1.0, le=6.0)
@@ -153,6 +164,47 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_lnbits_url(cls, value: str) -> str:
         return value.strip().rstrip("/")
+
+    @field_validator("renderer_url")
+    @classmethod
+    def _validate_renderer_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value:
+            return ""
+        try:
+            parts = urlsplit(value)
+            parts.port
+        except ValueError as exc:
+            raise ValueError("RENDERER_URL is not a valid URL.") from exc
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            raise ValueError("RENDERER_URL must start with http:// or https:// and include a host.")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("RENDERER_URL must not contain credentials.")
+        if parts.query or parts.fragment or parts.path not in ("", "/"):
+            raise ValueError("RENDERER_URL must be a base URL without path, query or fragment.")
+        return f"{parts.scheme.lower()}://{parts.netloc}"
+
+    @field_validator("renderer_internal_token")
+    @classmethod
+    def _strip_renderer_token(cls, value: SecretStr) -> SecretStr:
+        return SecretStr(value.get_secret_value().strip())
+
+    @field_validator("alert_webhook_url")
+    @classmethod
+    def _validate_alert_webhook(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            parts = urlsplit(value)
+            parts.port
+        except ValueError as exc:
+            raise ValueError("ALERT_WEBHOOK_URL is not a valid URL.") from exc
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            raise ValueError("ALERT_WEBHOOK_URL must start with http:// or https:// and include a host.")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("ALERT_WEBHOOK_URL must not contain credentials.")
+        return value
 
     @field_validator("user_agent")
     @classmethod

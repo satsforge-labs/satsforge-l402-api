@@ -25,6 +25,8 @@ payment hashes (public invoice data), amounts, endpoints and timestamps are stor
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import math
 import sqlite3
@@ -37,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
+from .accounting import build_revenue_digest, compute_accounting, goal_progress
 from .catalog import ENDPOINTS, TOPUP_PATH
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
@@ -44,6 +47,7 @@ from .http_guards import RateLimitResult, normalize_client_ip, normalize_network
 
 logger = logging.getLogger("app.revenue")
 
+GENESIS_HASH = "0" * 64
 IN_FLIGHT_TTL_SECONDS = 600.0
 FREE_FINGERPRINT_LIMIT_PER_MINUTE = 5
 INVALID_REQUEST_WINDOW_SECONDS = 60.0
@@ -54,7 +58,6 @@ UPSTREAM_FAILURE_THRESHOLD = 5
 UPSTREAM_COOLDOWN_BASE_SECONDS = 15
 UPSTREAM_COOLDOWN_MAX_SECONDS = 300
 
-_EUR_GOAL_EPSILON = 1e-9
 GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
 _FUNNEL_ENDPOINTS = tuple(spec.path for spec in ENDPOINTS)
 _PAID_ENDPOINTS = (*_FUNNEL_ENDPOINTS, TOPUP_PATH)
@@ -113,9 +116,26 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         kind TEXT NOT NULL CHECK (kind IN ('single', 'prepaid_topup')),
         created_at REAL NOT NULL,
         btc_eur_rate REAL,
-        amount_eur REAL
+        amount_eur REAL,
+        prev_hash TEXT,
+        row_hash TEXT
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ledger_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at REAL NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN ('single', 'prepaid_topup', 'prepaid_charge')),
+        endpoint TEXT NOT NULL,
+        sats INTEGER NOT NULL CHECK (sats > 0),
+        btc_eur_rate REAL NOT NULL,
+        eur_amount REAL NOT NULL,
+        payment_id TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        row_hash TEXT NOT NULL UNIQUE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ledger_events_created ON ledger_events(created_at)",
     """
     CREATE TABLE IF NOT EXISTS prepaid_macaroons (
         payment_id TEXT PRIMARY KEY,
@@ -149,7 +169,11 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         payment_id TEXT NOT NULL REFERENCES prepaid_macaroons(payment_id),
         endpoint TEXT NOT NULL,
         amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        btc_eur_rate REAL,
+        eur_amount REAL,
+        prev_hash TEXT,
+        row_hash TEXT
     )
     """,
     """
@@ -216,74 +240,6 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def _digest_block(
-    counts: dict[str, int], revenue_sats: int, revenue_by_endpoint: dict[str, int], rate: float
-) -> dict[str, Any]:
-    """Build one 24-hour or total block for the local revenue digest."""
-    total = int(revenue_sats)
-    return {
-        "free_calls": counts.get("free_call", 0),
-        "challenges_402": counts.get("challenge_402", 0),
-        "topup_invoices_created": counts.get("topup_invoice", 0),
-        "topup_activations": counts.get("topup_activation", 0),
-        "paid_calls": counts.get("paid_call", 0),
-        "revenue_sats": total,
-        "revenue_eur": round(sats_to_eur(total, rate), 4),
-        "revenue_sats_by_endpoint": dict(revenue_by_endpoint),
-        "revenue_share_by_endpoint": {
-            endpoint: round((sats / total) * 100.0, 2) if total > 0 else 0.0
-            for endpoint, sats in revenue_by_endpoint.items()
-        },
-    }
-
-
-def _build_revenue_digest(
-    report: dict[str, Any],
-    metric_totals: dict[str, int],
-    events_24h: dict[str, int],
-    revenue_24h_by_endpoint: dict[str, int],
-    active_balance: int,
-    expired_breakage: int,
-) -> dict[str, Any]:
-    """Compose the digest from existing report totals and the rolling event rows."""
-    funnel = report["conversion_funnel"]
-    last_revenue = sum(revenue_24h_by_endpoint.values())
-    total_block = {
-        "free_calls": funnel["free_calls"],
-        "challenges_402": funnel["challenges_402"],
-        "topup_invoices_created": metric_totals.get("topup_invoice", 0),
-        "topup_activations": funnel["prepaid_topup_activations"],
-        "paid_calls": funnel["first_paid_calls"],
-        "revenue_sats": report["total_sats"],
-        "revenue_eur": report["total_eur"],
-        "revenue_sats_by_endpoint": {
-            endpoint: int(entry["sats"]) for endpoint, entry in report["per_endpoint"].items()
-        },
-        "revenue_share_by_endpoint": dict(report["revenue_share_by_endpoint"]),
-    }
-    goal_exceeded = bool(report["goal_exceeded"])
-    return {
-        "window_hours": 24,
-        "last_24h": _digest_block(
-            events_24h, last_revenue, revenue_24h_by_endpoint, float(report["eur_rate"])
-        ),
-        "total": total_block,
-        "goal": {
-            "goal_eur": report["goal_eur"],
-            "goal_purpose": report["goal_purpose"],
-            "total_eur": report["total_eur"],
-            "distance_to_goal_eur": 0.0 if goal_exceeded else max(0.0, float(report["eur_remaining_to_goal"])),
-            "goal_exceeded": goal_exceeded,
-        },
-        "prepaid_concentration": {
-            **report["prepaid_concentration"],
-            "active_balance_sats": active_balance,
-            "prepaid_active_liability_sats": active_balance,
-            "prepaid_expired_breakage_sats": expired_breakage,
-        },
-    }
-
-
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
@@ -338,6 +294,9 @@ class PrepaidChargeResult:
     payment_id: str
     amount_sats: int
     balance_sats: int
+    total_realized_sats: int = 0
+    total_realized_eur: float = 0.0
+    milestone_reached_now: bool = False
 
 
 @dataclass(frozen=True)
@@ -364,6 +323,8 @@ class StateStore:
         free_global_daily_limit: int = 250,
         free_web_search_daily_limit: int = 50,
         free_domain_hourly_limit: int = 3,
+        prepaid_expiry_seconds: int = 31_536_000,
+        alert_callback: Callable[[str, str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._goal_eur = float(goal_eur)
@@ -375,6 +336,8 @@ class StateStore:
         self._free_global_daily_limit = max(0, int(free_global_daily_limit))
         self._free_web_search_daily_limit = max(0, int(free_web_search_daily_limit))
         self._free_domain_hourly_limit = max(0, int(free_domain_hourly_limit))
+        self._prepaid_expiry_seconds = max(1, int(prepaid_expiry_seconds))
+        self._alert_callback = alert_callback
         self._init_lock = threading.Lock()
         self._initialized = False
 
@@ -397,6 +360,14 @@ class StateStore:
         if btc_eur_rate is not None and math.isfinite(float(btc_eur_rate)) and float(btc_eur_rate) > 0:
             return float(btc_eur_rate)
         return self._fallback_rate
+
+    def _emit_alert(self, event: str, message: str, details: dict[str, Any] | None = None) -> None:
+        if self._alert_callback is None:
+            return
+        try:
+            self._alert_callback(event, message, details or {})
+        except Exception:
+            logger.debug("State store alert callback failed.", exc_info=True)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path), timeout=15.0, isolation_level=None)
@@ -421,18 +392,174 @@ class StateStore:
             conn.execute("ROLLBACK")
             raise
 
+    @staticmethod
+    def _ledger_hash(
+        prev_hash: str,
+        created_at: float,
+        event_type: str,
+        endpoint: str,
+        sats: int,
+        btc_eur_rate: float,
+        eur_amount: float,
+        payment_id: str,
+    ) -> str:
+        """Deterministic SHA-256 over the previous hash and every ledger field."""
+        payload = "|".join(
+            (
+                prev_hash,
+                f"{float(created_at):.6f}",
+                event_type,
+                endpoint,
+                str(int(sats)),
+                f"{float(btc_eur_rate):.8f}",
+                f"{float(eur_amount):.8f}",
+                payment_id,
+            )
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _append_ledger_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        event_type: str,
+        endpoint: str,
+        sats: int,
+        rate: float,
+        payment_id: str,
+        created_at: float,
+        eur_amount: float | None = None,
+    ) -> tuple[str, str]:
+        """Append one hash-chained financial event inside the caller's write transaction."""
+        last = conn.execute("SELECT row_hash FROM ledger_events ORDER BY id DESC LIMIT 1").fetchone()
+        prev_hash = str(last["row_hash"]) if last is not None else GENESIS_HASH
+        exact_eur = round(float(eur_amount), 8) if eur_amount is not None else round(sats_to_eur(int(sats), float(rate)), 8)
+        row_hash = self._ledger_hash(
+            prev_hash,
+            created_at,
+            event_type,
+            endpoint,
+            int(sats),
+            float(rate),
+            exact_eur,
+            payment_id,
+        )
+        conn.execute(
+            "INSERT INTO ledger_events(created_at, event_type, endpoint, sats, btc_eur_rate, "
+            "eur_amount, payment_id, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                float(created_at),
+                event_type,
+                endpoint,
+                int(sats),
+                float(rate),
+                exact_eur,
+                payment_id,
+                prev_hash,
+                row_hash,
+            ),
+        )
+        return prev_hash, row_hash
+
+    def _backfill_ledger_in_tx(self, conn: sqlite3.Connection) -> None:
+        """Migrate legacy payments and prepaid charges into the hash-chained ledger once."""
+        existing = conn.execute("SELECT COUNT(*) AS n FROM ledger_events").fetchone()
+        if int(existing["n"]) > 0:
+            return
+        pending: list[tuple[float, int, str, dict[str, Any], str, str, int, float, float, str]] = []
+        sequence = 0
+        for row in conn.execute(
+            "SELECT payment_id, endpoint, amount_sats, kind, created_at, btc_eur_rate, amount_eur "
+            "FROM payments ORDER BY created_at ASC, payment_id ASC"
+        ):
+            rate = self._resolve_rate(row["btc_eur_rate"])
+            sats = int(row["amount_sats"])
+            eur = float(row["amount_eur"]) if row["amount_eur"] is not None else round(sats_to_eur(sats, rate), 8)
+            pending.append(
+                (
+                    float(row["created_at"]),
+                    sequence,
+                    "payments",
+                    dict(row),
+                    str(row["kind"]),
+                    str(row["endpoint"]),
+                    sats,
+                    rate,
+                    eur,
+                    str(row["payment_id"]),
+                )
+            )
+            sequence += 1
+        for row in conn.execute(
+            "SELECT id, payment_id, endpoint, amount_sats, created_at, btc_eur_rate, eur_amount "
+            "FROM prepaid_charges ORDER BY created_at ASC, id ASC"
+        ):
+            rate = self._resolve_rate(row["btc_eur_rate"])
+            sats = int(row["amount_sats"])
+            eur = float(row["eur_amount"]) if row["eur_amount"] is not None else round(sats_to_eur(sats, rate), 8)
+            pending.append(
+                (
+                    float(row["created_at"]),
+                    sequence,
+                    "prepaid_charges",
+                    dict(row),
+                    "prepaid_charge",
+                    str(row["endpoint"]),
+                    sats,
+                    rate,
+                    eur,
+                    str(row["payment_id"]),
+                )
+            )
+            sequence += 1
+        pending.sort(key=lambda item: (item[0], item[1]))
+        for created_at, _seq, table, row, event_type, endpoint, sats, rate, eur, payment_id in pending:
+            prev_hash, row_hash = self._append_ledger_in_tx(
+                conn,
+                event_type=event_type,
+                endpoint=endpoint,
+                sats=sats,
+                rate=rate,
+                payment_id=payment_id,
+                created_at=created_at,
+                eur_amount=eur,
+            )
+            if table == "payments":
+                conn.execute(
+                    "UPDATE payments SET btc_eur_rate = COALESCE(btc_eur_rate, ?), "
+                    "amount_eur = COALESCE(amount_eur, ?), prev_hash = ?, row_hash = ? "
+                    "WHERE payment_id = ?",
+                    (rate, round(eur, 8), prev_hash, row_hash, str(row["payment_id"])),
+                )
+            else:
+                conn.execute(
+                    "UPDATE prepaid_charges SET btc_eur_rate = COALESCE(btc_eur_rate, ?), "
+                    "eur_amount = COALESCE(eur_amount, ?), prev_hash = ?, row_hash = ? WHERE id = ?",
+                    (rate, round(eur, 8), prev_hash, row_hash, int(row["id"])),
+                )
+
     def _verify_integrity(self, conn: sqlite3.Connection) -> None:
         """Fail fast when PRAGMA quick_check reports a corrupt state database."""
         try:
             rows = conn.execute("PRAGMA quick_check").fetchall()
         except sqlite3.Error as exc:
             logger.error("SQLite integrity check failed for %s: %s", self._db_path, exc)
+            self._emit_alert(
+                "sqlite_quick_check_failed",
+                "PRAGMA quick_check could not read the state database.",
+                {"database": self._db_path.name},
+            )
             raise StateStoreError("The state database failed its integrity check.") from exc
         problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
         if not rows or problems:
             detail = "; ".join(problems)[:500] if problems else "PRAGMA quick_check returned no result"
             logger.error(
                 "SQLite integrity check (PRAGMA quick_check) failed for %s: %s", self._db_path, detail
+            )
+            self._emit_alert(
+                "sqlite_quick_check_failed",
+                "PRAGMA quick_check reported a corrupt state database.",
+                {"database": self._db_path.name},
             )
             raise StateStoreError("The state database failed its integrity check.")
 
@@ -472,6 +599,16 @@ class StateStore:
                         }
                         if "expires_at" not in prepaid_columns:
                             conn.execute("ALTER TABLE prepaid_macaroons ADD COLUMN expires_at INTEGER")
+                        # Legacy prepaid balances have no expiry column; anchor them to their
+                        # last recorded activity so the 12-month expiry policy applies.
+                        conn.execute(
+                            "UPDATE prepaid_macaroons SET expires_at = CAST(COALESCE("
+                            "(SELECT MAX(created_at) FROM prepaid_charges "
+                            "WHERE prepaid_charges.payment_id = prepaid_macaroons.payment_id), "
+                            "activated_at, created_at) AS INTEGER) + ? "
+                            "WHERE expires_at IS NULL",
+                            (int(self._prepaid_expiry_seconds),),
+                        )
                         payment_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(payments)").fetchall()
@@ -480,6 +617,23 @@ class StateStore:
                             conn.execute("ALTER TABLE payments ADD COLUMN btc_eur_rate REAL")
                         if "amount_eur" not in payment_columns:
                             conn.execute("ALTER TABLE payments ADD COLUMN amount_eur REAL")
+                        if "prev_hash" not in payment_columns:
+                            conn.execute("ALTER TABLE payments ADD COLUMN prev_hash TEXT")
+                        if "row_hash" not in payment_columns:
+                            conn.execute("ALTER TABLE payments ADD COLUMN row_hash TEXT")
+                        charge_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(prepaid_charges)").fetchall()
+                        }
+                        if "btc_eur_rate" not in charge_columns:
+                            conn.execute("ALTER TABLE prepaid_charges ADD COLUMN btc_eur_rate REAL")
+                        if "eur_amount" not in charge_columns:
+                            conn.execute("ALTER TABLE prepaid_charges ADD COLUMN eur_amount REAL")
+                        if "prev_hash" not in charge_columns:
+                            conn.execute("ALTER TABLE prepaid_charges ADD COLUMN prev_hash TEXT")
+                        if "row_hash" not in charge_columns:
+                            conn.execute("ALTER TABLE prepaid_charges ADD COLUMN row_hash TEXT")
+                        self._backfill_ledger_in_tx(conn)
                         challenge_row = conn.execute(
                             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'challenges'"
                         ).fetchone()
@@ -517,9 +671,8 @@ class StateStore:
                             "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint "
                             "ON free_calls(fingerprint, status, created_at)"
                         )
-                        total = self._total_sats_in_tx(conn)
-                        total_eur = sats_to_eur(total, self._fallback_rate)
-                        exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
+                        accounting = compute_accounting(conn, self._fallback_rate, self._now())
+                        exceeded, _ = goal_progress(self._goal_eur, float(accounting["realized_revenue_eur"]))
                         row = conn.execute(
                             "SELECT value FROM meta WHERE key = 'milestone_announced'"
                         ).fetchone()
@@ -774,19 +927,25 @@ class StateStore:
         self._run("record a metric", op)
 
     def _apply_milestone_in_tx(self, conn: sqlite3.Connection, btc_eur_rate: float) -> tuple[int, float, bool]:
-        """Return (total_sats, total_eur, milestone_reached_now) and persist the milestone flag."""
-        total = self._total_sats_in_tx(conn)
-        total_eur = sats_to_eur(total, btc_eur_rate)
+        """Compare realized EUR revenue to the goal and persist the one-time milestone flag.
+
+        Only single-use L402 payments and consumed prepaid calls count. Unspent prepaid
+        top-ups are deferred revenue (a liability), so they never trigger the milestone.
+        """
+        accounting = compute_accounting(conn, btc_eur_rate, self._now())
+        realized_sats = int(accounting["realized_revenue_sats"])
+        realized_eur = float(accounting["realized_revenue_eur"])
+        exceeded, _ = goal_progress(self._goal_eur, realized_eur)
         row = conn.execute("SELECT value FROM meta WHERE key = 'milestone_announced'").fetchone()
         announced = row is not None and row["value"] == "1"
         milestone_now = False
-        if not announced and total_eur > self._goal_eur + _EUR_GOAL_EPSILON:
+        if not announced and exceeded:
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES('milestone_announced', '1') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
             milestone_now = True
-        return total, total_eur, milestone_now
+        return realized_sats, realized_eur, milestone_now
 
     def _log_milestone(self, total_sats: int, total_eur: float, btc_eur_rate: float) -> None:
         logger.warning(
@@ -880,21 +1039,34 @@ class StateStore:
                     (now, payment_id),
                 )
                 amount_sats = int(row["amount_sats"])
+                endpoint = str(row["endpoint"])
+                amount_eur = sats_to_eur(amount_sats, rate)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="single",
+                    endpoint=endpoint,
+                    sats=amount_sats,
+                    rate=rate,
+                    payment_id=payment_id,
+                    created_at=now,
+                )
                 conn.execute(
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
-                    "kind, created_at, btc_eur_rate, amount_eur) VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?)",
+                    "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash) "
+                    "VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?, ?, ?)",
                     (
                         payment_id,
                         row["payment_hash"],
-                        row["endpoint"],
+                        endpoint,
                         amount_sats,
                         row["provider"],
                         now,
                         rate,
-                        sats_to_eur(amount_sats, rate),
+                        amount_eur,
+                        prev_hash,
+                        row_hash,
                     ),
                 )
-                endpoint = str(row["endpoint"])
                 self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
                 conn.execute(
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
@@ -928,13 +1100,17 @@ class StateStore:
     # ------------------------------------------------------------------
 
     def prepaid_status(self, payment_id: str) -> str | None:
-        """Return "active" for an activated prepaid macaroon, else None."""
+        """Return "active", "expired" or None for a prepaid macaroon."""
         def op(conn: sqlite3.Connection) -> str | None:
             row = conn.execute(
-                "SELECT 1 FROM prepaid_macaroons WHERE payment_id = ?",
+                "SELECT expires_at FROM prepaid_macaroons WHERE payment_id = ?",
                 (payment_id,),
             ).fetchone()
-            return "active" if row is not None else None
+            if row is None:
+                return None
+            if row["expires_at"] is not None and int(self._now()) > int(row["expires_at"]):
+                return "expired"
+            return "active"
 
         return self._run("read the prepaid state", op)
 
@@ -994,6 +1170,7 @@ class StateStore:
         provider: str,
         btc_eur_rate: float | None = None,
         expires_at: int | None = None,
+        extend_from_now: bool = False,
     ) -> PrepaidActivation:
         """Credit a paid top-up once. A repeated activation returns the current balance."""
         rate = self._resolve_rate(btc_eur_rate)
@@ -1015,14 +1192,29 @@ class StateStore:
                         total_eur=sats_to_eur(total, rate),
                         milestone_reached_now=False,
                     )
+                if expires_at is None or extend_from_now:
+                    stored_expiry = int(now) + self._prepaid_expiry_seconds
+                else:
+                    stored_expiry = int(expires_at)
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
                     "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), provider, now, now, expires_at),
+                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), provider, now, now, stored_expiry),
+                )
+                amount_eur = sats_to_eur(int(amount_sats), rate)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="prepaid_topup",
+                    endpoint=TOPUP_PATH,
+                    sats=int(amount_sats),
+                    rate=rate,
+                    payment_id=payment_id,
+                    created_at=now,
                 )
                 conn.execute(
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
-                    "kind, created_at, btc_eur_rate, amount_eur) VALUES(?, ?, ?, ?, ?, 'prepaid_topup', ?, ?, ?)",
+                    "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash) "
+                    "VALUES(?, ?, ?, ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?)",
                     (
                         payment_id,
                         payment_hash,
@@ -1031,7 +1223,9 @@ class StateStore:
                         provider,
                         now,
                         rate,
-                        sats_to_eur(int(amount_sats), rate),
+                        amount_eur,
+                        prev_hash,
+                        row_hash,
                     ),
                 )
                 conn.execute(
@@ -1040,19 +1234,18 @@ class StateStore:
                 )
                 self._increment_metric_in_tx(conn, "topup_activation", TOPUP_PATH, now)
                 self._increment_metric_in_tx(conn, "paid_call", TOPUP_PATH, now)
-                total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
+                # A top-up is collected cash, not realized revenue; the milestone only
+                # moves when prepaid credit is consumed or a single-use call settles.
+                total = self._total_sats_in_tx(conn)
                 return PrepaidActivation(
                     activated_now=True,
                     balance_sats=int(amount_sats),
                     total_sats=total,
-                    total_eur=total_eur,
-                    milestone_reached_now=milestone_now,
+                    total_eur=sats_to_eur(total, rate),
+                    milestone_reached_now=False,
                 )
 
-        result = self._run("activate the prepaid balance", op)
-        if result.activated_now and result.milestone_reached_now:
-            self._log_milestone(result.total_sats, result.total_eur, rate)
-        return result
+        return self._run("activate the prepaid balance", op)
 
     def reserve_prepaid_hold(self, *, payment_id: str, endpoint: str, amount_sats: int) -> PrepaidReservation:
         """Hold the endpoint price during one request so concurrent calls cannot overspend."""
@@ -1064,10 +1257,12 @@ class StateStore:
                     (now - IN_FLIGHT_TTL_SECONDS,),
                 )
                 row = conn.execute(
-                    "SELECT balance_sats FROM prepaid_macaroons WHERE payment_id = ?",
+                    "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
                     (payment_id,),
                 ).fetchone()
                 if row is None:
+                    return PrepaidReservation(False, None, 0, 0)
+                if row["expires_at"] is not None and int(now) > int(row["expires_at"]):
                     return PrepaidReservation(False, None, 0, 0)
                 balance = int(row["balance_sats"])
                 held_row = conn.execute(
@@ -1087,8 +1282,10 @@ class StateStore:
 
         return self._run("reserve the prepaid balance", op)
 
-    def settle_prepaid_hold(self, hold_id: str) -> PrepaidChargeResult | None:
-        """Deduct a held price after a successful call. Returns None if the hold is gone."""
+    def settle_prepaid_hold(self, hold_id: str, *, btc_eur_rate: float | None = None) -> PrepaidChargeResult | None:
+        """Deduct a held price after a successful call and extend the sliding expiry."""
+        rate = self._resolve_rate(btc_eur_rate)
+
         def op(conn: sqlite3.Connection) -> PrepaidChargeResult | None:
             now = self._now()
             with self._write_transaction(conn):
@@ -1103,29 +1300,50 @@ class StateStore:
                 endpoint = str(hold["endpoint"])
                 conn.execute("DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,))
                 row = conn.execute(
-                    "SELECT balance_sats FROM prepaid_macaroons WHERE payment_id = ?",
+                    "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
                     (payment_id,),
                 ).fetchone()
                 if row is None or int(row["balance_sats"]) < amount:
                     return None
+                if row["expires_at"] is not None and int(now) > int(row["expires_at"]):
+                    return None
                 new_balance = int(row["balance_sats"]) - amount
+                new_expiry = int(now) + self._prepaid_expiry_seconds
                 conn.execute(
-                    "UPDATE prepaid_macaroons SET balance_sats = ? WHERE payment_id = ?",
-                    (new_balance, payment_id),
+                    "UPDATE prepaid_macaroons SET balance_sats = ?, expires_at = ? WHERE payment_id = ?",
+                    (new_balance, new_expiry, payment_id),
+                )
+                exact_eur = round(sats_to_eur(amount, rate), 8)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="prepaid_charge",
+                    endpoint=endpoint,
+                    sats=amount,
+                    rate=rate,
+                    payment_id=payment_id,
+                    created_at=now,
+                    eur_amount=exact_eur,
                 )
                 conn.execute(
-                    "INSERT INTO prepaid_charges(payment_id, endpoint, amount_sats, created_at) "
-                    "VALUES(?, ?, ?, ?)",
-                    (payment_id, endpoint, amount, now),
+                    "INSERT INTO prepaid_charges(payment_id, endpoint, amount_sats, created_at, "
+                    "btc_eur_rate, eur_amount, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payment_id, endpoint, amount, now, rate, exact_eur, prev_hash, row_hash),
                 )
                 self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
+                realized_sats, realized_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return PrepaidChargeResult(
                     payment_id=payment_id,
                     amount_sats=amount,
                     balance_sats=new_balance,
+                    total_realized_sats=realized_sats,
+                    total_realized_eur=realized_eur,
+                    milestone_reached_now=milestone_now,
                 )
 
-        return self._run("settle the prepaid charge", op)
+        result = self._run("settle the prepaid charge", op)
+        if result is not None and result.milestone_reached_now:
+            self._log_milestone(result.total_realized_sats, result.total_realized_eur, rate)
+        return result
 
     def release_prepaid_hold(self, hold_id: str) -> None:
         def op(conn: sqlite3.Connection) -> None:
@@ -1607,6 +1825,179 @@ class StateStore:
         self._run("delete the invoice challenge", op)
 
     # ------------------------------------------------------------------
+    # Audit hash-chain and accounting breakdown
+    # ------------------------------------------------------------------
+
+    def _fail_audit_chain(self, reason: str, *, row_id: int | None = None) -> bool:
+        logger.error("Audit hash chain verification failed: %s (row=%s)", reason, row_id)
+        details: dict[str, Any] = {"database": self._db_path.name, "reason": reason}
+        if row_id is not None:
+            details["row_id"] = int(row_id)
+        self._emit_alert("audit_chain_invalid", "The financial audit hash chain failed verification.", details)
+        return False
+
+    def verify_audit_chain(self) -> bool:
+        """Recompute every SHA-256 ledger link and check payment references."""
+        try:
+            self.initialize()
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, "
+                    "payment_id, prev_hash, row_hash FROM ledger_events ORDER BY id ASC"
+                ).fetchall()
+                previous = GENESIS_HASH
+                ledger_by_hash: dict[str, sqlite3.Row] = {}
+                for row in rows:
+                    row_id = int(row["id"])
+                    if str(row["prev_hash"]) != previous:
+                        return self._fail_audit_chain("previous hash mismatch", row_id=row_id)
+                    expected = self._ledger_hash(
+                        previous,
+                        float(row["created_at"]),
+                        str(row["event_type"]),
+                        str(row["endpoint"]),
+                        int(row["sats"]),
+                        float(row["btc_eur_rate"]),
+                        float(row["eur_amount"]),
+                        str(row["payment_id"]),
+                    )
+                    row_hash = str(row["row_hash"])
+                    if not hmac.compare_digest(row_hash, expected):
+                        return self._fail_audit_chain("row hash mismatch", row_id=row_id)
+                    if row_hash in ledger_by_hash:
+                        return self._fail_audit_chain("duplicate row hash", row_id=row_id)
+                    ledger_by_hash[row_hash] = row
+                    previous = row_hash
+
+                payments_by_hash: dict[str, sqlite3.Row] = {}
+                for row in conn.execute(
+                    "SELECT payment_id, endpoint, amount_sats, kind, created_at, btc_eur_rate, "
+                    "amount_eur, prev_hash, row_hash FROM payments"
+                ).fetchall():
+                    value = row["row_hash"]
+                    if value is None or str(value) not in ledger_by_hash:
+                        return self._fail_audit_chain("payments hash is not in the ledger")
+                    if str(value) in payments_by_hash:
+                        return self._fail_audit_chain("duplicate payments hash")
+                    payments_by_hash[str(value)] = row
+
+                charges_by_hash: dict[str, sqlite3.Row] = {}
+                for row in conn.execute(
+                    "SELECT payment_id, endpoint, amount_sats, created_at, btc_eur_rate, "
+                    "eur_amount, prev_hash, row_hash FROM prepaid_charges"
+                ).fetchall():
+                    value = row["row_hash"]
+                    if value is None or str(value) not in ledger_by_hash:
+                        return self._fail_audit_chain("prepaid_charges hash is not in the ledger")
+                    if str(value) in charges_by_hash:
+                        return self._fail_audit_chain("duplicate prepaid_charges hash")
+                    charges_by_hash[str(value)] = row
+
+                if len(payments_by_hash) + len(charges_by_hash) != len(ledger_by_hash):
+                    return self._fail_audit_chain("ledger row count does not match payment rows")
+
+                for ledger_row in rows:
+                    row_hash = str(ledger_row["row_hash"])
+                    event_type = str(ledger_row["event_type"])
+                    if event_type in ("single", "prepaid_topup"):
+                        linked = payments_by_hash.get(row_hash)
+                        if linked is None:
+                            return self._fail_audit_chain(
+                                "ledger row has no matching payments row", row_id=int(ledger_row["id"])
+                            )
+                        if str(linked["kind"]) != event_type:
+                            return self._fail_audit_chain(
+                                "payment kind does not match the ledger", row_id=int(ledger_row["id"])
+                            )
+                        linked_eur = linked["amount_eur"]
+                    elif event_type == "prepaid_charge":
+                        linked = charges_by_hash.get(row_hash)
+                        if linked is None:
+                            return self._fail_audit_chain(
+                                "ledger row has no matching prepaid_charges row",
+                                row_id=int(ledger_row["id"]),
+                            )
+                        linked_eur = linked["eur_amount"]
+                    else:
+                        return self._fail_audit_chain(
+                            "unknown ledger event type", row_id=int(ledger_row["id"])
+                        )
+                    if (
+                        linked_eur is None
+                        or linked["btc_eur_rate"] is None
+                        or linked["created_at"] is None
+                        or linked["prev_hash"] is None
+                    ):
+                        return self._fail_audit_chain(
+                            "linked payment row is incomplete", row_id=int(ledger_row["id"])
+                        )
+                    matches = (
+                        str(ledger_row["payment_id"]) == str(linked["payment_id"])
+                        and str(ledger_row["endpoint"]) == str(linked["endpoint"])
+                        and str(ledger_row["prev_hash"]) == str(linked["prev_hash"])
+                        and int(ledger_row["sats"]) == int(linked["amount_sats"])
+                        and math.isclose(
+                            float(ledger_row["btc_eur_rate"]),
+                            float(linked["btc_eur_rate"]),
+                            rel_tol=0.0,
+                            abs_tol=1e-9,
+                        )
+                        and math.isclose(
+                            float(ledger_row["eur_amount"]),
+                            round(float(linked_eur), 8),
+                            rel_tol=0.0,
+                            abs_tol=1e-8,
+                        )
+                        and math.isclose(
+                            float(ledger_row["created_at"]),
+                            float(linked["created_at"]),
+                            rel_tol=0.0,
+                            abs_tol=1e-6,
+                        )
+                    )
+                    if not matches:
+                        return self._fail_audit_chain(
+                            "ledger row does not match its payment row", row_id=int(ledger_row["id"])
+                        )
+            finally:
+                conn.close()
+            return True
+        except (StateStoreError, sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            logger.error("Audit hash chain verification failed: %s", type(exc).__name__)
+            self._emit_alert(
+                "audit_chain_invalid",
+                "The financial audit hash chain could not be verified.",
+                {"database": self._db_path.name, "reason": type(exc).__name__},
+            )
+            return False
+
+    def ledger_export_rows(self) -> list[dict[str, Any]]:
+        """Return ledger rows in append order for the accounting CSV export."""
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, row_hash "
+                "FROM ledger_events ORDER BY id ASC"
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                stamp = datetime.fromtimestamp(float(row["created_at"]), tz=timezone.utc)
+                result.append(
+                    {
+                        "timestamp": stamp.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        "event_type": str(row["event_type"]),
+                        "endpoint": str(row["endpoint"]),
+                        "sats": int(row["sats"]),
+                        "btc_eur_rate": float(row["btc_eur_rate"]),
+                        "eur_amount": float(row["eur_amount"]),
+                        "row_hash": str(row["row_hash"]),
+                    }
+                )
+            return result
+
+        return self._run("read the financial ledger", op)
+
+    # ------------------------------------------------------------------
     # Reporting
     # ------------------------------------------------------------------
 
@@ -1636,7 +2027,9 @@ class StateStore:
                 revenue_total_by_endpoint[endpoint] = revenue_total_by_endpoint.get(endpoint, 0) + sats
             total_sats = self._total_sats_in_tx(conn)
             total_eur = sats_to_eur(total_sats, rate)
-            goal_exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
+            accounting = compute_accounting(conn, rate, now)
+            realized_eur = float(accounting["realized_revenue_eur"])
+            goal_exceeded, distance_to_goal = goal_progress(self._goal_eur, realized_eur)
 
             def build_block(day: str | None) -> dict[str, Any]:
                 day_metrics = metrics.get(day, {}) if day else {}
@@ -1702,13 +2095,20 @@ class StateStore:
             return {
                 "goal_eur": self._goal_eur,
                 "goal_purpose": GOAL_PURPOSE,
+                "goal_basis": "realized_revenue",
                 "goal_sats_equivalent": round((self._goal_eur * SATS_PER_BTC) / rate, 2),
                 "goal_reached": goal_exceeded,
                 "eur_rate": rate,
                 "eur_rate_source": rate_source,
                 "total_sats": total_sats,
                 "total_eur": round(total_eur, 4),
-                "distance_to_goal_eur": 0.0 if goal_exceeded else round(self._goal_eur - total_eur, 4),
+                "collected_cash_sats": accounting["collected_cash_sats"],
+                "collected_cash_eur": accounting["collected_cash_eur"],
+                "deferred_revenue_sats": accounting["deferred_revenue_sats"],
+                "deferred_revenue_eur": accounting["deferred_revenue_eur"],
+                "realized_revenue_sats": accounting["realized_revenue_sats"],
+                "realized_revenue_eur": accounting["realized_revenue_eur"],
+                "distance_to_goal_eur": distance_to_goal,
                 "revenue_per_endpoint": revenue_per_endpoint,
                 "today": today_block,
                 "totals": totals_block,
@@ -1754,7 +2154,9 @@ class StateStore:
                 ).fetchone()["count"]
             )
             outstanding_sats = int(prepaid["outstanding"])
-            goal_exceeded = total_eur > self._goal_eur + _EUR_GOAL_EPSILON
+            accounting = compute_accounting(conn, rate, now)
+            realized_eur = float(accounting["realized_revenue_eur"])
+            goal_exceeded, distance_to_goal = goal_progress(self._goal_eur, realized_eur)
             metric_totals: dict[str, int] = {}
             for row in conn.execute(
                 "SELECT metric, COALESCE(SUM(count), 0) AS n FROM daily_metrics GROUP BY metric"
@@ -1830,11 +2232,18 @@ class StateStore:
                 "eur_rate_source": rate_source,
                 "goal_eur": self._goal_eur,
                 "goal_purpose": GOAL_PURPOSE,
+                "goal_basis": "realized_revenue",
                 "goal_sats_equivalent": round((self._goal_eur * SATS_PER_BTC) / rate, 2),
                 "goal_exceeded": goal_exceeded,
-                "eur_remaining_to_goal": 0.0 if goal_exceeded else round(self._goal_eur - total_eur, 4),
+                "eur_remaining_to_goal": distance_to_goal,
                 "per_endpoint": per_endpoint,
                 "single_use_tokens_spent": spent_tokens,
+                "collected_cash_sats": accounting["collected_cash_sats"],
+                "collected_cash_eur": accounting["collected_cash_eur"],
+                "deferred_revenue_sats": accounting["deferred_revenue_sats"],
+                "deferred_revenue_eur": accounting["deferred_revenue_eur"],
+                "realized_revenue_sats": accounting["realized_revenue_sats"],
+                "realized_revenue_eur": accounting["realized_revenue_eur"],
                 "prepaid_macaroons": int(prepaid["macaroons"]),
                 "prepaid_outstanding_sats": outstanding_sats,
                 "prepaid_outstanding_eur": round(sats_to_eur(outstanding_sats, rate), 4),
@@ -1850,17 +2259,24 @@ class StateStore:
                 "revenue_share_by_endpoint": revenue_share_by_endpoint,
                 "prepaid_concentration": prepaid_concentration,
             }
-            report["digest"] = _build_revenue_digest(
+            report["digest"] = build_revenue_digest(
                 report=report,
                 metric_totals=metric_totals,
                 events_24h=events_24h,
                 revenue_24h_by_endpoint=revenue_24h_by_endpoint,
                 active_balance=active_balance,
                 expired_breakage=expired_breakage,
+                accounting=accounting,
             )
             return report
 
         return self._run("build the revenue report", op)
+
+
+def verify_audit_chain(db_path: Path) -> bool:
+    """Module-level convenience wrapper used by ``python -m app.revenue``."""
+    store = StateStore(db_path)
+    return store.verify_audit_chain()
 
 
 def build_revenue_report(

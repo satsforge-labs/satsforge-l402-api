@@ -16,6 +16,7 @@ logger = logging.getLogger("app.api")
 
 
 SECURITY_HEADERS = {
+    "X-Powered-By": "SatsForge-L402",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",

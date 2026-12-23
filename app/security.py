@@ -267,6 +267,27 @@ def parse_and_validate_url(url: str) -> UrlTarget:
     return validate_target(url)
 
 
+def upgrade_render_url(url: str) -> str:
+    """Upgrade a plain http:// render URL without an explicit port to https://.
+
+    Runs before SSRF and proxy validation. URLs with an explicit port (including :8080)
+    are left untouched so the normal standard-port policy still rejects them.
+    """
+    if not isinstance(url, str):
+        return url
+    raw = url.strip()
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return raw
+    if parts.scheme.lower() != "http" or port is not None:
+        return raw
+    if parts.netloc.endswith(":"):
+        return raw
+    return urlunsplit(("https", parts.netloc, parts.path, parts.query, parts.fragment))
+
+
 class SafeResolver:
     """Resolve hostnames and reject any result that is not a public unicast address."""
 

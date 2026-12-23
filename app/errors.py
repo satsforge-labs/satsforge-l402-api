@@ -88,6 +88,13 @@ class RenderBusyError(RenderUnavailableError):
         super().__init__(message, headers={"Retry-After": "5"})
 
 
+class ExtractionResourceError(AppError):
+    """An extraction worker hit its memory limit or stopped unexpectedly."""
+
+    status_code = 422
+    error_code = "extraction_resource_limit"
+
+
 class SearchError(AppError):
     status_code = 502
     error_code = "search_upstream_failed"

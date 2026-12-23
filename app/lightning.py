@@ -196,6 +196,7 @@ class AlbyNwcBackend:
         circuit_failure_threshold: int = 3,
         circuit_cooldown_seconds: float = 60.0,
         clock: Callable[[], float] | None = None,
+        alert_callback: Callable[[str, str, dict[str, Any]], Any] | None = None,
     ) -> None:
         if sdk is None:
             try:
@@ -213,6 +214,7 @@ class AlbyNwcBackend:
         self._clock = clock or time.monotonic
         self._consecutive_create_failures = 0
         self._circuit_open_until = 0.0
+        self._alert_callback = alert_callback
         try:
             uri = sdk.NostrWalletConnectUri.parse(nwc_url)
             self._nwc = sdk.NostrWalletConnectBuilder(uri).build()
@@ -227,15 +229,32 @@ class AlbyNwcBackend:
         except Exception:  # pragma: no cover - best-effort shutdown of relay connections
             logger.debug("NWC client shutdown raised an exception.", exc_info=True)
 
+    def set_alert_callback(self, callback: Callable[[str, str, dict[str, Any]], Any] | None) -> None:
+        self._alert_callback = callback
+
     def _record_create_failure(self) -> None:
         self._consecutive_create_failures += 1
         if self._consecutive_create_failures >= self._circuit_threshold:
+            was_open = self._circuit_open_until > self._clock()
             self._circuit_open_until = self._clock() + self._circuit_cooldown
             logger.warning(
                 "NWC circuit breaker opened for %.0f seconds after %d consecutive make_invoice failures.",
                 self._circuit_cooldown,
                 self._consecutive_create_failures,
             )
+            if not was_open and self._alert_callback is not None:
+                try:
+                    self._alert_callback(
+                        "nwc_circuit_open",
+                        "The NWC circuit breaker opened after consecutive make_invoice failures.",
+                        {
+                            "provider": "alby_nwc",
+                            "failures": self._consecutive_create_failures,
+                            "cooldown_seconds": int(self._circuit_cooldown),
+                        },
+                    )
+                except Exception:
+                    logger.debug("NWC circuit alert callback failed.", exc_info=True)
 
     def _record_create_success(self) -> None:
         self._consecutive_create_failures = 0
@@ -349,7 +368,11 @@ class FallbackLightningBackend:
                 logger.debug("Lightning backend close failed.", exc_info=True)
 
 
-def create_lightning_backend(settings: Settings) -> LightningBackend:
+def create_lightning_backend(
+    settings: Settings,
+    *,
+    alert_callback: Callable[[str, str, dict[str, Any]], Any] | None = None,
+) -> LightningBackend:
     """Create the backend selected by the settings."""
     if settings.demo_mode:
         return DemoBackend(settings.demo_preimage.get_secret_value())
@@ -363,6 +386,7 @@ def create_lightning_backend(settings: Settings) -> LightningBackend:
             settings.alby_nwc_url.get_secret_value().strip(),
             timeout_seconds=settings.nwc_timeout_seconds,
             max_concurrent_invoices=settings.invoice_concurrency,
+            alert_callback=alert_callback,
         )
         if settings.lnbits_url.strip() and settings.resolved_lnbits_key:
             backup = LnbitsBackend(settings.lnbits_url, settings.resolved_lnbits_key)

@@ -1,0 +1,134 @@
+"""Shared revenue accounting and goal helpers.
+
+Collected cash, deferred revenue (unspent prepaid top-ups) and realized revenue
+(single-use L402 plus consumed prepaid calls) are computed in one place so the
+CLI, reports, digest, badge, landing page and milestone all use the same numbers.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from .eur import sats_to_eur
+
+EUR_GOAL_EPSILON = 1e-9
+GOAL_BASIS = "realized_revenue"
+
+
+def goal_progress(goal_eur: float, realized_eur: float) -> tuple[bool, float]:
+    """Return (goal_exceeded, distance_eur) on realized revenue only."""
+    exceeded = realized_eur > goal_eur + EUR_GOAL_EPSILON
+    distance = 0.0 if exceeded else round(max(0.0, goal_eur - realized_eur), 4)
+    return exceeded, distance
+
+
+def digest_block(
+    counts: dict[str, int], revenue_sats: int, revenue_by_endpoint: dict[str, int], rate: float
+) -> dict[str, Any]:
+    """Build one 24-hour or total block for the local revenue digest."""
+    total = int(revenue_sats)
+    return {
+        "free_calls": counts.get("free_call", 0),
+        "challenges_402": counts.get("challenge_402", 0),
+        "topup_invoices_created": counts.get("topup_invoice", 0),
+        "topup_activations": counts.get("topup_activation", 0),
+        "paid_calls": counts.get("paid_call", 0),
+        "revenue_sats": total,
+        "revenue_eur": round(sats_to_eur(total, rate), 4),
+        "revenue_sats_by_endpoint": dict(revenue_by_endpoint),
+        "revenue_share_by_endpoint": {
+            endpoint: round((sats / total) * 100.0, 2) if total > 0 else 0.0
+            for endpoint, sats in revenue_by_endpoint.items()
+        },
+    }
+
+
+def build_revenue_digest(
+    report: dict[str, Any],
+    metric_totals: dict[str, int],
+    events_24h: dict[str, int],
+    revenue_24h_by_endpoint: dict[str, int],
+    active_balance: int,
+    expired_breakage: int,
+    accounting: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compose the digest from report totals and rolling event rows."""
+    funnel = report["conversion_funnel"]
+    last_revenue = sum(revenue_24h_by_endpoint.values())
+    total_block = {
+        "free_calls": funnel["free_calls"],
+        "challenges_402": funnel["challenges_402"],
+        "topup_invoices_created": metric_totals.get("topup_invoice", 0),
+        "topup_activations": funnel["prepaid_topup_activations"],
+        "paid_calls": funnel["first_paid_calls"],
+        "revenue_sats": report["total_sats"],
+        "revenue_eur": report["total_eur"],
+        "revenue_sats_by_endpoint": {
+            endpoint: int(entry["sats"]) for endpoint, entry in report["per_endpoint"].items()
+        },
+        "revenue_share_by_endpoint": dict(report["revenue_share_by_endpoint"]),
+    }
+    goal_exceeded = bool(report["goal_exceeded"])
+    return {
+        "window_hours": 24,
+        "last_24h": digest_block(
+            events_24h, last_revenue, revenue_24h_by_endpoint, float(report["eur_rate"])
+        ),
+        "total": total_block,
+        "goal": {
+            "goal_eur": report["goal_eur"],
+            "goal_purpose": report["goal_purpose"],
+            "basis": GOAL_BASIS,
+            "total_eur": report["realized_revenue_eur"],
+            "collected_cash_eur": report["collected_cash_eur"],
+            "distance_to_goal_eur": 0.0 if goal_exceeded else max(0.0, float(report["eur_remaining_to_goal"])),
+            "goal_exceeded": goal_exceeded,
+        },
+        "prepaid_concentration": {
+            **report["prepaid_concentration"],
+            "active_balance_sats": active_balance,
+            "prepaid_active_liability_sats": active_balance,
+            "prepaid_expired_breakage_sats": expired_breakage,
+        },
+        "accounting": dict(accounting or {}),
+    }
+
+
+def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dict[str, Any]:
+    """Split cash received, deferred prepaid liability and realized revenue."""
+    collected_sats = 0
+    collected_eur = 0.0
+    single_sats = 0
+    single_eur = 0.0
+    for row in conn.execute("SELECT kind, amount_sats, amount_eur FROM payments").fetchall():
+        sats = int(row["amount_sats"])
+        eur = float(row["amount_eur"]) if row["amount_eur"] is not None else sats_to_eur(sats, rate)
+        collected_sats += sats
+        collected_eur += eur
+        if str(row["kind"]) == "single":
+            single_sats += sats
+            single_eur += eur
+    charge_sats = 0
+    charge_eur = 0.0
+    for row in conn.execute("SELECT amount_sats, eur_amount FROM prepaid_charges").fetchall():
+        sats = int(row["amount_sats"])
+        eur = float(row["eur_amount"]) if row["eur_amount"] is not None else sats_to_eur(sats, rate)
+        charge_sats += sats
+        charge_eur += eur
+    active_row = conn.execute(
+        "SELECT COALESCE(SUM(balance_sats), 0) AS outstanding FROM prepaid_macaroons "
+        "WHERE balance_sats > 0 AND (expires_at IS NULL OR expires_at >= ?)",
+        (int(now),),
+    ).fetchone()
+    deferred_sats = int(active_row["outstanding"])
+    realized_sats = single_sats + charge_sats
+    realized_eur = single_eur + charge_eur
+    return {
+        "collected_cash_sats": collected_sats,
+        "collected_cash_eur": round(collected_eur, 4),
+        "deferred_revenue_sats": deferred_sats,
+        "deferred_revenue_eur": round(sats_to_eur(deferred_sats, rate), 4),
+        "realized_revenue_sats": realized_sats,
+        "realized_revenue_eur": round(realized_eur, 4),
+    }

@@ -25,6 +25,10 @@ class EndpointSpec:
 
 # Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
 # generated FastAPI schema and the catalog schema served to agents cannot drift apart.
+MCP_UVX_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp"
+RENDERER_TOKEN_HEADER = "X-Render-Token"
+RENDERER_RENDER_PATH = "/internal/render"
+
 MAX_SELECTOR_KEYS = 5
 MAX_SELECTORS_PER_KEY = 3
 RENDER_SELECTORS_SCHEMA: dict[str, Any] = {

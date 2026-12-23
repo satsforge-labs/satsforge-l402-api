@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 from datetime import datetime, timezone
@@ -31,13 +32,13 @@ from .billing import BillingState, build_billing_send_wrapper
 from .catalog import (
     ENDPOINTS_BY_PATH,
     HERO_TOPUP_SATS,
+    MCP_UVX_COMMAND,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
     TOPUP_SPEC,
     EndpointSpec,
     build_quick_topup,
     topup_hero_bundle,
-    topup_value_breakdown,
 )
 from .config import Settings
 from .discovery import _discovery_links
@@ -60,7 +61,7 @@ from .request_validation import (
     reject_duplicate_json_keys,
     validation_error_payload,
 )
-from .state_store import FreeCallResult, StateStore
+from .state_store import StateStore
 
 logger = logging.getLogger("app.api")
 
@@ -111,7 +112,17 @@ def build_payment_required_body(
             "balance_header": "X-L402-Balance-Remaining",
         },
         "quick_topup": build_quick_topup(base),
+        "no_account_required": True,
+        "no_credit_card_required": True,
+        "no_kyc_required": True,
+        "mcp_command": MCP_UVX_COMMAND,
+        "topup_page": f"{base}/topup",
     }
+    onboarding = (
+        f" No account, credit card or KYC is required. For repeat calls, buy the {HERO_TOPUP_SATS:,}-sat "
+        f"bundle at {base}/topup (up to 1,000 calls) or run the satsforge-mcp MCP server via "
+        f"{MCP_UVX_COMMAND}."
+    )
     if challenge.kind == "prepaid":
         body["token_kind"] = "prepaid"
         body["invoice_expires_at"] = _iso_epoch(challenge.invoice_expires_at or challenge.expires_at)
@@ -125,6 +136,7 @@ def build_payment_required_body(
             body["message"] = (
                 "Payment required (DEMO MODE). Pay the top-up invoice with demo_preimage and retry with "
                 "'Authorization: L402 <macaroon>:<preimage>' to activate the prepaid balance."
+                + onboarding
             )
             body["demo_preimage"] = demo_preimage
             body["instructions"] = [
@@ -140,11 +152,13 @@ def build_payment_required_body(
                     "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
                     "that endpoint's price and returns X-L402-Balance-Remaining."
                 ),
+                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup pays for up to 1,000 calls; MCP clients can run {MCP_UVX_COMMAND}.",
             ]
         else:
             body["message"] = (
                 "Payment required. Pay the Lightning invoice, then retry with "
                 "'Authorization: L402 <macaroon>:<preimage>' to activate the prepaid balance."
+                + onboarding
             )
             body["instructions"] = [
                 f"1. Pay the BOLT-11 invoice in the 'invoice' field for {challenge.price_sats} sats and keep the preimage returned by your wallet.",
@@ -156,6 +170,7 @@ def build_payment_required_body(
                     "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
                     "that endpoint's price and returns X-L402-Balance-Remaining."
                 ),
+                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup pays for up to 1,000 calls; MCP clients can run {MCP_UVX_COMMAND}.",
             ]
         return body
 
@@ -164,6 +179,7 @@ def build_payment_required_body(
         body["message"] = (
             "Payment required (DEMO MODE). Use demo_preimage as the preimage and retry with "
             "'Authorization: L402 <macaroon>:<preimage>'."
+            + onboarding
         )
         body["demo_preimage"] = demo_preimage
         body["instructions"] = [
@@ -181,6 +197,7 @@ def build_payment_required_body(
         body["message"] = (
             "Payment required. Pay the Lightning invoice, then retry with "
             "'Authorization: L402 <macaroon>:<preimage>'."
+            + onboarding
         )
         body["instructions"] = [
             f"1. Pay the BOLT-11 invoice in the 'invoice' field for {challenge.price_sats} sats and keep the preimage returned by your wallet.",
@@ -243,122 +260,6 @@ def _service_unavailable(error: str, message: str) -> dict[str, Any]:
     return {"error": error, "message": message, "retry_after_seconds": 5}
 
 
-def build_free_tier_billing_nudge(settings: Settings, result: FreeCallResult) -> dict[str, Any]:
-    """Build the in-body _billing object for free-tier calls 4 and 5."""
-    calls = topup_value_breakdown(HERO_TOPUP_SATS)
-    message = (
-        f"Free tier: {result.remaining} of {result.limit} free calls remaining. "
-        f"A {HERO_TOPUP_SATS:,}-sat prepaid bundle pays for {calls['extract_metadata']:,} metadata, "
-        f"{calls['clean_markdown']:,} clean-markdown, {calls['dns_ssl_audit']:,} DNS/TLS audits, "
-        f"{calls['web_search']:,} web searches or {calls['render_extract']:,} JS-renders."
-    )
-    return {
-        "tier": "free",
-        "free_calls_remaining": result.remaining,
-        "free_calls_limit": result.limit,
-        "reset_after_seconds": result.reset_after_seconds,
-        "message": message,
-        "quick_topup": build_quick_topup(settings.public_base_url),
-    }
-
-
-def _inject_billing_object(payload: dict[str, Any], nudge: dict[str, Any]) -> bool:
-    """Insert _billing into a route JSON body or an A2A task artifact data object."""
-    if payload.get("jsonrpc") == "2.0":
-        result = payload.get("result")
-        if isinstance(result, dict) and result.get("kind") == "task":
-            injected = False
-            artifacts = result.get("artifacts")
-            if isinstance(artifacts, list):
-                for artifact in artifacts:
-                    if not isinstance(artifact, dict):
-                        continue
-                    parts = artifact.get("parts")
-                    if not isinstance(parts, list):
-                        continue
-                    for part in parts:
-                        if (
-                            isinstance(part, dict)
-                            and part.get("kind") == "data"
-                            and isinstance(part.get("data"), dict)
-                        ):
-                            part["data"]["_billing"] = nudge
-                            injected = True
-            return injected
-        return False
-    payload["_billing"] = nudge
-    return True
-
-
-class _BillingNudgeSend:
-    """ASGI send wrapper that adds the free-tier _billing nudge to a JSON 200 body.
-
-    Billing settles on http.response.start, so the nudge payload is already known when
-    the start message reaches this wrapper. The body is buffered only for HTTP 200 JSON
-    responses on calls 4 and 5 and is never altered if parsing or serialization fails.
-    """
-
-    def __init__(self, send: Callable[[dict[str, Any]], Awaitable[None]], state: dict[str, Any]) -> None:
-        self._send = send
-        self._state = state
-        self._passthrough = False
-        self._buffering = False
-        self._start: dict[str, Any] | None = None
-        self._chunks: list[bytes] = []
-
-    async def __call__(self, message: dict[str, Any]) -> None:
-        message_type = message.get("type")
-        if message_type == "http.response.start":
-            payload = self._state.get("payload")
-            headers = [(bytes(name), bytes(value)) for name, value in message.get("headers", [])]
-            content_type = ""
-            for name, value in headers:
-                if name.lower() == b"content-type":
-                    content_type = value.decode("latin-1", errors="ignore").lower()
-            status = int(message.get("status", 0))
-            if payload and status == 200 and content_type.startswith("application/json"):
-                start = dict(message)
-                start["headers"] = headers
-                self._start = start
-                self._buffering = True
-                return
-            self._passthrough = True
-            await self._send(message)
-            return
-        if message_type == "http.response.body":
-            if not self._buffering:
-                await self._send(message)
-                return
-            self._chunks.append(bytes(message.get("body", b"") or b""))
-            if message.get("more_body", False):
-                return
-            await self._flush()
-            return
-        await self._send(message)
-
-    async def _flush(self) -> None:
-        start = self._start or {"type": "http.response.start", "status": 200, "headers": []}
-        raw_body = b"".join(self._chunks)
-        body = raw_body
-        nudge = self._state.get("payload")
-        try:
-            parsed = json.loads(raw_body.decode("utf-8"))
-            if isinstance(parsed, dict) and isinstance(nudge, dict):
-                if _inject_billing_object(parsed, nudge):
-                    body = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        except Exception as exc:
-            logger.warning("Could not add the free-tier billing nudge to the response: %s", type(exc).__name__)
-            body = raw_body
-        headers = [
-            (name, value) for name, value in start.get("headers", []) if name.lower() != b"content-length"
-        ]
-        headers.append((b"content-length", str(len(body)).encode("ascii")))
-        new_start = dict(start)
-        new_start["headers"] = headers
-        await self._send(new_start)
-        await self._send({"type": "http.response.body", "body": body, "more_body": False})
-
-
 _SCRIPTING_UA_PREFIXES = ("curl/", "python-requests/", "go-http-client/", "wget/")
 
 
@@ -416,7 +317,57 @@ def _target_domain(spec: EndpointSpec, body: bytes) -> str:
     host = host.strip().lower().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
+    if host and not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            pass
     return host
+
+
+_MULTI_LABEL_PUBLIC_SUFFIXES = frozenset(
+    {
+        "ac.uk",
+        "co.jp",
+        "co.nz",
+        "co.uk",
+        "co.za",
+        "com.au",
+        "com.br",
+        "com.cn",
+        "com.mx",
+        "com.sg",
+        "com.tr",
+        "edu.au",
+        "gov.uk",
+        "net.au",
+        "org.au",
+        "org.uk",
+    }
+)
+
+
+def _registrable_domain(host: str) -> str:
+    """Group subdomains under their registrable domain for the paid domain guard.
+
+    IP literals stay exact. A compact public-suffix list covers common two-label
+    suffixes without adding a dependency; unknown TLDs fall back to the last two labels.
+    """
+    host = host.strip().lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = [label for label in host.split(".") if label]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    last_two = ".".join(labels[-2:])
+    if last_two in _MULTI_LABEL_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last_two
 
 
 class _PrepaidGate:
@@ -500,6 +451,72 @@ class L402Middleware:
     def _lightning_failure_reason(exc: LightningError) -> str | None:
         reason = getattr(exc, "reason", None)
         return reason if reason in ("lightning_backend_timeout", "lightning_circuit_open") else None
+
+    async def _enforce_paid_cost_guards(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+    ) -> bool:
+        """Apply per-domain and search caps after reservation and before the call."""
+        settings = self._service.settings
+        domain = _registrable_domain(_target_domain(spec, body))
+        try:
+            if domain and settings.paid_per_domain_hourly_limit > 0:
+                domain_limit = self._store.check_rate_limit(
+                    f"paid:domain:{domain}",
+                    limit=settings.paid_per_domain_hourly_limit,
+                    window_seconds=3600.0,
+                )
+                if not domain_limit.allowed:
+                    retry = max(1, int(domain_limit.retry_after_seconds + 0.999))
+                    await _send_json(
+                        scope,
+                        receive,
+                        send,
+                        429,
+                        {
+                            "error": "paid_domain_rate_limited",
+                            "message": "This target domain reached its hourly paid-call limit. Retry later.",
+                            "retry_after_seconds": retry,
+                        },
+                        headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+                    )
+                    return False
+            if spec.path == "/v1/web-search" and settings.paid_web_search_daily_cap > 0:
+                search_cap = self._store.check_rate_limit(
+                    "paid:web_search",
+                    limit=settings.paid_web_search_daily_cap,
+                    window_seconds=86_400.0,
+                )
+                if not search_cap.allowed:
+                    retry = max(1, int(search_cap.retry_after_seconds + 0.999))
+                    await _send_json(
+                        scope,
+                        receive,
+                        send,
+                        429,
+                        {
+                            "error": "paid_web_search_cap_reached",
+                            "message": "The daily paid web-search cap is reached. Retry after the window resets.",
+                            "retry_after_seconds": retry,
+                        },
+                        headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+                    )
+                    return False
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The rate-limit state could not be updated. Try again shortly.",
+            )
+            return False
+        return True
 
     def _release_token_safely(self, payment_id: str) -> None:
         try:
@@ -948,6 +965,7 @@ class L402Middleware:
                 expires_at=token.expires_at,
                 provider=self._service.backend.provider_name,
                 btc_eur_rate=btc_eur_rate,
+                extend_from_now=True,
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
@@ -1123,7 +1141,6 @@ class L402Middleware:
         scope["l402_auth"] = "free"
         scope["l402_context"] = "free_call"
         state = BillingState()
-        nudge_state: dict[str, Any] = {}
 
         async def settle() -> dict[str, str] | None:
             try:
@@ -1138,8 +1155,6 @@ class L402Middleware:
             }
             if result.limit == 5 and result.remaining in (0, 1):
                 headers["X-L402-Topup-Hint"] = f"{settings.public_base_url}{TOPUP_PATH}"
-            if result.remaining <= 1:
-                nudge_state["payload"] = build_free_tier_billing_nudge(settings, result)
             scope["l402_auth"] = "free"
             scope["l402_context"] = f"free_remaining:{result.remaining}"
             return headers
@@ -1153,10 +1168,9 @@ class L402Middleware:
                 "The free call could not be recorded. Try again shortly.",
             )
 
-        nudge_send = _BillingNudgeSend(send, nudge_state)
         send_wrapper = build_billing_send_wrapper(
             scope=scope,
-            send=nudge_send,
+            send=send,
             state=state,
             settle=settle,
             release=lambda: self._release_free_safely(reservation.reservation_id),
@@ -1276,6 +1290,11 @@ class L402Middleware:
         if reservation == "in_flight":
             await self._send_unauthorized(scope, receive, send)
             return
+        # Guard after a successful token reservation so replayed credentials cannot burn
+        # a domain's hourly quota; a 429 releases the reservation without charging.
+        if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+            self._release_token_safely(payment_id)
+            return
 
         # Primary verification is fully local and cryptographic: parse_authorization()
         # already checked SHA256(preimage) == payment_hash. No backend lookup is needed here.
@@ -1349,6 +1368,9 @@ class L402Middleware:
                 "The prepaid state could not be read. Try again shortly.",
             )
             return
+        if status == "expired":
+            await self._send_unauthorized(scope, receive, send)
+            return
         if status is None:
             await self._issue_challenge(scope, receive, send, spec=spec, reason="prepaid_not_activated")
             return
@@ -1399,11 +1421,15 @@ class L402Middleware:
             return
 
         hold_id = reservation.hold_id or ""
+        if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+            self._release_prepaid_hold_safely(hold_id)
+            return
         state = BillingState()
 
         async def settle() -> dict[str, str] | None:
+            btc_eur_rate = await self._converter.get_rate()
             try:
-                charge = self._store.settle_prepaid_hold(hold_id)
+                charge = self._store.settle_prepaid_hold(hold_id, btc_eur_rate=btc_eur_rate)
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 charge = None
@@ -1415,10 +1441,15 @@ class L402Middleware:
                 spec.price_sats,
                 charge.balance_sats,
             )
-            return {
+            headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
                 "X-L402-Balance-Remaining": str(charge.balance_sats),
             }
+            if charge.milestone_reached_now:
+                headers["X-Revenue-Milestone"] = (
+                    f"level-1-{self._service.settings.revenue_goal_eur:.2f}-eur"
+                )
+            return headers
 
         async def send_state_error() -> None:
             await self._send_unavailable(
