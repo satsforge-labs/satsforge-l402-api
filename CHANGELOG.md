@@ -4,6 +4,11 @@ All notable changes to the L402 Web Tools API are documented in this file.
 
 ## [1.1.5] - 2026-12-22
 
+### Execution receipts
+- Added signed `X-L402-Receipt` headers on every successful paid HTTP 200 call: single-use L402, prepaid macaroon charges, top-up activation and paid A2A calls (never free-tier calls). The token format is `<base64url(payload)>.<base64url(hmac-sha256)>` with `v` (1), 16-hex `receipt_id`, `endpoint`, `target_sha256` of the normalized target/query, `response_sha256` of the exact response bytes, `sats_charged`, `ts` and 8-hex `kid`. Raw URLs, queries, IPs, macaroons and preimages never appear in a receipt.
+- Receipts use a dedicated HMAC key derived from `L402_SECRET_KEY`; previous keys in `L402_PREVIOUS_SECRET_KEYS` verify during rotation and revoked ids in `L402_REVOKED_KEY_IDS` are rejected. `receipt_id` and `response_sha256` are anchored in the new `receipts` table and the `ledger_events.receipt_id` column in the same `BEGIN IMMEDIATE` transaction as the charge; `python -m app.revenue --export-csv` adds a `receipt_id` column.
+- Added the free `POST /v1/verify-receipt` endpoint (`extra="forbid"`, body `{"receipt": "<token>"}` with optional `response_sha256`). It verifies the signature in constant time, checks key revocation, the optional response hash and the ledger anchor, and returns `valid`, `receipt_id`, `endpoint`, `sats_charged`, `ts` and `ledger_anchored`; tampered, revoked or unknown receipts get HTTP 400 with a uniform error body. Documented in `README.md`, `SECURITY.md`, `llms.txt`, `openapi.json` and `/.well-known/l402.json`.
+
 ### Security and fairness
 - Removed the Chromium `<-loopback>` proxy bypass from browser arguments and context proxy settings, so every browser connection including loopback goes through `SafeBrowserProxy` with SSRF checks and IP pinning.
 - Browser popups (`window.open`) are blocked at context level and any popup page is closed as soon as it appears. HTML byte limits are aligned at 1,500,000 bytes for fetch, render and parsing (`FETCH_MAX_BYTES`, `RENDER_MAX_HTML_BYTES`, `MAX_PARSE_HTML_BYTES`), and timed-out extraction workers are killed immediately.

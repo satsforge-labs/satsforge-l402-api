@@ -45,7 +45,7 @@ from .catalog import ENDPOINTS, TOPUP_PATH
 from .drill import manifest_path, write_backup_manifest
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
-from .http_guards import RateLimitResult, normalize_client_ip, normalize_network_ip
+from .http_guards import RateLimitResult, normalize_network_ip
 from .ledger import (
     GENESIS_HASH,
     HMAC_MAC_META_KEY,
@@ -57,19 +57,16 @@ from .ledger import (
     compute_dataset_mac,
     compute_row_hash,
     create_integrity_triggers,
-    dataset_rows,
     derive_ledger_key,
     drop_integrity_triggers,
     hmac_start_mac,
     integrity_trigger_sql,
-    integrity_triggers_intact,
     ledger_revision_key_id,
     linked_row_matches,
     parse_revision_row,
     resolve_ledger_material,
     revision_valid_for_key,
     sign_ledger_revision,
-    sign_ledger_revision_legacy,
     verify_chain_in_connection,
     verify_database_snapshot,
 )
@@ -90,6 +87,7 @@ UPSTREAM_COOLDOWN_BASE_SECONDS = 15
 UPSTREAM_COOLDOWN_MAX_SECONDS = 300
 INVOICE_BUCKET_ALERT_EVENT = "invoice_bucket_80_percent"
 SQLITE_BUSY_RETRIES = 4
+SQLITE_INIT_RETRIES = 25
 SQLITE_BUSY_BASE_DELAY_SECONDS = 0.02
 SQLITE_BUSY_MAX_DELAY_SECONDS = 0.25
 JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
@@ -215,9 +213,24 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         eur_amount REAL NOT NULL,
         payment_id TEXT NOT NULL,
         prev_hash TEXT NOT NULL,
-        row_hash TEXT NOT NULL UNIQUE
+        row_hash TEXT NOT NULL UNIQUE,
+        receipt_id TEXT
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS receipts (
+        receipt_id TEXT PRIMARY KEY,
+        ledger_event_id INTEGER NOT NULL,
+        payment_id TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        target_sha256 TEXT NOT NULL,
+        response_sha256 TEXT NOT NULL,
+        sats_charged INTEGER NOT NULL CHECK (sats_charged > 0),
+        kid TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_receipts_payment ON receipts(payment_id)",
     "CREATE INDEX IF NOT EXISTS idx_ledger_events_created ON ledger_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payments_kind ON payments(kind)",
     "CREATE INDEX IF NOT EXISTS idx_payments_payment_hash ON payments(payment_hash)",
@@ -580,6 +593,23 @@ class StateStore:
         cap = min(SQLITE_BUSY_MAX_DELAY_SECONDS, SQLITE_BUSY_BASE_DELAY_SECONDS * (2**attempt))
         return cap + random.uniform(0.0, SQLITE_BUSY_BASE_DELAY_SECONDS)
 
+    def _enable_wal(self, conn: sqlite3.Connection) -> None:
+        """Switch a connection to WAL mode, retrying SQLITE_BUSY on concurrent startups.
+
+        SQLite can return SQLITE_BUSY for ``PRAGMA journal_mode = WAL`` immediately
+        instead of waiting on the busy handler when another process is initializing
+        the same database file.
+        """
+        for attempt in range(SQLITE_INIT_RETRIES):
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.Error as exc:
+                if self._is_busy_error(exc) and attempt < SQLITE_INIT_RETRIES - 1:
+                    time.sleep(self._busy_backoff(min(attempt, SQLITE_BUSY_RETRIES - 1)))
+                    continue
+                raise
+
     def _note_timing(self, operation: str, duration: float) -> None:
         threshold = float(self._slow_thresholds.get(operation, 1.0))
         if duration > threshold:
@@ -683,8 +713,14 @@ class StateStore:
         payment_id: str,
         created_at: float,
         eur_amount: float | None = None,
+        receipt: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
-        """Append one hash-chained financial event inside the caller's write transaction."""
+        """Append one hash-chained financial event inside the caller's write transaction.
+
+        When ``receipt`` is given, the receipt row and the ledger ``receipt_id`` column
+        are written in the same transaction, so a charged call always has an anchored
+        receipt and an uncharged attempt never leaves one behind.
+        """
         last = conn.execute("SELECT row_hash FROM ledger_events ORDER BY id DESC LIMIT 1").fetchone()
         prev_hash = str(last["row_hash"]) if last is not None else GENESIS_HASH
         exact_eur = round(float(eur_amount), 8) if eur_amount is not None else round(sats_to_eur(int(sats), float(rate)), 8)
@@ -698,9 +734,10 @@ class StateStore:
             exact_eur,
             payment_id,
         )
-        conn.execute(
+        receipt_id = str(receipt["receipt_id"]) if receipt is not None else None
+        cursor = conn.execute(
             "INSERT INTO ledger_events(created_at, event_type, endpoint, sats, btc_eur_rate, "
-            "eur_amount, payment_id, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "eur_amount, payment_id, prev_hash, row_hash, receipt_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 float(created_at),
                 event_type,
@@ -711,8 +748,26 @@ class StateStore:
                 payment_id,
                 prev_hash,
                 row_hash,
+                receipt_id,
             ),
         )
+        if receipt is not None:
+            conn.execute(
+                "INSERT INTO receipts(receipt_id, ledger_event_id, payment_id, endpoint, "
+                "target_sha256, response_sha256, sats_charged, kid, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(receipt["receipt_id"]),
+                    int(cursor.lastrowid),
+                    payment_id,
+                    endpoint,
+                    str(receipt["target_sha256"]),
+                    str(receipt["response_sha256"]),
+                    int(sats),
+                    str(receipt["kid"]),
+                    float(receipt.get("ts", created_at)),
+                ),
+            )
         return prev_hash, row_hash
 
     def _backfill_ledger_in_tx(
@@ -842,7 +897,7 @@ class StateStore:
         eph = self._connect_ephemeral()
         legacy_tables: list[str] = []
         try:
-            eph.execute("PRAGMA journal_mode = WAL")
+            self._enable_wal(eph)
             rows = eph.execute("PRAGMA quick_check").fetchall()
             problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
             if not rows or problems:
@@ -900,7 +955,7 @@ class StateStore:
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
                 conn = self._connect()
                 try:
-                    conn.execute("PRAGMA journal_mode = WAL")
+                    self._enable_wal(conn)
                     self._verify_integrity(conn)
                     self._select_existing_ledger_key(conn)
                     had_ledger_table = (
@@ -936,6 +991,12 @@ class StateStore:
                             "WHERE expires_at IS NULL",
                             (int(self._prepaid_expiry_seconds),),
                         )
+                        ledger_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(ledger_events)").fetchall()
+                        }
+                        if "receipt_id" not in ledger_columns:
+                            conn.execute("ALTER TABLE ledger_events ADD COLUMN receipt_id TEXT")
                         payment_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(payments)").fetchall()
@@ -1518,7 +1579,13 @@ class StateStore:
 
         return self._run("reserve the payment token", op)
 
-    def settle_token(self, payment_id: str, *, btc_eur_rate: float | None = None) -> SettlementResult | None:
+    def settle_token(
+        self,
+        payment_id: str,
+        *,
+        btc_eur_rate: float | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> SettlementResult | None:
         """Mark a reserved token as spent and book the payment exactly once."""
         rate = self._resolve_rate(btc_eur_rate)
         settled_endpoint = ""
@@ -1551,6 +1618,7 @@ class StateStore:
                     rate=rate,
                     payment_id=payment_id,
                     created_at=now,
+                    receipt=receipt,
                 )
                 conn.execute(
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
@@ -1676,6 +1744,7 @@ class StateStore:
         btc_eur_rate: float | None = None,
         expires_at: int | None = None,
         extend_from_now: bool = False,
+        receipt: dict[str, Any] | None = None,
     ) -> PrepaidActivation:
         """Credit a paid top-up once. A repeated activation returns the current balance."""
         rate = self._resolve_rate(btc_eur_rate)
@@ -1724,6 +1793,7 @@ class StateStore:
                     rate=rate,
                     payment_id=payment_id,
                     created_at=now,
+                    receipt=receipt,
                 )
                 conn.execute(
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
@@ -1806,7 +1876,13 @@ class StateStore:
 
         return self._run("reserve the prepaid balance", op)
 
-    def settle_prepaid_hold(self, hold_id: str, *, btc_eur_rate: float | None = None) -> PrepaidChargeResult | None:
+    def settle_prepaid_hold(
+        self,
+        hold_id: str,
+        *,
+        btc_eur_rate: float | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> PrepaidChargeResult | None:
         """Deduct a held price after a successful call and extend the sliding expiry."""
         rate = self._resolve_rate(btc_eur_rate)
         charged_endpoint = ""
@@ -1850,6 +1926,7 @@ class StateStore:
                     payment_id=payment_id,
                     created_at=now,
                     eur_amount=exact_eur,
+                    receipt=receipt,
                 )
                 conn.execute(
                     "INSERT INTO prepaid_charges(payment_id, endpoint, amount_sats, created_at, "
@@ -3437,8 +3514,8 @@ class StateStore:
         """Return ledger rows in append order for the accounting CSV export."""
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
-                "SELECT created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, row_hash "
-                "FROM ledger_events ORDER BY id ASC"
+                "SELECT created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, row_hash, "
+                "receipt_id FROM ledger_events ORDER BY id ASC"
             ).fetchall()
             result: list[dict[str, Any]] = []
             for row in rows:
@@ -3452,11 +3529,77 @@ class StateStore:
                         "btc_eur_rate": float(row["btc_eur_rate"]),
                         "eur_amount": float(row["eur_amount"]),
                         "row_hash": str(row["row_hash"]),
+                        "receipt_id": str(row["receipt_id"] or ""),
                     }
                 )
             return result
 
         return self._run("read the financial ledger", op)
+
+    def receipt_lookup(self, receipt_id: str) -> dict[str, Any] | None:
+        """Look up an anchored receipt in state.db without exposing payment secrets."""
+        normalized = str(receipt_id or "").strip().lower()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            conn.execute("BEGIN DEFERRED")
+            try:
+                row = conn.execute(
+                    "SELECT r.receipt_id, r.endpoint, r.target_sha256, r.response_sha256, "
+                    "r.sats_charged, r.kid, r.created_at, l.id AS ledger_id, l.sats AS ledger_sats, "
+                    "l.endpoint AS ledger_endpoint, l.receipt_id AS ledger_receipt_id, "
+                    "l.row_hash AS ledger_row_hash "
+                    "FROM receipts r JOIN ledger_events l ON l.id = r.ledger_event_id "
+                    "WHERE r.receipt_id = ?",
+                    (normalized,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                # Fail closed: the receipt is only anchored when the ledger chain,
+                # integrity triggers and tamper log are all intact in this snapshot.
+                audit, _revision, _changed = self._verify_chain_snapshot(conn)
+                tamper_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM integrity_events"
+                ).fetchone()
+                ledger_ok = (
+                    audit.ok
+                    and int(tamper_row["n"]) == 0
+                    and self._integrity_triggers_intact(conn)
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            try:
+                sats_charged = int(row["sats_charged"])
+                ledger_sats = int(row["ledger_sats"])
+                created_at = float(row["created_at"])
+                ledger_id = int(row["ledger_id"])
+            except (TypeError, ValueError):
+                return None
+            anchored = (
+                ledger_ok
+                and str(row["ledger_receipt_id"] or "") == normalized
+                and ledger_sats == sats_charged
+                and str(row["ledger_endpoint"]) == str(row["endpoint"])
+                and bool(row["ledger_row_hash"])
+            )
+            return {
+                "receipt_id": str(row["receipt_id"]),
+                "endpoint": str(row["endpoint"]),
+                "target_sha256": str(row["target_sha256"]),
+                "response_sha256": str(row["response_sha256"]),
+                "sats_charged": sats_charged,
+                "kid": str(row["kid"]),
+                "created_at": created_at,
+                "ledger_event_id": ledger_id,
+                "ledger_anchored": anchored,
+            }
+
+        return self._run("look up the receipt", op)
 
     # ------------------------------------------------------------------
     # Reporting

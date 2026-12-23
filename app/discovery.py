@@ -24,6 +24,7 @@ from .catalog import (
 )
 from .config import Settings
 from .eur import sats_to_eur
+from .receipts import VERIFY_RECEIPT_PATH
 
 AGENT_CARD_PATH = "/.well-known/agent.json"
 AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
@@ -221,8 +222,16 @@ def openapi_description(settings: Settings) -> str:
         "3. Retry the same request with the header `Authorization: L402 <macaroon>:<preimage>`.\n\n"
         "Tokens are single-use and expire at `expires_at`. A missing token receives HTTP 402; every invalid, "
         "expired, revoked, reused or wrong-endpoint token receives one uniform HTTP 401 response. A successful "
-        "paid request returns HTTP 200, the header `X-L402-Paid-Sats` and an `X-L402-Topup-Hint` for prepaid "
-        "credit.\n\n"
+        "paid request returns HTTP 200, the headers `X-L402-Paid-Sats` and `X-L402-Receipt`, and an "
+        "`X-L402-Topup-Hint` for prepaid credit.\n\n"
+        "## Execution receipts\n"
+        "Every successful paid HTTP 200 call (single-use L402, prepaid macaroon, top-up activation and paid "
+        "A2A calls; never free-tier calls) returns `X-L402-Receipt: <base64url(payload)>.<base64url(sig)>`, "
+        "an HMAC-SHA256 signed payload with `v`, `receipt_id` (16 hex), `endpoint`, `target_sha256`, "
+        "`response_sha256`, `sats_charged`, `ts` and `kid` (8-hex key id). Receipts carry hashes only, "
+        "are anchored in state.db in the same transaction as the charge, and can be verified for free at "
+        f"`POST {VERIFY_RECEIPT_PATH}` with `{{\"receipt\": \"<token>\"}}` (optional `response_sha256`). "
+        "Revoked key ids are rejected and previous keys verify during rotation.\n\n"
         "## Fair billing\n"
         "A single-use token is marked spent, or a prepaid balance is deducted, only after the request "
         "succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token "
@@ -258,7 +267,8 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}{X402_DISCOVERY_PATH}, {base}{X402_DISCOVERY_JSON_PATH} and {base}{L402_DISCOVERY_PATH}: "
         "HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid credit and live euro prices.\n"
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
-        f"- {base}/v1/models: OpenAI-compatible capability catalog.\n\n"
+        f"- {base}/v1/models: OpenAI-compatible capability catalog.\n"
+        f"- {base}{VERIFY_RECEIPT_PATH}: free receipt verification (POST).\n\n"
         "## Limits and security\n"
         "- Maximum request body: 1 MiB. Burst rate limits use per-client buckets (IPv4 /32; IPv6 /48). "
         "Free-tier and fuzzing/abuse limits use network blocks (IPv4 /24; IPv6 /48).\n"
@@ -327,6 +337,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
         f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
         f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR estimates and instructions (GET is free; POST creates an L402 invoice challenge).",
+        f"- [{base}/v1/verify-receipt]({base}/v1/verify-receipt): free receipt verification (`POST` with `{{\"receipt\": \"<token>\"}}`; optional `response_sha256`).",
         f"- [{base}/healthz]({base}/healthz): health check.",
         "",
         "## Free tier",
@@ -435,7 +446,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             pay_step,
             "4. Retry the same request with the header:",
             "   `Authorization: L402 <macaroon>:<preimage>`",
-            "5. On success you receive HTTP 200, the header `X-L402-Paid-Sats` and an `X-L402-Topup-Hint` for prepaid credit. The response header `WWW-Authenticate` is only sent with 402 responses.",
+            "5. On success you receive HTTP 200, the header `X-L402-Paid-Sats`, a signed `X-L402-Receipt` header and an `X-L402-Topup-Hint` for prepaid credit. The response header `WWW-Authenticate` is only sent with 402 responses.",
+            "6. Receipts also accompany prepaid calls, top-up activations and paid A2A calls (never free-tier calls). Verify one for free with `POST /v1/verify-receipt` and `{\"receipt\": \"<token>\"}` (optional `response_sha256`); the response is `{\"valid\": true, \"receipt_id\": ..., \"endpoint\": ..., \"sats_charged\": ..., \"ts\": ..., \"ledger_anchored\": true}`. Receipts are HMAC-SHA256 signed (`<base64url(payload)>.<base64url(sig)>`), carry hashes only and are anchored in the ledger transaction.",
             "",
             "Rules:",
             f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
@@ -1011,6 +1023,32 @@ def build_payment_discovery(
         },
         "free_tier": pricing["free_tier"],
         "prepaid_topup": pricing["prepaid_topup"],
+        "receipts": {
+            "header": "X-L402-Receipt",
+            "format": "<base64url(payload)>.<base64url(hmac-sha256)>",
+            "algorithm": "HMAC-SHA256",
+            "payload_fields": [
+                "v",
+                "receipt_id",
+                "endpoint",
+                "target_sha256",
+                "response_sha256",
+                "sats_charged",
+                "ts",
+                "kid",
+            ],
+            "verify": {
+                "method": "POST",
+                "url": f"{settings.public_base_url}/v1/verify-receipt",
+                "body": {"receipt": "<token>", "response_sha256": "<optional 64-hex>"},
+                "free": True,
+            },
+            "description": (
+                "Every successful paid HTTP 200 call returns a signed receipt header. "
+                "Receipts carry hashes only (no raw URL, IP, macaroon or preimage) and are "
+                "anchored in the state.db ledger in the same transaction as the charge."
+            ),
+        },
         "topup_hint": {
             "endpoint": f"{settings.public_base_url}{TOPUP_PATH}",
             "page": f"{settings.public_base_url}{TOPUP_PAGE_PATH}",

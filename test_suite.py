@@ -210,6 +210,7 @@ def _assert_payment_discovery_document(
         "payment",
         "free_tier",
         "prepaid_topup",
+        "receipts",
         "topup_hint",
         "endpoints",
         "discovery",
@@ -321,6 +322,26 @@ def _assert_payment_discovery_document(
         assert entry["price_sats"] == spec.price_sats
         assert entry["description"] == spec.description
         assert entry["estimated_eur"] == pytest.approx(round(sats_to_eur(spec.price_sats, rate), 8))
+    receipts = data["receipts"]
+    assert receipts["header"] == "X-L402-Receipt"
+    assert receipts["format"] == "<base64url(payload)>.<base64url(hmac-sha256)>"
+    assert receipts["algorithm"] == "HMAC-SHA256"
+    assert receipts["payload_fields"] == [
+        "v",
+        "receipt_id",
+        "endpoint",
+        "target_sha256",
+        "response_sha256",
+        "sats_charged",
+        "ts",
+        "kid",
+    ]
+    assert receipts["verify"] == {
+        "method": "POST",
+        "url": f"{PUBLIC_BASE}/v1/verify-receipt",
+        "body": {"receipt": "<token>", "response_sha256": "<optional 64-hex>"},
+        "free": True,
+    }
     assert data["discovery"] == _expected_discovery_links()
 
 

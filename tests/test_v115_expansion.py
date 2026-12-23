@@ -528,7 +528,9 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
             "btc_eur_rate",
             "eur_amount",
             "row_hash",
+            "receipt_id",
         ]
+        assert row["receipt_id"] == ""
         assert row["timestamp"].endswith("Z")
         assert re.fullmatch(r"[0-9a-f]{64}", row["row_hash"])
     assert export_rows[0]["timestamp"] == "2023-11-14T22:13:20Z"
@@ -569,10 +571,10 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     cli._export_csv()
     csv_text = capsys.readouterr().out
     parsed = list(csv.reader(io.StringIO(csv_text)))
-    assert parsed[0] == ["timestamp", "event_type", "endpoint", "sats", "btc_eur_rate", "eur_amount", "row_hash"]
+    assert parsed[0] == ["timestamp", "event_type", "endpoint", "sats", "btc_eur_rate", "eur_amount", "row_hash", "receipt_id"]
     assert len(parsed) == 4
     assert [row[1] for row in parsed[1:]] == ["single", "prepaid_topup", "prepaid_charge"]
-    assert all(row[0].endswith("Z") and len(row[6]) == 64 for row in parsed[1:])
+    assert all(row[0].endswith("Z") and len(row[6]) == 64 and len(row) == 8 for row in parsed[1:])
     store.close()
 
 

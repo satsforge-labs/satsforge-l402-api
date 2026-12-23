@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import inspect
 import logging
 import re
@@ -115,6 +116,14 @@ from .pages import (
 )
 from .playground import build_playground_page, playground_script_sha256
 from .qr import invoice_qr_svg
+from .receipts import (
+    RECEIPT_HEADER,
+    VERIFY_RECEIPT_PATH,
+    ReceiptService,
+    VerifyReceiptRequest,
+    VerifyReceiptResponse,
+    receipt_matches_record,
+)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
@@ -281,6 +290,7 @@ def create_app(
         )
 
     l402_service = L402Service(settings, backend, now_fn=now_fn)
+    receipts_service = ReceiptService(settings)
     limiter = SqliteRateLimiter(store, settings.rate_limit_requests, settings.rate_limit_window_seconds)
     read_limiter = SqliteRateLimiter(
         store,
@@ -522,6 +532,7 @@ def create_app(
     app.state.renderer = renderer
     app.state.search = search_service
     app.state.l402 = l402_service
+    app.state.receipts = receipts_service
     app.state.rate_limiter = limiter
     app.state.read_rate_limiter = read_limiter
     app.state.notifier = notifier
@@ -952,6 +963,64 @@ def create_app(
         snapshot = await converter.refresh()
         return build_topup_info(settings, snapshot.rate, snapshot.source)
 
+    @app.post(
+        VERIFY_RECEIPT_PATH,
+        tags=["discovery"],
+        summary="Verify a signed execution receipt (free)",
+        description=(
+            "Checks the HMAC-SHA256 signature, key id status and optional response SHA-256 of an "
+            "X-L402-Receipt token and confirms that the receipt is anchored in the state.db ledger. "
+            "Returns HTTP 400 with a uniform error for tampered, revoked or unknown receipts."
+        ),
+        response_model=VerifyReceiptResponse,
+        responses={
+            400: {"description": "Invalid, tampered, revoked or unknown receipt."},
+            422: {"description": "Malformed request body."},
+            503: {"description": "State database temporarily unavailable."},
+        },
+    )
+    async def verify_receipt_endpoint(payload: VerifyReceiptRequest, request: Request) -> Any:
+        receipts: ReceiptService = request.app.state.receipts
+        invalid = JSONResponse(
+            status_code=400,
+            content={
+                "error": "invalid_receipt",
+                "message": "The receipt is invalid or unknown.",
+            },
+        )
+        verified = receipts.verify(payload.receipt)
+        if verified is None:
+            return invalid
+        if payload.response_sha256 is not None and not hmac.compare_digest(
+            str(verified["response_sha256"]), payload.response_sha256
+        ):
+            return invalid
+        try:
+            record = await asyncio.to_thread(
+                request.app.state.store.receipt_lookup, str(verified["receipt_id"])
+            )
+        except StateStoreError as exc:
+            logger.error("Receipt lookup failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_unavailable",
+                    "message": "Receipt verification is temporarily unavailable.",
+                    "retry_after_seconds": 5,
+                },
+                headers={"Retry-After": "5"},
+            )
+        if not receipt_matches_record(verified, record):
+            return invalid
+        return {
+            "valid": True,
+            "receipt_id": str(verified["receipt_id"]),
+            "endpoint": str(verified["endpoint"]),
+            "sats_charged": int(verified["sats_charged"]),
+            "ts": int(verified["ts"]),
+            "ledger_anchored": True,
+        }
+
     # ------------------------------------------------------------------
     # Paid endpoints (protected by L402Middleware)
     # ------------------------------------------------------------------
@@ -1258,6 +1327,17 @@ def create_app(
             responses["503"] = {
                 "description": "Lightning backend or state database temporarily unavailable.",
             }
+            ok_response = responses.setdefault("200", {})
+            if isinstance(ok_response, dict):
+                ok_headers = ok_response.setdefault("headers", {})
+                ok_headers[RECEIPT_HEADER] = {
+                    "description": (
+                        "Signed execution receipt for this HTTP 200 call: "
+                        "<base64url(payload)>.<base64url(hmac-sha256)>. Verify free at "
+                        f"POST {VERIFY_RECEIPT_PATH}."
+                    ),
+                    "schema": {"type": "string"},
+                }
 
         a2a_error_schema = build_a2a_payment_error_openapi_schema(payment_required_schema["properties"])
         for a2a_path in A2A_PATHS:
@@ -1285,6 +1365,12 @@ def create_app(
                 "content": {"application/json": {"schema": a2a_error_schema}},
             }
             a2a_responses["503"] = {"description": "Lightning backend or state database temporarily unavailable."}
+            a2a_ok = a2a_responses.setdefault("200", {})
+            if isinstance(a2a_ok, dict):
+                a2a_ok.setdefault("headers", {})[RECEIPT_HEADER] = {
+                    "description": "Signed execution receipt for this HTTP 200 paid A2A call.",
+                    "schema": {"type": "string"},
+                }
 
         topup_operation = paths.get(TOPUP_PATH, {}).get("post")
         if isinstance(topup_operation, dict):
@@ -1316,6 +1402,12 @@ def create_app(
             topup_responses["503"] = {
                 "description": "Lightning backend or state database temporarily unavailable.",
             }
+            topup_ok = topup_responses.setdefault("200", {})
+            if isinstance(topup_ok, dict):
+                topup_ok.setdefault("headers", {})[RECEIPT_HEADER] = {
+                    "description": "Signed receipt for this top-up activation.",
+                    "schema": {"type": "string"},
+                }
         app.openapi_schema = schema
         return schema
 
@@ -1323,7 +1415,13 @@ def create_app(
 
     # Starlette runs the last added middleware first:
     # RequestLog -> SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
-    app.add_middleware(L402Middleware, service=l402_service, store=store, converter=converter)
+    app.add_middleware(
+        L402Middleware,
+        service=l402_service,
+        store=store,
+        converter=converter,
+        receipts=receipts_service,
+    )
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_payload_bytes)
     app.add_middleware(
         RateLimitMiddleware,

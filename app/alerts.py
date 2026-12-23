@@ -125,6 +125,9 @@ class AlertNotifier:
             if last is not None and now - last < self._cooldown_seconds:
                 logger.debug("Alert suppressed by cooldown: event=%s", key)
                 return
+            if len(self._last_emit) >= 128 and key not in self._last_emit:
+                oldest = min(self._last_emit, key=self._last_emit.__getitem__)
+                self._last_emit.pop(oldest, None)
             self._last_emit[key] = now
             bound = self._loop
         try:

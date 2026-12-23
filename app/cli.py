@@ -146,7 +146,7 @@ def _export_csv() -> None:
     _verify_or_exit(store, settings)
     rows = store.ledger_export_rows()
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["timestamp", "event_type", "endpoint", "sats", "btc_eur_rate", "eur_amount", "row_hash"])
+    writer.writerow(["timestamp", "event_type", "endpoint", "sats", "btc_eur_rate", "eur_amount", "row_hash", "receipt_id"])
     for row in rows:
         writer.writerow(
             [
@@ -157,6 +157,7 @@ def _export_csv() -> None:
                 f"{row['btc_eur_rate']:.8f}",
                 f"{row['eur_amount']:.8f}",
                 row["row_hash"],
+                row["receipt_id"],
             ]
         )
 

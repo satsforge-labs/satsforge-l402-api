@@ -38,6 +38,7 @@ from .security import SafeResolver
 logger = logging.getLogger("app.renderer")
 
 MAX_RENDER_REQUEST_BYTES = 65_536
+MAX_PENDING_NONCES = 4096
 
 
 class RendererSettings(BaseSettings):
@@ -185,6 +186,9 @@ def create_renderer_app(
                 used_nonces.pop(key, None)
         if nonce in used_nonces:
             return _error_response(401, "unauthorized", "Replayed renderer nonce.")
+        if len(used_nonces) >= MAX_PENDING_NONCES:
+            oldest = min(used_nonces, key=used_nonces.__getitem__)
+            used_nonces.pop(oldest, None)
         used_nonces[nonce] = now + MAX_CLOCK_SKEW_SECONDS * 2.0
         try:
             payload = RenderExtractRequest.model_validate_json(body)

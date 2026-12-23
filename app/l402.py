@@ -28,6 +28,8 @@ from .catalog import TOPUP_AMOUNTS, TOPUP_PATH, EndpointSpec
 from .config import Settings
 from .errors import LightningError
 from .lightning import LightningBackend
+from .receipts import key_id as _key_id
+from .receipts import parse_key_id_list, parse_secret_list
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _KID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -38,9 +40,7 @@ _PREPAID_CAVEAT_KEYS = frozenset(
 _ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS | frozenset({"kid"})
 
 
-def _key_id(secret: str) -> str:
-    """Short public key id caveat: first 8 hex characters of SHA-256(secret)."""
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
+# _key_id is shared with receipts (imported above) so macaroons and receipts use the same kid.
 
 
 PREPAID_RESOURCE = "prepaid"
@@ -120,18 +120,13 @@ class L402Service:
         self._backend = backend
         self._now = now_fn or time.time
         self._secret = settings.l402_secret_key.get_secret_value()
-        previous = [
-            part.strip()
-            for part in settings.l402_previous_secret_keys.split(",")
-            if part.strip()
-        ]
         # Only the primary key signs; previous keys are verify-only for zero-downtime rotation.
-        self._verify_secrets: tuple[str, ...] = tuple(dict.fromkeys([self._secret, *previous]))
-        self._revoked_kids = frozenset(
-            part.strip().lower()
-            for part in settings.l402_revoked_key_ids.split(",")
-            if part.strip()
+        self._verify_secrets: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                [self._secret, *parse_secret_list(settings.l402_previous_secret_keys)]
+            )
         )
+        self._revoked_kids = parse_key_id_list(settings.l402_revoked_key_ids)
         self._primary_kid = _key_id(self._secret)
         # Fixed macaroon used solely to equalize verification cost on malformed inputs.
         self._dummy_macaroon = Macaroon(

@@ -17,8 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 from pymacaroons import Macaroon
-from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
+from starlette.datastructures import Headers
 
 from .a2a import (
     A2A_PATHS,
@@ -50,8 +49,15 @@ from .http_guards import (
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
     _send_json,
+    encode_json_response,
     get_client_ip,
-    normalize_client_ip,
+)
+from .receipts import (
+    RECEIPT_HEADER,
+    ReceiptService,
+    build_receipt,
+    normalized_request_target,
+    receipt_store_fields,
 )
 from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
 from .lightning import FallbackLightningBackend
@@ -274,25 +280,7 @@ def _is_scripting_user_agent(user_agent: str | None) -> bool:
 
 def _request_fingerprint(spec: EndpointSpec, body: bytes) -> str:
     """SHA-256 fingerprint of endpoint + normalized target URL/domain/query."""
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return ""
-    if not isinstance(payload, dict):
-        return ""
-    target = ""
-    if isinstance(payload.get("url"), str):
-        try:
-            parsed = urlsplit(payload["url"].strip())
-            host = (parsed.hostname or "").lower().rstrip(".")
-            path = parsed.path or "/"
-            target = f"{parsed.scheme.lower()}://{host}{path}?{parsed.query}"
-        except ValueError:
-            target = str(payload.get("url"))
-    elif isinstance(payload.get("domain"), str):
-        target = payload["domain"].strip().lower().rstrip(".")
-    elif isinstance(payload.get("query"), str):
-        target = payload["query"].strip().lower()
+    target = normalized_request_target(spec, body)
     if not target:
         return ""
     return hashlib.sha256(f"{spec.path}|{target}".encode("utf-8")).hexdigest()
@@ -383,11 +371,20 @@ class L402Middleware:
       when the response is HTTP 200. A failed upstream fetch leaves the balance untouched.
     """
 
-    def __init__(self, app: Any, *, service: L402Service, store: StateStore, converter: SatsEurConverter) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        service: L402Service,
+        store: StateStore,
+        converter: SatsEurConverter,
+        receipts: ReceiptService | None = None,
+    ) -> None:
         self.app = app
         self._service = service
         self._store = store
         self._converter = converter
+        self._receipts = receipts or ReceiptService(self._service.settings)
         # All invoice coalescing, token reservations and prepaid holds live in SQLite,
         # so multiple API workers and replicas coordinate without in-process state.
 
@@ -553,6 +550,23 @@ class L402Middleware:
                 "retry_after_seconds": retry,
             },
             headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+        )
+
+    def _build_receipt(
+        self,
+        *,
+        endpoint: str,
+        target_text: str,
+        response_body: bytes,
+        sats_charged: int,
+    ) -> tuple[dict[str, Any], str]:
+        return build_receipt(
+            self._receipts,
+            endpoint=endpoint,
+            target_text=target_text,
+            response_body=response_body,
+            sats_charged=sats_charged,
+            ts=self._service.now(),
         )
 
     @staticmethod
@@ -929,6 +943,15 @@ class L402Middleware:
                 )
                 return
         btc_eur_rate = await self._converter.get_rate()
+        # The activation response body is fully determined before the database write,
+        # so the receipt can commit to its exact SHA-256 inside the same transaction.
+        response_payload = self._topup_payload(token, amount_sats)
+        receipt_payload, receipt_token = self._build_receipt(
+            endpoint=TOPUP_PATH,
+            target_text=f"amount_sats={amount_sats}",
+            response_body=encode_json_response(response_payload),
+            sats_charged=amount_sats,
+        )
         try:
             activation = await asyncio.to_thread(
                 self._store.activate_prepaid,
@@ -939,6 +962,7 @@ class L402Middleware:
                 provider=self._service.backend.provider_name,
                 btc_eur_rate=btc_eur_rate,
                 extend_from_now=True,
+                receipt=receipt_store_fields(receipt_payload),
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
@@ -951,6 +975,11 @@ class L402Middleware:
                 "The payment was verified but could not be recorded. Try again shortly.",
             )
             return
+        anchored_receipt = (
+            receipt_token
+            if activation.activated_now and activation.balance_sats == amount_sats
+            else None
+        )
         await self._send_topup_active(
             scope,
             receive,
@@ -959,6 +988,7 @@ class L402Middleware:
             balance_sats=activation.balance_sats,
             activated_now=activation.activated_now,
             milestone=activation.milestone_reached_now,
+            receipt_token=anchored_receipt,
         )
 
     async def _reject_prevalidation(
@@ -1094,19 +1124,9 @@ class L402Middleware:
             scope, receive, send, token=token, amount_sats=amount_sats
         )
 
-    async def _send_topup_active(
-        self,
-        scope: dict[str, Any],
-        receive: Any,
-        send: Any,
-        *,
-        token: ParsedToken,
-        balance_sats: int,
-        activated_now: bool,
-        milestone: bool = False,
-    ) -> None:
-        settings = self._service.settings
-        payload = {
+    @staticmethod
+    def _topup_payload(token: ParsedToken, balance_sats: int) -> dict[str, Any]:
+        return {
             "status": "active",
             "amount_sats": token.amount_sats,
             "balance_sats": balance_sats,
@@ -1118,6 +1138,21 @@ class L402Middleware:
                 "Each successful call deducts that endpoint's price."
             ),
         }
+
+    async def _send_topup_active(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        *,
+        token: ParsedToken,
+        balance_sats: int,
+        activated_now: bool,
+        milestone: bool = False,
+        receipt_token: str | None = None,
+    ) -> None:
+        settings = self._service.settings
+        payload = self._topup_payload(token, balance_sats)
         response_headers = {
             "X-L402-Balance-Remaining": str(balance_sats),
             "Cache-Control": "no-store",
@@ -1126,6 +1161,8 @@ class L402Middleware:
             response_headers["X-L402-Paid-Sats"] = str(token.amount_sats)
         if milestone:
             response_headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
+        if receipt_token:
+            response_headers[RECEIPT_HEADER] = receipt_token
         await _send_json(scope, receive, send, 200, payload, headers=response_headers)
 
     # ------------------------------------------------------------------
@@ -1244,7 +1281,7 @@ class L402Middleware:
         scope["l402_context"] = "free_call"
         state = BillingState()
 
-        async def settle() -> dict[str, str] | None:
+        async def settle(_response_body: bytes) -> dict[str, str] | None:
             try:
                 result = await asyncio.to_thread(
                     self._store.commit_free_call, reservation.reservation_id
@@ -1376,13 +1413,23 @@ class L402Middleware:
 
         # Primary verification is fully local and cryptographic: parse_authorization()
         # already checked SHA256(preimage) == payment_hash. No backend lookup is needed here.
+        target_text = normalized_request_target(spec, body)
         state = BillingState()
 
-        async def settle() -> dict[str, str] | None:
+        async def settle(response_body: bytes) -> dict[str, str] | None:
+            receipt_payload, receipt_token = self._build_receipt(
+                endpoint=spec.path,
+                target_text=target_text,
+                response_body=response_body,
+                sats_charged=spec.price_sats,
+            )
             btc_eur_rate = await self._converter.get_rate()
             try:
                 settled = await asyncio.to_thread(
-                    self._store.settle_token, payment_id, btc_eur_rate=btc_eur_rate
+                    self._store.settle_token,
+                    payment_id,
+                    btc_eur_rate=btc_eur_rate,
+                    receipt=receipt_store_fields(receipt_payload),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1392,6 +1439,7 @@ class L402Middleware:
             headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
                 "X-L402-Topup-Hint": f"{settings.public_base_url}{TOPUP_PATH}",
+                RECEIPT_HEADER: receipt_token,
             }
             if settled.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
@@ -1516,13 +1564,23 @@ class L402Middleware:
         if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
             await self._release_prepaid_hold_safely(hold_id)
             return
+        target_text = normalized_request_target(spec, body)
         state = BillingState()
 
-        async def settle() -> dict[str, str] | None:
+        async def settle(response_body: bytes) -> dict[str, str] | None:
+            receipt_payload, receipt_token = self._build_receipt(
+                endpoint=spec.path,
+                target_text=target_text,
+                response_body=response_body,
+                sats_charged=spec.price_sats,
+            )
             btc_eur_rate = await self._converter.get_rate()
             try:
                 charge = await asyncio.to_thread(
-                    self._store.settle_prepaid_hold, hold_id, btc_eur_rate=btc_eur_rate
+                    self._store.settle_prepaid_hold,
+                    hold_id,
+                    btc_eur_rate=btc_eur_rate,
+                    receipt=receipt_store_fields(receipt_payload),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1538,6 +1596,7 @@ class L402Middleware:
             headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
                 "X-L402-Balance-Remaining": str(charge.balance_sats),
+                RECEIPT_HEADER: receipt_token,
             }
             if charge.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = (

@@ -21,7 +21,6 @@ from cryptography import x509
 from cryptography.x509.oid import ExtensionOID, NameOID
 
 from .errors import HostResolutionError, InvalidDomainError, InvalidURLError, SSRFBlockedError, UpstreamTimeoutError
-from .html_utils import normalize_whitespace
 from .security import (
     BLOCKED_HOSTNAMES,
     BLOCKED_SUFFIXES,

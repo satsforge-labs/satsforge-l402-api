@@ -9,12 +9,30 @@ paywall.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from .catalog import EndpointSpec
 from .dns_ssl_service import validate_domain
 from .models import DomainRequest, RenderExtractRequest, TopupRequest, UrlRequest, WebSearchRequest
 from .security import parse_and_validate_url
+
+
+def _json_safe(value: Any) -> Any:
+    """Make validation details safe for UTF-8 JSON (lone surrogates, NaN/Infinity)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return value.encode("utf-8", errors="replace").decode("utf-8")
+        return value
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {_json_safe(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def validation_error_payload(exc: Any, *, prefix_body: bool = False) -> dict[str, Any]:
@@ -38,11 +56,13 @@ def validation_error_payload(exc: Any, *, prefix_body: bool = False) -> dict[str
             if len(str(input_value)) <= 200:
                 item["input"] = input_value
         details.append(item)
-    return {
-        "error": "validation_error",
-        "message": "Request validation failed.",
-        "details": details,
-    }
+    return _json_safe(
+        {
+            "error": "validation_error",
+            "message": "Request validation failed.",
+            "details": details,
+        }
+    )
 
 
 def _check_semantics(

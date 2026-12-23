@@ -7,7 +7,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 from .http_guards import normalize_network_ip
 

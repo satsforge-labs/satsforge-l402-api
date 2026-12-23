@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 
 from .errors import ContentExtractionError, UpstreamTooLargeError
 from .extractor import is_hidden_element, sanitize_extracted_text
-from .html_utils import extract_title, make_soup, normalize_whitespace
+from .html_utils import extract_title, make_soup
 
 MAX_PARSE_HTML_BYTES = 1_500_000
 MAX_MARKDOWN_OUTPUT_BYTES = 500_000

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import math
 import time
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
+from starlette.responses import Response
 
 from .errors import StateStoreError
 
@@ -43,6 +44,13 @@ DOCS_CSP = (
 )
 
 
+def encode_json_response(payload: dict[str, Any]) -> bytes:
+    """Encode a JSON body once so receipts hash the exact bytes that are sent."""
+    return json.dumps(
+        payload, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")
+    ).encode("utf-8")
+
+
 async def _send_json(
     scope: dict[str, Any],
     receive: Callable[..., Any],
@@ -51,7 +59,12 @@ async def _send_json(
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
 ) -> None:
-    response = JSONResponse(status_code=status_code, content=payload, headers=headers)
+    response = Response(
+        content=encode_json_response(payload),
+        status_code=status_code,
+        headers=headers,
+        media_type="application/json",
+    )
     await response(scope, receive, send)
 
 
