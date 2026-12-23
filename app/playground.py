@@ -63,6 +63,10 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
   var activeEndpoint = "/v1/extract-metadata";
   var busy = false;
   var pollTimer = null;
+  var pollGeneration = 0;
+  var pollDelay = 8000;
+  var MAX_POLL_DELAY = 64000;
+  var activePaymentHash = "";
   var qrToken = 0;
   var requestSequence = 0;
   var statusEl = document.getElementById("pg-status");
@@ -88,7 +92,18 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
   }
 
   function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    pollGeneration += 1;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function schedulePoll(paymentHash, generation, delay) {
+    if (generation !== pollGeneration || paymentHash !== activePaymentHash) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(function () {
+      pollTimer = null;
+      if (generation !== pollGeneration || paymentHash !== activePaymentHash) return;
+      refreshPaymentStatus(paymentHash, generation);
+    }, delay);
   }
 
   function clearQr() {
@@ -99,6 +114,7 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
 
   function resetOutput() {
     stopPolling();
+    activePaymentHash = "";
     paymentBox.hidden = true;
     invoiceWrap.hidden = true;
     invoiceEl.textContent = "";
@@ -154,6 +170,7 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
     var current = inputEl.value.trim();
     activeEndpoint = endpoint;
     requestSequence += 1;
+    activePaymentHash = "";
     for (var i = 0; i < endpointButtons.length; i++) {
       var button = endpointButtons[i];
       var selected = button.getAttribute("data-endpoint") === endpoint;
@@ -212,24 +229,57 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
     paymentBox.hidden = false;
     var paymentHash = data && typeof data.payment_hash === "string" ? data.payment_hash : "";
     if (paymentHash && /^[0-9a-f]{64}$/.test(paymentHash)) {
-      pollTimer = setInterval(function () { refreshPaymentStatus(paymentHash); }, 3000);
-      refreshPaymentStatus(paymentHash);
+      stopPolling();
+      activePaymentHash = paymentHash;
+      pollDelay = 8000;
+      var generation = pollGeneration;
+      schedulePoll(paymentHash, generation, 8000);
+      refreshPaymentStatus(paymentHash, generation);
+    } else {
+      activePaymentHash = "";
     }
   }
 
-  async function refreshPaymentStatus(paymentHash) {
-    if (pollTimer === null) return;
+  async function refreshPaymentStatus(paymentHash, generation) {
+    if (generation !== undefined && generation !== pollGeneration) return;
+    if (paymentHash !== activePaymentHash) return;
     try {
       var res = await fetch(API_BASE + "/topup/status?payment_hash=" + encodeURIComponent(paymentHash), { cache: "no-store" });
-      if (!res.ok) return;
+      if (generation !== undefined && generation !== pollGeneration) return;
+      if (paymentHash !== activePaymentHash) return;
+      if (res.status === 404) {
+        stopPolling();
+        activePaymentHash = "";
+        paymentStatusEl.textContent = "Invoice not found or expired.";
+        paymentStatusEl.className = "muted err";
+        return;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        var retryAfter = parseInt(res.headers.get("Retry-After") || "0", 10);
+        var nextDelay = Math.max(pollDelay * 2, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : pollDelay * 2);
+        pollDelay = Math.min(MAX_POLL_DELAY, nextDelay);
+        schedulePoll(paymentHash, generation, pollDelay);
+        return;
+      }
+      if (!res.ok) {
+        schedulePoll(paymentHash, generation, pollDelay);
+        return;
+      }
+      pollDelay = 8000;
       var data = await res.json();
+      if (generation !== undefined && generation !== pollGeneration) return;
+      if (paymentHash !== activePaymentHash) return;
       if (data && data.paid) {
         stopPolling();
+        activePaymentHash = "";
         paymentStatusEl.textContent = "Payment seen. For repeat calls, activate the " + HERO_SATS.toLocaleString("en-US") + "-sat prepaid bundle at /topup.";
         paymentStatusEl.className = "muted ok";
+        return;
       }
+      schedulePoll(paymentHash, generation, 8000);
     } catch (err) {
-      /* keep polling */
+      pollDelay = Math.min(MAX_POLL_DELAY, pollDelay * 2);
+      schedulePoll(paymentHash, generation, pollDelay);
     }
   }
 

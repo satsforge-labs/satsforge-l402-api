@@ -27,6 +27,7 @@ from .errors import LightningCircuitOpenError, LightningError, LightningTimeoutE
 logger = logging.getLogger(__name__)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+FALLBACK_INVOICE_BUDGET_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class Invoice:
     payment_hash: str
     invoice: str
     expires_at: int | None = None
+    provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class DemoBackend:
             payment_hash=self._payment_hash,
             invoice=f"demo-invoice-{amount_sats}sats-{uuid.uuid4().hex[:16]}",
             expires_at=None,
+            provider=self.provider_name,
         )
 
     async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
@@ -152,7 +155,12 @@ class LnbitsBackend:
         raw_expiry = data.get("expires_at")
         if isinstance(raw_expiry, (int, float)) and not isinstance(raw_expiry, bool) and raw_expiry > 0:
             expires_at = int(raw_expiry)
-        return Invoice(payment_hash=payment_hash, invoice=invoice.strip(), expires_at=expires_at)
+        return Invoice(
+            payment_hash=payment_hash,
+            invoice=invoice.strip(),
+            expires_at=expires_at,
+            provider=self.provider_name,
+        )
 
     async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
         normalized = _require_hash(payment_hash, "LNbits")
@@ -270,8 +278,15 @@ class AlbyNwcBackend:
             expiry=int(expiry_seconds),
         )
         try:
-            async with self._invoice_semaphore:
-                result = await asyncio.wait_for(self._nwc.make_invoice(request), timeout=self._timeout_seconds)
+            await asyncio.wait_for(
+                self._invoice_semaphore.acquire(), timeout=self._timeout_seconds
+            )
+            try:
+                result = await asyncio.wait_for(
+                    self._nwc.make_invoice(request), timeout=self._timeout_seconds
+                )
+            finally:
+                self._invoice_semaphore.release()
             payment_hash = _require_hash(getattr(result, "payment_hash", None), "NWC wallet")
             invoice = getattr(result, "invoice", None)
             if not isinstance(invoice, str) or not invoice.strip():
@@ -283,7 +298,12 @@ class AlbyNwcBackend:
                     expires_at = int(raw_expiry.as_secs()) if hasattr(raw_expiry, "as_secs") else int(raw_expiry)
                 except (TypeError, ValueError):
                     expires_at = None
-            invoice_obj = Invoice(payment_hash=payment_hash, invoice=invoice.strip(), expires_at=expires_at)
+            invoice_obj = Invoice(
+                payment_hash=payment_hash,
+                invoice=invoice.strip(),
+                expires_at=expires_at,
+                provider=self.provider_name,
+            )
         except LightningError:
             self._record_create_failure()
             raise
@@ -327,20 +347,43 @@ class FallbackLightningBackend:
         self._backup = backup
         self.provider_name = primary.provider_name
 
+    @staticmethod
+    def _label_invoice(invoice: Invoice, fallback_label: str) -> Invoice:
+        label = invoice.provider or fallback_label
+        if invoice.provider == label:
+            return invoice
+        return Invoice(
+            payment_hash=invoice.payment_hash,
+            invoice=invoice.invoice,
+            expires_at=invoice.expires_at,
+            provider=label,
+        )
+
     async def create_invoice(self, *, amount_sats: int, memo: str, expiry_seconds: int) -> Invoice:
         try:
-            return await self._primary.create_invoice(
-                amount_sats=amount_sats, memo=memo, expiry_seconds=expiry_seconds
-            )
-        except LightningError as primary_error:
-            try:
-                invoice = await self._backup.create_invoice(
-                    amount_sats=amount_sats, memo=memo, expiry_seconds=expiry_seconds
-                )
-            except LightningError:
-                raise primary_error
-            logger.warning("Primary Lightning backend failed; invoice created by LNbits backup.")
-            return invoice
+            async with asyncio.timeout(FALLBACK_INVOICE_BUDGET_SECONDS):
+                try:
+                    primary_invoice = await self._primary.create_invoice(
+                        amount_sats=amount_sats, memo=memo, expiry_seconds=expiry_seconds
+                    )
+                    return self._label_invoice(
+                        primary_invoice, getattr(self._primary, "provider_name", "alby_nwc")
+                    )
+                except LightningError as primary_error:
+                    try:
+                        backup_invoice = await self._backup.create_invoice(
+                            amount_sats=amount_sats, memo=memo, expiry_seconds=expiry_seconds
+                        )
+                    except LightningError:
+                        raise primary_error
+                    logger.warning("Primary Lightning backend failed; invoice created by LNbits backup.")
+                    return self._label_invoice(
+                        backup_invoice, getattr(self._backup, "provider_name", "lnbits")
+                    )
+        except TimeoutError as exc:
+            raise LightningTimeoutError(
+                "Lightning invoice creation exceeded its total time budget."
+            ) from exc
 
     async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
         try:

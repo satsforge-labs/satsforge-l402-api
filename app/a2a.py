@@ -567,13 +567,57 @@ _ERROR_CODES = {
 }
 
 
-def build_generic_error(request_id: str | int | None, status_code: int, payload: Any) -> dict[str, Any]:
+def _retry_after_value(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        seconds = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return max(0, seconds)
+
+
+def _retry_after_from_headers(raw_headers: Any) -> int | None:
+    for item in raw_headers or ():
+        try:
+            name, value = item[0], item[1]
+        except (TypeError, IndexError):
+            continue
+        if isinstance(name, bytes):
+            name = name.decode("latin-1", "ignore")
+        if str(name).strip().lower() != "retry-after":
+            continue
+        if isinstance(value, bytes):
+            value = value.decode("latin-1", "ignore")
+        parsed = _retry_after_value(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def build_generic_error(
+    request_id: str | int | None,
+    status_code: int,
+    payload: Any,
+    *,
+    retry_after: int | None = None,
+) -> dict[str, Any]:
     code, message = _ERROR_CODES.get(status_code, (-32000, "Request failed."))
     if isinstance(payload, dict):
         data = dict(payload)
         data.setdefault("http_status", status_code)
     else:
         data = {"error": "request_failed", "http_status": status_code}
+    if status_code in (429, 503):
+        resolved = _retry_after_value(retry_after)
+        if resolved is None:
+            resolved = _retry_after_value(data.get("retry_after"))
+        if resolved is None:
+            resolved = _retry_after_value(data.get("retry_after_seconds"))
+        if resolved is None:
+            resolved = 5 if status_code == 503 else 1
+        data["retry_after"] = resolved
+        data["retryable"] = True
     return build_error_envelope(request_id, code, message, data)
 
 
@@ -585,7 +629,12 @@ def _parse_payload(raw_body: bytes) -> Any:
 
 
 def _wrap_route_response(
-    request: A2ARequest, settings: Settings, status: int, raw_body: bytes
+    request: A2ARequest,
+    settings: Settings,
+    status: int,
+    raw_body: bytes,
+    *,
+    retry_after: int | None = None,
 ) -> tuple[int, bytes]:
     """Build and encode the JSON-RPC envelope; failures become a non-200 error."""
     try:
@@ -598,7 +647,12 @@ def _wrap_route_response(
         if status == 402 and isinstance(payload, dict):
             envelope = build_payment_required_error(request, payload, settings)
         else:
-            envelope = build_generic_error(request.request_id, status, payload if payload is not None else {})
+            envelope = build_generic_error(
+                request.request_id,
+                status,
+                payload if payload is not None else {},
+                retry_after=retry_after,
+            )
         return status, encode_jsonrpc(envelope)
     except Exception as exc:
         logger.warning("A2A response on %s could not be wrapped: %s", request.endpoint_path, type(exc).__name__)
@@ -655,7 +709,13 @@ class A2AEndpointBridge:
             for chunk in chunks:
                 await send(chunk)
             return
-        new_status, new_body = _wrap_route_response(self._request, self._settings, status, raw_body)
+        new_status, new_body = _wrap_route_response(
+            self._request,
+            self._settings,
+            status,
+            raw_body,
+            retry_after=_retry_after_from_headers(start.get("headers", [])),
+        )
         new_start = dict(start)
         new_start["status"] = new_status
         headers = MutableHeaders(scope=new_start)
@@ -734,7 +794,13 @@ class A2AResponseBridge:
                 await self._send(chunk)
             return
 
-        new_status, new_body = _wrap_route_response(self._request, self._settings, status, raw_body)
+        new_status, new_body = _wrap_route_response(
+            self._request,
+            self._settings,
+            status,
+            raw_body,
+            retry_after=_retry_after_from_headers(start.get("headers", [])),
+        )
         new_start = dict(start)
         new_start["status"] = new_status
         headers = MutableHeaders(scope=new_start)

@@ -34,6 +34,7 @@ Environment:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import posixpath
 import re
@@ -66,6 +67,7 @@ load_dotenv(override=False)
 DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 DEFAULT_MAX_SESSION_SATS = 500
+MCP_USER_AGENT = "SatsForge-MCP/1.1.5"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
 _INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')
@@ -99,6 +101,31 @@ class PaymentRequiredError(RuntimeError):
 
 class ApiError(RuntimeError):
     """Raised for network failures or non-L402 error responses from the API."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: int | None = None,
+        retryable: bool = False,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.retryable = retryable
+        self.code = code
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "error": "api_error",
+            "message": str(self),
+            "status_code": self.status_code,
+            "retry_after": self.retry_after,
+            "retryable": self.retryable,
+            "code": self.code,
+        }
 
 
 class InvalidInputError(ValueError):
@@ -144,6 +171,60 @@ def _describe_error(response: httpx.Response) -> str:
     if text:
         return f"HTTP {response.status_code}: {text[:300]}"
     return f"HTTP {response.status_code}"
+
+
+def _parse_retry_after(response: httpx.Response) -> int | None:
+    raw = response.headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = int(float(text))
+    except ValueError:
+        return None
+    return max(0, seconds)
+
+
+def _api_error_for_response(response: httpx.Response, prefix: str = "API request failed") -> ApiError:
+    status = int(response.status_code)
+    data = _safe_json_object(response) or {}
+    code = data.get("error") if isinstance(data.get("error"), str) else None
+    if status in (429, 503):
+        retry_after = _parse_retry_after(response)
+        if retry_after is None:
+            for key in ("retry_after", "retry_after_seconds"):
+                candidate = data.get(key)
+                if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                    retry_after = max(0, int(candidate))
+                    break
+                if isinstance(candidate, str) and candidate.strip().isdigit():
+                    retry_after = max(0, int(candidate.strip()))
+                    break
+        message = data.get("message") if isinstance(data.get("message"), str) else None
+        text = f"{prefix} with HTTP {status}"
+        if code:
+            text += f" ({code})"
+        if message:
+            text += f": {message}"
+        if retry_after is not None:
+            text += f" (retry_after={retry_after}, retryable=true). Retry after {retry_after} seconds."
+        else:
+            text += " (retry_after=unknown, retryable=true). The API is temporarily rate-limited or unavailable; retry later."
+        return ApiError(
+            text,
+            status_code=status,
+            retry_after=retry_after,
+            retryable=True,
+            code=code,
+        )
+    return ApiError(
+        f"{prefix} with {_describe_error(response)}.",
+        status_code=status,
+        retryable=status >= 500,
+        code=code,
+    )
 
 
 def _catalog_spec_for_path(path: str | None) -> Any:
@@ -259,6 +340,7 @@ class L402Client:
         self.invoice_payer = invoice_payer
         self.timeout = float(timeout)
         self._transport = transport
+        self._client: httpx.AsyncClient | None = None
 
     @staticmethod
     def _parse_prepaid_authorization(value: str | None) -> str | None:
@@ -289,13 +371,24 @@ class L402Client:
         self.session_tracker.reset()
 
     def _http_client(self) -> httpx.AsyncClient:
-        kwargs: dict[str, Any] = {
-            "timeout": httpx.Timeout(self.timeout, connect=10.0),
-            "follow_redirects": False,
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.AsyncClient(**kwargs)
+        """Return the session's single persistent HTTP client."""
+        if self._client is None or self._client.is_closed:
+            kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(self.timeout, connect=10.0),
+                "follow_redirects": False,
+                "trust_env": False,
+                "headers": {"User-Agent": MCP_USER_AGENT, "Accept": "application/json"},
+            }
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def _obtain_preimage(self, challenge: dict[str, Any], *, path: str | None = None) -> str:
         if challenge["demo_mode"]:
@@ -411,62 +504,68 @@ class L402Client:
         request_headers = {"Accept": "application/json"}
         if self.prepaid_authorization:
             request_headers["Authorization"] = self.prepaid_authorization
-        async with self._http_client() as client:
-            try:
-                response = await client.post(url, json=payload, headers=request_headers)
-            except httpx.HTTPError as exc:
-                raise ApiError(f"Could not reach the API at {self.base_url} ({type(exc).__name__}).") from exc
+        client = self._http_client()
+        try:
+            response = await client.post(url, json=payload, headers=request_headers)
+        except httpx.HTTPError as exc:
+            raise ApiError(
+                f"Could not reach the API at {self.base_url} ({type(exc).__name__}).",
+                retryable=True,
+            ) from exc
 
-            if response.status_code == 200:
-                data = _safe_json_object(response)
-                if data is None:
-                    raise ApiError("The API returned HTTP 200 with a non-JSON body.")
-                return data
-            if response.status_code not in (401, 402):
-                raise ApiError(f"API request failed with {_describe_error(response)}.")
+        if response.status_code == 200:
+            data = _safe_json_object(response)
+            if data is None:
+                raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+            return data
+        if response.status_code not in (401, 402):
+            raise _api_error_for_response(response)
 
-            if self.prepaid_authorization:
-                detail = _safe_json_object(response) or {}
-                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
-                    "unauthorized" if response.status_code == 401 else "payment_required"
-                )
-                raise PaymentRequiredError(
-                    f"Prepaid L402 token was not accepted (reason: {reason}). Buy a new balance at /topup "
-                    "and update L402_MCP_AUTHORIZATION."
-                )
+        if self.prepaid_authorization:
+            detail = _safe_json_object(response) or {}
+            reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
+                "unauthorized" if response.status_code == 401 else "payment_required"
+            )
+            raise PaymentRequiredError(
+                f"Prepaid L402 token was not accepted (reason: {reason}). Buy a new balance at /topup "
+                "and update L402_MCP_AUTHORIZATION."
+            )
 
-            challenge = _extract_challenge(response)
-            preimage = await self._obtain_preimage(challenge, path=path)
+        challenge = _extract_challenge(response)
+        preimage = await self._obtain_preimage(challenge, path=path)
 
-            try:
-                retry = await client.post(
-                    url,
-                    json=payload,
-                    headers={
-                        "Accept": "application/json",
-                        "Authorization": f"L402 {challenge['macaroon']}:{preimage}",
-                    },
-                )
-            except httpx.HTTPError as exc:
-                raise ApiError(f"Could not reach the API at {self.base_url} ({type(exc).__name__}).") from exc
+        try:
+            retry = await client.post(
+                url,
+                json=payload,
+                headers={
+                    "Accept": "application/json",
+                    "Authorization": f"L402 {challenge['macaroon']}:{preimage}",
+                },
+            )
+        except httpx.HTTPError as exc:
+            raise ApiError(
+                f"Could not reach the API at {self.base_url} ({type(exc).__name__}).",
+                retryable=True,
+            ) from exc
 
-            if retry.status_code == 200:
-                data = _safe_json_object(retry)
-                if data is None:
-                    raise ApiError("The API returned HTTP 200 with a non-JSON body.")
-                return data
-            if retry.status_code in (401, 402):
-                detail = _safe_json_object(retry) or {}
-                reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
-                    "unauthorized" if retry.status_code == 401 else "payment_required"
-                )
-                hint = ""
-                if reason == "token_already_used" or retry.status_code == 401:
-                    hint = " The token is invalid, expired, or already redeemed; call the tool again to request a new challenge."
-                raise PaymentRequiredError(
-                    f"The API did not accept the L402 payment (reason: {reason}).{hint}"
-                )
-            raise ApiError(f"Paid request failed with {_describe_error(retry)}.")
+        if retry.status_code == 200:
+            data = _safe_json_object(retry)
+            if data is None:
+                raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+            return data
+        if retry.status_code in (401, 402):
+            detail = _safe_json_object(retry) or {}
+            reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
+                "unauthorized" if retry.status_code == 401 else "payment_required"
+            )
+            hint = ""
+            if reason == "token_already_used" or retry.status_code == 401:
+                hint = " The token is invalid, expired, or already redeemed; call the tool again to request a new challenge."
+            raise PaymentRequiredError(
+                f"The API did not accept the L402 payment (reason: {reason}).{hint}"
+            )
+        raise _api_error_for_response(retry, prefix="Paid request failed")
 
 
 mcp = MCPServer(
@@ -488,12 +587,27 @@ mcp = MCPServer(
 )
 
 
+_SESSION_CLIENT: L402Client | None = None
+
+
 async def _call_paid(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Call a paid endpoint and convert expected failures into tool errors the agent can read."""
+    global _SESSION_CLIENT
     try:
-        return await L402Client(session_tracker=_SESSION_TRACKER).post_paid(path, payload)
+        if _SESSION_CLIENT is None:
+            _SESSION_CLIENT = L402Client(session_tracker=_SESSION_TRACKER)
+        return await _SESSION_CLIENT.post_paid(path, payload)
     except (InvalidInputError, PaymentRequiredError, ApiError) as exc:
         raise ToolError(str(exc)) from exc
+
+
+async def close_mcp_session() -> None:
+    """Close the persistent HTTP client for the MCP session."""
+    global _SESSION_CLIENT
+    client = _SESSION_CLIENT
+    _SESSION_CLIENT = None
+    if client is not None:
+        await client.aclose()
 
 
 @mcp.tool()
@@ -552,7 +666,14 @@ async def dns_ssl_audit(domain: str) -> dict[str, Any]:
 
 
 def main() -> None:
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        if _SESSION_CLIENT is not None:
+            try:
+                asyncio.run(close_mcp_session())
+            except RuntimeError:
+                pass
 
 
 if __name__ == "__main__":

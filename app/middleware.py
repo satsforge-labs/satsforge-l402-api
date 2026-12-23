@@ -54,6 +54,7 @@ from .http_guards import (
     normalize_client_ip,
 )
 from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
+from .lightning import FallbackLightningBackend
 from .models import TopupRequest
 from .request_validation import (
     DuplicateJSONKeyError,
@@ -370,16 +371,6 @@ def _registrable_domain(host: str) -> str:
     return last_two
 
 
-class _PrepaidGate:
-    """Per-payment in-process concurrency gate for prepaid tokens."""
-
-    __slots__ = ("semaphore", "users")
-
-    def __init__(self) -> None:
-        self.semaphore = asyncio.Semaphore(2)
-        self.users = 0
-
-
 class L402Middleware:
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
@@ -397,13 +388,8 @@ class L402Middleware:
         self._service = service
         self._store = store
         self._converter = converter
-        self._invoice_lock = asyncio.Lock()
-        # In-process coalescing only; all invoice quotas and pending slots live in SQLite.
-        self._inflight_invoices: dict[tuple[str, str, int, str], asyncio.Event] = {}
-        # Bounded in-process gates: prepaid tokens run at most two handlers per payment_id
-        # and a single-use payment_id is rejected while another request still owns it.
-        self._prepaid_gates: dict[str, _PrepaidGate] = {}
-        self._single_use_active: set[str] = set()
+        # All invoice coalescing, token reservations and prepaid holds live in SQLite,
+        # so multiple API workers and replicas coordinate without in-process state.
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -595,7 +581,14 @@ class L402Middleware:
             kind=kind,
             invoice_expires_at=invoice_expires_at if kind == "prepaid" else None,
             invoice_expires_in_seconds=max(1, invoice_expires_at - now_epoch) if kind == "prepaid" else None,
+            provider=str(record.get("provider") or ""),
         )
+
+    async def _record_metric_safely(self, metric: str, endpoint: str) -> None:
+        try:
+            await asyncio.to_thread(self._store.record_metric, metric, endpoint)
+        except StateStoreError as exc:
+            logger.warning("Could not record the %s metric: %s", metric, exc)
 
     async def _issue_challenge(
         self,
@@ -617,54 +610,63 @@ class L402Middleware:
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
         )
-        pending_key = normalize_client_ip(client_ip) or client_ip
         is_prepaid = spec.kind == "prepaid"
         amount = int(amount_sats or 0) if is_prepaid else spec.price_sats
         kind = "prepaid" if is_prepaid else "single"
-        flight_key = (pending_key, spec.path, amount, kind)
         reused = False
         challenge: PaymentChallenge | None = None
-        my_event: asyncio.Event | None = None
         pending_id: str | None = None
+        quota_limits = {
+            "max_open": settings.max_open_invoices_per_ip,
+            "max_per_ip_hour": settings.max_invoices_per_ip_per_hour,
+            "max_global_hour": settings.max_invoices_global_per_hour,
+            "global_burst": settings.max_invoices_global_burst,
+            "global_refill_per_hour": settings.max_invoices_global_per_hour,
+        }
+        loop = asyncio.get_running_loop()
+        wait_deadline = loop.time() + 25.0
         try:
-            while challenge is None:
-                wait_event: asyncio.Event | None = None
-                denial_retry: int | None = None
-                claimed = False
-                async with self._invoice_lock:
-                    # Coalesce simultaneous identical requests inside this worker onto one
-                    # Lightning invoice. Slot reservation itself is atomic in SQLite.
-                    wait_event = self._inflight_invoices.get(flight_key)
-                    if wait_event is None:
-                        slot = await asyncio.to_thread(
-                            self._store.reserve_invoice_slot,
-                            client_ip=client_ip,
-                            endpoint=spec.path,
-                            amount_sats=amount,
-                            kind=kind,
-                            max_open=settings.max_open_invoices_per_ip,
-                            max_per_ip_hour=settings.max_invoices_per_ip_per_hour,
-                            max_global_hour=settings.max_invoices_global_per_hour,
-                            global_burst=settings.max_invoices_global_burst,
-                            global_refill_per_hour=settings.max_invoices_global_per_hour,
-                        )
-                        if not slot.allowed:
-                            denial_retry = slot.retry_after
-                        elif slot.challenge is not None:
-                            challenge = self._challenge_from_record(slot.challenge, self._service.now())
-                            reused = True
-                        else:
-                            pending_id = slot.pending_id
-                            my_event = asyncio.Event()
-                            self._inflight_invoices[flight_key] = my_event
-                            claimed = True
-                if denial_retry is not None:
-                    await self._send_invoice_limited(scope, receive, send, denial_retry)
+            while challenge is None and pending_id is None:
+                slot = await asyncio.to_thread(
+                    self._store.reserve_invoice_slot,
+                    client_ip=client_ip,
+                    endpoint=spec.path,
+                    amount_sats=amount,
+                    kind=kind,
+                    **quota_limits,
+                )
+                if not slot.allowed:
+                    await self._send_invoice_limited(scope, receive, send, slot.retry_after)
                     return
-                if claimed:
+                if slot.challenge is not None:
+                    challenge = self._challenge_from_record(slot.challenge, self._service.now())
+                    reused = True
                     break
-                if wait_event is not None:
-                    await wait_event.wait()
+                if slot.pending_id is not None:
+                    pending_id = slot.pending_id
+                    break
+                if slot.wait_pending:
+                    # Another worker (in this or another process) owns the pending slot.
+                    if loop.time() >= wait_deadline:
+                        await self._send_unavailable(
+                            scope,
+                            receive,
+                            send,
+                            "invoice_in_progress",
+                            "Another request is still creating this invoice. Try again shortly.",
+                            retry_after=5,
+                        )
+                        return
+                    await asyncio.sleep(0.1)
+                    continue
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "invoice_slot_unavailable",
+                    "The invoice slot could not be reserved. Try again shortly.",
+                )
+                return
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -676,9 +678,7 @@ class L402Middleware:
             )
             return
 
-        if challenge is None:
-            if my_event is None:  # pragma: no cover - loop only breaks with one or the other
-                raise RuntimeError("invoice single-flight state was not reserved")
+        if challenge is None and pending_id is not None:
             lightning_error: LightningError | None = None
             try:
                 if is_prepaid:
@@ -687,7 +687,7 @@ class L402Middleware:
                     challenge = await self._service.create_challenge(spec)
                 payment_id = self._payment_id_from_macaroon(challenge.macaroon)
                 try:
-                    await asyncio.to_thread(
+                    saved = await asyncio.to_thread(
                         self._store.save_challenge,
                         {
                             "payment_id": payment_id or f"unknown-{challenge.payment_hash}",
@@ -700,27 +700,46 @@ class L402Middleware:
                             "payment_hash": challenge.payment_hash,
                             "expires_at": challenge.expires_at,
                             "invoice_expires_at": challenge.invoice_expires_at or challenge.expires_at,
+                            "provider": challenge.provider,
                         },
                         pending_id=pending_id,
+                        **quota_limits,
                     )
                 except StateStoreError as exc:
                     logger.warning("Could not persist the invoice challenge: %s", exc)
                     await self._delete_challenge_safely(pending_id)
+                    await self._send_unavailable(
+                        scope,
+                        receive,
+                        send,
+                        "state_store_unavailable",
+                        "The invoice challenge could not be recorded. Try again shortly.",
+                    )
+                    return
+                if not saved:
+                    # Never return HTTP 402 with an invoice that is not stored.
+                    logger.warning("Invoice challenge was not stored for %s; quota full.", spec.path)
+                    await self._delete_challenge_safely(pending_id)
+                    await self._send_invoice_limited(scope, receive, send, 30)
+                    return
+                provider_label = (
+                    str(challenge.provider or "").strip()
+                    or str(getattr(self._service.backend, "provider_name", "") or "").strip()
+                )
+                if provider_label:
+                    await self._record_metric_safely("provider_invoice", provider_label)
+                    backend = self._service.backend
+                    if isinstance(backend, FallbackLightningBackend) and provider_label != str(
+                        getattr(backend, "provider_name", "") or ""
+                    ):
+                        await self._record_metric_safely("provider_fallback", provider_label)
                 if is_prepaid:
-                    try:
-                        await asyncio.to_thread(self._store.record_metric, "topup_invoice", TOPUP_PATH)
-                    except StateStoreError as exc:
-                        logger.warning("Could not record the top-up invoice metric: %s", exc)
+                    await self._record_metric_safely("topup_invoice", TOPUP_PATH)
             except LightningError as exc:
                 lightning_error = exc
             except BaseException:
                 await self._delete_challenge_safely(pending_id)
                 raise
-            finally:
-                async with self._invoice_lock:
-                    if self._inflight_invoices.get(flight_key) is my_event:
-                        self._inflight_invoices.pop(flight_key, None)
-                my_event.set()
             if lightning_error is not None:
                 await self._delete_challenge_safely(pending_id)
                 logger.error("Lightning invoice creation failed on %s: %s", spec.path, lightning_error)
@@ -734,10 +753,16 @@ class L402Middleware:
                     retry_after=getattr(lightning_error, "retry_after_seconds", None) or 5,
                 )
                 return
-        try:
-            await asyncio.to_thread(self._store.record_metric, "challenge_402", spec.path)
-        except StateStoreError as exc:
-            logger.warning("Could not record the 402 metric: %s", exc)
+        if challenge is None:  # pragma: no cover - defensive
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "invoice_unavailable",
+                "Could not prepare a Lightning invoice. Try again shortly.",
+            )
+            return
+        await self._record_metric_safely("challenge_402", spec.path)
 
         scope["l402_auth"] = "none"
         scope["l402_context"] = f"challenge:{reason}"
@@ -1271,29 +1296,10 @@ class L402Middleware:
         if not token.valid:
             await self._send_unauthorized(scope, receive, send)
             return
-        payment_id = token.payment_id or ""
         if token.kind == "prepaid":
-            gate = self._prepaid_gates.get(payment_id)
-            if gate is None:
-                gate = _PrepaidGate()
-                self._prepaid_gates[payment_id] = gate
-            gate.users += 1
-            try:
-                async with gate.semaphore:
-                    await self._handle_prepaid_paid(scope, receive, send, spec, token)
-            finally:
-                gate.users -= 1
-                if gate.users == 0 and self._prepaid_gates.get(payment_id) is gate:
-                    self._prepaid_gates.pop(payment_id, None)
+            await self._handle_prepaid_paid(scope, receive, send, spec, token)
             return
-        if payment_id in self._single_use_active:
-            await self._send_unauthorized(scope, receive, send)
-            return
-        self._single_use_active.add(payment_id)
-        try:
-            await self._handle_single_use_paid(scope, receive, send, spec, token)
-        finally:
-            self._single_use_active.discard(payment_id)
+        await self._handle_single_use_paid(scope, receive, send, spec, token)
 
     async def _handle_single_use_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
@@ -1460,21 +1466,38 @@ class L402Middleware:
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
 
-        try:
-            reservation = await asyncio.to_thread(
-                self._store.reserve_prepaid_hold,
-                payment_id=payment_id,
-                endpoint=spec.path,
-                amount_sats=spec.price_sats,
-            )
-        except StateStoreError as exc:
-            logger.error("State store error on %s: %s", spec.path, exc)
+        loop = asyncio.get_running_loop()
+        wait_deadline = loop.time() + 60.0
+        while True:
+            try:
+                reservation = await asyncio.to_thread(
+                    self._store.reserve_prepaid_hold,
+                    payment_id=payment_id,
+                    endpoint=spec.path,
+                    amount_sats=spec.price_sats,
+                )
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "state_store_unavailable",
+                    "The prepaid balance could not be reserved. Try again shortly.",
+                )
+                return
+            if reservation.wait and loop.time() < wait_deadline:
+                await asyncio.sleep(0.02)
+                continue
+            break
+        if reservation.wait:
             await self._send_unavailable(
                 scope,
                 receive,
                 send,
-                "state_store_unavailable",
-                "The prepaid balance could not be reserved. Try again shortly.",
+                "prepaid_concurrency_limited",
+                "This prepaid token already has two calls in progress. Try again shortly.",
+                retry_after=1,
             )
             return
         if not reservation.allowed:

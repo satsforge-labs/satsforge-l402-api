@@ -1,4 +1,4 @@
-"""A2A (Agent2Agent) JSON-RPC 2.0 bridge: functional, L402 and Red Team tests."""
+"""A2A (Agent2Agent) JSON-RPC 2.0 bridge: functional, L402 and security tests."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from test_suite import (
     request_challenge,
 )
 
-A2A_HEADERS = {"User-Agent": "a2a-red-team-agent/1.0"}
+A2A_HEADERS = {"User-Agent": "a2a-client-agent/1.0"}
 SCRIPTING_HEADERS = {"User-Agent": "curl/8.0"}
 UNAUTHORIZED_BODY = {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
 

@@ -1,5 +1,5 @@
 {
-  "comment": "Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall not explicitly allowlisted. High-risk syscalls are deliberately NOT allowlisted and fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, name_to_handle_at, acct, quotactl, settimeofday, clock_settime, adjtimex, clock_adjtime, syslog, uselib, personality, sethostname, setdomainname. The includes.arches values use Docker's Go architecture names (amd64, x32); using SCMP_ARCH_* names there makes Docker silently drop the rule. clone and unshare are allowed only with masked flags for Chromium's user/PID/net namespaces; setns is allowed only with an exact nstype of CLONE_NEWUSER (268435456), CLONE_NEWPID (536870912) or CLONE_NEWNET (1073741824) and never nstype 0; clone3 returns ENOSYS (38) so glibc and Chromium fall back to the argument-filtered clone rules. socket() is limited to AF_UNIX, AF_INET and AF_INET6; AF_INET/AF_INET6 raw, packet (AF_PACKET) and other domains are denied, and socketpair() is limited to AF_UNIX. chroot remains allowed for Chromium's namespace sandbox inside its own user namespace; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled. ioctl() has no generic allow rule: only an explicit safe request allowlist (terminal size, pgrp, non-blocking and close-on-exec descriptor ioctls) is permitted; TIOCSTI (0x5412) and TIOCLINUX (0x541C) are explicitly denied with EPERM and every other ioctl request falls through to EPERM. prctl() allows only the safe option numbers used by glibc, Python and the Chromium sandbox.",
+  "comment": "Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall not explicitly allowlisted. High-risk syscalls are deliberately NOT allowlisted and fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, name_to_handle_at, acct, quotactl, settimeofday, clock_settime, adjtimex, clock_adjtime, syslog, uselib, personality, sethostname, setdomainname. The includes.arches values use Docker's Go architecture names (amd64, x32); using SCMP_ARCH_* names there makes Docker silently drop the rule. clone and unshare are allowed only with exact namespace target flags for Chromium's user/PID/net namespaces while the masked flag set includes CLONE_NEWTIME (0x80); setns is allowed only with an exact nstype of CLONE_NEWUSER (268435456), CLONE_NEWPID (536870912) or CLONE_NEWNET (1073741824) and never nstype 0; clone3 returns ENOSYS (38) so glibc and Chromium fall back to the argument-filtered clone rules. socket() is limited to AF_UNIX, AF_INET and AF_INET6; AF_INET/AF_INET6 raw, packet (AF_PACKET) and other domains are denied, and socketpair() is limited to AF_UNIX. chroot remains allowed for Chromium's namespace sandbox inside its own user namespace; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled. ioctl() has no generic allow rule: only an explicit safe request allowlist (terminal size, pgrp, non-blocking and close-on-exec descriptor ioctls) is permitted; TIOCSTI (0x5412) and TIOCLINUX (0x541C) are explicitly denied with EPERM and every other ioctl request falls through to EPERM. prctl() allows only the safe option numbers used by glibc, Python and the Chromium sandbox.",
   "defaultAction": "SCMP_ACT_ERRNO",
   "defaultErrnoRet": 1,
   "archMap": [
@@ -360,7 +360,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with no namespace flags (normal threads and processes).",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -368,7 +368,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWUSER only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -376,7 +376,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWPID only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -384,7 +384,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWNET only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -392,7 +392,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWUSER | CLONE_NEWPID.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -400,7 +400,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWUSER | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -408,7 +408,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWPID | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -416,7 +416,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "clone with CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -424,7 +424,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with no namespace flags.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -432,7 +432,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWUSER only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 268435456, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -440,7 +440,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWPID only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 536870912, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -448,7 +448,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWNET only.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1073741824, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -456,7 +456,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWUSER | CLONE_NEWPID.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 805306368, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -464,7 +464,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWUSER | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1342177280, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -472,7 +472,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWPID | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1610612736, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {
@@ -480,7 +480,7 @@
       "action": "SCMP_ACT_ALLOW",
       "comment": "unshare with CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET.",
       "args": [
-        {"index": 0, "value": 2114060288, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
+        {"index": 0, "value": 2114060416, "valueTwo": 1879048192, "op": "SCMP_CMP_MASKED_EQ"}
       ]
     },
     {

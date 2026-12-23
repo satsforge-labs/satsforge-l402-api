@@ -13,7 +13,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .ledger import derive_ledger_key, verify_chain_in_connection
+from .ledger import (
+    REVISION_META_KEY,
+    derive_ledger_key,
+    parse_revision_row,
+    resolve_ledger_material,
+    verify_database_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +91,7 @@ def run_recovery_drill(
     *,
     backups_dir: Path | None = None,
     ledger_secret: str | None = None,
+    ledger_previous_secrets: tuple[str, ...] | list[str] = (),
     now_fn: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Restore the newest backup into a temp directory and verify it end to end.
@@ -129,7 +136,18 @@ def run_recovery_drill(
                         errors.append(f"quick_check failed: {quick_row[0] if quick_row else 'no result'}")
                     counts = _table_counts(conn)
                     if quick_ok:
-                        result = verify_chain_in_connection(conn, derive_ledger_key(ledger_secret))
+                        primary_key = derive_ledger_key(ledger_secret)
+                        previous_keys = tuple(
+                            derive_ledger_key(secret) for secret in ledger_previous_secrets if secret
+                        )
+                        revision_raw = conn.execute(
+                            "SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)
+                        ).fetchone()
+                        revision = (
+                            parse_revision_row(revision_raw[0]) if revision_raw is not None else None
+                        )
+                        ledger_key = resolve_ledger_material(revision, primary_key, previous_keys)
+                        result, _revision = verify_database_snapshot(conn, ledger_key)
                         audit_ok = result.ok
                         if not result.ok:
                             detail = result.reason or "audit chain invalid"
@@ -163,6 +181,21 @@ def run_recovery_drill(
         "duration_ms": duration_ms,
     }
     return report
+
+
+def drill_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Compact, webhook-safe summary of one recovery drill report."""
+    return {
+        "ok": bool(report.get("ok")),
+        "checked_at": report.get("checked_at"),
+        "manifest_ok": bool(report.get("manifest_ok")),
+        "quick_check": bool(report.get("quick_check")),
+        "audit_chain": bool(report.get("audit_chain")),
+        "sha256": report.get("sha256"),
+        "duration_ms": report.get("duration_ms"),
+        "row_counts": dict(report.get("row_counts") or {}),
+        "errors": list(report.get("errors") or [])[:10],
+    }
 
 
 def format_drill_report(report: dict[str, Any]) -> str:

@@ -20,7 +20,7 @@ import dns.resolver
 from cryptography import x509
 from cryptography.x509.oid import ExtensionOID, NameOID
 
-from .errors import HostResolutionError, InvalidDomainError, SSRFBlockedError
+from .errors import HostResolutionError, InvalidDomainError, InvalidURLError, SSRFBlockedError, UpstreamTimeoutError
 from .html_utils import normalize_whitespace
 from .security import (
     BLOCKED_HOSTNAMES,
@@ -73,16 +73,21 @@ def validate_domain(raw: str) -> tuple[str, str]:
     if "." not in display:
         raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
 
-    if not display.isascii():
-        try:
-            checked = _to_ascii_hostname(display)
-        except Exception as exc:
-            raise InvalidDomainError("The domain name uses mixed scripts or an invalid IDN encoding.") from exc
-        _ = checked
     try:
-        ascii_domain = display.encode("idna").decode("ascii").lower().rstrip(".")
+        ascii_preview = display.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError as exc:
         raise InvalidDomainError("The domain name is not valid.") from exc
+    preview_labels = ascii_preview.split(".")
+    if all(label.isdigit() for label in preview_labels) or preview_labels[-1].isdigit():
+        raise InvalidDomainError("IP addresses and numeric-only hostnames are not accepted; provide a domain name.")
+    try:
+        # Always apply the same hostname policy as validate_target(), including for
+        # already-ASCII labels such as xn--... punycode homographs.
+        ascii_domain = _to_ascii_hostname(display)
+    except SSRFBlockedError:
+        raise
+    except InvalidURLError as exc:
+        raise InvalidDomainError(str(exc)) from exc
     if not ascii_domain or len(ascii_domain) > 253:
         raise InvalidDomainError("The domain is too long (maximum 253 characters).")
     if ascii_domain in BLOCKED_HOSTNAMES or ascii_domain.endswith(BLOCKED_SUFFIXES):
@@ -691,11 +696,13 @@ class DnsSslAuditor:
         resolver: SafeResolver | None = None,
         tls_probe: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         tls_timeout_seconds: float = 8.0,
+        audit_timeout_seconds: float = 12.0,
     ) -> None:
         self._dns = dns_client or SystemDnsClient()
         self._resolver = resolver or SafeResolver(timeout=5.0)
         self._tls_probe = tls_probe
         self._tls_timeout = float(tls_timeout_seconds)
+        self._audit_timeout = float(audit_timeout_seconds)
 
     def close(self) -> None:
         """Close the shared resolver pool used for TLS probes."""
@@ -714,6 +721,16 @@ class DnsSslAuditor:
         return result
 
     async def audit(self, domain_input: str) -> dict[str, Any]:
+        """Run the complete DNS/TLS audit inside one hard total deadline."""
+        try:
+            async with asyncio.timeout(self._audit_timeout):
+                return await self._audit(domain_input)
+        except TimeoutError as exc:
+            raise UpstreamTimeoutError(
+                "The DNS and TLS audit did not finish within its total deadline."
+            ) from exc
+
+    async def _audit(self, domain_input: str) -> dict[str, Any]:
         display_domain, ascii_domain = validate_domain(domain_input)
         now = datetime.now(timezone.utc)
 

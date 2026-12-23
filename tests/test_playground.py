@@ -276,7 +276,7 @@ def test_playground_copy_reflects_disabled_free_tier(tmp_path: Path) -> None:
     assert '"price": 5' in script and '"price": 15' in script
 
 
-def test_playground_dom_harness_click_success_402_snippets_and_race(tmp_path: Path) -> None:
+def test_playground_dom_harness_click_success_402_polling_backoff_404_and_race(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not installed; the optional browser DOM harness cannot run here.")

@@ -270,6 +270,41 @@ class RateLimitResult:
     reset_after_seconds: float
 
 
+STATIC_READ_PATHS = frozenset(
+    {
+        "/",
+        "/topup",
+        "/playground",
+        "/about",
+        "/economics",
+        "/terms",
+        "/privacy",
+        "/legal",
+        "/pricing",
+        "/api/pricing",
+        "/favicon.ico",
+        "/robots.txt",
+        "/sitemap.xml",
+        "/llms.txt",
+        "/mcp.json",
+        "/.mcp.json",
+        "/.well-known/agent.json",
+        "/.well-known/agent-card.json",
+        "/.well-known/mcp/server-card.json",
+        "/.well-known/l402",
+        "/.well-known/x402",
+        "/.well-known/l402.json",
+        "/.well-known/x402.json",
+        "/topup/qr.svg",
+        "/topup/status",
+        "/openapi.json",
+        "/docs",
+        "/redoc",
+    }
+)
+READ_RATE_LIMIT_REQUESTS = 600
+
+
 class SqliteRateLimiter:
     """Shared sliding-window limiter backed by the SQLite WAL state store.
 
@@ -277,17 +312,28 @@ class SqliteRateLimiter:
     so a rate limit cannot be bypassed by scaling out or restarting the API.
     """
 
-    def __init__(self, store: Any, limit: int, window_seconds: int) -> None:
+    def __init__(
+        self, store: Any, limit: int, window_seconds: int, *, bucket_prefix: str = "burst"
+    ) -> None:
         self._store = store
         self._limit = int(limit)
         self._window = float(window_seconds)
+        self._bucket_prefix = bucket_prefix
 
-    async def check(self, key: str) -> RateLimitResult:
+    async def check(
+        self,
+        key: str,
+        *,
+        limit: int | None = None,
+        window_seconds: int | float | None = None,
+    ) -> RateLimitResult:
+        actual_limit = self._limit if limit is None else int(limit)
+        actual_window = self._window if window_seconds is None else float(window_seconds)
         return await asyncio.to_thread(
             self._store.check_rate_limit,
-            f"burst:{key}",
-            limit=self._limit,
-            window_seconds=self._window,
+            f"{self._bucket_prefix}:{key}",
+            limit=actual_limit,
+            window_seconds=actual_window,
         )
 
 
@@ -343,9 +389,11 @@ class RateLimitMiddleware:
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
         trusted_proxy_ips: str | None = None,
+        read_limiter: Any | None = None,
     ) -> None:
         self.app = app
         self._limiter = limiter
+        self._read_limiter = read_limiter
         self._store = store
         self._trust_proxy_headers = trust_proxy_headers
         self._trusted_proxy_header = trusted_proxy_header
@@ -406,7 +454,16 @@ class RateLimitMiddleware:
                         headers={"Retry-After": str(retry_after)},
                     )
                     return
-            result = await self._limiter.check(client_ip)
+            status_lookup = method == "GET" and path == "/topup/status"
+            if status_lookup:
+                # /topup/status has its own bucket per (network, payment_hash) in
+                # TopupStatusService (15/min), independent of the general API bucket.
+                result = None
+            elif method in ("GET", "HEAD") and path in STATIC_READ_PATHS:
+                check_limiter = self._read_limiter or self._limiter
+                result = await check_limiter.check(client_ip)
+            else:
+                result = await self._limiter.check(client_ip)
         except StateStoreError:
             logger.warning("Rate limit state store unavailable; returning 503.")
             await _send_json(
@@ -418,26 +475,28 @@ class RateLimitMiddleware:
                 headers={"Retry-After": "5"},
             )
             return
-        rate_headers = {
-            "X-RateLimit-Limit": str(result.limit),
-            "X-RateLimit-Remaining": str(result.remaining),
-            "X-RateLimit-Reset": str(max(1, math.ceil(result.reset_after_seconds))),
-        }
-        if not result.allowed:
-            retry_after = max(1, math.ceil(result.retry_after_seconds))
-            await _send_json(
-                scope,
-                receive,
-                send,
-                429,
-                {
-                    "error": "rate_limit_exceeded",
-                    "message": "Too many requests from this IP address. Retry later.",
-                    "retry_after_seconds": retry_after,
-                },
-                headers={**rate_headers, "Retry-After": str(retry_after)},
-            )
-            return
+        rate_headers: dict[str, str] = {}
+        if result is not None:
+            rate_headers = {
+                "X-RateLimit-Limit": str(result.limit),
+                "X-RateLimit-Remaining": str(result.remaining),
+                "X-RateLimit-Reset": str(max(1, math.ceil(result.reset_after_seconds))),
+            }
+            if not result.allowed:
+                retry_after = max(1, math.ceil(result.retry_after_seconds))
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    429,
+                    {
+                        "error": "rate_limit_exceeded",
+                        "message": "Too many requests from this IP address. Retry later.",
+                        "retry_after_seconds": retry_after,
+                    },
+                    headers={**rate_headers, "Retry-After": str(retry_after)},
+                )
+                return
 
         status_holder = {"status": 0}
 

@@ -100,6 +100,7 @@ from .http_guards import (
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
+    READ_RATE_LIMIT_REQUESTS,
     RequestLogMiddleware,
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
@@ -121,7 +122,9 @@ BACKUP_INTERVAL_SECONDS = 6 * 3600.0
 INTEGRITY_INTERVAL_SECONDS = 60.0
 QUICK_CHECK_INTERVAL_SECONDS = 600.0
 FUNNEL_CACHE_TTL_SECONDS = 20.0
-HOT_BACKUP_KEEP = 14
+HOT_BACKUP_KEEP = 50
+LEADER_LEASE_TTL_SECONDS = 30.0
+LEADER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 from .middleware import L402Middleware
 from .models import (
@@ -141,7 +144,7 @@ from .models import (
 )
 from .alerts import AlertNotifier
 from .badge import BADGE_CSP, build_sustainability_svg
-from .drill import run_recovery_drill
+from .drill import drill_summary, run_recovery_drill
 from .remote_renderer import RemoteRenderer
 from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
@@ -279,6 +282,12 @@ def create_app(
 
     l402_service = L402Service(settings, backend, now_fn=now_fn)
     limiter = SqliteRateLimiter(store, settings.rate_limit_requests, settings.rate_limit_window_seconds)
+    read_limiter = SqliteRateLimiter(
+        store,
+        max(settings.rate_limit_requests, READ_RATE_LIMIT_REQUESTS),
+        settings.rate_limit_window_seconds,
+        bucket_prefix="read",
+    )
     topup_status_service = TopupStatusService(store, backend, alert_callback=notifier.emit)
 
     @asynccontextmanager
@@ -299,14 +308,27 @@ def create_app(
                 "Startup integrity verification failed (%s); /healthz will report 503.",
                 integrity.get("reason"),
             )
+        lease_owner = f"worker-{uuid.uuid4().hex}"
+        lease_state = {"active": False}
         try:
-            await asyncio.to_thread(store.run_maintenance)
+            lease_state["active"] = bool(
+                await asyncio.to_thread(
+                    store.try_acquire_leader_lease, lease_owner, LEADER_LEASE_TTL_SECONDS
+                )
+            )
         except StateStoreError as exc:
-            logger.warning("Transient data cleanup and maintenance failed on startup: %s", exc)
-        try:
-            await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
-        except StateStoreError as exc:
-            logger.warning("Startup SQLite hot backup failed: %s", exc)
+            logger.warning("Could not acquire the leader lease on startup: %s", exc)
+        if lease_state["active"]:
+            try:
+                await asyncio.to_thread(store.run_maintenance)
+            except StateStoreError as exc:
+                logger.warning("Transient data cleanup and maintenance failed on startup: %s", exc)
+            try:
+                await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
+            except StateStoreError as exc:
+                logger.warning("Startup SQLite hot backup failed: %s", exc)
+        else:
+            logger.info("Another worker holds the maintenance leader lease; skipping startup maintenance and backup.")
         if settings.demo_mode:
             logger.warning(
                 "DEMO_MODE is enabled: payments are simulated with a fixed test preimage; no real sats are collected."
@@ -341,10 +363,30 @@ def create_app(
                 store.goal_eur,
             )
 
+        async def _leader_heartbeat() -> None:
+            while True:
+                await asyncio.sleep(LEADER_HEARTBEAT_INTERVAL_SECONDS)
+                try:
+                    lease_state["active"] = bool(
+                        await asyncio.to_thread(
+                            store.try_acquire_leader_lease,
+                            lease_owner,
+                            LEADER_LEASE_TTL_SECONDS,
+                        )
+                    )
+                except StateStoreError as exc:
+                    logger.warning("Leader lease renewal failed: %s", exc)
+                    lease_state["active"] = False
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Leader lease renewal error: %s", type(exc).__name__)
+                    lease_state["active"] = False
+
         async def _integrity_loop() -> None:
             last_quick_check = time.monotonic()
             while True:
                 await asyncio.sleep(INTEGRITY_INTERVAL_SECONDS)
+                if not lease_state["active"]:
+                    continue
                 try:
                     now_mono = time.monotonic()
                     include_quick = (now_mono - last_quick_check) >= QUICK_CHECK_INTERVAL_SECONDS
@@ -365,6 +407,8 @@ def create_app(
         async def _maintenance_loop() -> None:
             while True:
                 await asyncio.sleep(TRANSIENT_CLEANUP_INTERVAL_SECONDS)
+                if not lease_state["active"]:
+                    continue
                 try:
                     await asyncio.to_thread(store.run_maintenance)
                 except StateStoreError as exc:
@@ -375,6 +419,8 @@ def create_app(
         async def _backup_loop() -> None:
             while True:
                 await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
+                if not lease_state["active"]:
+                    continue
                 try:
                     await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
                 except StateStoreError as exc:
@@ -389,13 +435,39 @@ def create_app(
                         settings.state_db_path,
                         backups_dir=settings.state_db_path.parent / "backups",
                         ledger_secret=settings.l402_secret_key.get_secret_value(),
+                        ledger_previous_secrets=tuple(
+                            key
+                            for key in str(getattr(settings, "l402_previous_secret_keys", "") or "").split(",")
+                            if key
+                        ),
                     )
+                    summary = drill_summary(drill)
                     if not drill.get("ok"):
                         logger.error("Periodic SQLite recovery drill failed: %s", drill.get("errors"))
+                        notifier.emit(
+                            "recovery_drill_failed",
+                            "The periodic SQLite recovery drill failed.",
+                            {
+                                "errors": drill.get("errors", []),
+                                "backup": drill.get("backup"),
+                                "drill_summary": summary,
+                            },
+                        )
+                    elif float(drill.get("duration_ms", 0.0)) > 1000.0:
+                        notifier.emit(
+                            "slow_operation",
+                            "The periodic SQLite recovery drill exceeded its threshold.",
+                            {
+                                "operation": "recovery_drill",
+                                "duration_ms": drill.get("duration_ms"),
+                                "drill_summary": summary,
+                            },
+                        )
                 except Exception as exc:  # pragma: no cover - defensive background task
                     logger.warning("Periodic SQLite recovery drill error: %s", type(exc).__name__)
 
         background_tasks = [
+            asyncio.create_task(_leader_heartbeat()),
             asyncio.create_task(_integrity_loop()),
             asyncio.create_task(_maintenance_loop()),
             asyncio.create_task(_backup_loop()),
@@ -406,6 +478,8 @@ def create_app(
             for task in background_tasks:
                 task.cancel()
             await asyncio.gather(*background_tasks, return_exceptions=True)
+            with suppress(Exception):
+                await asyncio.to_thread(store.release_leader_lease, lease_owner)
             await _close_component(fetcher)
             await _close_component(backend)
             await _close_component(auditor)
@@ -449,6 +523,7 @@ def create_app(
     app.state.search = search_service
     app.state.l402 = l402_service
     app.state.rate_limiter = limiter
+    app.state.read_rate_limiter = read_limiter
     app.state.notifier = notifier
     app.state.topup_status = topup_status_service
 
@@ -1253,6 +1328,7 @@ def create_app(
     app.add_middleware(
         RateLimitMiddleware,
         limiter=limiter,
+        read_limiter=read_limiter,
         store=store,
         trust_proxy_headers=settings.trust_proxy_headers,
         trusted_proxy_header=settings.trusted_proxy_header,

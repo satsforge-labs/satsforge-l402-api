@@ -69,8 +69,11 @@ def build_revenue_digest(
         },
         "revenue_share_by_endpoint": dict(report["revenue_share_by_endpoint"]),
     }
+    provider_distribution = report.get("provider_distribution")
+    if isinstance(provider_distribution, dict) and provider_distribution:
+        total_block["provider_distribution"] = dict(provider_distribution)
     goal_exceeded = bool(report["goal_exceeded"])
-    return {
+    digest: dict[str, Any] = {
         "window_hours": 24,
         "last_24h": digest_block(
             events_24h, last_revenue, revenue_24h_by_endpoint, float(report["eur_rate"])
@@ -93,6 +96,9 @@ def build_revenue_digest(
         },
         "accounting": dict(accounting or {}),
     }
+    if isinstance(provider_distribution, dict) and provider_distribution:
+        digest["provider_distribution"] = dict(provider_distribution)
+    return digest
 
 
 def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dict[str, Any]:

@@ -203,12 +203,12 @@ def openapi_description(settings: Settings) -> str:
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
         "`X-L402-Balance-Remaining`. A prepaid macaroon expires 12 months after the last activity; "
-        "activation and every successful prepaid charge renew the expiry. "
+        "activation and every successful prepaid charge renew the expiry. At most two concurrent calls per prepaid macaroon run across workers through SQLite holds, and `GET /topup/status` shares a DB cache and lock with a 15/min bucket per (network, payment_hash). "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
         f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
         "client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one; "
         "invoice slots are reserved atomically in SQLite before the Lightning call, pending slots older than "
-        "30 seconds are purged and failed invoice creation removes its slot. Invoice creation is limited to "
+        "30 seconds are purged and failed invoice creation removes its slot; invoice creation has a 20-second total budget and HTTP 402 is never returned unless the challenge was stored. Invoice creation is limited to "
         f"{settings.max_open_invoices_per_ip} open invoices per client network, "
         f"{settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and "
         f"a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, "
@@ -238,7 +238,7 @@ def openapi_description(settings: Settings) -> str:
         "revenue, so unspent prepaid top-ups do not count. When realized revenue exceeds it, the API logs a "
         "milestone line and adds the header `X-Revenue-Milestone` to the response that crossed the goal. "
         "Run `python -m app.revenue` "
-        "for a CLI report in sats and euro, or `python -m app.revenue --digest` for a 24-hour and total digest.\n\n"
+        "for a CLI report in sats and euro, or `python -m app.revenue --digest` for a 24-hour and total digest. Use `python -m app.revenue --rekey-ledger` to re-sign the ledger with the current primary key after rotation, and `--verify`, `--integrity` or `--drill` for chain, status and backup verification.\n\n"
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
         f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
@@ -265,7 +265,7 @@ def openapi_description(settings: Settings) -> str:
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
         "link-local, reserved and NAT64 IPv6 addresses are blocked before every request and on every redirect "
         "(DNS pinning prevents rebinding). The whole fetch (DNS, connect, redirects and body) has a hard "
-        "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline and a 1.5 MB input "
+        "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline, a 300 second lifetime CPU backstop, a 3.5 second per-task CPU timer and a 1.5 MB input "
         "cap. The fetch and search endpoints do not execute JavaScript.\n"
         "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, "
         "isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders and a "
@@ -275,16 +275,16 @@ def openapi_description(settings: Settings) -> str:
         "IP, including loopback without a Chromium proxy bypass; the request guard and proxy share the "
         "pinned IP cache without a second DNS lookup, Alt-Svc headers are stripped and outbound request "
         "bytes are capped at 256 KiB per session; redirect chains are capped at 3 hops and "
-        "the browser recycles after 25 renders. Selectors are limited to 5 keys and 3 selectors per key "
+        "the browser recycles after 25 renders and the gateway round-robins Docker DNS renderer replicas for --scale renderer=2. Selectors are limited to 5 keys and 3 selectors per key "
         "(15 total), at most 6 combinator segments and 3 attribute brackets per selector; nested "
         ":has()/:not() pseudo-selectors are rejected. Extracted Markdown and metadata strip HTML comments, "
         "zero-width/bidi controls, hidden DOM nodes (including opacity:0 and transparent text) and fake "
-        "system/tool delimiters to block indirect prompt injection.\n"
+        "system/tool delimiters to block indirect prompt injection after NFKC normalization, whitespace collapse and Markdown prefix stripping.\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
         "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs. Free-tier searches skip Tavily and Brave "
         "and use DuckDuckGo only. Titles and snippets are sanitized before truncation.\n"
-        "- Domain audits accept bare public domain names only and connect only to validated public IPs.\n"
+        "- Domain audits accept bare public domain names only and connect only to validated public IPs; mixed-script and Cyrillic/Greek punycode homographs are rejected.\n"
         "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
         "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read, and only when the socket peer "
         "matches `TRUSTED_PROXY_IPS` (loopback `127.0.0.1/32,::1/128` by default). Tailscale CGNAT hops "
@@ -386,7 +386,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                         "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
             "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Response bodies stay free of billing footers.",
             "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
-            "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too.",
+            "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too. HTTP 429/503 JSON-RPC errors include `error.data.retry_after` and `error.data.retryable`.",
             "",
             "## Recommended AI-agent workflow",
             "",
@@ -480,6 +480,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "The repository ships `mcp_server.py` (MCP over stdio) with five tools: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`.",
             mcp_payment_line,
+            "The MCP client keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
             f"One-line MCP start: `{MCP_UVX_COMMAND}` (or `uvx satsforge-mcp` when published); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
@@ -487,9 +488,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "## Limits and security",
             "",
-            f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`).",
+            f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`). Static GET pages use a separate 600/min read bucket and `/topup/status` uses 15/min per (network, payment_hash); if the top-up status lookup leader is cancelled, waiting requests return HTTP 503 with `Retry-After`.",
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
-            "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline.",
+            "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline. DNS/TLS audits use one shared 12-second DNS/TLS deadline.",
             "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
             "- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an exponential HTTP 429 cooldown (15 seconds up to 300 seconds).",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
@@ -497,7 +498,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
             "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs. Free-tier searches use DuckDuckGo only. Titles and snippets are sanitized before truncation.",
-            "- Payments, tokens, prepaid balances and free-tier usage are stored in SQLite (WAL mode). Preimages and secrets are never stored or logged.",
+            "- Payments, ledger, tokens, prepaid balances and challenges are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Preimages and secrets are never stored or logged.",
             "",
         ]
     )

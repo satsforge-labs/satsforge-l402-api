@@ -1,4 +1,4 @@
-"""v1.1.5 regression and Red Team tests for the release hardening items."""
+"""v1.1.5 regression and security tests for the release hardening items."""
 
 from __future__ import annotations
 
@@ -517,7 +517,7 @@ def test_item9_eur_storage_breakage_reports_cli_and_status_metric(tmp_path: Path
         cli._print_digest()
         digest_output = capsys.readouterr().out
         assert "active liability" in digest_output and "expired breakage" in digest_output
-        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        conn = sqlite3.connect(str(tmp_path / "ephemeral.db"))
         daily_metrics = conn.execute(
             "SELECT metric, SUM(count) FROM daily_metrics WHERE metric = 'topup_status_polled' GROUP BY metric"
         ).fetchall()

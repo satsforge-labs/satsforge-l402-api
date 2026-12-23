@@ -135,6 +135,10 @@ def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
     if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
         raise SSRFBlockedError("Mixed-script (homograph) hostnames are not allowed.")
     if decoded_punycode:
+        # Reject punycode labels that decode to a confusable script (Cyrillic/Greek),
+        # even when the label uses only that script, e.g. xn--80ak6aa92e.com.
+        if scripts & {"cyrillic", "greek"}:
+            raise SSRFBlockedError("Punycode homograph hostnames are not allowed.")
         # Reject control/format characters hidden inside punycode labels.
         if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
             raise SSRFBlockedError("Punycode hostnames with hidden Unicode characters are not allowed.")

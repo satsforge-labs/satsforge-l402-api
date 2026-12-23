@@ -58,6 +58,7 @@ class PaymentChallenge:
     kind: str = "single"
     invoice_expires_at: int | None = None
     invoice_expires_in_seconds: int | None = None
+    provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -181,7 +182,7 @@ class L402Service:
             digest = hashlib.sha256(b"0" * 32).hexdigest()
         hmac.compare_digest(digest, "0" * 64)
 
-    async def _create_invoice(self, amount_sats: int, memo: str) -> tuple[str, str, int]:
+    async def _create_invoice(self, amount_sats: int, memo: str) -> tuple[str, str, int, str]:
         now = int(self._now())
         requested_expiry = now + int(self._settings.invoice_expiry_seconds)
         invoice = await self._backend.create_invoice(
@@ -197,13 +198,17 @@ class L402Service:
             expires_at = min(expires_at, int(invoice.expires_at))
         if expires_at <= now:
             raise LightningError("Lightning backend returned an already expired invoice.")
-        return invoice.invoice.strip(), payment_hash, expires_at
+        provider = (
+            str(getattr(invoice, "provider", "") or "").strip()
+            or str(getattr(self._backend, "provider_name", "") or "").strip()
+        )
+        return invoice.invoice.strip(), payment_hash, expires_at, provider
 
     async def create_challenge(self, spec: EndpointSpec) -> PaymentChallenge:
         """Create a single-use L402 challenge for one paid endpoint."""
         now = int(self._now())
         memo = f"{self._settings.app_name}: {spec.name} ({spec.price_sats} sats)"
-        invoice_text, payment_hash, expires_at = await self._create_invoice(spec.price_sats, memo)
+        invoice_text, payment_hash, expires_at, provider = await self._create_invoice(spec.price_sats, memo)
         payment_id = uuid.uuid4().hex
         macaroon = self._create_macaroon(
             payment_id,
@@ -224,6 +229,7 @@ class L402Service:
             resource=spec.path,
             expires_at=expires_at,
             expires_in_seconds=max(1, expires_at - now),
+            provider=provider,
         )
 
     async def create_topup_challenge(self, amount_sats: int) -> PaymentChallenge:
@@ -232,7 +238,7 @@ class L402Service:
             raise ValueError("Unsupported top-up amount.")
         now = int(self._now())
         memo = f"{self._settings.app_name}: prepaid top-up ({amount_sats} sats)"
-        invoice_text, payment_hash, invoice_expires_at = await self._create_invoice(amount_sats, memo)
+        invoice_text, payment_hash, invoice_expires_at, provider = await self._create_invoice(amount_sats, memo)
         token_expires_at = now + int(self._settings.prepaid_macaroon_expiry_seconds)
         payment_id = uuid.uuid4().hex
         macaroon = self._create_macaroon(
@@ -259,6 +265,7 @@ class L402Service:
             kind="prepaid",
             invoice_expires_at=invoice_expires_at,
             invoice_expires_in_seconds=max(1, invoice_expires_at - now),
+            provider=provider,
         )
 
     def parse_authorization(self, authorization: str | None, *, for_activation: bool = False) -> ParsedToken:

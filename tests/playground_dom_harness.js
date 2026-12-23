@@ -79,6 +79,7 @@ buttons[1].setAttribute("data-endpoint", "/v1/dns-ssl-audit");
 buttons[1].setAttribute("aria-pressed", "false");
 
 const timers = new Map();
+const timerDelays = [];
 let timerSeq = 0;
 const fetchCalls = [];
 const fetchHandlers = [];
@@ -139,9 +140,19 @@ const sandbox = {
   setInterval(callback) {
     timerSeq += 1;
     timers.set(timerSeq, callback);
+    timerDelays.push(3000);
     return timerSeq;
   },
   clearInterval(id) {
+    timers.delete(id);
+  },
+  setTimeout(callback, delay) {
+    timerSeq += 1;
+    timers.set(timerSeq, callback);
+    timerDelays.push(delay);
+    return timerSeq;
+  },
+  clearTimeout(id) {
     timers.delete(id);
   },
   fetch(url, options) {
@@ -159,6 +170,19 @@ function assert(condition, message) {
 
 async function flush() {
   for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+function lastTimerDelay() {
+  return timerDelays[timerDelays.length - 1];
+}
+
+async function fireNextTimer() {
+  const entry = timers.entries().next();
+  if (entry.done) throw new Error("expected a pending poll timer");
+  const [id, callback] = entry.value;
+  timers.delete(id);
+  callback();
+  await flush();
 }
 
 (async () => {
@@ -289,6 +313,75 @@ async function flush() {
   assert(statusEl.textContent === "Ready: POST /v1/dns-ssl-audit (15 sats, free trial available).", "status not overwritten by stale response");
   assert(metaEl.textContent === "", "meta not overwritten by stale response");
   assert(runBtn.disabled === false, "run button usable after stale response");
+
+  // 5. Polling backs off on 429/5xx, caps at 64 seconds, stops on 404 and page switches.
+  const backoffHash = "b".repeat(64);
+  const backoffStart = fetchCalls.length;
+  fetchHandlers.push(() =>
+    makeResponse(402, {
+      error: "payment_required",
+      reason: "free_tier_exhausted",
+      message: "Payment required.",
+      price_sats: 15,
+      invoice: "lnbc150n1backoffinvoice",
+      payment_hash: backoffHash,
+      macaroon: "test-macaroon",
+    }),
+  );
+  fetchHandlers.push(() => makeResponse(429, { error: "rate_limited" }, { "Retry-After": "60" }));
+  runBtn.click();
+  await flush();
+  assert(fetchCalls.length === backoffStart + 2, "402 plus immediate status poll");
+  assert(
+    fetchCalls[backoffStart + 1].url === "https://api.example.test/topup/status?payment_hash=" + backoffHash,
+    "backoff status poll URL",
+  );
+  assert(timers.size === 1, "one backoff timer scheduled");
+  assert(lastTimerDelay() === 60000, "Retry-After 60 yields a 60-second timer");
+
+  fetchHandlers.push(() => makeResponse(429, { error: "rate_limited" }));
+  await fireNextTimer();
+  assert(timers.size === 1, "timer rescheduled after 429 without Retry-After");
+  assert(lastTimerDelay() === 64000, "exponential backoff is capped at 64 seconds");
+
+  fetchHandlers.push(() => makeResponse(503, { error: "temporarily_unavailable" }, { "Retry-After": "1" }));
+  await fireNextTimer();
+  assert(timers.size === 1, "timer rescheduled after 503");
+  assert(lastTimerDelay() === 64000, "backoff stays capped at 64 seconds on 5xx");
+
+  const callsBefore404 = fetchCalls.length;
+  fetchHandlers.push(() => makeResponse(404, { detail: "Unknown payment_hash." }));
+  await fireNextTimer();
+  assert(fetchCalls.length === callsBefore404 + 1, "404 poll reached the status endpoint once");
+  assert(timers.size === 0, "404 stops polling");
+  assert(paymentStatusEl.textContent === "Invoice not found or expired.", "404 status message");
+  assert(paymentStatusEl.className.includes("err"), "404 status style");
+  await flush();
+  assert(fetchCalls.length === callsBefore404 + 1, "no polling after 404");
+
+  const switchHash = "c".repeat(64);
+  fetchHandlers.push(() =>
+    makeResponse(402, {
+      error: "payment_required",
+      reason: "free_tier_exhausted",
+      message: "Payment required.",
+      price_sats: 15,
+      invoice: "lnbc150n1switchinvoice",
+      payment_hash: switchHash,
+      macaroon: "test-macaroon",
+    }),
+  );
+  fetchHandlers.push(() => makeResponse(429, { error: "rate_limited" }, { "Retry-After": "30" }));
+  runBtn.click();
+  await flush();
+  assert(timers.size === 1, "active poll timer before endpoint switch");
+  assert(lastTimerDelay() === 30000, "Retry-After 30 schedules a 30-second timer");
+  const callsBeforeSwitch = fetchCalls.length;
+  buttons[0].click();
+  await flush();
+  assert(timers.size === 0, "page switch cancels the pending poll timer");
+  assert(fetchCalls.length === callsBeforeSwitch, "page switch causes no extra status fetch");
+  assert(resultEl.textContent === "No request sent yet.", "page switch resets the result");
 
   console.log("DOM_CHECK_OK");
 })().catch((error) => {

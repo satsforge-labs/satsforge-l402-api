@@ -9,15 +9,61 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import math
 import sqlite3
 from dataclasses import dataclass
+from typing import Any
 
 GENESIS_HASH = "0" * 64
 HMAC_START_META_KEY = "ledger_hmac_start_id"
 HMAC_MAC_META_KEY = "ledger_hmac_mac"
 REVISION_META_KEY = "ledger_revision"
 _FALLBACK_SECRET = "l402-ledger-unconfigured-key"
+INTEGRITY_TRIGGER_TABLES = ("ledger_events", "payments", "prepaid_charges")
+INTEGRITY_TRIGGER_ACTIONS = ("update", "delete")
+
+
+def integrity_trigger_name(table_name: str, action: str) -> str:
+    return f"trg_{table_name}_{action}"
+
+
+def integrity_trigger_sql(table_name: str, action: str) -> str:
+    name = integrity_trigger_name(table_name, action)
+    return (
+        f"CREATE TRIGGER {name} AFTER {action.upper()} ON {table_name} "
+        f"BEGIN INSERT INTO integrity_events(table_name, action, at) "
+        f"VALUES('{table_name}', '{action}', CAST(strftime('%s','now') AS REAL)); END"
+    )
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join((sql or "").lower().split())
+
+
+def integrity_triggers_intact(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+    ).fetchall()
+    triggers = {str(row[0]): _normalize_sql(str(row[1] or "")) for row in rows}
+    for table_name in INTEGRITY_TRIGGER_TABLES:
+        for action in INTEGRITY_TRIGGER_ACTIONS:
+            name = integrity_trigger_name(table_name, action)
+            if triggers.get(name) != _normalize_sql(integrity_trigger_sql(table_name, action)):
+                return False
+    return True
+
+
+def drop_integrity_triggers(conn: sqlite3.Connection) -> None:
+    for table_name in INTEGRITY_TRIGGER_TABLES:
+        for action in INTEGRITY_TRIGGER_ACTIONS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {integrity_trigger_name(table_name, action)}")
+
+
+def create_integrity_triggers(conn: sqlite3.Connection) -> None:
+    for table_name in INTEGRITY_TRIGGER_TABLES:
+        for action in INTEGRITY_TRIGGER_ACTIONS:
+            conn.execute(integrity_trigger_sql(table_name, action))
 
 
 def derive_ledger_key(secret: str | None) -> bytes:
@@ -360,3 +406,202 @@ def verify_chain_in_connection(conn: sqlite3.Connection, ledger_key: bytes) -> A
         payment_count=len(payments_by_hash),
         charge_count=len(charges_by_hash),
     )
+
+
+def dataset_rows(
+    conn: sqlite3.Connection, max_id: int | None = None
+) -> tuple[list[object], list[object], list[object]]:
+    """Read the complete ledger, payment and charge dataset in a stable order."""
+    ledger_columns = (
+        "id, created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, "
+        "payment_id, prev_hash, row_hash"
+    )
+    payment_columns = (
+        "payment_id, payment_hash, endpoint, amount_sats, provider, kind, created_at, "
+        "btc_eur_rate, amount_eur, prev_hash, row_hash"
+    )
+    charge_columns = (
+        "id, payment_id, endpoint, amount_sats, created_at, btc_eur_rate, "
+        "eur_amount, prev_hash, row_hash"
+    )
+    if max_id is None:
+        ledger_rows = conn.execute(
+            f"SELECT {ledger_columns} FROM ledger_events ORDER BY id ASC"
+        ).fetchall()
+        payment_rows = conn.execute(
+            f"SELECT {payment_columns} FROM payments ORDER BY payment_id ASC"
+        ).fetchall()
+        charge_rows = conn.execute(
+            f"SELECT {charge_columns} FROM prepaid_charges ORDER BY id ASC"
+        ).fetchall()
+        return ledger_rows, payment_rows, charge_rows
+    ledger_rows = conn.execute(
+        f"SELECT {ledger_columns} FROM ledger_events WHERE id <= ? ORDER BY id ASC",
+        (max_id,),
+    ).fetchall()
+    payment_rows = conn.execute(
+        f"SELECT {payment_columns} FROM payments WHERE row_hash IN "
+        "(SELECT row_hash FROM ledger_events WHERE id <= ?) ORDER BY payment_id ASC",
+        (max_id,),
+    ).fetchall()
+    charge_rows = conn.execute(
+        f"SELECT {charge_columns} FROM prepaid_charges WHERE row_hash IN "
+        "(SELECT row_hash FROM ledger_events WHERE id <= ?) ORDER BY id ASC",
+        (max_id,),
+    ).fetchall()
+    return ledger_rows, payment_rows, charge_rows
+
+
+def parse_revision_row(raw_value: object) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(str(raw_value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def resolve_ledger_material(
+    revision: dict[str, Any] | None,
+    primary_key: bytes,
+    previous_keys: tuple[bytes, ...] | list[bytes] = (),
+) -> bytes:
+    """Pick the verification/signing key that matches the stored revision key id."""
+    if isinstance(revision, dict):
+        stored_key_id = revision.get("key_id")
+        for candidate in previous_keys:
+            if stored_key_id == ledger_revision_key_id(candidate):
+                return candidate
+    return primary_key
+
+
+def revision_valid_for_key(revision: dict[str, Any] | None, ledger_key: bytes) -> dict[str, Any] | None:
+    """Validate revision fields and its HMAC. Legacy revisions keep verifying without dataset_mac."""
+    if not isinstance(revision, dict):
+        return None
+    required_ints = ("max_id", "row_count", "payment_count", "charge_count")
+    if any(not isinstance(revision.get(key), int) for key in required_ints):
+        return None
+    if not isinstance(revision.get("row_hash"), str):
+        return None
+    if revision.get("key_id") != ledger_revision_key_id(ledger_key):
+        return None
+    stored_mac = revision.get("revision_mac")
+    if not isinstance(stored_mac, str):
+        return None
+    candidate = dict(revision)
+    dataset_mac = candidate.get("dataset_mac")
+    if not (isinstance(dataset_mac, str) and len(dataset_mac) == 64):
+        if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(ledger_key, candidate)):
+            candidate["legacy_signature"] = True
+            return candidate
+        return None
+    if hmac.compare_digest(stored_mac, sign_ledger_revision(ledger_key, candidate)):
+        return candidate
+    if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(ledger_key, candidate)):
+        candidate["legacy_signature"] = True
+        return candidate
+    return None
+
+
+def verify_database_snapshot(
+    conn: sqlite3.Connection, ledger_key: bytes
+) -> tuple[AuditResult, dict[str, Any] | None]:
+    """Shared full verification used by --verify, --integrity, runtime checks and --drill.
+
+    Checks integrity_events, the signed ledger revision, dataset_mac, integrity
+    triggers, the HMAC chain, the legacy marker and every linked payment row.
+    """
+    revision_raw = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)
+    ).fetchone()
+    revision = revision_valid_for_key(
+        parse_revision_row(revision_raw[0]) if revision_raw is not None else None,
+        ledger_key,
+    )
+    tamper_row = conn.execute("SELECT COUNT(*) FROM integrity_events").fetchone()
+    tamper_count = int(tamper_row[0]) if tamper_row is not None else 0
+    counts = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM ledger_events"
+    ).fetchone()
+    row_count = int(counts[0]) if counts is not None else 0
+    max_id = int(counts[1]) if counts is not None else 0
+    revision_hash = str(revision["row_hash"]) if revision is not None else GENESIS_HASH
+    if tamper_count > 0:
+        return (
+            AuditResult(
+                ok=False,
+                reason="ledger integrity tampering recorded",
+                row_id=max_id or None,
+                last_hash=revision_hash,
+                ledger_count=row_count,
+            ),
+            revision,
+        )
+    if row_count > 0 and revision is None:
+        return (
+            AuditResult(
+                ok=False,
+                reason="ledger revision missing or invalid",
+                row_id=max_id or None,
+                last_hash=GENESIS_HASH,
+                ledger_count=row_count,
+            ),
+            None,
+        )
+    if revision is not None:
+        if max_id < int(revision["max_id"]) or row_count < int(revision["row_count"]):
+            return (
+                AuditResult(
+                    ok=False,
+                    reason="ledger row deletion detected",
+                    row_id=max_id or None,
+                    last_hash=revision_hash,
+                    ledger_count=row_count,
+                ),
+                revision,
+            )
+    if row_count > 0 and not integrity_triggers_intact(conn):
+        return (
+            AuditResult(
+                ok=False,
+                reason="ledger integrity triggers missing",
+                row_id=max_id or None,
+                last_hash=revision_hash,
+                ledger_count=row_count,
+            ),
+            revision,
+        )
+    result = verify_chain_in_connection(conn, ledger_key)
+    if not result.ok:
+        return result, revision
+    if revision is None or revision.get("legacy_signature"):
+        return result, revision
+    rev_max = int(revision["max_id"])
+    rev_rows = int(revision["row_count"])
+    if max_id == rev_max and row_count == rev_rows:
+        current_dataset = compute_dataset_mac(ledger_key, *dataset_rows(conn))
+        if not hmac.compare_digest(current_dataset, str(revision["dataset_mac"])):
+            return (
+                AuditResult(
+                    ok=False,
+                    reason="ledger dataset mismatch",
+                    row_id=max_id or None,
+                    last_hash=result.last_hash,
+                    ledger_count=row_count,
+                ),
+                revision,
+            )
+        return result, revision
+    prefix_dataset = compute_dataset_mac(ledger_key, *dataset_rows(conn, rev_max))
+    if not hmac.compare_digest(prefix_dataset, str(revision["dataset_mac"])):
+        return (
+            AuditResult(
+                ok=False,
+                reason="ledger dataset mismatch",
+                row_id=max_id or None,
+                last_hash=result.last_hash,
+                ledger_count=row_count,
+            ),
+            revision,
+        )
+    return result, revision

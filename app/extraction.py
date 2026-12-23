@@ -12,6 +12,7 @@ import atexit
 import logging
 import multiprocessing
 import os
+import signal
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -25,7 +26,8 @@ logger = logging.getLogger("app.extract")
 EXTRACTION_TIMEOUT_SECONDS = 4.0
 EXTRACTION_WORKERS = 2
 WORKER_RLIMIT_AS_BYTES = 256 * 1024 * 1024
-WORKER_RLIMIT_CPU_SECONDS = 5
+WORKER_RLIMIT_CPU_SECONDS = 300
+WORKER_TASK_CPU_SECONDS = 3.5
 WORKER_RLIMIT_FSIZE_BYTES = 0
 
 _pool: ProcessPoolExecutor | None = None
@@ -83,6 +85,33 @@ def _worker_initializer() -> None:
     resource.setrlimit(resource.RLIMIT_AS, (WORKER_RLIMIT_AS_BYTES, WORKER_RLIMIT_AS_BYTES))
     resource.setrlimit(resource.RLIMIT_CPU, (WORKER_RLIMIT_CPU_SECONDS, WORKER_RLIMIT_CPU_SECONDS))
     resource.setrlimit(resource.RLIMIT_FSIZE, (WORKER_RLIMIT_FSIZE_BYTES, WORKER_RLIMIT_FSIZE_BYTES))
+
+
+def _task_timer_supported() -> bool:
+    return bool(
+        hasattr(signal, "setitimer")
+        and hasattr(signal, "ITIMER_PROF")
+        and hasattr(signal, "SIGPROF")
+    )
+
+
+def _run_timed_job(job: Any, args: tuple[Any, ...]) -> Any:
+    """Run one parse job with a per-task CPU timer below the hard wall deadline."""
+    if not _task_timer_supported():
+        return job(*args)
+
+    def _on_cpu_limit(_signum: int, _frame: Any) -> None:
+        raise ExtractionTimeoutError(
+            f"HTML parsing exceeded its {WORKER_TASK_CPU_SECONDS:.1f} second CPU budget."
+        )
+
+    previous_handler = signal.signal(signal.SIGPROF, _on_cpu_limit)
+    signal.setitimer(signal.ITIMER_PROF, WORKER_TASK_CPU_SECONDS)
+    try:
+        return job(*args)
+    finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, previous_handler)
 
 
 def _warm_job(_: None) -> int:
@@ -204,7 +233,7 @@ async def _run(job: Any, *args: Any) -> Any:
         await _ensure_warm(loop, pool)
         try:
             async with asyncio.timeout(EXTRACTION_TIMEOUT_SECONDS):
-                return await loop.run_in_executor(pool, job, *args)
+                return await loop.run_in_executor(pool, _run_timed_job, job, args)
         except TimeoutError as exc:
             # A timed-out parse cannot be cancelled in Python, so the pool is replaced.
             # Other requests that shared the stale pool get one fresh retry instead of a 500.

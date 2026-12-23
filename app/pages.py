@@ -171,6 +171,9 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
   var DEMO = {demo};
   var state = {{ amount: null, macaroon: "", paymentHash: "", invoice: "", activated: false }};
   var pollTimer = null;
+  var pollGeneration = 0;
+  var pollDelay = 8000;
+  var MAX_POLL_DELAY = 64000;
   var statusEl = document.getElementById("status");
   var invoiceBox = document.getElementById("invoice-box");
   var resultBox = document.getElementById("result");
@@ -188,7 +191,26 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
   }}
 
   function stopPolling() {{
-    if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+    pollGeneration += 1;
+    if (pollTimer) {{ clearTimeout(pollTimer); pollTimer = null; }}
+  }}
+
+  function schedulePoll(delay, generation) {{
+    if (generation !== pollGeneration) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(function () {{
+      pollTimer = null;
+      if (generation !== pollGeneration) return;
+      refreshStatus(generation);
+    }}, delay);
+  }}
+
+  function startPolling() {{
+    stopPolling();
+    pollDelay = 8000;
+    var generation = pollGeneration;
+    schedulePoll(8000, generation);
+    refreshStatus(generation);
   }}
 
   function setQuickstart(authValue) {{
@@ -246,18 +268,47 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
     }}
   }}
 
-  async function refreshStatus() {{
+  async function refreshStatus(generation) {{
+    if (generation !== undefined && generation !== pollGeneration) return;
     if (!state.paymentHash || state.activated) return;
+    var hashAtStart = state.paymentHash;
     try {{
-      var res = await fetch(API_BASE + "/topup/status?payment_hash=" + encodeURIComponent(state.paymentHash), {{ cache: "no-store" }});
-      if (!res.ok) return;
+      var res = await fetch(API_BASE + "/topup/status?payment_hash=" + encodeURIComponent(hashAtStart), {{ cache: "no-store" }});
+      if (generation !== undefined && generation !== pollGeneration) return;
+      if (hashAtStart !== state.paymentHash || state.activated) return;
+      if (res.status === 404) {{
+        stopPolling();
+        paymentStatusEl.textContent = "Invoice not found or expired.";
+        paymentStatusEl.className = "muted err";
+        return;
+      }}
+      if (res.status === 429 || res.status >= 500) {{
+        var retryAfter = parseInt(res.headers.get("Retry-After") || "0", 10);
+        var nextDelay = Math.max(pollDelay * 2, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : pollDelay * 2);
+        pollDelay = Math.min(MAX_POLL_DELAY, nextDelay);
+        schedulePoll(pollDelay, generation);
+        return;
+      }}
+      if (!res.ok) {{
+        schedulePoll(pollDelay, generation);
+        return;
+      }}
+      pollDelay = 8000;
       var data = await res.json();
+      if (generation !== undefined && generation !== pollGeneration) return;
+      if (hashAtStart !== state.paymentHash || state.activated) return;
       if (data.paid) {{
+        stopPolling();
         paymentStatusEl.textContent = DEMO ? "Demo invoice marked paid. Activating..." : "Payment seen. Paste the preimage from your wallet and activate.";
         paymentStatusEl.className = "muted ok";
         if (DEMO) {{ activate(); }}
+        return;
       }}
-    }} catch (err) {{ /* keep polling */ }}
+      schedulePoll(8000, generation);
+    }} catch (err) {{
+      pollDelay = Math.min(MAX_POLL_DELAY, pollDelay * 2);
+      schedulePoll(pollDelay, generation);
+    }}
   }}
 
   async function chooseAmount(amount) {{
@@ -320,8 +371,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
         paymentStatusEl.className = "muted ok";
         await activate();
       }} else {{
-        pollTimer = setInterval(refreshStatus, 3000);
-        refreshStatus();
+        startPolling();
       }}
     }} catch (err) {{
       setStatus("Network error while creating invoice. Try again.", "err");

@@ -50,17 +50,28 @@ from .ledger import (
     GENESIS_HASH,
     HMAC_MAC_META_KEY,
     HMAC_START_META_KEY,
+    INTEGRITY_TRIGGER_ACTIONS,
+    INTEGRITY_TRIGGER_TABLES,
     REVISION_META_KEY,
     AuditResult,
     compute_dataset_mac,
     compute_row_hash,
+    create_integrity_triggers,
+    dataset_rows,
     derive_ledger_key,
+    drop_integrity_triggers,
     hmac_start_mac,
+    integrity_trigger_sql,
+    integrity_triggers_intact,
     ledger_revision_key_id,
     linked_row_matches,
+    parse_revision_row,
+    resolve_ledger_material,
+    revision_valid_for_key,
     sign_ledger_revision,
     sign_ledger_revision_legacy,
     verify_chain_in_connection,
+    verify_database_snapshot,
 )
 
 logger = logging.getLogger("app.revenue")
@@ -89,6 +100,13 @@ SLOW_BACKUP_SECONDS = 5.0
 SLOW_LOCK_WAIT_SECONDS = 0.5
 METRIC_RETENTION_SECONDS = 7 * 86_400.0
 RATE_LIMIT_RETENTION_SECONDS = 86_400.0
+TOPUP_STATUS_CACHE_MAX_ENTRIES = 2048
+TOPUP_STATUS_LOCK_TTL_SECONDS = 15.0
+EPHEMERAL_CACHE_SIZE_KIB = -8000
+EPHEMERAL_MMAP_SIZE_BYTES = 128 * 1024 * 1024
+LEADER_LEASE_META_KEY = "leader_lease"
+INTEGRITY_STATE_META_KEY = "integrity_state"
+DEFAULT_HOT_BACKUP_KEEP = 50
 
 GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
 _FUNNEL_ENDPOINTS = tuple(spec.path for spec in ENDPOINTS)
@@ -96,8 +114,8 @@ _PAID_ENDPOINTS = (*_FUNNEL_ENDPOINTS, TOPUP_PATH)
 
 T = TypeVar("T")
 
-_INTEGRITY_TRIGGER_TABLES = ("ledger_events", "payments", "prepaid_charges")
-_INTEGRITY_TRIGGER_ACTIONS = ("update", "delete")
+_INTEGRITY_TRIGGER_TABLES = INTEGRITY_TRIGGER_TABLES
+_INTEGRITY_TRIGGER_ACTIONS = INTEGRITY_TRIGGER_ACTIONS
 
 
 def _integrity_trigger_name(table_name: str, action: str) -> str:
@@ -105,12 +123,7 @@ def _integrity_trigger_name(table_name: str, action: str) -> str:
 
 
 def _integrity_trigger_sql(table_name: str, action: str) -> str:
-    name = _integrity_trigger_name(table_name, action)
-    return (
-        f"CREATE TRIGGER {name} AFTER {action.upper()} ON {table_name} "
-        f"BEGIN INSERT INTO integrity_events(table_name, action, at) "
-        f"VALUES('{table_name}', '{action}', CAST(strftime('%s','now') AS REAL)); END"
-    )
+    return integrity_trigger_sql(table_name, action)
 
 
 def _normalize_sql(sql: str) -> str:
@@ -129,6 +142,7 @@ _CHALLENGES_TABLE_SQL = """
         payment_hash TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
         invoice_expires_at INTEGER NOT NULL,
+        provider TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'consumed'))
     )
@@ -141,7 +155,7 @@ _CHALLENGES_INDEX_STATEMENTS: tuple[str, ...] = (
 )
 _NEW_CHALLENGES_TABLE_SQL = _CHALLENGES_TABLE_SQL.replace("IF NOT EXISTS ", "")
 
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
+_STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
@@ -152,14 +166,6 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS invoice_bucket (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         tokens REAL NOT NULL,
-        updated_at REAL NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS fingerprint_cooldowns (
-        fingerprint TEXT PRIMARY KEY,
-        blocked_until REAL NOT NULL,
-        hits INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL
     )
     """,
@@ -212,7 +218,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         row_hash TEXT NOT NULL UNIQUE
     )
     """,
-    "    CREATE INDEX IF NOT EXISTS idx_ledger_events_created ON ledger_events(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_ledger_events_created ON ledger_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payments_kind ON payments(kind)",
     "CREATE INDEX IF NOT EXISTS idx_payments_payment_hash ON payments(payment_hash)",
     """
@@ -256,6 +262,21 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         row_hash TEXT
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_prepaid_holds_payment ON prepaid_holds(payment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_prepaid_charges_payment ON prepaid_charges(payment_id)",
+    _CHALLENGES_TABLE_SQL,
+    *_CHALLENGES_INDEX_STATEMENTS,
+)
+
+_EPHEMERAL_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS fingerprint_cooldowns (
+        fingerprint TEXT PRIMARY KEY,
+        blocked_until REAL NOT NULL,
+        hits INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS free_calls (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,6 +289,13 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         fingerprint TEXT NOT NULL DEFAULT ''
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_ip ON free_calls(client_ip, status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_used ON free_calls(client_ip, status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_used ON free_calls(status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_created ON free_calls(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_endpoint ON free_calls(client_ip, endpoint, status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_domain ON free_calls(target_domain, status, used_at)",
+    "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint ON free_calls(fingerprint, status, created_at)",
     """
     CREATE TABLE IF NOT EXISTS rate_limits (
         key TEXT NOT NULL,
@@ -282,16 +310,6 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_invalid_requests_network ON invalid_requests(network, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_ip ON free_calls(client_ip, status, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_used ON free_calls(client_ip, status, used_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_used ON free_calls(status, used_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_status_created ON free_calls(status, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_endpoint ON free_calls(client_ip, endpoint, status, used_at)",
-    "CREATE INDEX IF NOT EXISTS idx_free_calls_domain ON free_calls(target_domain, status, used_at)",
-    "    CREATE INDEX IF NOT EXISTS idx_prepaid_holds_payment ON prepaid_holds(payment_id)",
-    "CREATE INDEX IF NOT EXISTS idx_prepaid_charges_payment ON prepaid_charges(payment_id)",
-    _CHALLENGES_TABLE_SQL,
-    *_CHALLENGES_INDEX_STATEMENTS,
     """
     CREATE TABLE IF NOT EXISTS upstream_failures (
         network TEXT NOT NULL,
@@ -316,8 +334,38 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         endpoint TEXT NOT NULL
     )
     """,
-    "    CREATE INDEX IF NOT EXISTS idx_metric_events_created ON metric_events(created_at, metric)",
+    "CREATE INDEX IF NOT EXISTS idx_metric_events_created ON metric_events(created_at, metric)",
     "CREATE INDEX IF NOT EXISTS idx_metric_events_metric_created ON metric_events(metric, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS topup_status_cache (
+        payment_hash TEXT PRIMARY KEY,
+        paid INTEGER NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS topup_locks (
+        payment_hash TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+)
+
+# Legacy alias for tests/tools that inspect the state schema statements.
+_SCHEMA_STATEMENTS = _STATE_SCHEMA_STATEMENTS
+_EPHEMERAL_TABLE_NAMES = frozenset(
+    {
+        "free_calls",
+        "rate_limits",
+        "invalid_requests",
+        "upstream_failures",
+        "fingerprint_cooldowns",
+        "daily_metrics",
+        "metric_events",
+        "topup_status_cache",
+        "topup_locks",
+    }
 )
 
 
@@ -369,6 +417,7 @@ class PrepaidReservation:
     hold_id: str | None
     balance_sats: int
     available_sats: int
+    wait: bool = False
 
 
 @dataclass(frozen=True)
@@ -387,6 +436,7 @@ class InvoiceSlotReservation:
     retry_after: int = 0
     challenge: dict[str, Any] | None = None
     pending_id: str | None = None
+    wait_pending: bool = False
 
 
 class StateStore:
@@ -412,9 +462,15 @@ class StateStore:
         invoice_global_burst: int = 60,
         invoice_global_refill_per_hour: float = 120.0,
         archive_path: Path | None = None,
+        ephemeral_db_path: Path | None = None,
         slow_thresholds: dict[str, float] | None = None,
     ) -> None:
         self._db_path = Path(db_path)
+        self._ephemeral_db_path = (
+            Path(ephemeral_db_path)
+            if ephemeral_db_path is not None
+            else self._db_path.parent / "ephemeral.db"
+        )
         self._goal_eur = float(goal_eur)
         self._fallback_rate = float(fallback_btc_eur_rate)
         self._goal_label = goal_label or f"EUR {self._goal_eur:.2f} Level 1 goal"
@@ -426,8 +482,10 @@ class StateStore:
         self._free_domain_hourly_limit = max(0, int(free_domain_hourly_limit))
         self._prepaid_expiry_seconds = max(1, int(prepaid_expiry_seconds))
         self._alert_callback = alert_callback
-        self._ledger_key = derive_ledger_key(ledger_hmac_key)
-        self._revision_key_id = ledger_revision_key_id(self._ledger_key)
+        self._primary_ledger_key = derive_ledger_key(ledger_hmac_key)
+        self._primary_revision_key_id = ledger_revision_key_id(self._primary_ledger_key)
+        self._ledger_key = self._primary_ledger_key
+        self._revision_key_id = self._primary_revision_key_id
         self._ledger_previous_keys = tuple(
             derive_ledger_key(key) for key in ledger_previous_hmac_keys if key
         )
@@ -466,6 +524,10 @@ class StateStore:
         return self._db_path
 
     @property
+    def ephemeral_db_path(self) -> Path:
+        return self._ephemeral_db_path
+
+    @property
     def goal_eur(self) -> float:
         return self._goal_eur
 
@@ -491,6 +553,19 @@ class StateStore:
         conn.execute("PRAGMA busy_timeout = 15000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = FULL")
+        conn.execute(f"PRAGMA cache_size = {EPHEMERAL_CACHE_SIZE_KIB}")
+        conn.execute(f"PRAGMA mmap_size = {EPHEMERAL_MMAP_SIZE_BYTES}")
+        conn.execute(f"PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}")
+        conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES}")
+        return conn
+
+    def _connect_ephemeral(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self._ephemeral_db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 15000")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(f"PRAGMA cache_size = {EPHEMERAL_CACHE_SIZE_KIB}")
+        conn.execute(f"PRAGMA mmap_size = {EPHEMERAL_MMAP_SIZE_BYTES}")
         conn.execute(f"PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}")
         conn.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES}")
         return conn
@@ -589,6 +664,11 @@ class StateStore:
             return self._mutation_version
 
     def integrity_state(self) -> dict[str, Any]:
+        """Return the worker's cached integrity state without touching SQLite.
+
+        /healthz calls this on every probe, so it must stay purely in memory. Every
+        worker runs its own startup integrity check and updates this cache.
+        """
         with self._integrity_lock:
             return dict(self._integrity_state)
 
@@ -742,29 +822,74 @@ class StateStore:
             raise StateStoreError("The state database failed its integrity check.")
 
     def _select_existing_ledger_key(self, conn: sqlite3.Connection) -> None:
-        """Keep using the previous ledger key that signed the stored revision."""
-        if not self._ledger_previous_keys:
-            return
+        """Resolve the ledger key from the stored revision key id (primary or previous)."""
         try:
             row = conn.execute(
                 "SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)
             ).fetchone()
         except sqlite3.Error:
             return
-        if row is None:
-            return
+        revision = parse_revision_row(row[0]) if row is not None else None
+        selected = resolve_ledger_material(
+            revision, self._primary_ledger_key, self._ledger_previous_keys
+        )
+        self._ledger_key = selected
+        self._revision_key_id = ledger_revision_key_id(selected)
+
+    def _initialize_ephemeral(self, state_conn: sqlite3.Connection) -> None:
+        """Create the volatile database, migrate legacy volatile tables once and drop them."""
+        self._ephemeral_db_path.parent.mkdir(parents=True, exist_ok=True)
+        eph = self._connect_ephemeral()
+        legacy_tables: list[str] = []
         try:
-            parsed = json.loads(str(row["value"]))
-        except (TypeError, ValueError):
-            return
-        if not isinstance(parsed, dict):
-            return
-        stored_key_id = parsed.get("key_id")
-        for candidate in self._ledger_previous_keys:
-            if stored_key_id == ledger_revision_key_id(candidate):
-                self._ledger_key = candidate
-                self._revision_key_id = stored_key_id
-                return
+            eph.execute("PRAGMA journal_mode = WAL")
+            rows = eph.execute("PRAGMA quick_check").fetchall()
+            problems = [str(row[0]) for row in rows if str(row[0]).strip().lower() != "ok"]
+            if not rows or problems:
+                raise StateStoreError("The ephemeral database failed its integrity check.")
+            with self._write_transaction(eph):
+                for statement in _EPHEMERAL_SCHEMA_STATEMENTS:
+                    eph.execute(statement)
+                existing_names = {
+                    str(row[0])
+                    for row in state_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                legacy_tables = sorted(existing_names & _EPHEMERAL_TABLE_NAMES)
+                for table in legacy_tables:
+                    target_cols = {
+                        str(row["name"])
+                        for row in eph.execute(f"PRAGMA table_info({table})").fetchall()
+                    }
+                    source_cols = [
+                        str(row["name"])
+                        for row in state_conn.execute(f"PRAGMA table_info({table})").fetchall()
+                    ]
+                    columns = [column for column in source_cols if column in target_cols]
+                    if not columns:
+                        continue
+                    column_list = ", ".join(columns)
+                    placeholders = ", ".join("?" for _ in columns)
+                    source_rows = state_conn.execute(
+                        f"SELECT {column_list} FROM {table}"
+                    ).fetchall()
+                    if source_rows:
+                        eph.executemany(
+                            f"INSERT OR IGNORE INTO {table}({column_list}) VALUES({placeholders})",
+                            [tuple(row[column] for column in columns) for row in source_rows],
+                        )
+            if legacy_tables:
+                with self._write_transaction(state_conn):
+                    for table in legacy_tables:
+                        state_conn.execute(f"DROP TABLE IF EXISTS {table}")
+                logger.info(
+                    "Moved volatile SQLite tables to %s: %s",
+                    self._ephemeral_db_path.name,
+                    ", ".join(legacy_tables),
+                )
+        finally:
+            eph.close()
 
     def initialize(self) -> None:
         """Create the database file, tables and WAL mode once per process."""
@@ -790,27 +915,11 @@ class StateStore:
                             (table_name,),
                         ).fetchone()
                         is not None
-                        for table_name in ("integrity_events", "fingerprint_cooldowns", "invoice_bucket")
+                        for table_name in ("integrity_events", "invoice_bucket")
                     )
                     with self._write_transaction(conn):
-                        for statement in _SCHEMA_STATEMENTS:
+                        for statement in _STATE_SCHEMA_STATEMENTS:
                             conn.execute(statement)
-                        free_columns = {
-                            str(row["name"])
-                            for row in conn.execute("PRAGMA table_info(free_calls)").fetchall()
-                        }
-                        if "endpoint" not in free_columns:
-                            conn.execute(
-                                "ALTER TABLE free_calls ADD COLUMN endpoint TEXT NOT NULL DEFAULT ''"
-                            )
-                        if "target_domain" not in free_columns:
-                            conn.execute(
-                                "ALTER TABLE free_calls ADD COLUMN target_domain TEXT NOT NULL DEFAULT ''"
-                            )
-                        if "fingerprint" not in free_columns:
-                            conn.execute(
-                                "ALTER TABLE free_calls ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''"
-                            )
                         prepaid_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(prepaid_macaroons)").fetchall()
@@ -909,6 +1018,14 @@ class StateStore:
                             conn.execute("DROP TABLE challenges_legacy")
                             for index_statement in _CHALLENGES_INDEX_STATEMENTS:
                                 conn.execute(index_statement)
+                        challenge_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(challenges)").fetchall()
+                        }
+                        if "provider" not in challenge_columns:
+                            conn.execute(
+                                "ALTER TABLE challenges ADD COLUMN provider TEXT NOT NULL DEFAULT ''"
+                            )
                         # Normalize legacy raw client IP values to their /24 or /48 network bucket.
                         for challenge_row in conn.execute(
                             "SELECT payment_id, client_ip FROM challenges WHERE client_ip != ''"
@@ -920,10 +1037,6 @@ class StateStore:
                                     "UPDATE challenges SET client_ip = ? WHERE payment_id = ?",
                                     (normalized_bucket, str(challenge_row["payment_id"])),
                                 )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_free_calls_fingerprint "
-                            "ON free_calls(fingerprint, status, created_at)"
-                        )
                         if not had_ledger_table:
                             for table_name in _INTEGRITY_TRIGGER_TABLES:
                                 for action in _INTEGRITY_TRIGGER_ACTIONS:
@@ -943,6 +1056,7 @@ class StateStore:
                             conn.execute(
                                 "UPDATE meta SET value = '1' WHERE key = 'milestone_announced'"
                             )
+                    self._initialize_ephemeral(conn)
                 finally:
                     conn.close()
             except StateStoreError:
@@ -965,7 +1079,7 @@ class StateStore:
         except (StateStoreError, sqlite3.Error, OSError):
             return False
 
-    def backup_database(self, backups_dir: Path | None = None, *, keep: int = 14) -> Path:
+    def backup_database(self, backups_dir: Path | None = None, *, keep: int = DEFAULT_HOT_BACKUP_KEEP) -> Path:
         """Create a verified online hot backup with a SHA-256 manifest sidecar."""
         started = time.perf_counter()
         self.initialize()
@@ -1064,7 +1178,7 @@ class StateStore:
                 reset = max(0.0, oldest + window - now)
                 return RateLimitResult(True, limit, remaining, 0.0, reset)
 
-        return self._run("apply the shared rate limit", op)
+        return self._run_ephemeral("apply the shared rate limit", op)
 
     def invalid_request_cooldown(self, client_ip: str) -> int:
         """Return an exponential Retry-After cooldown after more than 10 parser errors in 60s."""
@@ -1082,7 +1196,7 @@ class StateStore:
             exponent = min(count - INVALID_REQUEST_THRESHOLD - 1, 10)
             return min(300, 5 * (2**exponent))
 
-        return self._run("read the fuzzing cooldown", op)
+        return self._run_ephemeral("read the fuzzing cooldown", op)
 
     def record_invalid_request(self, client_ip: str) -> None:
         """Count one 400/405/422 parser or validation error for the client network block."""
@@ -1100,7 +1214,7 @@ class StateStore:
                     (network, now),
                 )
 
-        self._run("record an invalid request", op)
+        self._run_ephemeral("record an invalid request", op)
 
     def record_invalid_payload(self, fingerprint: str) -> int:
         """Global cooldown for repeated or fuzzed invalid payloads across /24 boundaries.
@@ -1136,7 +1250,7 @@ class StateStore:
                 )
                 return cooldown
 
-        return self._run("record an invalid payload fingerprint", op)
+        return self._run_ephemeral("record an invalid payload fingerprint", op)
 
     def upstream_failure_cooldown(self, client_ip: str) -> int:
         """Return an exponential Retry-After after more than 5 upstream 502/504 failures in 10 minutes."""
@@ -1157,7 +1271,7 @@ class StateStore:
                 UPSTREAM_COOLDOWN_BASE_SECONDS * (2**exponent),
             )
 
-        return self._run("read the upstream failure cooldown", op)
+        return self._run_ephemeral("read the upstream failure cooldown", op)
 
     def record_upstream_failure(self, client_ip: str) -> None:
         """Count one HTTP 502/504 upstream failure for the client network block."""
@@ -1175,28 +1289,39 @@ class StateStore:
                     (network, now),
                 )
 
-        self._run("record an upstream failure", op)
+        self._run_ephemeral("record an upstream failure", op)
+
+    def _checkpoint_connection(self, connect: Callable[[], sqlite3.Connection], label: str) -> tuple[int, int, int] | None:
+        try:
+            conn = connect()
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning("SQLite WAL checkpoint on shutdown failed for %s: %s", label, exc)
+            return None
+        if row is None:
+            return None
+        return (int(row[0]), int(row[1]), int(row[2]))
 
     def checkpoint(self) -> tuple[int, int, int] | None:
-        """Run PRAGMA wal_checkpoint(PASSIVE). Returns (busy, log, checkpointed) or None."""
+        """Run PRAGMA wal_checkpoint(PASSIVE) on the state database."""
         with self._init_lock:
             if not self._initialized:
                 return None
-            try:
-                conn = self._connect()
-                try:
-                    row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                finally:
-                    conn.close()
-            except sqlite3.Error as exc:
-                logger.warning("SQLite WAL checkpoint on shutdown failed: %s", exc)
+            return self._checkpoint_connection(self._connect, self._db_path.name)
+
+    def checkpoint_ephemeral(self) -> tuple[int, int, int] | None:
+        with self._init_lock:
+            if not self._initialized:
                 return None
-            if row is None:
-                return None
-            return (int(row[0]), int(row[1]), int(row[2]))
+            return self._checkpoint_connection(
+                self._connect_ephemeral, self._ephemeral_db_path.name
+            )
 
     def close(self) -> None:
-        """Clean shutdown: coalesce the WAL back into the main database file."""
+        """Clean shutdown: coalesce the WAL back into both database files."""
         result = self.checkpoint()
         if result is not None:
             logger.info(
@@ -1205,12 +1330,35 @@ class StateStore:
                 result[1],
                 result[2],
             )
+        ephemeral_result = self.checkpoint_ephemeral()
+        if ephemeral_result is not None:
+            logger.info(
+                "Ephemeral SQLite WAL checkpoint on shutdown: busy=%d, log=%d, checkpointed=%d.",
+                ephemeral_result[0],
+                ephemeral_result[1],
+                ephemeral_result[2],
+            )
 
     def _run(self, action: str, operation: Callable[[sqlite3.Connection], T]) -> T:
         self.initialize()
         for attempt in range(SQLITE_BUSY_RETRIES):
             # Every call opens its own connection, so connections never cross threads.
             conn = self._connect()
+            try:
+                return operation(conn)
+            except sqlite3.Error as exc:
+                if self._is_busy_error(exc) and attempt < SQLITE_BUSY_RETRIES - 1:
+                    time.sleep(self._busy_backoff(attempt))
+                    continue
+                raise StateStoreError(f"Could not {action}.") from exc
+            finally:
+                conn.close()
+        raise StateStoreError(f"Could not {action}.")
+
+    def _run_ephemeral(self, action: str, operation: Callable[[sqlite3.Connection], T]) -> T:
+        self.initialize()
+        for attempt in range(SQLITE_BUSY_RETRIES):
+            conn = self._connect_ephemeral()
             try:
                 return operation(conn)
             except sqlite3.Error as exc:
@@ -1232,7 +1380,9 @@ class StateStore:
         return int(row["total"])
 
     @staticmethod
-    def _increment_metric_in_tx(conn: sqlite3.Connection, metric: str, endpoint: str, now: float) -> None:
+    def _increment_metric_in_ephemeral_tx(
+        conn: sqlite3.Connection, metric: str, endpoint: str, now: float
+    ) -> None:
         day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
         endpoint = endpoint or ""
         conn.execute(
@@ -1245,13 +1395,25 @@ class StateStore:
             (now, metric, endpoint),
         )
 
-    def record_metric(self, metric: str, endpoint: str = "") -> None:
-        """Increment one anonymous daily counter (no IP or personal data)."""
+    def _record_metric_ephemeral(self, metric: str, endpoint: str, now: float | None = None) -> None:
+        """Write one metric row to ephemeral.db, outside any financial transaction."""
+        moment = self._now() if now is None else float(now)
+
         def op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
-                self._increment_metric_in_tx(conn, metric, endpoint, self._now())
+                self._increment_metric_in_ephemeral_tx(conn, metric, endpoint, moment)
 
-        self._run("record a metric", op)
+        self._run_ephemeral("record a metric", op)
+
+    def _record_metric_safely(self, metric: str, endpoint: str, now: float | None = None) -> None:
+        try:
+            self._record_metric_ephemeral(metric, endpoint, now)
+        except StateStoreError as exc:
+            logger.warning("Could not record the %s metric after commit: %s", metric, exc)
+
+    def record_metric(self, metric: str, endpoint: str = "") -> None:
+        """Increment one anonymous daily counter (no IP or personal data)."""
+        self._record_metric_ephemeral(metric, endpoint, self._now())
         self._bump_mutation()
 
     def _apply_milestone_in_tx(self, conn: sqlite3.Connection, btc_eur_rate: float) -> tuple[int, float, bool]:
@@ -1338,10 +1500,19 @@ class StateStore:
                 ).fetchone()
                 if row is not None:
                     return "already_used" if row["status"] == "spent" else "in_flight"
+                challenge = conn.execute(
+                    "SELECT provider FROM challenges WHERE payment_id = ?",
+                    (payment_id,),
+                ).fetchone()
+                actual_provider = (
+                    str(challenge["provider"])
+                    if challenge is not None and str(challenge["provider"] or "").strip()
+                    else provider
+                )
                 conn.execute(
                     "INSERT INTO tokens(payment_id, payment_hash, endpoint, amount_sats, provider, "
                     "status, created_at, settled_at) VALUES(?, ?, ?, ?, ?, 'pending', ?, NULL)",
-                    (payment_id, payment_hash, endpoint, int(amount_sats), provider, now),
+                    (payment_id, payment_hash, endpoint, int(amount_sats), actual_provider, now),
                 )
                 return "reserved"
 
@@ -1350,6 +1521,7 @@ class StateStore:
     def settle_token(self, payment_id: str, *, btc_eur_rate: float | None = None) -> SettlementResult | None:
         """Mark a reserved token as spent and book the payment exactly once."""
         rate = self._resolve_rate(btc_eur_rate)
+        settled_endpoint = ""
 
         def op(conn: sqlite3.Connection) -> SettlementResult | None:
             now = self._now()
@@ -1366,8 +1538,10 @@ class StateStore:
                     "WHERE payment_id = ? AND status = 'pending'",
                     (now, payment_id),
                 )
+                nonlocal settled_endpoint
                 amount_sats = int(row["amount_sats"])
                 endpoint = str(row["endpoint"])
+                settled_endpoint = endpoint
                 amount_eur = sats_to_eur(amount_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
@@ -1395,7 +1569,6 @@ class StateStore:
                         row_hash,
                     ),
                 )
-                self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
                 self._refresh_ledger_revision_in_tx(conn)
                 conn.execute(
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
@@ -1411,6 +1584,7 @@ class StateStore:
         result = self._run("settle the payment token", op)
         if result is not None:
             self._bump_mutation()
+            self._record_metric_safely("paid_call", settled_endpoint)
         if result is not None and result.milestone_reached_now:
             self._log_milestone(result.total_sats, result.total_eur, rate)
         return result
@@ -1527,10 +1701,19 @@ class StateStore:
                     stored_expiry = int(now) + self._prepaid_expiry_seconds
                 else:
                     stored_expiry = int(expires_at)
+                challenge = conn.execute(
+                    "SELECT provider FROM challenges WHERE payment_id = ?",
+                    (payment_id,),
+                ).fetchone()
+                actual_provider = (
+                    str(challenge["provider"])
+                    if challenge is not None and str(challenge["provider"] or "").strip()
+                    else provider
+                )
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
                     "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), provider, now, now, stored_expiry),
+                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), actual_provider, now, now, stored_expiry),
                 )
                 amount_eur = sats_to_eur(int(amount_sats), rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
@@ -1551,7 +1734,7 @@ class StateStore:
                         payment_hash,
                         TOPUP_PATH,
                         int(amount_sats),
-                        provider,
+                        actual_provider,
                         now,
                         rate,
                         amount_eur,
@@ -1563,8 +1746,6 @@ class StateStore:
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
                     (payment_id,),
                 )
-                self._increment_metric_in_tx(conn, "topup_activation", TOPUP_PATH, now)
-                self._increment_metric_in_tx(conn, "paid_call", TOPUP_PATH, now)
                 self._refresh_ledger_revision_in_tx(conn)
                 # A top-up is collected cash, not realized revenue; the milestone only
                 # moves when prepaid credit is consumed or a single-use call settles.
@@ -1580,6 +1761,8 @@ class StateStore:
         result = self._run("activate the prepaid balance", op)
         if result.activated_now:
             self._bump_mutation()
+            self._record_metric_safely("topup_activation", TOPUP_PATH)
+            self._record_metric_safely("paid_call", TOPUP_PATH)
         return result
 
     def reserve_prepaid_hold(self, *, payment_id: str, endpoint: str, amount_sats: int) -> PrepaidReservation:
@@ -1601,12 +1784,18 @@ class StateStore:
                     return PrepaidReservation(False, None, 0, 0)
                 balance = int(row["balance_sats"])
                 held_row = conn.execute(
-                    "SELECT COALESCE(SUM(amount_sats), 0) AS held FROM prepaid_holds WHERE payment_id = ?",
+                    "SELECT COALESCE(SUM(amount_sats), 0) AS held, COUNT(*) AS active FROM prepaid_holds "
+                    "WHERE payment_id = ?",
                     (payment_id,),
                 ).fetchone()
                 available = balance - int(held_row["held"])
                 if available < int(amount_sats):
                     return PrepaidReservation(False, None, balance, max(0, available))
+                # Multi-process concurrency bound per prepaid token: at most two calls
+                # in flight at once, enforced by the shared holds table instead of an
+                # in-process semaphore. Callers wait for a released hold.
+                if int(held_row["active"]) >= 2:
+                    return PrepaidReservation(True, None, balance, available, wait=True)
                 hold_id = uuid.uuid4().hex
                 conn.execute(
                     "INSERT INTO prepaid_holds(hold_id, payment_id, amount_sats, endpoint, created_at) "
@@ -1620,6 +1809,7 @@ class StateStore:
     def settle_prepaid_hold(self, hold_id: str, *, btc_eur_rate: float | None = None) -> PrepaidChargeResult | None:
         """Deduct a held price after a successful call and extend the sliding expiry."""
         rate = self._resolve_rate(btc_eur_rate)
+        charged_endpoint = ""
 
         def op(conn: sqlite3.Connection) -> PrepaidChargeResult | None:
             now = self._now()
@@ -1630,9 +1820,11 @@ class StateStore:
                 ).fetchone()
                 if hold is None:
                     return None
+                nonlocal charged_endpoint
                 payment_id = str(hold["payment_id"])
                 amount = int(hold["amount_sats"])
                 endpoint = str(hold["endpoint"])
+                charged_endpoint = endpoint
                 conn.execute("DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,))
                 row = conn.execute(
                     "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
@@ -1664,7 +1856,6 @@ class StateStore:
                     "btc_eur_rate, eur_amount, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                     (payment_id, endpoint, amount, now, rate, exact_eur, prev_hash, row_hash),
                 )
-                self._increment_metric_in_tx(conn, "paid_call", endpoint, now)
                 self._refresh_ledger_revision_in_tx(conn)
                 realized_sats, realized_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return PrepaidChargeResult(
@@ -1679,6 +1870,7 @@ class StateStore:
         result = self._run("settle the prepaid charge", op)
         if result is not None:
             self._bump_mutation()
+            self._record_metric_safely("paid_call", charged_endpoint)
         if result is not None and result.milestone_reached_now:
             self._log_milestone(result.total_realized_sats, result.total_realized_eur, rate)
         return result
@@ -1763,7 +1955,7 @@ class StateStore:
             count, earliest = self._free_counts_in_tx(conn, bucket, now, endpoint)
             return self._free_quota_from_counts(count, earliest, now, limit=limit)
 
-        return self._run("read the free-tier quota", op)
+        return self._run_ephemeral("read the free-tier quota", op)
 
     def _count_active_in_tx(
         self, conn: sqlite3.Connection, now: float, *, since: float, endpoint: str | None = None
@@ -1861,7 +2053,7 @@ class StateStore:
                 )
                 return FreeCallReservation(reservation_id=int(cursor.lastrowid))
 
-        return self._run("reserve a free call", op)
+        return self._run_ephemeral("reserve a free call", op)
 
     def commit_free_call(self, reservation_id: int) -> FreeCallResult:
         """Mark a reserved free call as used after a successful response."""
@@ -1881,7 +2073,8 @@ class StateStore:
                     "WHERE id = ? AND status = 'reserved'",
                     (now, reservation_id),
                 )
-                self._increment_metric_in_tx(conn, "free_call", endpoint, now)
+                self._increment_metric_in_ephemeral_tx(conn, "free_call", endpoint, now)
+                self._bump_mutation()
                 limit = self._free_endpoint_limit(endpoint)
                 bucket_endpoint = self.RENDER_ENDPOINT if endpoint == self.RENDER_ENDPOINT else ""
                 count, earliest = self._free_counts_in_tx(conn, client_ip, now, bucket_endpoint)
@@ -1892,7 +2085,7 @@ class StateStore:
                     reset_after_seconds=quota.reset_after_seconds,
                 )
 
-        return self._run("record the free call", op)
+        return self._run_ephemeral("record the free call", op)
 
     def release_free_call(self, reservation_id: int) -> None:
         """Release a reserved free call without using it."""
@@ -1903,7 +2096,7 @@ class StateStore:
                     (reservation_id,),
                 )
 
-        self._run("release the free call reservation", op)
+        self._run_ephemeral("release the free call reservation", op)
 
     # ------------------------------------------------------------------
     # Invoice challenge reuse and anti-flooding quotas
@@ -2128,11 +2321,12 @@ class StateStore:
 
     def cleanup_transient_data(self) -> None:
         """Archive and delete expired metric/rate-limit rows and old transient rows."""
+        self.initialize()
+        now = self._now()
+        metric_cutoff = now - METRIC_RETENTION_SECONDS
+        rate_cutoff = now - RATE_LIMIT_RETENTION_SECONDS
 
-        def op(conn: sqlite3.Connection) -> None:
-            now = self._now()
-            metric_cutoff = now - METRIC_RETENTION_SECONDS
-            rate_cutoff = now - RATE_LIMIT_RETENTION_SECONDS
+        def ephemeral_op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
                 metric_rows = conn.execute(
                     "SELECT created_at, metric, endpoint FROM metric_events WHERE created_at <= ?",
@@ -2147,14 +2341,21 @@ class StateStore:
                     "OR (status = 'reserved' AND created_at <= ?)",
                     (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
                 )
-                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
                 conn.execute("DELETE FROM rate_limits WHERE hit_at <= ?", (rate_cutoff,))
                 conn.execute("DELETE FROM invalid_requests WHERE created_at <= ?", (now - 3600.0,))
                 conn.execute("DELETE FROM upstream_failures WHERE created_at <= ?", (now - 3600.0,))
                 conn.execute("DELETE FROM metric_events WHERE created_at <= ?", (metric_cutoff,))
                 conn.execute("DELETE FROM fingerprint_cooldowns WHERE blocked_until <= ?", (now,))
+                conn.execute("DELETE FROM topup_status_cache WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM topup_locks WHERE expires_at <= ?", (now,))
 
-        self._run("clean up expired transient rows", op)
+        self._run_ephemeral("clean up expired ephemeral rows", ephemeral_op)
+
+        def state_op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+
+        self._run("clean up expired state rows", state_op)
 
     def reserve_invoice_slot(
         self,
@@ -2192,6 +2393,15 @@ class StateStore:
                 )
                 if reusable is not None:
                     return InvoiceSlotReservation(allowed=True, challenge=reusable)
+                pending_row = conn.execute(
+                    "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
+                    "AND endpoint = ? AND amount_sats = ? AND kind = ? ORDER BY created_at ASC LIMIT 1",
+                    (bucket, str(endpoint), int(amount_sats), str(kind)),
+                ).fetchone()
+                if pending_row is not None:
+                    # Another worker is creating this exact invoice. Wait for it to
+                    # become reusable instead of creating a duplicate invoice.
+                    return InvoiceSlotReservation(allowed=True, wait_pending=True)
                 allowed, retry_after = self._invoice_quota_in_tx(
                     conn,
                     bucket,
@@ -2209,8 +2419,9 @@ class StateStore:
                 placeholder_expiry = now_epoch + 300
                 conn.execute(
                     "INSERT INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
-                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?, ?, 'pending')",
+                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, provider, "
+                    "created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, 'pending')",
                     (
                         pending_id,
                         bucket,
@@ -2228,14 +2439,36 @@ class StateStore:
         self._drain_invoice_alerts()
         return result
 
-    def save_challenge(self, record: dict[str, Any], *, pending_id: str | None = None) -> None:
-        """Persist a freshly created invoice challenge, promoting its pending slot."""
-        bucket = normalize_network_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
+    def save_challenge(
+        self,
+        record: dict[str, Any],
+        *,
+        pending_id: str | None = None,
+        max_open: int = 3,
+        max_per_ip_hour: int = 6,
+        max_global_hour: int | None = None,
+        global_burst: int | None = None,
+        global_refill_per_hour: float | None = None,
+    ) -> bool:
+        """Persist a freshly created invoice challenge and return True when stored.
 
-        def op(conn: sqlite3.Connection) -> None:
+        A pending slot that expired during a slow Lightning call is checked against
+        the invoice quota and inserted in this same transaction. When the quota is
+        full the method returns False so the caller can answer 429/503 instead of
+        returning a 402 with an untracked invoice.
+        """
+        bucket = normalize_network_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
+        provider = str(record.get("provider") or "").strip()
+
+        def op(conn: sqlite3.Connection) -> bool:
             now = self._now()
+            now_epoch = float(record.get("now_epoch", self._now()))
             with self._write_transaction(conn):
                 conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
+                    (now - PENDING_INVOICE_TTL_SECONDS,),
+                )
                 target_id = pending_id
                 if target_id is None:
                     row = conn.execute(
@@ -2255,7 +2488,7 @@ class StateStore:
                     updated = conn.execute(
                         "UPDATE challenges SET payment_id = ?, client_ip = ?, endpoint = ?, amount_sats = ?, "
                         "kind = ?, macaroon = ?, invoice = ?, payment_hash = ?, expires_at = ?, "
-                        "invoice_expires_at = ?, created_at = ?, status = 'open' "
+                        "invoice_expires_at = ?, provider = ?, created_at = ?, status = 'open' "
                         "WHERE payment_id = ? AND status = 'pending'",
                         (
                             str(record["payment_id"]),
@@ -2268,21 +2501,32 @@ class StateStore:
                             str(record["payment_hash"]),
                             int(record["expires_at"]),
                             int(record["invoice_expires_at"]),
+                            provider,
                             now,
                             target_id,
                         ),
                     ).rowcount
                     if updated:
-                        return
+                        return True
                     if pending_id is not None:
-                        # The reserved pending slot was purged after 30 seconds (or deleted on
-                        # failure). A late Lightning response must not create an untracked
-                        # open row above the quota; reject the promotion instead of inserting.
-                        return
+                        allowed, _retry_after = self._invoice_quota_in_tx(
+                            conn,
+                            bucket,
+                            now,
+                            max_open=max_open,
+                            max_per_ip_hour=max_per_ip_hour,
+                            max_global_hour=max_global_hour,
+                            global_burst=global_burst,
+                            global_refill_per_hour=global_refill_per_hour,
+                            consume=True,
+                        )
+                        if not allowed:
+                            return False
                 conn.execute(
                     "INSERT OR REPLACE INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
-                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, provider, "
+                    "created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
                     (
                         str(record["payment_id"]),
                         bucket,
@@ -2294,11 +2538,14 @@ class StateStore:
                         str(record["payment_hash"]),
                         int(record["expires_at"]),
                         int(record["invoice_expires_at"]),
+                        provider,
                         now,
                     ),
                 )
+                return True
 
-        self._run("save the invoice challenge", op)
+        saved = self._run("save the invoice challenge", op)
+        return bool(saved)
 
     def delete_challenge(self, payment_id: str) -> None:
         def op(conn: sqlite3.Connection) -> None:
@@ -2306,6 +2553,118 @@ class StateStore:
                 conn.execute("DELETE FROM challenges WHERE payment_id = ?", (payment_id,))
 
         self._run("delete the invoice challenge", op)
+
+    def rekey_ledger(self) -> dict[str, Any]:
+        """Re-sign the complete ledger, HMAC marker and revision with the primary key.
+
+        Runs in one BEGIN IMMEDIATE transaction. Integrity triggers are dropped while
+        rows are rewritten and recreated before commit, so an interrupted rekey rolls
+        back completely and never records false tamper events.
+        """
+        self.initialize()
+        primary = self._primary_ledger_key
+        primary_key_id = self._primary_revision_key_id
+        previous_key = self._ledger_key
+        previous_key_id = self._revision_key_id
+        self._ledger_key = primary
+        self._revision_key_id = primary_key_id
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                drop_integrity_triggers(conn)
+                rows = conn.execute(
+                    "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, "
+                    "eur_amount, payment_id, prev_hash, row_hash FROM ledger_events ORDER BY id ASC"
+                ).fetchall()
+                previous = GENESIS_HASH
+                planned: list[tuple[int, str, str, str, str]] = []
+                for row in rows:
+                    row_id = int(row["id"])
+                    old_hash = str(row["row_hash"])
+                    new_hash = compute_row_hash(
+                        primary,
+                        previous,
+                        float(row["created_at"]),
+                        str(row["event_type"]),
+                        str(row["endpoint"]),
+                        int(row["sats"]),
+                        float(row["btc_eur_rate"]),
+                        float(row["eur_amount"]),
+                        str(row["payment_id"]),
+                    )
+                    planned.append((row_id, str(row["prev_hash"]), previous, old_hash, new_hash))
+                    previous = new_hash
+                # Move ledger and linked payment rows to collision-free temporary hashes.
+                for row_id, _old_prev, _new_prev, old_hash, _new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET row_hash = ? WHERE id = ?",
+                        (f"rekey-ledger-{row_id}-{uuid.uuid4().hex}", row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-payment-{old_hash}", old_hash),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-charge-{old_hash}", old_hash),
+                    )
+                # Write the final HMAC chain and relink payments and charges.
+                for row_id, _old_prev, new_prev, old_hash, new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET prev_hash = ?, row_hash = ? WHERE id = ?",
+                        (new_prev, new_hash, row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-payment-{old_hash}"),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-charge-{old_hash}"),
+                    )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_START_META_KEY, "1"),
+                )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_MAC_META_KEY, hmac_start_mac(primary, 1)),
+                )
+                counts = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
+                ).fetchone()
+                row_count = int(counts["n"])
+                max_id = int(counts["max_id"])
+                payment_count, charge_count = self._dataset_counts(conn)
+                last_hash = previous if rows else GENESIS_HASH
+                revision = self._build_revision(
+                    conn,
+                    max_id=max_id,
+                    row_hash=last_hash,
+                    row_count=row_count,
+                    payment_count=payment_count,
+                    charge_count=charge_count,
+                )
+                self._write_revision_in_tx(conn, revision)
+                create_integrity_triggers(conn)
+                return {
+                    "rows": row_count,
+                    "payment_rows": payment_count,
+                    "charge_rows": charge_count,
+                    "key_id": primary_key_id,
+                    "last_hash": last_hash,
+                }
+
+        try:
+            result = self._run("rekey the ledger", op)
+        except BaseException:
+            self._ledger_key = previous_key
+            self._revision_key_id = previous_key_id
+            raise
+        return result
+
 
     # ------------------------------------------------------------------
     # Audit hash-chain and accounting breakdown
@@ -2318,6 +2677,214 @@ class StateStore:
             details["row_id"] = int(row_id)
         self._emit_alert("audit_chain_invalid", "The financial audit hash chain failed verification.", details)
         return False
+
+    # ------------------------------------------------------------------
+    # Cross-process coordination: leader lease, integrity state and caches
+    # ------------------------------------------------------------------
+
+    def try_acquire_leader_lease(self, owner: str, ttl_seconds: float) -> bool:
+        """Acquire or renew the maintenance/backup/integrity leader lease."""
+        now = self._now()
+        expires_at = now + max(1.0, float(ttl_seconds))
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (LEADER_LEASE_META_KEY,)
+                ).fetchone()
+                if row is not None:
+                    try:
+                        current = json.loads(str(row["value"]))
+                    except (TypeError, ValueError):
+                        current = None
+                    if isinstance(current, dict):
+                        current_owner = str(current.get("owner") or "")
+                        current_expiry = float(current.get("expires_at") or 0.0)
+                        if current_owner and current_owner != owner and current_expiry > now:
+                            return False
+                payload = json.dumps(
+                    {"owner": owner, "expires_at": expires_at}, separators=(",", ":")
+                )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (LEADER_LEASE_META_KEY, payload),
+                )
+                return True
+
+        return bool(self._run("acquire the leader lease", op))
+
+    def release_leader_lease(self, owner: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (LEADER_LEASE_META_KEY,)
+                ).fetchone()
+                if row is None:
+                    return
+                try:
+                    current = json.loads(str(row["value"]))
+                except (TypeError, ValueError):
+                    return
+                if isinstance(current, dict) and str(current.get("owner") or "") == owner:
+                    conn.execute(
+                        "DELETE FROM meta WHERE key = ?", (LEADER_LEASE_META_KEY,)
+                    )
+
+        try:
+            self._run("release the leader lease", op)
+        except StateStoreError:
+            logger.debug("Could not release the leader lease.", exc_info=True)
+
+    def read_leader_lease(self) -> dict[str, Any] | None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (LEADER_LEASE_META_KEY,)
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                parsed = json.loads(str(row["value"]))
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        return self._run("read the leader lease", op)
+
+    def save_integrity_state(self, state: dict[str, Any]) -> None:
+        payload = json.dumps(state, sort_keys=True, separators=(",", ":"))
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (INTEGRITY_STATE_META_KEY, payload),
+                )
+
+        self._run("save the integrity state", op)
+
+    def read_integrity_state(self) -> dict[str, Any] | None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (INTEGRITY_STATE_META_KEY,)
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                parsed = json.loads(str(row["value"]))
+            except (TypeError, ValueError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+        return self._run("read the integrity state", op)
+
+    def read_topup_status_cache(self, payment_hash: str) -> bool | None:
+        """Read a non-expired top-up status from ephemeral.db."""
+        normalized = (payment_hash or "").strip().lower()
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> bool | None:
+            row = conn.execute(
+                "SELECT paid, expires_at FROM topup_status_cache WHERE payment_hash = ?",
+                (normalized,),
+            ).fetchone()
+            if row is None or float(row["expires_at"]) <= now:
+                return None
+            return bool(int(row["paid"]))
+
+        return self._run_ephemeral("read the top-up status cache", op)
+
+    def write_topup_status_cache(
+        self, payment_hash: str, paid: bool, ttl_seconds: float
+    ) -> None:
+        normalized = (payment_hash or "").strip().lower()
+        now = self._now()
+        expires_at = now + max(0.0, float(ttl_seconds))
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute(
+                    "INSERT INTO topup_status_cache(payment_hash, paid, expires_at) "
+                    "VALUES(?, ?, ?) ON CONFLICT(payment_hash) DO UPDATE SET "
+                    "paid = excluded.paid, expires_at = excluded.expires_at",
+                    (normalized, 1 if paid else 0, expires_at),
+                )
+                conn.execute(
+                    "DELETE FROM topup_status_cache WHERE expires_at <= ?", (now,)
+                )
+                conn.execute(
+                    "DELETE FROM topup_status_cache WHERE payment_hash NOT IN "
+                    "(SELECT payment_hash FROM topup_status_cache ORDER BY expires_at DESC LIMIT ?)",
+                    (TOPUP_STATUS_CACHE_MAX_ENTRIES,),
+                )
+
+        self._run_ephemeral("write the top-up status cache", op)
+
+    def clear_topup_status_cache(self) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM topup_status_cache")
+                conn.execute("DELETE FROM topup_locks")
+
+        self._run_ephemeral("clear the top-up status cache", op)
+
+    def acquire_topup_status_lock(
+        self, payment_hash: str, owner: str, ttl_seconds: float
+    ) -> bool:
+        normalized = (payment_hash or "").strip().lower()
+        now = self._now()
+        expires_at = now + max(1.0, float(ttl_seconds))
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT owner, expires_at FROM topup_locks WHERE payment_hash = ?",
+                    (normalized,),
+                ).fetchone()
+                if (
+                    row is not None
+                    and float(row["expires_at"]) > now
+                    and str(row["owner"]) != owner
+                ):
+                    return False
+                conn.execute(
+                    "INSERT INTO topup_locks(payment_hash, owner, expires_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(payment_hash) DO UPDATE SET owner = excluded.owner, "
+                    "expires_at = excluded.expires_at",
+                    (normalized, owner, expires_at),
+                )
+                return True
+
+        return bool(self._run_ephemeral("acquire the top-up status lock", op))
+
+    def topup_status_lock_active(self, payment_hash: str) -> bool:
+        normalized = (payment_hash or "").strip().lower()
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT expires_at FROM topup_locks WHERE payment_hash = ?",
+                (normalized,),
+            ).fetchone()
+            return row is not None and float(row["expires_at"]) > now
+
+        return bool(self._run_ephemeral("read the top-up status lock", op))
+
+    def release_topup_status_lock(self, payment_hash: str, owner: str) -> None:
+        normalized = (payment_hash or "").strip().lower()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM topup_locks WHERE payment_hash = ? AND owner = ?",
+                    (normalized, owner),
+                )
+
+        try:
+            self._run_ephemeral("release the top-up status lock", op)
+        except StateStoreError:
+            logger.debug("Could not release the top-up status lock.", exc_info=True)
 
     def payment_hash_known(self, payment_hash: str) -> bool:
         """Return True when the payment hash exists in challenges, payments or prepaid rows."""
@@ -2340,34 +2907,8 @@ class StateStore:
         ).fetchone()
         if row is None:
             return None
-        try:
-            parsed = json.loads(str(row["value"]))
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(parsed, dict):
-            return None
-        required_ints = ("max_id", "row_count", "payment_count", "charge_count")
-        if any(not isinstance(parsed.get(key), int) for key in required_ints):
-            return None
-        if not isinstance(parsed.get("row_hash"), str):
-            return None
-        if parsed.get("key_id") != self._revision_key_id:
-            return None
-        stored_mac = parsed.get("revision_mac")
-        if not isinstance(stored_mac, str):
-            return None
-        dataset_mac = parsed.get("dataset_mac")
-        if not (isinstance(dataset_mac, str) and len(dataset_mac) == 64):
-            if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(self._ledger_key, parsed)):
-                parsed["legacy_signature"] = True
-                return parsed
-            return None
-        if hmac.compare_digest(stored_mac, sign_ledger_revision(self._ledger_key, parsed)):
-            return parsed
-        if hmac.compare_digest(stored_mac, sign_ledger_revision_legacy(self._ledger_key, parsed)):
-            parsed["legacy_signature"] = True
-            return parsed
-        return None
+        parsed = parse_revision_row(row[0])
+        return revision_valid_for_key(parsed, self._ledger_key)
 
     @staticmethod
     def _dataset_rows(conn: sqlite3.Connection, max_id: int | None = None) -> tuple[list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]]:
@@ -2552,131 +3093,46 @@ class StateStore:
         return True
 
     def _verify_chain_snapshot(self, conn: sqlite3.Connection) -> tuple[AuditResult, dict[str, Any] | None, bool]:
-        """Verify inside one read transaction. Returns (result, revision, revision_changed)."""
+        """Verify inside one read transaction with an incremental fast path.
+
+        Appends after a valid signed revision verify only the new suffix. Every other
+        case delegates to the shared verify_database_snapshot() helper so --verify,
+        --integrity, runtime checks and --drill apply identical rules.
+        """
         revision = self._read_revision(conn)
-        tamper_row = conn.execute("SELECT COUNT(*) AS n FROM integrity_events").fetchone()
-        tamper_count = int(tamper_row["n"])
         counts = conn.execute(
             "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
         ).fetchone()
         row_count = int(counts["n"])
         max_id = int(counts["max_id"])
-
-        if tamper_count > 0:
-            return (
-                AuditResult(
-                    ok=False,
-                    reason="ledger integrity tampering recorded",
-                    row_id=max_id or None,
-                    last_hash=str(revision["row_hash"]) if revision is not None else GENESIS_HASH,
-                    ledger_count=row_count,
-                ),
-                revision,
-                False,
-            )
-        if row_count > 0 and revision is None:
-            return (
-                AuditResult(
-                    ok=False,
-                    reason="ledger revision missing or invalid",
-                    row_id=max_id or None,
-                    last_hash=GENESIS_HASH,
-                    ledger_count=row_count,
-                ),
-                None,
-                False,
-            )
-        if revision is not None:
+        if revision is not None and not revision.get("legacy_signature"):
             rev_max = int(revision["max_id"])
             rev_hash = str(revision["row_hash"])
             rev_rows = int(revision["row_count"])
-            if max_id < rev_max or row_count < rev_rows:
-                return (
-                    AuditResult(
-                        ok=False,
-                        reason="ledger row deletion detected",
-                        row_id=max_id or None,
-                        last_hash=rev_hash,
-                        ledger_count=row_count,
-                    ),
-                    revision,
-                    False,
-                )
-        if row_count > 0 and not self._integrity_triggers_intact(conn):
-            return (
-                AuditResult(
-                    ok=False,
-                    reason="ledger integrity triggers missing",
-                    row_id=max_id or None,
-                    last_hash=str(revision["row_hash"]) if revision is not None else GENESIS_HASH,
-                    ledger_count=row_count,
-                ),
-                revision,
-                False,
-            )
-        if revision is not None:
-            rev_max = int(revision["max_id"])
-            rev_hash = str(revision["row_hash"])
-            rev_rows = int(revision["row_count"])
-            if revision.get("legacy_signature"):
-                result = verify_chain_in_connection(conn, self._ledger_key)
-                if not result.ok:
-                    return result, revision, False
-                revision_new = self._build_revision(
-                    conn,
-                    max_id=max_id,
-                    row_hash=result.last_hash,
-                    row_count=max(row_count, result.ledger_count),
-                    payment_count=result.payment_count,
-                    charge_count=result.charge_count,
-                )
-                return result, revision_new, True
-            current_dataset = self._dataset_mac_in_connection(conn)
-            if max_id == rev_max and row_count == rev_rows:
-                if hmac.compare_digest(current_dataset, str(revision["dataset_mac"])):
-                    return (
-                        AuditResult(
-                            ok=True,
-                            last_hash=rev_hash if rev_max else GENESIS_HASH,
-                            ledger_count=row_count,
-                            payment_count=int(revision["payment_count"]),
-                            charge_count=int(revision["charge_count"]),
-                        ),
-                        revision,
-                        False,
-                    )
-                result = verify_chain_in_connection(conn, self._ledger_key)
-                if not result.ok:
-                    return result, revision, False
-                return (
-                    AuditResult(
-                        ok=False,
-                        reason="ledger dataset mismatch",
-                        row_id=max_id or None,
-                        last_hash=rev_hash,
-                        ledger_count=row_count,
-                    ),
-                    revision,
-                    False,
-                )
-            if row_count == rev_rows + (max_id - rev_max):
-                boundary_ok = rev_max == 0 or (
-                    (boundary := conn.execute(
+            if (
+                max_id > rev_max
+                and row_count == rev_rows + (max_id - rev_max)
+            ):
+                if rev_max == 0:
+                    boundary_ok = rev_hash == GENESIS_HASH
+                else:
+                    boundary = conn.execute(
                         "SELECT row_hash FROM ledger_events WHERE id = ?", (rev_max,)
-                    ).fetchone()) is not None
-                    and str(boundary["row_hash"]) == rev_hash
+                    ).fetchone()
+                    boundary_ok = boundary is not None and hmac.compare_digest(
+                        str(boundary["row_hash"]), rev_hash
+                    )
+                old_dataset = self._dataset_mac_in_connection(conn, rev_max) if boundary_ok else ""
+                old_dataset_ok = boundary_ok and hmac.compare_digest(
+                    old_dataset, str(revision.get("dataset_mac", ""))
                 )
-                old_dataset = (
-                    self._dataset_mac_in_connection(conn, rev_max) if boundary_ok else ""
-                )
-                old_dataset_ok = hmac.compare_digest(old_dataset, str(revision["dataset_mac"]))
                 if boundary_ok and old_dataset_ok:
                     new_rows = conn.execute(
                         "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, eur_amount, "
                         "payment_id, prev_hash, row_hash FROM ledger_events WHERE id > ? ORDER BY id ASC",
                         (rev_max,),
                     ).fetchall()
-                    previous = rev_hash if rev_max else GENESIS_HASH
+                    previous = rev_hash
                     incremental_ok = True
                     for row in new_rows:
                         if str(row["prev_hash"]) != previous:
@@ -2697,6 +3153,12 @@ class StateStore:
                             incremental_ok = False
                             break
                         previous = str(row["row_hash"])
+                    if incremental_ok and new_rows:
+                        tamper_row = conn.execute(
+                            "SELECT COUNT(*) AS n FROM integrity_events"
+                        ).fetchone()
+                        if int(tamper_row["n"]) > 0:
+                            incremental_ok = False
                     if incremental_ok and new_rows:
                         payments = {
                             str(row["row_hash"]): row
@@ -2770,18 +3232,20 @@ class StateStore:
                                 True,
                             )
 
-        result = verify_chain_in_connection(conn, self._ledger_key)
+        result, verified_revision = verify_database_snapshot(conn, self._ledger_key)
         if not result.ok:
-            return result, revision, False
-        revision_new = self._build_revision(
-            conn,
-            max_id=max_id,
-            row_hash=result.last_hash,
-            row_count=max(row_count, result.ledger_count),
-            payment_count=result.payment_count,
-            charge_count=result.charge_count,
-        )
-        return result, revision_new, True
+            return result, verified_revision if verified_revision is not None else revision, False
+        if verified_revision is None or verified_revision.get("legacy_signature"):
+            revision_new = self._build_revision(
+                conn,
+                max_id=max_id,
+                row_hash=result.last_hash,
+                row_count=max(row_count, result.ledger_count),
+                payment_count=result.payment_count,
+                charge_count=result.charge_count,
+            )
+            return result, revision_new, True
+        return result, verified_revision, False
 
     def verify_audit_chain(self) -> bool:
         """Verify the HMAC ledger inside one read snapshot, incrementally when possible."""
@@ -2897,6 +3361,10 @@ class StateStore:
         }
         with self._integrity_lock:
             self._integrity_state = state
+        try:
+            self.save_integrity_state(state)
+        except StateStoreError:
+            logger.warning("Could not persist the integrity state for other workers.")
         return dict(state)
 
     def integrity_report(self) -> dict[str, Any]:
@@ -2943,10 +3411,27 @@ class StateStore:
             row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
 
+        def ephemeral_op(conn: sqlite3.Connection) -> tuple[int, int, int]:
+            conn.execute("PRAGMA optimize")
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            return (int(row[0]), int(row[1]), int(row[2])) if row is not None else (0, 0, 0)
+
         checkpoint = self._run("run SQLite maintenance", op)
+        ephemeral_checkpoint = self._run_ephemeral(
+            "run ephemeral SQLite maintenance", ephemeral_op
+        )
         duration = time.perf_counter() - started
-        logger.info("SQLite maintenance completed in %.3fs (checkpoint=%s).", duration, checkpoint)
-        return {"duration_seconds": round(duration, 4), "checkpoint": checkpoint}
+        logger.info(
+            "SQLite maintenance completed in %.3fs (checkpoint=%s, ephemeral=%s).",
+            duration,
+            checkpoint,
+            ephemeral_checkpoint,
+        )
+        return {
+            "duration_seconds": round(duration, 4),
+            "checkpoint": checkpoint,
+            "ephemeral_checkpoint": ephemeral_checkpoint,
+        }
 
     def ledger_export_rows(self) -> list[dict[str, Any]]:
         """Return ledger rows in append order for the accounting CSV export."""
@@ -2982,9 +3467,7 @@ class StateStore:
         started = time.perf_counter()
         rate = self._resolve_rate(btc_eur_rate)
 
-        def op(conn: sqlite3.Connection) -> dict[str, Any]:
-            now = self._now()
-            today_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        def read_metrics(conn: sqlite3.Connection) -> dict[str, dict[str, dict[str, int]]]:
             metrics: dict[str, dict[str, dict[str, int]]] = {}
             for row in conn.execute(
                 "SELECT day, metric, endpoint, SUM(count) AS count FROM daily_metrics "
@@ -2993,6 +3476,13 @@ class StateStore:
                 day = str(row["day"])
                 bucket = metrics.setdefault(day, {})
                 bucket.setdefault(str(row["metric"]), {})[str(row["endpoint"])] = int(row["count"])
+            return metrics
+
+        metrics = self._run_ephemeral("read daily metrics", read_metrics)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            today_key = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
             revenue_rows = conn.execute(
                 "SELECT date(created_at, 'unixepoch') AS day, endpoint, "
                 "COALESCE(SUM(amount_sats), 0) AS sats FROM payments GROUP BY day, endpoint"
@@ -3103,6 +3593,45 @@ class StateStore:
         """Build a read-only summary of revenue, prepaid balances and usage."""
         rate = self._resolve_rate(btc_eur_rate)
 
+        def read_ephemeral(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            free_used = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS count FROM free_calls WHERE status = 'used' AND used_at > ?",
+                    (now - float(self._free_window_seconds),),
+                ).fetchone()["count"]
+            )
+            metric_totals: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT metric, COALESCE(SUM(count), 0) AS n FROM daily_metrics GROUP BY metric"
+            ):
+                metric_totals[str(row["metric"])] = int(row["n"])
+            cutoff_24h = now - 86_400.0
+            events_24h: dict[str, int] = {}
+            for row in conn.execute(
+                "SELECT metric, COUNT(*) AS n FROM metric_events WHERE created_at > ? GROUP BY metric",
+                (cutoff_24h,),
+            ):
+                events_24h[str(row["metric"])] = int(row["n"])
+            provider_metrics: dict[str, dict[str, int]] = {}
+            for row in conn.execute(
+                "SELECT metric, endpoint, COALESCE(SUM(count), 0) AS n FROM daily_metrics "
+                "WHERE metric IN ('provider_invoice', 'provider_fallback') "
+                "GROUP BY metric, endpoint"
+            ):
+                label = str(row["endpoint"] or "unknown") or "unknown"
+                entry = provider_metrics.setdefault(label, {})
+                field = "invoices_created" if str(row["metric"]) == "provider_invoice" else "fallbacks"
+                entry[field] = int(row["n"])
+            return {
+                "free_used": free_used,
+                "metric_totals": metric_totals,
+                "events_24h": events_24h,
+                "provider_metrics": provider_metrics,
+            }
+
+        ephemeral = self._run_ephemeral("read ephemeral metrics", read_ephemeral)
+
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             total = self._total_sats_in_tx(conn)
@@ -3129,21 +3658,52 @@ class StateStore:
             spent_tokens = int(
                 conn.execute("SELECT COUNT(*) AS count FROM tokens WHERE status = 'spent'").fetchone()["count"]
             )
-            free_used = int(
-                conn.execute(
-                    "SELECT COUNT(*) AS count FROM free_calls WHERE status = 'used' AND used_at > ?",
-                    (now - float(self._free_window_seconds),),
-                ).fetchone()["count"]
-            )
+            free_used = int(ephemeral["free_used"])
             outstanding_sats = int(prepaid["outstanding"])
             accounting = compute_accounting(conn, rate, now)
             realized_eur = float(accounting["realized_revenue_eur"])
             goal_exceeded, distance_to_goal = goal_progress(self._goal_eur, realized_eur)
-            metric_totals: dict[str, int] = {}
+            metric_totals: dict[str, int] = dict(ephemeral["metric_totals"])
+            provider_distribution: dict[str, dict[str, int]] = {}
+
+            def provider_entry(label: str) -> dict[str, int]:
+                clean = (label or "").strip() or "unknown"
+                return provider_distribution.setdefault(
+                    clean,
+                    {
+                        "payments": 0,
+                        "payment_sats": 0,
+                        "spent_tokens": 0,
+                        "prepaid_macaroons": 0,
+                        "prepaid_outstanding_sats": 0,
+                        "invoices_created": 0,
+                        "fallbacks": 0,
+                    },
+                )
+
             for row in conn.execute(
-                "SELECT metric, COALESCE(SUM(count), 0) AS n FROM daily_metrics GROUP BY metric"
+                "SELECT provider, COUNT(*) AS n, COALESCE(SUM(amount_sats), 0) AS sats "
+                "FROM payments GROUP BY provider"
             ):
-                metric_totals[str(row["metric"])] = int(row["n"])
+                entry = provider_entry(str(row["provider"] or ""))
+                entry["payments"] = int(row["n"])
+                entry["payment_sats"] = int(row["sats"])
+            for row in conn.execute(
+                "SELECT provider, COUNT(*) AS n FROM tokens WHERE status = 'spent' GROUP BY provider"
+            ):
+                entry = provider_entry(str(row["provider"] or ""))
+                entry["spent_tokens"] = int(row["n"])
+            for row in conn.execute(
+                "SELECT provider, COUNT(*) AS n, COALESCE(SUM(balance_sats), 0) AS sats "
+                "FROM prepaid_macaroons GROUP BY provider"
+            ):
+                entry = provider_entry(str(row["provider"] or ""))
+                entry["prepaid_macaroons"] = int(row["n"])
+                entry["prepaid_outstanding_sats"] = int(row["sats"])
+            for label, metrics_entry in ephemeral["provider_metrics"].items():
+                entry = provider_entry(label)
+                entry["invoices_created"] = int(metrics_entry.get("invoices_created", 0))
+                entry["fallbacks"] = int(metrics_entry.get("fallbacks", 0))
             free_total = metric_totals.get("free_call", 0)
             challenges_total = metric_totals.get("challenge_402", 0)
             paid_total = metric_totals.get("paid_call", 0)
@@ -3192,12 +3752,7 @@ class StateStore:
                 "largest_share_pct": round((largest_balance / active_balance) * 100.0, 2) if active_balance > 0 else 0.0,
             }
             cutoff_24h = now - 86_400.0
-            events_24h: dict[str, int] = {}
-            for row in conn.execute(
-                "SELECT metric, COUNT(*) AS n FROM metric_events WHERE created_at > ? GROUP BY metric",
-                (cutoff_24h,),
-            ):
-                events_24h[str(row["metric"])] = int(row["n"])
+            events_24h: dict[str, int] = dict(ephemeral["events_24h"])
             revenue_24h_by_endpoint: dict[str, int] = {}
             for row in conn.execute(
                 "SELECT endpoint, COALESCE(SUM(amount_sats), 0) AS sats FROM payments "
@@ -3240,6 +3795,7 @@ class StateStore:
                 "conversion_funnel": conversion_funnel,
                 "revenue_share_by_endpoint": revenue_share_by_endpoint,
                 "prepaid_concentration": prepaid_concentration,
+                "provider_distribution": dict(sorted(provider_distribution.items())),
             }
             report["digest"] = build_revenue_digest(
                 report=report,

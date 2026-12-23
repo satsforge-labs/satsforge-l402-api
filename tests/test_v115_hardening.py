@@ -1,4 +1,4 @@
-"""Additional v1.1.5 Red Team and concurrency hardening tests."""
+"""Additional v1.1.5 security and concurrency hardening tests."""
 
 from __future__ import annotations
 
@@ -346,11 +346,12 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(reserve, range(8)))
-        allowed = [result for result in results if result.allowed]
-        denied = [result for result in results if not result.allowed]
-        assert len(allowed) == 3
-        assert all(result.pending_id for result in allowed)
-        assert len(denied) == 5 and all(result.retry_after >= 1 for result in denied)
+        # Same-network concurrent requests coalesce onto one pending slot and wait.
+        pending_results = [result for result in results if result.pending_id]
+        waiting_results = [result for result in results if result.wait_pending]
+        assert len(pending_results) == 1
+        assert len(waiting_results) == 7
+        assert all(result.allowed for result in results)
         conn = sqlite3.connect(str(db_path))
         try:
             pending = conn.execute(
@@ -359,7 +360,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             ).fetchone()[0]
         finally:
             conn.close()
-        assert pending == 3
+        assert pending == 1
     finally:
         for store in stores:
             store.close()
@@ -679,11 +680,11 @@ def test_late_save_challenge_does_not_exceed_open_invoice_quota(tmp_path: Path) 
         assert old.allowed and old.pending_id
         clock[0] += 31.0
         other = store.reserve_invoice_slot(
-            "198.51.100.5", "/v1/clean-markdown", 10, "single", max_open=1
+            "203.0.113.9", "/v1/clean-markdown", 10, "single", max_open=1
         )
         assert other.allowed and other.pending_id
         now = int(clock[0])
-        store.save_challenge(
+        saved = store.save_challenge(
             {
                 "payment_id": "pay-late",
                 "client_ip": "203.0.113.5",
@@ -697,7 +698,9 @@ def test_late_save_challenge_does_not_exceed_open_invoice_quota(tmp_path: Path) 
                 "invoice_expires_at": now + 300,
             },
             pending_id=old.pending_id,
+            max_open=1,
         )
+        assert saved is False
         conn = sqlite3.connect(str(tmp_path / "late-save.db"))
         try:
             late_rows = conn.execute(

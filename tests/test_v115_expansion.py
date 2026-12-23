@@ -359,7 +359,7 @@ def test_worker_initializer_sets_linux_rlimits(monkeypatch: pytest.MonkeyPatch) 
     extraction._worker_initializer()
     assert calls == [
         (9, (256 * 1024 * 1024, 256 * 1024 * 1024)),
-        (8, (5, 5)),
+        (8, (300, 300)),
         (10, (0, 0)),
     ]
 

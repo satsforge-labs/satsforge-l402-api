@@ -31,7 +31,10 @@ _DELIMITER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"</s>"),
     re.compile(r"<s>"),
     re.compile(r"</?start_of_turn>|</?end_of_turn>", re.IGNORECASE),
-    re.compile(r"(?im)^\s{0,8}(?:system|assistant|developer|tool)\s*:\s*"),
+    re.compile(
+        r"(?im)^[ \t]*(?:(?:#{1,6}|>+|[-*+])[ \t]*)*"
+        r"(?:human|user|assistant|system|developer|tool)[ \t]*[:：][ \t]*"
+    ),
 )
 _DELIMITER_PLACEHOLDER = "[neutralized-delimiter]"
 _HIDDEN_STYLE_TOKENS = (
@@ -45,14 +48,31 @@ _OPACITY_ZERO_RE = re.compile(r"opacity:0+(?:\.0+)?(?:!important)?(?:;|$)")
 
 
 def normalize_unicode(value: str) -> str:
-    """Normalize to NFC and remove invisible/bidi/control characters."""
-    text = unicodedata.normalize("NFC", value or "")
+    """Normalize to NFKC and remove invisible/bidi/control characters."""
+    text = unicodedata.normalize("NFKC", value or "")
     text = _INVISIBLE_RE.sub("", text)
     return _CONTROL_RE.sub("", text)
 
 
 def strip_html_comments(value: str) -> str:
     return re.sub(r"<!--.*?-->", "", value or "", flags=re.DOTALL)
+
+
+def _collapse_whitespace(value: str) -> str:
+    """Collapse horizontal whitespace and excess blank lines while keeping newlines."""
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t\f\v\u00a0]+", " ", text)
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _strip_markdown_prefixes(line: str) -> str:
+    """Remove leading heading, quote and list markers before delimiter matching."""
+    candidate = line
+    while True:
+        updated = re.sub(r"^[ \t]*(?:#{1,6}[ \t]*|>+[ \t]*|[-*+][ \t]+)", "", candidate)
+        if updated == candidate:
+            return candidate
+        candidate = updated
 
 
 def neutralize_delimiters(value: str) -> str:
@@ -63,13 +83,24 @@ def neutralize_delimiters(value: str) -> str:
     return text
 
 
+def _neutralize_with_markdown_stripping(value: str) -> str:
+    """Check Markdown-prefixed lines as plain text while leaving normal Markdown intact."""
+    output: list[str] = []
+    for line in value.split("\n"):
+        candidate = _strip_markdown_prefixes(line)
+        neutralized = neutralize_delimiters(candidate)
+        output.append(neutralized if neutralized != candidate else line)
+    return "\n".join(output)
+
+
 def sanitize_extracted_text(value: str | None) -> str:
     """Full text sanitizer used on all scraped Markdown and metadata strings."""
     if not value:
         return ""
     text = strip_html_comments(value)
     text = normalize_unicode(text)
-    text = neutralize_delimiters(text)
+    text = _collapse_whitespace(text)
+    text = _neutralize_with_markdown_stripping(text)
     return text.strip()
 
 

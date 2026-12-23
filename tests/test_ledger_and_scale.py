@@ -333,12 +333,11 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
         provider="demo",
     ) == "reserved"
     assert store.settle_token("snap-1") is not None
-    original_dataset_mac = store._dataset_mac_in_connection
+    original_verify_snapshot = state_store_module.verify_database_snapshot
     injected = {"done": False}
 
-    def concurrent_writer_dataset_mac(conn_arg: sqlite3.Connection, max_id: int | None = None) -> str:
-        value = original_dataset_mac(conn_arg, max_id)
-        if max_id is None and not injected["done"]:
+    def concurrent_writer_snapshot(conn_arg: sqlite3.Connection, ledger_key: Any) -> Any:
+        if not injected["done"]:
             injected["done"] = True
             # Another connection commits a new payment while this read snapshot is open.
             assert second_store.reserve_token(
@@ -349,9 +348,9 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
                 provider="demo",
             ) == "reserved"
             assert second_store.settle_token("snap-2") is not None
-        return value
+        return original_verify_snapshot(conn_arg, ledger_key)
 
-    monkeypatch.setattr(store, "_dataset_mac_in_connection", concurrent_writer_dataset_mac)
+    monkeypatch.setattr(state_store_module, "verify_database_snapshot", concurrent_writer_snapshot)
     events: list[tuple[str, str, dict[str, Any]]] = []
     store._alert_callback = lambda e, m, d: events.append((e, m, d))
     assert store.verify_audit_chain() is True
@@ -429,13 +428,21 @@ def test_pragmas_indexes_archive_maintenance_and_threaded_store(tmp_path: Path) 
         assert _has_index_prefix(conn, "challenges", ("created_at",))
         assert _has_index_prefix(conn, "payments", ("kind",))
         assert _has_index_prefix(conn, "ledger_events", ("created_at",))
-        assert _has_index_prefix(conn, "metric_events", ("metric", "created_at"))
     finally:
         conn.close()
+    ephemeral = tmp_path / "ephemeral.db"
+    ephemeral_conn = store._connect_ephemeral()
+    try:
+        assert int(ephemeral_conn.execute("PRAGMA cache_size").fetchone()[0]) == -8000
+        assert int(ephemeral_conn.execute("PRAGMA mmap_size").fetchone()[0]) > 0
+        assert str(ephemeral_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert _has_index_prefix(ephemeral_conn, "metric_events", ("metric", "created_at"))
+    finally:
+        ephemeral_conn.close()
 
     # Old metric_events and rate_limits rows are archived before deletion.
     old = clock[0] - (8 * 86_400.0)
-    raw = sqlite3.connect(str(db))
+    raw = sqlite3.connect(str(ephemeral))
     raw.execute(
         "INSERT INTO metric_events(created_at, metric, endpoint) VALUES(?, 'free_call', '/v1/extract-metadata')",
         (old,),
@@ -444,7 +451,7 @@ def test_pragmas_indexes_archive_maintenance_and_threaded_store(tmp_path: Path) 
     raw.commit()
     raw.close()
     store.cleanup_transient_data()
-    main_conn = sqlite3.connect(str(db))
+    main_conn = sqlite3.connect(str(ephemeral))
     assert main_conn.execute("SELECT COUNT(*) FROM metric_events WHERE created_at = ?", (old,)).fetchone()[0] == 0
     assert main_conn.execute("SELECT COUNT(*) FROM rate_limits WHERE hit_at = ?", (old,)).fetchone()[0] == 0
     main_conn.close()
@@ -473,7 +480,7 @@ def test_pragmas_indexes_archive_maintenance_and_threaded_store(tmp_path: Path) 
     for thread in threads:
         thread.join(timeout=30)
     assert not errors
-    verify_conn = sqlite3.connect(str(db))
+    verify_conn = sqlite3.connect(str(ephemeral))
     assert verify_conn.execute("SELECT COUNT(*) FROM metric_events").fetchone()[0] >= 30
     verify_conn.close()
     store.close()
@@ -582,7 +589,7 @@ def test_topup_status_known_404_cache_paid_true_no_metric_and_rate_limit(tmp_pat
         first = client.get("/topup/status", params={"payment_hash": known_hash})
         assert first.status_code == 200 and first.json()["paid"] is True
         assert first.headers["cache-control"] == "no-store"
-        for _ in range(8):
+        for _ in range(14):
             polled = client.get("/topup/status", params={"payment_hash": known_hash})
             assert polled.status_code == 200 and polled.json()["paid"] is True
         assert backend.status_calls == 1
@@ -590,7 +597,7 @@ def test_topup_status_known_404_cache_paid_true_no_metric_and_rate_limit(tmp_pat
         assert limited.status_code == 429
         assert int(limited.headers["retry-after"]) >= 1
 
-        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        conn = sqlite3.connect(str(tmp_path / "ephemeral.db"))
         daily = conn.execute(
             "SELECT COUNT(*) FROM daily_metrics WHERE metric = 'topup_status_polled'"
         ).fetchone()[0]
@@ -602,11 +609,55 @@ def test_topup_status_known_404_cache_paid_true_no_metric_and_rate_limit(tmp_pat
 
 
 class _StatusStore:
+    def __init__(self, clock: Any | None = None) -> None:
+        self._clock = clock or time.time
+        self.cache: dict[str, tuple[bool, float]] = {}
+        self.locks: dict[str, tuple[str, float]] = {}
+
     def check_rate_limit(self, key: str, *, limit: int, window_seconds: float) -> RateLimitResult:
         return RateLimitResult(True, limit, limit - 1, 0.0, window_seconds)
 
     def payment_hash_known(self, payment_hash: str) -> bool:
         return True
+
+    def read_topup_status_cache(self, normalized_hash: str) -> bool | None:
+        entry = self.cache.get(normalized_hash)
+        if entry is None:
+            return None
+        paid, expires_at = entry
+        if self._clock() >= expires_at:
+            self.cache.pop(normalized_hash, None)
+            return None
+        return paid
+
+    def write_topup_status_cache(self, normalized_hash: str, paid: bool, ttl_seconds: float) -> None:
+        self.cache[normalized_hash] = (bool(paid), self._clock() + float(ttl_seconds))
+
+    def acquire_topup_status_lock(self, normalized_hash: str, owner: str, ttl_seconds: float) -> bool:
+        now = self._clock()
+        existing = self.locks.get(normalized_hash)
+        if existing is not None and existing[1] > now:
+            return False
+        self.locks[normalized_hash] = (owner, now + float(ttl_seconds))
+        return True
+
+    def topup_status_lock_active(self, normalized_hash: str) -> bool:
+        existing = self.locks.get(normalized_hash)
+        if existing is None:
+            return False
+        if existing[1] <= self._clock():
+            self.locks.pop(normalized_hash, None)
+            return False
+        return True
+
+    def release_topup_status_lock(self, normalized_hash: str, owner: str) -> None:
+        existing = self.locks.get(normalized_hash)
+        if existing is not None and existing[0] == owner:
+            self.locks.pop(normalized_hash, None)
+
+    def clear_topup_status_cache(self) -> None:
+        self.cache.clear()
+        self.locks.clear()
 
 
 class _StatusBackend:
@@ -630,7 +681,7 @@ class _StatusBackend:
 def test_topup_status_negative_ttl_coalescing_and_circuit_breaker() -> None:
     clock = [1_000.0]
     backend = _StatusBackend()
-    service = TopupStatusService(_StatusStore(), backend, clock=lambda: clock[0])
+    service = TopupStatusService(_StatusStore(lambda: clock[0]), backend, clock=lambda: clock[0])
 
     async def cache_scenario() -> None:
         backend.paid = False
@@ -666,7 +717,7 @@ def test_topup_status_negative_ttl_coalescing_and_circuit_breaker() -> None:
         clock[0] += 100.0
         events: list[tuple[str, str, dict[str, Any]]] = []
         failing_service = TopupStatusService(
-            _StatusStore(),
+            _StatusStore(lambda: clock[0]),
             backend,
             alert_callback=lambda e, m, d: events.append((e, m, d)),
             clock=lambda: clock[0],
@@ -1215,7 +1266,7 @@ def test_fingerprint_cooldown_is_global_across_networks_and_expires(tmp_path: Pa
             fingerprint=fingerprint,
         )
         assert blocked is None
-        raw = sqlite3.connect(str(tmp_path / "fingerprint.db"))
+        raw = sqlite3.connect(str(tmp_path / "ephemeral.db"))
         row = raw.execute(
             "SELECT blocked_until FROM fingerprint_cooldowns WHERE fingerprint = ?", (fingerprint,)
         ).fetchone()
@@ -1842,10 +1893,15 @@ def test_rate_limit_middleware_converts_state_store_error_to_503(
     app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     limiter = app_instance.state.rate_limiter
 
-    async def broken_check(key: str) -> Any:
+    async def broken_check(key: str, **kwargs: Any) -> Any:
         raise StateStoreError("state store temporarily unavailable")
 
     monkeypatch.setattr(limiter, "check", broken_check)
+    read_limiter = getattr(app_instance.state, "read_rate_limiter", None)
+    if read_limiter is not None:
+        monkeypatch.setattr(read_limiter, "check", broken_check)
+    else:
+        monkeypatch.setattr(limiter, "check", broken_check)
     with TestClient(app_instance) as client:
         response = client.get("/robots.txt")
     assert response.status_code == 503
@@ -1853,14 +1909,7 @@ def test_rate_limit_middleware_converts_state_store_error_to_503(
     assert response.json()["error"] == "state_unavailable"
 
 
-def test_topup_status_cache_bounds_lru_and_ttls() -> None:
-    class CacheStore:
-        def check_rate_limit(self, key: str, *, limit: int, window_seconds: float) -> Any:
-            return SimpleNamespace(allowed=True, retry_after_seconds=0.0)
-
-        def payment_hash_known(self, payment_hash: str) -> bool:
-            return True
-
+def test_topup_status_db_cache_shared_across_services_and_ttls() -> None:
     class PaidBackend:
         def __init__(self) -> None:
             self.calls = 0
@@ -1872,16 +1921,18 @@ def test_topup_status_cache_bounds_lru_and_ttls() -> None:
     async def scenario() -> None:
         clock = [1_000.0]
         backend = PaidBackend()
-        service = TopupStatusService(CacheStore(), backend, clock=lambda: clock[0])
-        for index in range(2_100):
-            assert await service.check(f"{index:064x}", "198.51.100.7") is True
-        assert len(service._cache) == 2_048
-        calls_before = backend.calls
-        assert await service.check(f"{2099:064x}", "198.51.100.7") is True
-        assert backend.calls == calls_before
+        shared_store = _StatusStore(lambda: clock[0])
+        service = TopupStatusService(shared_store, backend, clock=lambda: clock[0])
+        second_worker = TopupStatusService(shared_store, backend, clock=lambda: clock[0])
+        payment_hash = "a" * 64
+        assert await service.check(payment_hash, "198.51.100.7") is True
+        assert backend.calls == 1
+        # Another worker process reads the cached paid status from the shared DB.
+        assert await second_worker.check(payment_hash, "198.51.100.7") is True
+        assert backend.calls == 1
         clock[0] += 3_601.0
-        assert await service.check(f"{2099:064x}", "198.51.100.7") is True
-        assert backend.calls == calls_before + 1
+        assert await second_worker.check(payment_hash, "198.51.100.7") is True
+        assert backend.calls == 2
 
     asyncio.run(scenario())
 
@@ -1981,7 +2032,7 @@ def test_topup_status_runtime_errors_trip_circuit_without_unhandled_futures() ->
         backend = RuntimeErrorBackend()
         events: list[tuple[str, str, dict[str, Any]]] = []
         service = TopupStatusService(
-            _StatusStore(),
+            _StatusStore(lambda: clock[0]),
             backend,
             alert_callback=lambda e, m, d: events.append((e, m, d)),
             clock=lambda: clock[0],
@@ -2001,7 +2052,7 @@ def test_topup_status_runtime_errors_trip_circuit_without_unhandled_futures() ->
         assert backend.calls == calls_before
 
         # Concurrent waiters share the failure cleanly; no future holds an unretrieved exception.
-        waiting = TopupStatusService(_StatusStore(), backend, clock=lambda: clock[0])
+        waiting = TopupStatusService(_StatusStore(lambda: clock[0]), backend, clock=lambda: clock[0])
         backend.calls = 0
         results = await asyncio.gather(
             *[waiting.check("d" * 64, "198.51.100.2") for _ in range(3)],

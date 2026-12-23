@@ -2,7 +2,8 @@
 
 Run with ``python -m app.revenue`` (backward compatible) or ``python -m app.cli``.
 Pass ``--digest`` for a compact last-24-hours summary, ``--export-csv`` for the
-hash-chained ledger as CSV, or ``--verify`` for the audit chain check alone.
+hash-chained ledger as CSV, ``--rekey-ledger`` to re-sign the ledger with the
+current primary secret, or ``--verify`` for the audit chain check alone.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import Any
 
 from .alerts import AlertNotifier
 from .config import Settings
-from .drill import format_drill_report, run_recovery_drill
+from .drill import drill_summary, format_drill_report, run_recovery_drill
 from .eur import SatsEurConverter
 from .state_store import StateStore
 
@@ -28,7 +29,9 @@ def _store(settings: Settings) -> StateStore:
         prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
         ledger_hmac_key=settings.l402_secret_key.get_secret_value(),
         ledger_previous_hmac_keys=tuple(
-            key for key in settings.l402_previous_secret_keys.split(",") if key
+            key
+            for key in str(getattr(settings, "l402_previous_secret_keys", "") or "").split(",")
+            if key
         ),
     )
 
@@ -38,17 +41,26 @@ async def _send_drill_alerts(settings: Settings, report: dict[str, Any]) -> None
     if not notifier.enabled:
         return
     try:
+        summary = drill_summary(report)
         if not report.get("ok"):
             await notifier.send(
                 "recovery_drill_failed",
                 "The SQLite recovery drill failed.",
-                {"errors": report.get("errors", []), "backup": report.get("backup")},
+                {
+                    "errors": report.get("errors", []),
+                    "backup": report.get("backup"),
+                    "drill_summary": summary,
+                },
             )
         if float(report.get("duration_ms", 0.0)) > 1000.0:
             await notifier.send(
                 "slow_operation",
                 "The SQLite recovery drill exceeded its threshold.",
-                {"operation": "recovery_drill", "duration_ms": report.get("duration_ms")},
+                {
+                    "operation": "recovery_drill",
+                    "duration_ms": report.get("duration_ms"),
+                    "drill_summary": summary,
+                },
             )
     finally:
         await notifier.aclose()
@@ -60,6 +72,11 @@ def _run_drill() -> None:
         settings.state_db_path,
         backups_dir=settings.state_db_path.parent / "backups",
         ledger_secret=settings.l402_secret_key.get_secret_value(),
+        ledger_previous_secrets=tuple(
+            key
+            for key in str(getattr(settings, "l402_previous_secret_keys", "") or "").split(",")
+            if key
+        ),
     )
     if settings.alert_webhook_url:
         try:
@@ -106,6 +123,21 @@ def _load_report() -> dict[str, Any]:
     )
     report["integrity"] = store.integrity_report()
     return report
+
+
+def _rekey_ledger() -> None:
+    settings = Settings()
+    store = _store(settings)
+    result = store.rekey_ledger()
+    print(
+        "Ledger re-keyed: "
+        f"{result['rows']} ledger rows, {result['payment_rows']} payments, "
+        f"{result['charge_rows']} prepaid charges (key id {result['key_id']})."
+    )
+    if not store.verify_audit_chain():
+        print("Audit hash chain verification failed after re-keying.", file=sys.stderr)
+        raise SystemExit(2)
+    print("Audit hash chain: OK")
 
 
 def _export_csv() -> None:
@@ -253,6 +285,16 @@ def _print_digest() -> None:
         )
 
     print(f"Revenue share  : last 24h {share_line(last)} | total {share_line(total)}")
+    providers = digest.get("provider_distribution") or total.get("provider_distribution") or {}
+    if providers:
+        provider_parts = [
+            f"{name}: {entry.get('payments', 0)} payments ({entry.get('payment_sats', 0)} sats), "
+            f"{entry.get('invoices_created', 0)} invoices, {entry.get('fallbacks', 0)} fallbacks"
+            for name, entry in sorted(providers.items())
+        ]
+        print(f"Providers      : {', '.join(provider_parts)}")
+    else:
+        print("Providers      : none yet")
     print(
         "Prepaid conc.  : "
         f"{concentration.get('active_macaroons', 0)} active macaroons, "
@@ -288,6 +330,11 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Clear integrity_events after investigation (requires --confirm).",
     )
+    group.add_argument(
+        "--rekey-ledger",
+        action="store_true",
+        help="Re-sign ledger rows, HMAC marker and revision with the current primary secret.",
+    )
     group.add_argument("--drill", action="store_true", help="Restore the newest backup and verify it.")
     parser.add_argument("--confirm", action="store_true", help="Required for --reset-integrity-events.")
     args = parser.parse_args(argv)
@@ -305,6 +352,8 @@ def main(argv: list[str] | None = None) -> None:
         _export_csv()
     elif args.drill:
         _run_drill()
+    elif args.rekey_ledger:
+        _rekey_ledger()
     elif args.verify:
         settings = Settings()
         store = _store(settings)

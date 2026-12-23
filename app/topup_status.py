@@ -1,22 +1,23 @@
-"""Cached, coalesced and rate-limited top-up status lookups."""
+"""Cached, multi-process safe and rate-limited top-up status lookups."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
-from collections import OrderedDict
+import uuid
 from typing import Any, Awaitable, Callable
 
 from .http_guards import normalize_network_ip
 
 logger = logging.getLogger(__name__)
 
-TOPUP_STATUS_RATE_LIMIT = 10
+TOPUP_STATUS_RATE_LIMIT = 15
 TOPUP_STATUS_RATE_WINDOW_SECONDS = 60.0
 TOPUP_STATUS_NEGATIVE_TTL_SECONDS = 5.0
 TOPUP_STATUS_PAID_TTL_SECONDS = 3600.0
-TOPUP_STATUS_CACHE_MAX_ENTRIES = 2048
+TOPUP_STATUS_LOCK_TTL_SECONDS = 15.0
 TOPUP_STATUS_FAILURE_THRESHOLD = 3
 TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS = 30.0
 
@@ -38,7 +39,7 @@ class TopupStatusUnavailableError(Exception):
 
 
 class TopupStatusService:
-    """SQLite-known check, TTL cache, single-flight coalescing and circuit breaker."""
+    """SQLite-known check, DB-backed cache and lock coalescing, circuit breaker."""
 
     def __init__(
         self,
@@ -52,9 +53,6 @@ class TopupStatusService:
         self._backend = backend
         self._alert_callback = alert_callback
         self._clock = clock or time.monotonic
-        self._cache: OrderedDict[str, tuple[bool, float]] = OrderedDict()
-        self._inflight: dict[str, asyncio.Future[tuple[bool | None, BaseException | None]]] = {}
-        self._lock = asyncio.Lock()
         self._consecutive_failures = 0
         self._circuit_open_until = 0.0
 
@@ -68,10 +66,14 @@ class TopupStatusService:
         return self._circuit_open_until
 
     def reset(self) -> None:
-        self._cache.clear()
-        self._inflight.clear()
         self._consecutive_failures = 0
         self._circuit_open_until = 0.0
+        clear_cache = getattr(self._store, "clear_topup_status_cache", None)
+        if callable(clear_cache):
+            try:
+                clear_cache()
+            except Exception:
+                logger.debug("Could not clear the top-up status cache.", exc_info=True)
 
     def _emit_alert(self, event: str, message: str, details: dict[str, Any]) -> None:
         if self._alert_callback is None:
@@ -83,62 +85,96 @@ class TopupStatusService:
         except Exception:
             logger.warning("Top-up status alert suppression failed.", exc_info=True)
 
-    def _cached_value(self, payment_hash: str) -> bool | None:
-        cached = self._cache.get(payment_hash)
-        if cached is None:
-            return None
-        paid, expires_at = cached
-        if self._clock() >= expires_at:
-            self._cache.pop(payment_hash, None)
-            return None
-        self._cache.move_to_end(payment_hash)
-        return paid
+    def _record_failure(self) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= TOPUP_STATUS_FAILURE_THRESHOLD:
+            self._circuit_open_until = self._clock() + TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS
+            self._emit_alert(
+                "topup_lookup_circuit_open",
+                "Top-up status lookup circuit breaker opened.",
+                {
+                    "failures": self._consecutive_failures,
+                    "retry_after_seconds": int(TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS),
+                },
+            )
 
-    def _store_value(self, payment_hash: str, paid: bool) -> None:
-        ttl = TOPUP_STATUS_PAID_TTL_SECONDS if paid else TOPUP_STATUS_NEGATIVE_TTL_SECONDS
-        self._cache[payment_hash] = (paid, self._clock() + ttl)
-        self._cache.move_to_end(payment_hash)
-        while len(self._cache) > TOPUP_STATUS_CACHE_MAX_ENTRIES:
-            self._cache.popitem(last=False)
+    async def _wait_for_leader(self, normalized_hash: str) -> bool:
+        """Wait until the lock leader stores a result or releases the lock."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TOPUP_STATUS_LOCK_TTL_SECONDS + 2.0
+        while loop.time() < deadline:
+            await asyncio.sleep(0.1)
+            cached = await asyncio.to_thread(
+                self._store.read_topup_status_cache, normalized_hash
+            )
+            if cached is not None:
+                return bool(cached)
+            active = await asyncio.to_thread(
+                self._store.topup_status_lock_active, normalized_hash
+            )
+            if not active:
+                cached = await asyncio.to_thread(
+                    self._store.read_topup_status_cache, normalized_hash
+                )
+                if cached is not None:
+                    return bool(cached)
+                # The leader failed or was cancelled without storing a result.
+                raise TopupStatusUnavailableError(5)
+        raise TopupStatusUnavailableError(5)
 
     async def check(self, payment_hash: str, client_ip: str | None) -> bool:
         network = normalize_network_ip(client_ip or "") or "unknown"
-        rate_result = await asyncio.to_thread(
-            self._store.check_rate_limit,
-            f"topup_status:{network}",
-            limit=TOPUP_STATUS_RATE_LIMIT,
-            window_seconds=TOPUP_STATUS_RATE_WINDOW_SECONDS,
-        )
+        normalized_hash = (payment_hash or "").strip().lower()
+        try:
+            rate_result = await asyncio.to_thread(
+                self._store.check_rate_limit,
+                f"topup_status:{network}:{normalized_hash}",
+                limit=TOPUP_STATUS_RATE_LIMIT,
+                window_seconds=TOPUP_STATUS_RATE_WINDOW_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - store errors become a clean 503
+            logger.warning("Top-up status rate limit failed: %s", type(exc).__name__)
+            raise TopupStatusUnavailableError(5) from exc
         if not rate_result.allowed:
             raise TopupStatusRateLimitedError(int(rate_result.retry_after_seconds + 0.999))
 
-        known = await asyncio.to_thread(self._store.payment_hash_known, payment_hash)
+        try:
+            known = await asyncio.to_thread(self._store.payment_hash_known, payment_hash)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Top-up status known-hash check failed: %s", type(exc).__name__)
+            raise TopupStatusUnavailableError(5) from exc
         if not known:
             raise UnknownPaymentHashError()
 
-        loop = asyncio.get_running_loop()
-        leader = False
-        future: asyncio.Future[tuple[bool | None, BaseException | None]]
-        cached = self._cached_value(payment_hash)
+        try:
+            cached = await asyncio.to_thread(
+                self._store.read_topup_status_cache, normalized_hash
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Top-up status cache read failed: %s", type(exc).__name__)
+            raise TopupStatusUnavailableError(5) from exc
         if cached is not None:
-            return cached
-        async with self._lock:
-            cached = self._cached_value(payment_hash)
-            if cached is not None:
-                return cached
-            existing = self._inflight.get(payment_hash)
-            if existing is not None:
-                future = existing
-            else:
-                future = loop.create_future()
-                self._inflight[payment_hash] = future
-                leader = True
-        if not leader:
-            # Shield lets the first caller own completion; waiters share its result.
-            result, error = await asyncio.shield(future)
-            if error is not None:
-                raise error
-            return bool(result)
+            return bool(cached)
+
+        owner = f"{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            acquired = await asyncio.to_thread(
+                self._store.acquire_topup_status_lock,
+                normalized_hash,
+                owner,
+                TOPUP_STATUS_LOCK_TTL_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Top-up status lock acquire failed: %s", type(exc).__name__)
+            raise TopupStatusUnavailableError(5) from exc
+        if not acquired:
+            try:
+                return await self._wait_for_leader(normalized_hash)
+            except TopupStatusUnavailableError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Top-up status leader wait failed: %s", type(exc).__name__)
+                raise TopupStatusUnavailableError(5) from exc
 
         try:
             if self._clock() < self._circuit_open_until:
@@ -153,31 +189,24 @@ class TopupStatusService:
                 raise TopupStatusUnavailableError(5) from exc
             self._consecutive_failures = 0
             self._circuit_open_until = 0.0
-            self._store_value(payment_hash, paid)
-            if not future.done():
-                future.set_result((paid, None))
+            ttl = TOPUP_STATUS_PAID_TTL_SECONDS if paid else TOPUP_STATUS_NEGATIVE_TTL_SECONDS
+            try:
+                await asyncio.to_thread(
+                    self._store.write_topup_status_cache, normalized_hash, paid, ttl
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Top-up status cache write failed: %s", type(exc).__name__)
             return paid
-        except BaseException as exc:
-            if not future.done():
-                if isinstance(exc, asyncio.CancelledError):
-                    future.cancel()
-                else:
-                    future.set_result((None, exc))
+        except asyncio.CancelledError:
+            # A cancelled leader releases its lock in finally; waiting callers see
+            # the lock disappear and translate this into a clean 503 instead of a
+            # raw CancelledError. The leader itself keeps normal cancellation semantics.
+            logger.warning("Top-up status lookup leader was cancelled.")
             raise
         finally:
-            async with self._lock:
-                if self._inflight.get(payment_hash) is future:
-                    self._inflight.pop(payment_hash, None)
-
-    def _record_failure(self) -> None:
-        self._consecutive_failures += 1
-        if self._consecutive_failures >= TOPUP_STATUS_FAILURE_THRESHOLD:
-            self._circuit_open_until = self._clock() + TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS
-            self._emit_alert(
-                "topup_lookup_circuit_open",
-                "Top-up status lookup circuit breaker opened.",
-                {
-                    "failures": self._consecutive_failures,
-                    "retry_after_seconds": int(TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS),
-                },
-            )
+            try:
+                await asyncio.to_thread(
+                    self._store.release_topup_status_lock, normalized_hash, owner
+                )
+            except Exception:
+                logger.debug("Top-up status lock release failed.", exc_info=True)

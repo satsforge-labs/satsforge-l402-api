@@ -494,7 +494,7 @@ def test_v114_metric_events_cleanup_keeps_seven_day_window(tmp_path: Path) -> No
         store.cleanup_transient_data()
     finally:
         store.close()
-    conn = sqlite3.connect(db)
+    conn = sqlite3.connect(tmp_path / "ephemeral.db")
     try:
         rows = conn.execute("SELECT metric, endpoint FROM metric_events ORDER BY id").fetchall()
     finally:

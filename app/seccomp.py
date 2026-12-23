@@ -16,6 +16,26 @@ DEFAULT_PROFILE = ROOT / "seccomp-chrome.json"
 
 TIOCSTI = 0x5412
 TIOCLINUX = 0x541C
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWPID = 0x20000000
+CLONE_NEWNET = 0x40000000
+CLONE_NEWTIME = 0x80
+# Namespace bits checked by clone/unshare rules: CLONE_NEWTIME (0x80) plus the
+# legacy namespace mask 0x7E020000. The full mask must be present and exact.
+NAMESPACE_MASK = 0x7E020080
+ALLOWED_NAMESPACE_FLAGS = frozenset(
+    {
+        0,
+        CLONE_NEWUSER,
+        CLONE_NEWPID,
+        CLONE_NEWNET,
+        CLONE_NEWUSER | CLONE_NEWPID,
+        CLONE_NEWUSER | CLONE_NEWNET,
+        CLONE_NEWPID | CLONE_NEWNET,
+        CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET,
+    }
+)
+ALLOWED_SETNS_TYPES = frozenset({CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET})
 
 # prctl options the renderer may need. Anything outside this set fails validation.
 PRCTL_ALLOWED_OPTIONS = frozenset(
@@ -160,6 +180,60 @@ def validate_profile(profile: Any) -> list[str]:
     forbidden = sorted(prctl_options & PRCTL_FORBIDDEN_OPTIONS)
     if forbidden:
         errors.append(f"forbidden prctl options present: {forbidden}")
+
+    namespace_flags: dict[str, set[int]] = {"clone": set(), "unshare": set()}
+    setns_types: set[int] = set()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        names = rule.get("names")
+        if names not in (["clone"], ["unshare"], ["setns"]):
+            continue
+        name = names[0]
+        action = rule.get("action")
+        args = rule.get("args")
+        if action != "SCMP_ACT_ALLOW":
+            continue
+        if not isinstance(args, list) or not args:
+            errors.append(f"{name} may not be allowed unconditionally")
+            continue
+        condition = args[0]
+        if not isinstance(condition, dict):
+            errors.append(f"{name} rule has an invalid argument condition")
+            continue
+        if name in ("clone", "unshare"):
+            if (
+                condition.get("index") != 0
+                or condition.get("op") != "SCMP_CMP_MASKED_EQ"
+                or condition.get("value") != NAMESPACE_MASK
+            ):
+                errors.append(
+                    f"{name} allow rule must use the exact namespace mask 0x{NAMESPACE_MASK:X}"
+                )
+                continue
+            target = condition.get("valueTwo")
+            if not isinstance(target, int) or target not in ALLOWED_NAMESPACE_FLAGS:
+                errors.append(f"{name} allow rule uses an unexpected namespace flag set: {target}")
+                continue
+            namespace_flags[name].add(target)
+        else:
+            if condition.get("index") != 1 or condition.get("op") != "SCMP_CMP_EQ":
+                errors.append("setns allow rule must match an exact nstype at argument index 1")
+                continue
+            nstype = condition.get("value")
+            if not isinstance(nstype, int) or nstype not in ALLOWED_SETNS_TYPES:
+                errors.append(f"setns allow rule uses a forbidden nstype: {nstype}")
+                continue
+            setns_types.add(nstype)
+    for name in ("clone", "unshare"):
+        if namespace_flags[name] != set(ALLOWED_NAMESPACE_FLAGS):
+            errors.append(
+                f"{name} allow rules must cover exactly the 8 allowed namespace flag combinations"
+            )
+    if setns_types != set(ALLOWED_SETNS_TYPES):
+        errors.append(
+            "setns allow rules must cover exactly CLONE_NEWUSER, CLONE_NEWPID and CLONE_NEWNET"
+        )
     return errors
 
 

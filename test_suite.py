@@ -651,9 +651,28 @@ def paid_post(
     return client.post(path, json=payload, headers=auth_headers(challenge, preimage))
 
 
+EPHEMERAL_TABLES = {
+    "rate_limits",
+    "free_calls",
+    "metric_events",
+    "daily_metrics",
+    "fingerprint_cooldowns",
+    "invalid_requests",
+    "upstream_failures",
+    "topup_status_cache",
+    "topup_locks",
+}
+
+
+def _db_for_sql(tmp_path: Path, sql: str) -> Path:
+    if any(table in sql for table in EPHEMERAL_TABLES):
+        return tmp_path / "ephemeral.db"
+    return tmp_path / "api_state.db"
+
+
 def db_rows(tmp_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    """Read rows straight from the SQLite state database for assertions."""
-    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    """Read rows straight from the SQLite state or ephemeral database for assertions."""
+    conn = sqlite3.connect(str(_db_for_sql(tmp_path, sql)))
     conn.row_factory = sqlite3.Row
     try:
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
@@ -663,7 +682,10 @@ def db_rows(tmp_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list[dict
 
 def clear_invalid_requests(tmp_path: Path) -> None:
     """Reset the schema-fuzzing cooldown counter between unrelated test assertions."""
-    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+    ephemeral = tmp_path / "ephemeral.db"
+    if not ephemeral.exists():
+        return
+    conn = sqlite3.connect(str(ephemeral))
     try:
         conn.execute("DELETE FROM invalid_requests")
         conn.commit()
@@ -673,16 +695,20 @@ def clear_invalid_requests(tmp_path: Path) -> None:
 
 def db_dump(tmp_path: Path) -> str:
     """Concatenate every row of every user table as text for secret-leak assertions."""
-    conn = sqlite3.connect(str(tmp_path / "api_state.db"))
-    try:
-        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
-        chunks: list[str] = []
-        for table in tables:
-            for row in conn.execute(f"SELECT * FROM {table}").fetchall():
-                chunks.append(" ".join(str(value) for value in row))
-        return "\n".join(chunks)
-    finally:
-        conn.close()
+    chunks: list[str] = []
+    for name in ("api_state.db", "ephemeral.db"):
+        path = tmp_path / name
+        if not path.exists():
+            continue
+        conn = sqlite3.connect(str(path))
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
+            for table in tables:
+                for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+                    chunks.append(" ".join(str(value) for value in row))
+        finally:
+            conn.close()
+    return "\n".join(chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -2147,22 +2173,22 @@ def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> Non
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         ip_a = {"CF-Connecting-IP": "203.0.113.10"}
-        first = client.get("/robots.txt", headers=ip_a)
-        second = client.get("/robots.txt", headers=ip_a)
+        first = client.get("/v1/topup", headers=ip_a)
+        second = client.get("/v1/topup", headers=ip_a)
         assert first.status_code == 200 and second.status_code == 200
         assert first.headers["x-ratelimit-limit"] == "2"
         assert first.headers["x-ratelimit-remaining"] == "1"
         assert second.headers["x-ratelimit-remaining"] == "0"
         assert int(second.headers["x-ratelimit-reset"]) >= 1
 
-        third = client.get("/robots.txt", headers=ip_a)
+        third = client.get("/v1/topup", headers=ip_a)
         assert third.status_code == 429
         assert third.json()["error"] == "rate_limit_exceeded"
         assert int(third.headers["retry-after"]) >= 1
         assert third.headers["x-ratelimit-remaining"] == "0"
         assert third.headers["x-content-type-options"] == "nosniff"
 
-        other_ip = client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.11"})
+        other_ip = client.get("/v1/topup", headers={"CF-Connecting-IP": "203.0.113.11"})
         assert other_ip.status_code == 200
 
         # 402 challenges also count toward the rate limit for an IP.
@@ -2173,7 +2199,7 @@ def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> Non
         assert limited.status_code == 429
 
         # An invalid proxy header falls back to the next trusted header or the socket peer.
-        fallback = client.get("/robots.txt", headers={"CF-Connecting-IP": "niet-een-ip", "X-Forwarded-For": "198.51.100.7, 10.0.0.1"})
+        fallback = client.get("/v1/topup", headers={"CF-Connecting-IP": "niet-een-ip", "X-Forwarded-For": "198.51.100.7, 10.0.0.1"})
         assert fallback.status_code == 200
 
 
@@ -2181,9 +2207,9 @@ def test_rate_limit_ignores_spoofed_headers_when_proxy_headers_are_not_trusted(t
     settings = make_settings(tmp_path, rate_limit_requests=2, trust_proxy_headers=False)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
-        assert client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.1"}).status_code == 200
-        assert client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 200
-        blocked = client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.3", "X-Forwarded-For": "203.0.113.4"})
+        assert client.get("/v1/topup", headers={"CF-Connecting-IP": "203.0.113.1"}).status_code == 200
+        assert client.get("/v1/topup", headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 200
+        blocked = client.get("/v1/topup", headers={"CF-Connecting-IP": "203.0.113.3", "X-Forwarded-For": "203.0.113.4"})
         assert blocked.status_code == 429
 
 
@@ -3332,7 +3358,7 @@ def test_prepaid_concurrent_topup_activation_is_credited_once(tmp_path: Path) ->
 
 
 # ---------------------------------------------------------------------------
-# Concurrency / double-spend (Red Team)
+# Concurrency / double-spend regressions
 # ---------------------------------------------------------------------------
 
 
@@ -3941,8 +3967,9 @@ def test_seccomp_profile_is_strict_default_deny_allowlist() -> None:
         assert arg["index"] == 0 and arg["op"] == "SCMP_CMP_EQ" and arg["value"] == 1
 
     # clone and unshare are allowed only with masked user/PID/net namespace flags;
-    # setns allows only an exact nstype of user, PID or net (never nstype 0).
-    ns_mask = 0x7E020000
+    # CLONE_NEWTIME (0x80) is part of the mask but never allowed. setns allows only
+    # an exact nstype of user, PID or net (never nstype 0).
+    ns_mask = 0x7E020080
     user, pid, net = 0x10000000, 0x20000000, 0x40000000
     allowed_combos = {0, user, pid, net, user | pid, user | net, pid | net, user | pid | net}
     for name in ("clone", "unshare"):
@@ -4203,7 +4230,7 @@ def test_api_uses_injected_converter_live_rate_for_milestone(tmp_path: Path) -> 
         assert report3["eur_remaining_to_goal"] == 0.0
 
 # ---------------------------------------------------------------------------
-# Red Team: browser SSRF, proxy pinning and sandbox flags
+# Security: browser SSRF, proxy pinning and sandbox flags
 # ---------------------------------------------------------------------------
 
 
@@ -4893,7 +4920,7 @@ async def test_playwright_missing_dependency_maps_to_unavailable(tmp_path: Path,
 
 
 # ---------------------------------------------------------------------------
-# Red Team: structured extraction limits and selector validation
+# Security: structured extraction limits and selector validation
 # ---------------------------------------------------------------------------
 
 
@@ -4964,7 +4991,7 @@ def test_extract_structured_data_limits_and_selector_validation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Red Team: SQL injection, XSS and secret leakage
+# Security: SQL injection, XSS and secret leakage
 # ---------------------------------------------------------------------------
 
 
@@ -5003,12 +5030,20 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
     conn = sqlite3.connect(str(db))
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges", "free_calls"} <= tables
+        assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges"} <= tables
+        assert "free_calls" not in tables
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert "evil" not in tables
         assert conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == len(sqli_payloads)
     finally:
         conn.close()
+    ephemeral = sqlite3.connect(str(tmp_path / "ephemeral.db"))
+    try:
+        ephemeral_tables = {row[0] for row in ephemeral.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert {"free_calls", "rate_limits", "metric_events", "daily_metrics"} <= ephemeral_tables
+        assert "evil" not in ephemeral_tables
+    finally:
+        ephemeral.close()
 
     # API-level fuzzing: headers, search queries and selectors.
     settings = make_settings(tmp_path)
@@ -5077,7 +5112,16 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
                 assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
 
             tables_after = {row["name"] for row in db_rows(tmp_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
-            assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges", "free_calls"} <= tables_after
+            assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges"} <= tables_after
+            assert "free_calls" not in tables_after
+            ephemeral_conn = sqlite3.connect(str(tmp_path / "ephemeral.db"))
+            try:
+                ephemeral_tables_after = {
+                    row[0] for row in ephemeral_conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                }
+            finally:
+                ephemeral_conn.close()
+            assert {"free_calls", "metric_events", "daily_metrics"} <= ephemeral_tables_after
 
     conn = sqlite3.connect(str(tmp_path / "api_state.db"))
     try:
@@ -5339,7 +5383,7 @@ def test_readme_is_english_and_lists_all_features(tmp_path: Path) -> None:
         "BEGIN IMMEDIATE",
         "Docker",
         "MCP",
-        "Red Team",
+        "security regression checks",
         "selectors",
         "X-L402-Balance-Remaining",
         "X-Free-Calls-Remaining",
@@ -6332,10 +6376,10 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
             "CF-Connecting-IP": "198.51.100.55",
         }
         other_prefix = {"X-Forwarded-For": "2001:db8:abce:13::1"}
-        assert client.get("/robots.txt", headers=ip_a).status_code == 200
-        assert client.get("/robots.txt", headers=same_prefix).status_code == 200
+        assert client.get("/v1/topup", headers=ip_a).status_code == 200
+        assert client.get("/v1/topup", headers=same_prefix).status_code == 200
         shared_limit = client.get(
-            "/robots.txt",
+            "/v1/topup",
             headers={
                 "X-Forwarded-For": "203.0.113.7, [2001:db8:abcd:12::7]:443",
                 "CF-Connecting-IP": "198.51.100.66",
@@ -6343,13 +6387,13 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
         )
         assert shared_limit.status_code == 429
         assert shared_limit.headers["x-ratelimit-remaining"] == "0"
-        assert client.get("/robots.txt", headers=other_prefix).status_code == 200
+        assert client.get("/v1/topup", headers=other_prefix).status_code == 200
 
         # IPv4 stays a /32 bucket: each address has its own limit.
         for ip in ("203.0.113.10", "203.0.113.10"):
-            assert client.get("/robots.txt", headers={"X-Forwarded-For": ip}).status_code == 200
-        assert client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 429
-        assert client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
+            assert client.get("/v1/topup", headers={"X-Forwarded-For": ip}).status_code == 200
+        assert client.get("/v1/topup", headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 429
+        assert client.get("/v1/topup", headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
 
     # SQLite free-tier store normalizes IPv6 to /48 before storing or checking.
     folder = tmp_path / "store"
@@ -7210,17 +7254,17 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         real = {"X-Forwarded-For": "203.0.113.10"}
-        assert client.get("/robots.txt", headers=real).status_code == 200
-        assert client.get("/robots.txt", headers=real).status_code == 200
+        assert client.get("/v1/topup", headers=real).status_code == 200
+        assert client.get("/v1/topup", headers=real).status_code == 200
         # The rightmost hop is exhausted. Spoofed CF-Connecting-IP / X-Real-IP and a spoofed
         # leftmost X-Forwarded-For entry must not select a fresh bucket.
         spoofed_cf = client.get(
-            "/robots.txt",
+            "/v1/topup",
             headers={"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.55"},
         )
         assert spoofed_cf.status_code == 429
         spoofed_left = client.get(
-            "/robots.txt",
+            "/v1/topup",
             headers={
                 "X-Forwarded-For": "198.51.100.55, 203.0.113.10",
                 "CF-Connecting-IP": "192.0.2.9",
@@ -7229,7 +7273,7 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
         )
         assert spoofed_left.status_code == 429
         spoofed_duplicate = client.get(
-            "/robots.txt",
+            "/v1/topup",
             headers=[("X-Forwarded-For", "198.51.100.55"), ("X-Forwarded-For", "203.0.113.10")],
         )
         assert spoofed_duplicate.status_code == 429
@@ -7237,12 +7281,12 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
         # bucket is used; changing spoofed headers cannot create new buckets.
         for index in range(2):
             peer_ok = client.get(
-                "/robots.txt",
+                "/v1/topup",
                 headers={"CF-Connecting-IP": f"198.51.100.{index}", "X-Real-IP": f"192.0.2.{index}"},
             )
             assert peer_ok.status_code == 200, index
         peer_limited = client.get(
-            "/robots.txt",
+            "/v1/topup",
             headers={"CF-Connecting-IP": "198.51.100.99", "X-Real-IP": "192.0.2.99"},
         )
         assert peer_limited.status_code == 429
@@ -7256,8 +7300,8 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
     )
     direct_app = make_app(direct_settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(direct_app, client=("198.51.100.4", 50000)) as client:
-        first = client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.5"})
-        second = client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.6"})
+        first = client.get("/v1/topup", headers={"X-Forwarded-For": "203.0.113.5"})
+        second = client.get("/v1/topup", headers={"X-Forwarded-For": "203.0.113.6"})
         assert first.status_code == 200 and second.status_code == 429
 
 
@@ -8505,7 +8549,7 @@ def test_v113_invoice_quota_boundaries_global_cap_and_transient_cleanup(tmp_path
         # A token bucket bounds new pending invoices globally: burst 3, refill 1/min.
         for index in range(3):
             slot = store.reserve_invoice_slot(
-                f"198.51.100.{index + 1}", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
+                f"198.51.{index + 100}.{index + 1}", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
             )
             assert slot.allowed is True and slot.pending_id is not None
         denied = store.reserve_invoice_slot(
@@ -8527,9 +8571,13 @@ def test_v113_invoice_quota_boundaries_global_cap_and_transient_cleanup(tmp_path
         conn = sqlite3.connect(str(db_path))
         try:
             assert conn.execute("SELECT COUNT(*) FROM challenges").fetchone()[0] == 0
-            assert conn.execute("SELECT COUNT(*) FROM free_calls").fetchone()[0] == 0
         finally:
             conn.close()
+        ephemeral = sqlite3.connect(str(tmp_path / "ephemeral.db"))
+        try:
+            assert ephemeral.execute("SELECT COUNT(*) FROM free_calls").fetchone()[0] == 0
+        finally:
+            ephemeral.close()
     finally:
         store.close()
 
@@ -8605,7 +8653,7 @@ def test_v113_free_tier_domain_render_ua_global_and_indexes(tmp_path: Path) -> N
         assert store.reserve_free_call("203.0.113.7", "/v1/clean-markdown", "third.example") is None  # global 4/day
     finally:
         store.close()
-    conn = sqlite3.connect(str(tmp_path / "limits.db"))
+    conn = sqlite3.connect(str(tmp_path / "ephemeral.db"))
     try:
         index_sql = " ".join(
             str(row[0] or "") for row in conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='free_calls'").fetchall()
