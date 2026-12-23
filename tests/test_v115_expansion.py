@@ -7,6 +7,8 @@ import asyncio
 import csv
 import io
 import json
+import secrets
+import time
 import re
 import sqlite3
 import sys
@@ -39,6 +41,12 @@ from app.errors import (
 from app.lightning import AlbyNwcBackend
 from app.remote_renderer import RemoteRenderer
 from app.renderer import PlaywrightRenderer, RenderedPage
+from app.renderer_auth import (
+    HEADER_NONCE,
+    HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
+    sign_render_request,
+)
 from app.renderer_service import (
     MAX_RENDER_REQUEST_BYTES,
     RENDERER_TOKEN_HEADER,
@@ -108,6 +116,18 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         assert not hasattr(settings, forbidden)
 
 
+def _signed_render_headers(token: str, body: bytes) -> dict[str, str]:
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    return {
+        RENDERER_TOKEN_HEADER: token,
+        "Content-Type": "application/json",
+        HEADER_TIMESTAMP: timestamp,
+        HEADER_NONCE: nonce,
+        HEADER_SIGNATURE: sign_render_request(token, timestamp, nonce, body),
+    }
+
+
 def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     settings = RendererSettings(
         _env_file=None,
@@ -125,10 +145,11 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
         assert client.post(
             "/internal/render", json=payload, headers={RENDERER_TOKEN_HEADER: "wrong"}
         ).status_code == 401
+        ok_body = json.dumps({**payload, "selectors": {"title": "h1"}}).encode("utf-8")
         ok = client.post(
             "/internal/render",
-            json={**payload, "selectors": {"title": "h1"}},
-            headers={RENDERER_TOKEN_HEADER: "sidecar-token"},
+            content=ok_body,
+            headers=_signed_render_headers("sidecar-token", ok_body),
         )
         assert ok.status_code == 200, ok.text
         data = ok.json()
@@ -137,10 +158,11 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
         assert "sidecar-token" not in json.dumps(data)
         assert "sidecar-token" not in json.dumps(dict(ok.headers))
 
+        invalid_body = b"{not-json"
         invalid = client.post(
             "/internal/render",
-            content=b"{not-json",
-            headers={RENDERER_TOKEN_HEADER: "sidecar-token", "Content-Type": "application/json"},
+            content=invalid_body,
+            headers=_signed_render_headers("sidecar-token", invalid_body),
         )
         assert invalid.status_code == 422
         too_big = client.post(
@@ -647,6 +669,10 @@ def test_healthz_reports_tampered_audit_chain(tmp_path: Path) -> None:
         conn.execute("UPDATE ledger_events SET sats = 999 WHERE id = 1")
         conn.commit()
         conn.close()
+        # The request path is DB-free and keeps returning the cached healthy result.
+        assert client.get("/healthz").status_code == 200
+        state = app.state.store.run_integrity_check()
+        assert state["ok"] is False
         assert client.get("/healthz").status_code == 503
     # Startup also verifies the chain and keeps serving so /healthz can report 503.
     with TestClient(app) as client:

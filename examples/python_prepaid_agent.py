@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Autonomous L402 prepaid-credit agent example for the L402 Web Tools API.
 
-Uses the same shared BOLT-11 parser and session spend tracker as mcp_server.py
-(app/bolt11.py). HTTP calls use httpx with follow_redirects=False and HTTPS-only
-base URLs, so Authorization headers are never forwarded on a redirect.
+Uses the standalone shared BOLT-11 parser, session spend tracker and CLIENT_VERSION
+from l402_client.py (no app package import, so examples stay runnable on their own).
+HTTP calls use httpx with follow_redirects=False and HTTPS-only base URLs, so
+Authorization headers are never forwarded on a redirect.
 
 1. Calls POST /v1/web-search and /v1/render-extract without Authorization first.
    Every client network (IPv4 /24, IPv6 /48) gets 5 free calls per 24h across the four
@@ -40,11 +41,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from app.bolt11 import SessionSpendTracker, decode_bolt11_amount_sats  # noqa: E402
+try:
+    from l402_client import CLIENT_VERSION, SessionSpendTracker, decode_bolt11_amount_sats
+except ImportError:  # loaded directly by path from another working directory
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from l402_client import CLIENT_VERSION, SessionSpendTracker, decode_bolt11_amount_sats
 
 TOPUP_AMOUNTS = (5000, 500, 100)
 PREIMAGE_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -140,7 +141,7 @@ class L402Agent:
             timeout=httpx.Timeout(90.0, connect=10.0),
             headers={
                 "Accept": "application/json",
-                "User-Agent": "l402-prepaid-agent/1.1.4",
+                "User-Agent": f"l402-prepaid-agent/{CLIENT_VERSION}",
             },
             transport=transport,
         )

@@ -57,7 +57,8 @@ services:
       FREE_RENDER_DAILY_LIMIT: ${FREE_RENDER_DAILY_LIMIT:-0}
       MAX_OPEN_INVOICES_PER_IP: ${MAX_OPEN_INVOICES_PER_IP:-3}
       MAX_INVOICES_PER_IP_PER_HOUR: ${MAX_INVOICES_PER_IP_PER_HOUR:-6}
-      MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-30}
+      MAX_INVOICES_GLOBAL_BURST: ${MAX_INVOICES_GLOBAL_BURST:-60}
+      MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-120}
       INVOICE_CONCURRENCY: ${INVOICE_CONCURRENCY:-2}
       PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-31536000}
       PAID_PER_DOMAIN_HOURLY_LIMIT: ${PAID_PER_DOMAIN_HOURLY_LIMIT:-60}
@@ -104,6 +105,13 @@ services:
       # Loopback only: Tailscale Funnel on the host forwards to 127.0.0.1:8000.
       - "127.0.0.1:8000:8000"
     mem_limit: 768m
+    memswap_limit: 768m
+    cpus: 1.0
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    stop_grace_period: 15s
     pids_limit: 256
     # ProcessPoolExecutor uses POSIX semaphores in /dev/shm; 64 MB is ample for two workers.
     shm_size: 64m
@@ -153,6 +161,13 @@ services:
     expose:
       - "8000"
     mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.5
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    stop_grace_period: 15s
     pids_limit: 128
     shm_size: 64m
     read_only: true
@@ -163,6 +178,16 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp=./seccomp-chrome.json
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     # No volumes: /app/data, .env and wallet credentials do not exist in this container.
     networks:
       - internal_renderer

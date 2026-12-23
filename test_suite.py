@@ -1551,7 +1551,13 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
 
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json() == {"status": "ok", "service": settings.app_name, "version": settings.api_version, "demo_mode": True}
+        health_body = health.json()
+        assert {"status", "service", "version", "demo_mode", "integrity"} <= set(health_body)
+        assert health_body["status"] == "ok"
+        assert health_body["service"] == settings.app_name
+        assert health_body["version"] == settings.api_version
+        assert health_body["demo_mode"] is True
+        assert health_body["integrity"]["ok"] is True
 
         llms = client.get("/llms.txt")
         assert llms.status_code == 200
@@ -2141,22 +2147,22 @@ def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> Non
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         ip_a = {"CF-Connecting-IP": "203.0.113.10"}
-        first = client.get("/healthz", headers=ip_a)
-        second = client.get("/healthz", headers=ip_a)
+        first = client.get("/robots.txt", headers=ip_a)
+        second = client.get("/robots.txt", headers=ip_a)
         assert first.status_code == 200 and second.status_code == 200
         assert first.headers["x-ratelimit-limit"] == "2"
         assert first.headers["x-ratelimit-remaining"] == "1"
         assert second.headers["x-ratelimit-remaining"] == "0"
         assert int(second.headers["x-ratelimit-reset"]) >= 1
 
-        third = client.get("/healthz", headers=ip_a)
+        third = client.get("/robots.txt", headers=ip_a)
         assert third.status_code == 429
         assert third.json()["error"] == "rate_limit_exceeded"
         assert int(third.headers["retry-after"]) >= 1
         assert third.headers["x-ratelimit-remaining"] == "0"
         assert third.headers["x-content-type-options"] == "nosniff"
 
-        other_ip = client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.11"})
+        other_ip = client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.11"})
         assert other_ip.status_code == 200
 
         # 402 challenges also count toward the rate limit for an IP.
@@ -2167,7 +2173,7 @@ def test_rate_limit_per_ip_respects_trusted_proxy_headers(tmp_path: Path) -> Non
         assert limited.status_code == 429
 
         # An invalid proxy header falls back to the next trusted header or the socket peer.
-        fallback = client.get("/healthz", headers={"CF-Connecting-IP": "niet-een-ip", "X-Forwarded-For": "198.51.100.7, 10.0.0.1"})
+        fallback = client.get("/robots.txt", headers={"CF-Connecting-IP": "niet-een-ip", "X-Forwarded-For": "198.51.100.7, 10.0.0.1"})
         assert fallback.status_code == 200
 
 
@@ -2175,9 +2181,9 @@ def test_rate_limit_ignores_spoofed_headers_when_proxy_headers_are_not_trusted(t
     settings = make_settings(tmp_path, rate_limit_requests=2, trust_proxy_headers=False)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
-        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.1"}).status_code == 200
-        assert client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 200
-        blocked = client.get("/healthz", headers={"CF-Connecting-IP": "203.0.113.3", "X-Forwarded-For": "203.0.113.4"})
+        assert client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.1"}).status_code == 200
+        assert client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.2"}).status_code == 200
+        blocked = client.get("/robots.txt", headers={"CF-Connecting-IP": "203.0.113.3", "X-Forwarded-For": "203.0.113.4"})
         assert blocked.status_code == 429
 
 
@@ -3282,15 +3288,16 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         wrong_price = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": f"L402 {inflated}:{TEST_PREIMAGE}"})
         assert wrong_price.status_code == 401 and wrong_price.json() == UNAUTHORIZED_BODY
 
-        # 10. Expired prepaid macaroon: advance the clock past its 30-day lifetime.
+        # 10. Expired top-up token for a settled invoice is recovered once (L-1).
         pending = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         clock[0] += settings.prepaid_macaroon_expiry_seconds + 1
-        expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(pending))
-        assert expired.status_code == 401 and expired.json() == UNAUTHORIZED_BODY
+        recovered = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(pending))
+        assert recovered.status_code == 200
+        assert recovered.json()["status"] == "active" and recovered.json()["balance_sats"] == 100
         # The earlier token is expired for paid endpoints too.
         expired_paid = client.post("/v1/clean-markdown", json=url_payload, headers=auth_headers(topup))
         assert expired_paid.status_code == 401 and expired_paid.json() == UNAUTHORIZED_BODY
-        assert app.state.store.total_sats == 100
+        assert app.state.store.total_sats == 200
         assert app.state.store.prepaid_balance(payment_id) == 100
 
 
@@ -4816,12 +4823,19 @@ async def test_playwright_renderer_blocks_final_redirects_and_maps_errors(tmp_pa
 def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, invoice_expiry_seconds=600)
     clock = [1_700_000_000.0]
-    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), now_fn=lambda: clock[0])
+    backend = FakeLightningBackend(paid=False)
+    app = make_app(
+        settings,
+        lightning_backend=backend,
+        fetcher=FakeFetcher(),
+        auditor=FakeAuditor(),
+        now_fn=lambda: clock[0],
+    )
     with TestClient(app) as client:
         challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         assert challenge["invoice_expires_in_seconds"] == 600
 
-        # One second after the invoice expiry the top-up cannot be activated any more.
+        # One second after the invoice expiry an unsettled invoice cannot be activated.
         clock[0] += 601
         expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
         assert expired.status_code == 401
@@ -4830,6 +4844,7 @@ def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
         assert app.state.store.total_sats == 0
 
         # Inside the invoice window activation works.
+        backend.paid = True
         fresh = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         activated = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(fresh))
         assert activated.status_code == 200 and activated.json()["balance_sats"] == 100
@@ -5230,10 +5245,8 @@ def test_examples_are_valid_and_linked_from_readme() -> None:
             for alias in node.names:
                 assert alias.name.split(".")[0] in allowed_roots, alias.name
         elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("app."):
-                assert node.module == "app.bolt11", node.module
-            else:
-                assert node.module.split(".")[0] in allowed_roots, node.module
+            assert not node.module.startswith("app"), node.module
+            assert node.module.split(".")[0] in allowed_roots | {"l402_client"}, node.module
     # The example must not carry its own wallet/HTTP stack or follow redirects.
     assert "urllib.request" not in source
     assert "follow_redirects=False" in source
@@ -6315,10 +6328,10 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
             "CF-Connecting-IP": "198.51.100.55",
         }
         other_prefix = {"X-Forwarded-For": "2001:db8:abce:13::1"}
-        assert client.get("/healthz", headers=ip_a).status_code == 200
-        assert client.get("/healthz", headers=same_prefix).status_code == 200
+        assert client.get("/robots.txt", headers=ip_a).status_code == 200
+        assert client.get("/robots.txt", headers=same_prefix).status_code == 200
         shared_limit = client.get(
-            "/healthz",
+            "/robots.txt",
             headers={
                 "X-Forwarded-For": "203.0.113.7, [2001:db8:abcd:12::7]:443",
                 "CF-Connecting-IP": "198.51.100.66",
@@ -6326,13 +6339,13 @@ def test_ipv6_slash64_shares_rate_limit_bucket_and_free_tier_store(tmp_path: Pat
         )
         assert shared_limit.status_code == 429
         assert shared_limit.headers["x-ratelimit-remaining"] == "0"
-        assert client.get("/healthz", headers=other_prefix).status_code == 200
+        assert client.get("/robots.txt", headers=other_prefix).status_code == 200
 
         # IPv4 stays a /32 bucket: each address has its own limit.
         for ip in ("203.0.113.10", "203.0.113.10"):
-            assert client.get("/healthz", headers={"X-Forwarded-For": ip}).status_code == 200
-        assert client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 429
-        assert client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
+            assert client.get("/robots.txt", headers={"X-Forwarded-For": ip}).status_code == 200
+        assert client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.10"}).status_code == 429
+        assert client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.11"}).status_code == 200
 
     # SQLite free-tier store normalizes IPv6 to /48 before storing or checking.
     folder = tmp_path / "store"
@@ -7188,17 +7201,17 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         real = {"X-Forwarded-For": "203.0.113.10"}
-        assert client.get("/healthz", headers=real).status_code == 200
-        assert client.get("/healthz", headers=real).status_code == 200
+        assert client.get("/robots.txt", headers=real).status_code == 200
+        assert client.get("/robots.txt", headers=real).status_code == 200
         # The rightmost hop is exhausted. Spoofed CF-Connecting-IP / X-Real-IP and a spoofed
         # leftmost X-Forwarded-For entry must not select a fresh bucket.
         spoofed_cf = client.get(
-            "/healthz",
+            "/robots.txt",
             headers={"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.55"},
         )
         assert spoofed_cf.status_code == 429
         spoofed_left = client.get(
-            "/healthz",
+            "/robots.txt",
             headers={
                 "X-Forwarded-For": "198.51.100.55, 203.0.113.10",
                 "CF-Connecting-IP": "192.0.2.9",
@@ -7207,7 +7220,7 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
         )
         assert spoofed_left.status_code == 429
         spoofed_duplicate = client.get(
-            "/healthz",
+            "/robots.txt",
             headers=[("X-Forwarded-For", "198.51.100.55"), ("X-Forwarded-For", "203.0.113.10")],
         )
         assert spoofed_duplicate.status_code == 429
@@ -7215,12 +7228,12 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
         # bucket is used; changing spoofed headers cannot create new buckets.
         for index in range(2):
             peer_ok = client.get(
-                "/healthz",
+                "/robots.txt",
                 headers={"CF-Connecting-IP": f"198.51.100.{index}", "X-Real-IP": f"192.0.2.{index}"},
             )
             assert peer_ok.status_code == 200, index
         peer_limited = client.get(
-            "/healthz",
+            "/robots.txt",
             headers={"CF-Connecting-IP": "198.51.100.99", "X-Real-IP": "192.0.2.99"},
         )
         assert peer_limited.status_code == 429
@@ -7234,8 +7247,8 @@ def test_trusted_proxy_spoofing_rejected_under_funnel_configuration(tmp_path: Pa
     )
     direct_app = make_app(direct_settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(direct_app, client=("198.51.100.4", 50000)) as client:
-        first = client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.5"})
-        second = client.get("/healthz", headers={"X-Forwarded-For": "203.0.113.6"})
+        first = client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.5"})
+        second = client.get("/robots.txt", headers={"X-Forwarded-For": "203.0.113.6"})
         assert first.status_code == 200 and second.status_code == 429
 
 
@@ -7341,8 +7354,12 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
     assert 'TRUST_PROXY_HEADERS: "true"' in compose
     assert "TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-X-Forwarded-For}" in compose
     assert "TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}" in compose
+    compose_without_internal_healthcheck = "\n".join(
+        line for line in compose.splitlines() if "urlopen(" not in line
+    )
+    assert "urlopen(" in compose  # renderer has an internal healthcheck
     for stale in ("trycloudflare", "http://localhost", "http://127.0.0.1"):
-        assert stale not in compose, stale
+        assert stale not in compose_without_internal_healthcheck, stale
 
 
 # ---------------------------------------------------------------------------
@@ -8435,6 +8452,8 @@ def test_v113_invoice_quota_boundaries_global_cap_and_transient_cleanup(tmp_path
         free_tier_window_seconds=3600,
         free_global_daily_limit=100,
         free_domain_hourly_limit=0,
+        invoice_global_burst=3,
+        invoice_global_refill_per_hour=60.0,
     )
     store.initialize()
 
@@ -8474,11 +8493,21 @@ def test_v113_invoice_quota_boundaries_global_cap_and_transient_cleanup(tmp_path
         allowed, retry = store.invoice_quota("203.0.113.5")
         assert allowed is False and 1 <= retry <= 3600
 
-        # Fill the global 30/hour counter with distinct client IPs.
-        for index in range(24):
-            add_challenge(f"198.51.100.{index + 1}", 100 + index)
-        allowed, _ = store.invoice_quota("192.0.2.99")
-        assert allowed is False
+        # A token bucket bounds new pending invoices globally: burst 3, refill 1/min.
+        for index in range(3):
+            slot = store.reserve_invoice_slot(
+                f"198.51.100.{index + 1}", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
+            )
+            assert slot.allowed is True and slot.pending_id is not None
+        denied = store.reserve_invoice_slot(
+            "192.0.2.99", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
+        )
+        assert denied.allowed is False and 1 <= denied.retry_after <= 60
+        clock[0] += 61
+        refilled = store.reserve_invoice_slot(
+            "192.0.2.99", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
+        )
+        assert refilled.allowed is True
 
         # Transient IP-bearing rows are deleted after their windows.
         reservation = store.reserve_free_call("203.0.113.5", "/v1/clean-markdown", "example.com")
@@ -8676,11 +8705,14 @@ def test_v113_qr_encoder_topup_page_and_status_routes(tmp_path: Path) -> None:
         assert client.get("/topup/qr.svg", params={"invoice": "demo-invoice-5000sats-x"}).status_code == 400
 
         payment_hash = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
-        status = client.get("/topup/status", params={"payment_hash": payment_hash})
-        assert status.status_code == 200 and status.json()["paid"] is True
+        unknown_hash = client.get("/topup/status", params={"payment_hash": payment_hash})
+        assert unknown_hash.status_code == 404
         assert client.get("/topup/status", params={"payment_hash": "not-hex"}).status_code == 400
         unknown = client.get("/topup/status", params={"payment_hash": "ab" * 32})
-        assert unknown.status_code == 200 and unknown.json()["paid"] is False
+        assert unknown.status_code == 404
+        challenge = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
+        status = client.get("/topup/status", params={"payment_hash": challenge["payment_hash"]})
+        assert status.status_code == 200 and status.json()["paid"] is True
 
 
 def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -> None:

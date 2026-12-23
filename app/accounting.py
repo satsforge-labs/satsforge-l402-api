@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from .eur import sats_to_eur
+from .eur import SATS_PER_BTC, sats_to_eur
 
 EUR_GOAL_EPSILON = 1e-9
 GOAL_BASIS = "realized_revenue"
@@ -96,31 +96,37 @@ def build_revenue_digest(
 
 
 def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dict[str, Any]:
-    """Split cash received, deferred prepaid liability and realized revenue."""
-    collected_sats = 0
-    collected_eur = 0.0
-    single_sats = 0
-    single_eur = 0.0
-    for row in conn.execute("SELECT kind, amount_sats, amount_eur FROM payments").fetchall():
-        sats = int(row["amount_sats"])
-        eur = float(row["amount_eur"]) if row["amount_eur"] is not None else sats_to_eur(sats, rate)
-        collected_sats += sats
-        collected_eur += eur
-        if str(row["kind"]) == "single":
-            single_sats += sats
-            single_eur += eur
-    charge_sats = 0
-    charge_eur = 0.0
-    for row in conn.execute("SELECT amount_sats, eur_amount FROM prepaid_charges").fetchall():
-        sats = int(row["amount_sats"])
-        eur = float(row["eur_amount"]) if row["eur_amount"] is not None else sats_to_eur(sats, rate)
-        charge_sats += sats
-        charge_eur += eur
+    """Split cash received, deferred prepaid liability and realized revenue in SQL.
+
+    All totals use one grouped SQL aggregate per table, so reporting cost stays
+    bounded by the database engine instead of looping over rows in Python.
+    """
+    rate_per_sat = float(rate) / SATS_PER_BTC
+    payment_row = conn.execute(
+        "SELECT COALESCE(SUM(amount_sats), 0) AS collected_sats, "
+        "COALESCE(SUM(COALESCE(amount_eur, amount_sats * ?)), 0.0) AS collected_eur, "
+        "COALESCE(SUM(CASE WHEN kind = 'single' THEN amount_sats ELSE 0 END), 0) AS single_sats, "
+        "COALESCE(SUM(CASE WHEN kind = 'single' THEN COALESCE(amount_eur, amount_sats * ?) ELSE 0.0 END), 0.0) AS single_eur "
+        "FROM payments",
+        (rate_per_sat, rate_per_sat),
+    ).fetchone()
+    charge_row = conn.execute(
+        "SELECT COALESCE(SUM(amount_sats), 0) AS charge_sats, "
+        "COALESCE(SUM(COALESCE(eur_amount, amount_sats * ?)), 0.0) AS charge_eur "
+        "FROM prepaid_charges",
+        (rate_per_sat,),
+    ).fetchone()
     active_row = conn.execute(
         "SELECT COALESCE(SUM(balance_sats), 0) AS outstanding FROM prepaid_macaroons "
         "WHERE balance_sats > 0 AND (expires_at IS NULL OR expires_at >= ?)",
         (int(now),),
     ).fetchone()
+    collected_sats = int(payment_row["collected_sats"])
+    collected_eur = float(payment_row["collected_eur"])
+    single_sats = int(payment_row["single_sats"])
+    single_eur = float(payment_row["single_eur"])
+    charge_sats = int(charge_row["charge_sats"])
+    charge_eur = float(charge_row["charge_eur"])
     deferred_sats = int(active_row["outstanding"])
     realized_sats = single_sats + charge_sats
     realized_eur = single_eur + charge_eur

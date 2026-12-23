@@ -487,7 +487,7 @@ def test_item9_eur_storage_breakage_reports_cli_and_status_metric(tmp_path: Path
         activated = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(topup))
         assert activated.status_code == 200, activated.text
 
-        # Polling /topup/status increments the anonymous daily metric.
+        # Polling /topup/status is cached/coalesced and writes no per-poll metric row.
         status = client.get(f"/topup/status?payment_hash={backend.payment_hash}")
         assert status.status_code == 200
         funnel = app.state.store.funnel_report(btc_eur_rate=75_000.0)
@@ -517,10 +517,15 @@ def test_item9_eur_storage_breakage_reports_cli_and_status_metric(tmp_path: Path
         cli._print_digest()
         digest_output = capsys.readouterr().out
         assert "active liability" in digest_output and "expired breakage" in digest_output
-        metrics = sqlite3.connect(str(tmp_path / "api_state.db")).execute(
+        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        daily_metrics = conn.execute(
             "SELECT metric, SUM(count) FROM daily_metrics WHERE metric = 'topup_status_polled' GROUP BY metric"
         ).fetchall()
-        assert metrics and metrics[0][1] >= 1
+        event_metrics = conn.execute(
+            "SELECT COUNT(*) FROM metric_events WHERE metric = 'topup_status_polled'"
+        ).fetchone()
+        conn.close()
+        assert daily_metrics == [] and event_metrics[0] == 0
 
 
 def test_item10_free_calls_4_and_5_send_topup_hint_header_only_rest_and_a2a(tmp_path: Path) -> None:

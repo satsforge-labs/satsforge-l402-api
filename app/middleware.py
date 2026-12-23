@@ -465,7 +465,8 @@ class L402Middleware:
         domain = _registrable_domain(_target_domain(spec, body))
         try:
             if domain and settings.paid_per_domain_hourly_limit > 0:
-                domain_limit = self._store.check_rate_limit(
+                domain_limit = await asyncio.to_thread(
+                    self._store.check_rate_limit,
                     f"paid:domain:{domain}",
                     limit=settings.paid_per_domain_hourly_limit,
                     window_seconds=3600.0,
@@ -486,7 +487,8 @@ class L402Middleware:
                     )
                     return False
             if spec.path == "/v1/web-search" and settings.paid_web_search_daily_cap > 0:
-                search_cap = self._store.check_rate_limit(
+                search_cap = await asyncio.to_thread(
+                    self._store.check_rate_limit,
                     "paid:web_search",
                     limit=settings.paid_web_search_daily_cap,
                     window_seconds=86_400.0,
@@ -518,35 +520,35 @@ class L402Middleware:
             return False
         return True
 
-    def _release_token_safely(self, payment_id: str) -> None:
+    async def _release_token_safely(self, payment_id: str) -> None:
         try:
-            self._store.release_token(payment_id)
+            await asyncio.to_thread(self._store.release_token, payment_id)
         except StateStoreError as exc:
             logger.warning("Could not release the token reservation: %s", exc)
 
-    def _release_free_safely(self, reservation_id: int) -> None:
+    async def _release_free_safely(self, reservation_id: int) -> None:
         try:
-            self._store.release_free_call(reservation_id)
+            await asyncio.to_thread(self._store.release_free_call, reservation_id)
         except StateStoreError as exc:
             logger.warning("Could not release the free-call reservation: %s", exc)
 
-    def _release_prepaid_lock_safely(self, payment_id: str) -> None:
+    async def _release_prepaid_lock_safely(self, payment_id: str) -> None:
         try:
-            self._store.release_prepaid_lock(payment_id)
+            await asyncio.to_thread(self._store.release_prepaid_lock, payment_id)
         except StateStoreError as exc:
             logger.warning("Could not release the prepaid activation lock: %s", exc)
 
-    def _release_prepaid_hold_safely(self, hold_id: str) -> None:
+    async def _release_prepaid_hold_safely(self, hold_id: str) -> None:
         try:
-            self._store.release_prepaid_hold(hold_id)
+            await asyncio.to_thread(self._store.release_prepaid_hold, hold_id)
         except StateStoreError as exc:
             logger.warning("Could not release the prepaid hold: %s", exc)
 
-    def _delete_challenge_safely(self, payment_id: str | None) -> None:
+    async def _delete_challenge_safely(self, payment_id: str | None) -> None:
         if not payment_id:
             return
         try:
-            self._store.delete_challenge(payment_id)
+            await asyncio.to_thread(self._store.delete_challenge, payment_id)
         except StateStoreError as exc:
             logger.warning("Could not delete the pending invoice slot: %s", exc)
 
@@ -633,7 +635,8 @@ class L402Middleware:
                     # Lightning invoice. Slot reservation itself is atomic in SQLite.
                     wait_event = self._inflight_invoices.get(flight_key)
                     if wait_event is None:
-                        slot = self._store.reserve_invoice_slot(
+                        slot = await asyncio.to_thread(
+                            self._store.reserve_invoice_slot,
                             client_ip=client_ip,
                             endpoint=spec.path,
                             amount_sats=amount,
@@ -641,6 +644,8 @@ class L402Middleware:
                             max_open=settings.max_open_invoices_per_ip,
                             max_per_ip_hour=settings.max_invoices_per_ip_per_hour,
                             max_global_hour=settings.max_invoices_global_per_hour,
+                            global_burst=settings.max_invoices_global_burst,
+                            global_refill_per_hour=settings.max_invoices_global_per_hour,
                         )
                         if not slot.allowed:
                             denial_retry = slot.retry_after
@@ -681,7 +686,8 @@ class L402Middleware:
                     challenge = await self._service.create_challenge(spec)
                 payment_id = self._payment_id_from_macaroon(challenge.macaroon)
                 try:
-                    self._store.save_challenge(
+                    await asyncio.to_thread(
+                        self._store.save_challenge,
                         {
                             "payment_id": payment_id or f"unknown-{challenge.payment_hash}",
                             "client_ip": client_ip,
@@ -698,16 +704,16 @@ class L402Middleware:
                     )
                 except StateStoreError as exc:
                     logger.warning("Could not persist the invoice challenge: %s", exc)
-                    self._delete_challenge_safely(pending_id)
+                    await self._delete_challenge_safely(pending_id)
                 if is_prepaid:
                     try:
-                        self._store.record_metric("topup_invoice", TOPUP_PATH)
+                        await asyncio.to_thread(self._store.record_metric, "topup_invoice", TOPUP_PATH)
                     except StateStoreError as exc:
                         logger.warning("Could not record the top-up invoice metric: %s", exc)
             except LightningError as exc:
                 lightning_error = exc
             except BaseException:
-                self._delete_challenge_safely(pending_id)
+                await self._delete_challenge_safely(pending_id)
                 raise
             finally:
                 async with self._invoice_lock:
@@ -715,7 +721,7 @@ class L402Middleware:
                         self._inflight_invoices.pop(flight_key, None)
                 my_event.set()
             if lightning_error is not None:
-                self._delete_challenge_safely(pending_id)
+                await self._delete_challenge_safely(pending_id)
                 logger.error("Lightning invoice creation failed on %s: %s", spec.path, lightning_error)
                 await self._send_unavailable(
                     scope,
@@ -728,7 +734,7 @@ class L402Middleware:
                 )
                 return
         try:
-            self._store.record_metric("challenge_402", spec.path)
+            await asyncio.to_thread(self._store.record_metric, "challenge_402", spec.path)
         except StateStoreError as exc:
             logger.warning("Could not record the 402 metric: %s", exc)
 
@@ -824,77 +830,19 @@ class L402Middleware:
     # Prepaid top-up: POST /v1/topup
     # ------------------------------------------------------------------
 
-    async def _handle_topup(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        headers = Headers(scope=scope)
-        authorization = headers.get("authorization")
-        body = await _read_request_body(receive)
-        if body is None:
-            return
-        rejection = _prevalidation_error(TOPUP_SPEC, body)
-        if rejection is not None:
-            status_code, payload, extra_headers = rejection
-            await _send_json(
-                scope,
-                receive,
-                send,
-                status_code,
-                payload,
-                headers={**extra_headers, "Cache-Control": "no-store"},
-            )
-            return
-        try:
-            request_model = TopupRequest.model_validate_json(body)
-        except ValidationError:  # pragma: no cover - already handled by _prevalidation_error
-            return
-        amount_sats = int(request_model.amount_sats)
-
-        if not authorization:
-            await self._issue_challenge(
-                scope, receive, send, spec=TOPUP_SPEC, reason="missing_authorization", amount_sats=amount_sats
-            )
-            return
-
-        token = self._service.parse_authorization(authorization, for_activation=True)
-        if not token.valid and token.reason == "token_expired":
-            # A prepaid macaroon that was already activated stays valid for paid endpoints.
-            # Retrying POST /v1/topup with it after the invoice expiry must return the active
-            # balance again instead of a fresh invoice.
-            existing = self._service.parse_authorization(authorization)
-            if existing.valid and existing.kind == "prepaid" and existing.amount_sats == amount_sats:
-                payment_id = existing.payment_id or ""
-                try:
-                    status = self._store.prepaid_status(payment_id)
-                    balance: int | None = None
-                    if status == "active":
-                        balance = self._store.prepaid_balance(payment_id) or 0
-                except StateStoreError as exc:
-                    logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
-                    await self._send_unavailable(
-                        scope,
-                        receive,
-                        send,
-                        "state_store_unavailable",
-                        "The payment state could not be read. Try again shortly.",
-                    )
-                    return
-                if balance is not None:
-                    await self._send_topup_active(
-                        scope, receive, send, token=existing, balance_sats=balance, activated_now=False
-                    )
-                    return
-        if not token.valid:
-            await self._send_unauthorized(scope, receive, send)
-            return
-        if token.kind != "prepaid":
-            await self._send_unauthorized(scope, receive, send)
-            return
-        if token.amount_sats != amount_sats:
-            await self._send_unauthorized(scope, receive, send)
-            return
-
+    async def _activate_topup(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        *,
+        token: ParsedToken,
+        amount_sats: int,
+        settlement_checked: bool = False,
+    ) -> None:
         payment_id = token.payment_id or ""
         try:
-            lock_state = self._store.lock_prepaid_activation(payment_id)
+            lock_state = await asyncio.to_thread(self._store.lock_prepaid_activation, payment_id)
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
             await self._send_unavailable(
@@ -907,7 +855,7 @@ class L402Middleware:
             return
         if lock_state == "already_active":
             try:
-                balance = self._store.prepaid_balance(payment_id) or 0
+                balance = await asyncio.to_thread(self._store.prepaid_balance, payment_id) or 0
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
                 await self._send_unavailable(
@@ -927,38 +875,37 @@ class L402Middleware:
                 scope, receive, send, spec=TOPUP_SPEC, reason="token_in_use", amount_sats=amount_sats
             )
             return
-
-        # This worker holds the activation lock. Verify the payment with the Lightning backend.
-        try:
-            check = await self._service.check_settlement(token)
-        except LightningError as exc:
-            logger.error("Lightning verification error on %s: %s", TOPUP_SPEC.path, exc)
-            self._release_prepaid_lock_safely(payment_id)
-            await self._send_unavailable(
-                scope,
-                receive,
-                send,
-                "lightning_unavailable",
-                "Payment verification is temporarily unavailable. Try again shortly.",
-                reason=self._lightning_failure_reason(exc),
-                retry_after=getattr(exc, "retry_after_seconds", None) or 5,
-            )
-            return
-        if not check.ok:
-            self._release_prepaid_lock_safely(payment_id)
-            await self._issue_challenge(
-                scope,
-                receive,
-                send,
-                spec=TOPUP_SPEC,
-                reason=check.reason or "payment_not_settled",
-                amount_sats=amount_sats,
-            )
-            return
-
+        if not settlement_checked:
+            try:
+                check = await self._service.check_settlement(token)
+            except LightningError as exc:
+                logger.error("Lightning verification error on %s: %s", TOPUP_SPEC.path, exc)
+                await self._release_prepaid_lock_safely(payment_id)
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "lightning_unavailable",
+                    "Payment verification is temporarily unavailable. Try again shortly.",
+                    reason=self._lightning_failure_reason(exc),
+                    retry_after=getattr(exc, "retry_after_seconds", None) or 5,
+                )
+                return
+            if not check.ok:
+                await self._release_prepaid_lock_safely(payment_id)
+                await self._issue_challenge(
+                    scope,
+                    receive,
+                    send,
+                    spec=TOPUP_SPEC,
+                    reason=check.reason or "payment_not_settled",
+                    amount_sats=amount_sats,
+                )
+                return
         btc_eur_rate = await self._converter.get_rate()
         try:
-            activation = self._store.activate_prepaid(
+            activation = await asyncio.to_thread(
+                self._store.activate_prepaid,
                 payment_id=payment_id,
                 payment_hash=token.payment_hash or "",
                 amount_sats=amount_sats,
@@ -969,7 +916,7 @@ class L402Middleware:
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
-            self._release_prepaid_lock_safely(payment_id)
+            await self._release_prepaid_lock_safely(payment_id)
             await self._send_unavailable(
                 scope,
                 receive,
@@ -978,7 +925,6 @@ class L402Middleware:
                 "The payment was verified but could not be recorded. Try again shortly.",
             )
             return
-
         await self._send_topup_active(
             scope,
             receive,
@@ -987,6 +933,139 @@ class L402Middleware:
             balance_sats=activation.balance_sats,
             activated_now=activation.activated_now,
             milestone=activation.milestone_reached_now,
+        )
+
+    async def _reject_prevalidation(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+        rejection: tuple[int, dict[str, Any], dict[str, str]],
+    ) -> None:
+        """Reject invalid input and apply a global cooldown to repeated fuzzed payloads."""
+        status_code, payload, extra_headers = rejection
+        fingerprint = "invalid:" + hashlib.sha256(
+            spec.path.encode("utf-8") + b"\x00" + body
+        ).hexdigest()
+        retry = 0
+        recorder = getattr(self._store, "record_invalid_payload", None)
+        if callable(recorder):
+            try:
+                retry = await asyncio.to_thread(recorder, fingerprint)
+            except StateStoreError:
+                retry = 0
+        if retry > 0:
+            await _send_json(
+                scope,
+                receive,
+                send,
+                429,
+                {
+                    "error": "rate_limit_exceeded",
+                    "message": "Too many invalid requests. Slow down and retry later.",
+                    "retry_after_seconds": int(retry),
+                },
+                headers={"Retry-After": str(int(retry)), "Cache-Control": "no-store"},
+            )
+            return
+        await _send_json(
+            scope,
+            receive,
+            send,
+            status_code,
+            payload,
+            headers={**extra_headers, "Cache-Control": "no-store"},
+        )
+
+    async def _handle_topup(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        headers = Headers(scope=scope)
+        authorization = headers.get("authorization")
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(TOPUP_SPEC, body)
+        if rejection is not None:
+            await self._reject_prevalidation(scope, receive, send, TOPUP_SPEC, body, rejection)
+            return
+        try:
+            request_model = TopupRequest.model_validate_json(body)
+        except ValidationError:  # pragma: no cover - already handled by _prevalidation_error
+            return
+        amount_sats = int(request_model.amount_sats)
+
+        if not authorization:
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="missing_authorization", amount_sats=amount_sats
+            )
+            return
+
+        token = self._service.parse_authorization(authorization, for_activation=True)
+        if not token.valid and token.reason == "token_expired":
+            # A prepaid macaroon that was already activated stays valid for paid endpoints.
+            # Retrying POST /v1/topup with it after the invoice expiry returns the active
+            # balance. If no prepaid row exists yet, check settlement once more: an invoice
+            # paid before expiry is still credited through the normal activation path.
+            existing = self._service.parse_authorization(authorization)
+            if existing.valid and existing.kind == "prepaid" and existing.amount_sats == amount_sats:
+                payment_id = existing.payment_id or ""
+                try:
+                    status = await asyncio.to_thread(self._store.prepaid_status, payment_id)
+                    balance: int | None = None
+                    if status == "active":
+                        balance = await asyncio.to_thread(self._store.prepaid_balance, payment_id) or 0
+                except StateStoreError as exc:
+                    logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
+                    await self._send_unavailable(
+                        scope,
+                        receive,
+                        send,
+                        "state_store_unavailable",
+                        "The payment state could not be read. Try again shortly.",
+                    )
+                    return
+                if balance is not None:
+                    await self._send_topup_active(
+                        scope, receive, send, token=existing, balance_sats=balance, activated_now=False
+                    )
+                    return
+                if status is None:
+                    try:
+                        settled_check = await self._service.check_settlement(existing)
+                    except LightningError as exc:
+                        logger.error("Lightning verification error on %s: %s", TOPUP_SPEC.path, exc)
+                        await self._send_unavailable(
+                            scope,
+                            receive,
+                            send,
+                            "lightning_unavailable",
+                            "Payment verification is temporarily unavailable. Try again shortly.",
+                            reason=self._lightning_failure_reason(exc),
+                            retry_after=getattr(exc, "retry_after_seconds", None) or 5,
+                        )
+                        return
+                    if settled_check.ok:
+                        await self._activate_topup(
+                            scope,
+                            receive,
+                            send,
+                            token=existing,
+                            amount_sats=amount_sats,
+                            settlement_checked=True,
+                        )
+                        return
+        if not token.valid:
+            await self._send_unauthorized(scope, receive, send)
+            return
+        if token.kind != "prepaid":
+            await self._send_unauthorized(scope, receive, send)
+            return
+        if token.amount_sats != amount_sats:
+            await self._send_unauthorized(scope, receive, send)
+            return
+        await self._activate_topup(
+            scope, receive, send, token=token, amount_sats=amount_sats
         )
 
     async def _send_topup_active(
@@ -1055,7 +1134,7 @@ class L402Middleware:
             return
 
         try:
-            quota = self._store.free_quota(client_ip, spec.path)
+            quota = await asyncio.to_thread(self._store.free_quota, client_ip, spec.path)
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -1085,27 +1164,23 @@ class L402Middleware:
             return
         rejection = _prevalidation_error(spec, body)
         if rejection is not None:
-            status_code, payload, extra_headers = rejection
             logger.info(
                 "Free request rejected before execution: endpoint=%s status=%d",
                 spec.path,
-                status_code,
+                rejection[0],
             )
-            await _send_json(
-                scope,
-                receive,
-                send,
-                status_code,
-                payload,
-                headers={**extra_headers, "Cache-Control": "no-store"},
-            )
+            await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
 
         target_domain = _target_domain(spec, body)
         fingerprint = _request_fingerprint(spec, body)
         try:
-            reservation = self._store.reserve_free_call(
-                client_ip, spec.path, target_domain, fingerprint=fingerprint
+            reservation = await asyncio.to_thread(
+                self._store.reserve_free_call,
+                client_ip,
+                spec.path,
+                target_domain,
+                fingerprint=fingerprint,
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
@@ -1119,7 +1194,7 @@ class L402Middleware:
             return
         if reservation is None:
             try:
-                quota = self._store.free_quota(client_ip, spec.path)
+                quota = await asyncio.to_thread(self._store.free_quota, client_ip, spec.path)
                 reset_seconds = max(1, quota.reset_after_seconds)
             except StateStoreError:
                 reset_seconds = 1
@@ -1144,7 +1219,9 @@ class L402Middleware:
 
         async def settle() -> dict[str, str] | None:
             try:
-                result = self._store.commit_free_call(reservation.reservation_id)
+                result = await asyncio.to_thread(
+                    self._store.commit_free_call, reservation.reservation_id
+                )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 return None
@@ -1183,7 +1260,7 @@ class L402Middleware:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
-                self._release_free_safely(reservation.reservation_id)
+                await self._release_free_safely(reservation.reservation_id)
 
     async def _handle_authorized_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, authorization: str
@@ -1231,7 +1308,7 @@ class L402Middleware:
 
         payment_id = token.payment_id or ""
         try:
-            if self._store.is_consumed(payment_id):
+            if await asyncio.to_thread(self._store.is_consumed, payment_id):
                 await self._send_unauthorized(scope, receive, send)
                 return
         except StateStoreError as exc:
@@ -1250,24 +1327,17 @@ class L402Middleware:
             return
         rejection = _prevalidation_error(spec, body)
         if rejection is not None:
-            status_code, payload, extra_headers = rejection
             logger.info(
                 "Paid request rejected before redemption: endpoint=%s status=%d",
                 spec.path,
-                status_code,
+                rejection[0],
             )
-            await _send_json(
-                scope,
-                receive,
-                send,
-                status_code,
-                payload,
-                headers={**extra_headers, "Cache-Control": "no-store"},
-            )
+            await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
 
         try:
-            reservation = self._store.reserve_token(
+            reservation = await asyncio.to_thread(
+                self._store.reserve_token,
                 payment_id=payment_id,
                 payment_hash=token.payment_hash or "",
                 endpoint=spec.path,
@@ -1293,7 +1363,7 @@ class L402Middleware:
         # Guard after a successful token reservation so replayed credentials cannot burn
         # a domain's hourly quota; a 429 releases the reservation without charging.
         if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
-            self._release_token_safely(payment_id)
+            await self._release_token_safely(payment_id)
             return
 
         # Primary verification is fully local and cryptographic: parse_authorization()
@@ -1303,7 +1373,9 @@ class L402Middleware:
         async def settle() -> dict[str, str] | None:
             btc_eur_rate = await self._converter.get_rate()
             try:
-                settled = self._store.settle_token(payment_id, btc_eur_rate=btc_eur_rate)
+                settled = await asyncio.to_thread(
+                    self._store.settle_token, payment_id, btc_eur_rate=btc_eur_rate
+                )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 settled = None
@@ -1348,7 +1420,7 @@ class L402Middleware:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
-                self._release_token_safely(payment_id)
+                await self._release_token_safely(payment_id)
 
     async def _handle_prepaid_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
@@ -1357,7 +1429,7 @@ class L402Middleware:
         scope["l402_context"] = "paid_call"
         payment_id = token.payment_id or ""
         try:
-            status = self._store.prepaid_status(payment_id)
+            status = await asyncio.to_thread(self._store.prepaid_status, payment_id)
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -1383,20 +1455,15 @@ class L402Middleware:
             return
         rejection = _prevalidation_error(spec, body)
         if rejection is not None:
-            status_code, payload, extra_headers = rejection
-            await _send_json(
-                scope,
-                receive,
-                send,
-                status_code,
-                payload,
-                headers={**extra_headers, "Cache-Control": "no-store"},
-            )
+            await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
 
         try:
-            reservation = self._store.reserve_prepaid_hold(
-                payment_id=payment_id, endpoint=spec.path, amount_sats=spec.price_sats
+            reservation = await asyncio.to_thread(
+                self._store.reserve_prepaid_hold,
+                payment_id=payment_id,
+                endpoint=spec.path,
+                amount_sats=spec.price_sats,
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
@@ -1422,14 +1489,16 @@ class L402Middleware:
 
         hold_id = reservation.hold_id or ""
         if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
-            self._release_prepaid_hold_safely(hold_id)
+            await self._release_prepaid_hold_safely(hold_id)
             return
         state = BillingState()
 
         async def settle() -> dict[str, str] | None:
             btc_eur_rate = await self._converter.get_rate()
             try:
-                charge = self._store.settle_prepaid_hold(hold_id, btc_eur_rate=btc_eur_rate)
+                charge = await asyncio.to_thread(
+                    self._store.settle_prepaid_hold, hold_id, btc_eur_rate=btc_eur_rate
+                )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 charge = None
@@ -1475,4 +1544,4 @@ class L402Middleware:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
-                self._release_prepaid_hold_safely(hold_id)
+                await self._release_prepaid_hold_safely(hold_id)

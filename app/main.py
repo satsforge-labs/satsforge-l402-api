@@ -6,6 +6,8 @@ import asyncio
 import inspect
 import logging
 import re
+import threading
+import time
 import uuid
 import warnings
 from contextlib import asynccontextmanager, suppress
@@ -101,6 +103,7 @@ from .http_guards import (
     RequestLogMiddleware,
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
+    get_client_ip,
 )
 from .page_security import strict_page_csp
 from .pages import (
@@ -115,6 +118,8 @@ from .qr import invoice_qr_svg
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
 BACKUP_INTERVAL_SECONDS = 6 * 3600.0
+INTEGRITY_INTERVAL_SECONDS = 600.0
+FUNNEL_CACHE_TTL_SECONDS = 20.0
 HOT_BACKUP_KEEP = 14
 
 from .middleware import L402Middleware
@@ -141,6 +146,12 @@ from .request_validation import validation_error_payload
 from .search_service import WebSearchService
 from .state_store import StateStore, StateStoreError
 from .security import SafeFetcher, SafeResolver
+from .topup_status import (
+    TopupStatusRateLimitedError,
+    TopupStatusService,
+    TopupStatusUnavailableError,
+    UnknownPaymentHashError,
+)
 
 logger = logging.getLogger("app.main")
 _logging_configured = False
@@ -211,6 +222,9 @@ def create_app(
         free_domain_hourly_limit=settings.free_domain_hourly_limit,
         prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
         alert_callback=notifier.emit,
+        ledger_hmac_key=settings.l402_secret_key.get_secret_value(),
+        invoice_global_burst=settings.max_invoices_global_burst,
+        invoice_global_refill_per_hour=settings.max_invoices_global_per_hour,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -241,6 +255,8 @@ def create_app(
             renderer = RemoteRenderer(settings)
         else:
             renderer = PlaywrightRenderer(settings, fetch_resolver)
+    if isinstance(renderer, RemoteRenderer):
+        renderer.set_alert_callback(notifier.emit)
     if search_service is None:
         search_service = WebSearchService(
             fetcher,
@@ -258,25 +274,32 @@ def create_app(
 
     l402_service = L402Service(settings, backend, now_fn=now_fn)
     limiter = SqliteRateLimiter(store, settings.rate_limit_requests, settings.rate_limit_window_seconds)
+    topup_status_service = TopupStatusService(store, backend, alert_callback=notifier.emit)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        loop = asyncio.get_running_loop()
+        notifier.bind_loop(loop)
         try:
-            store.initialize()
+            await asyncio.to_thread(store.initialize)
         except StateStoreError:
             # A PRAGMA quick_check failure schedules a webhook alert; give it a
             # short chance to leave before startup aborts.
             await notifier.flush()
             await notifier.aclose()
             raise
-        if not store.verify_audit_chain():
-            logger.error("Financial audit hash chain verification failed at startup; /healthz will report 503.")
+        integrity = await asyncio.to_thread(store.run_integrity_check)
+        if not integrity.get("ok"):
+            logger.error(
+                "Startup integrity verification failed (%s); /healthz will report 503.",
+                integrity.get("reason"),
+            )
         try:
-            store.cleanup_transient_data()
+            await asyncio.to_thread(store.run_maintenance)
         except StateStoreError as exc:
-            logger.warning("Transient data cleanup failed on startup: %s", exc)
+            logger.warning("Transient data cleanup and maintenance failed on startup: %s", exc)
         try:
-            store.backup_database(keep=HOT_BACKUP_KEEP)
+            await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
         except StateStoreError as exc:
             logger.warning("Startup SQLite hot backup failed: %s", exc)
         if settings.demo_mode:
@@ -300,44 +323,64 @@ def create_app(
             ", ".join(str(amount) for amount in TOPUP_AMOUNTS),
             settings.revenue_goal_eur,
         )
-        if store.payment_count:
+
+        def _payment_summary() -> tuple[int, int]:
+            return store.payment_count, store.total_sats
+
+        payment_count, total_sats = await asyncio.to_thread(_payment_summary)
+        if payment_count:
             logger.info(
                 "Loaded %d logged payments from the state database (total %d sats, goal EUR %.2f).",
-                store.payment_count,
-                store.total_sats,
+                payment_count,
+                total_sats,
                 store.goal_eur,
             )
-        async def _cleanup_loop() -> None:
+
+        async def _integrity_loop() -> None:
+            while True:
+                await asyncio.sleep(INTEGRITY_INTERVAL_SECONDS)
+                try:
+                    state = await asyncio.to_thread(store.run_integrity_check)
+                    if not state.get("ok"):
+                        logger.error(
+                            "Periodic integrity verification failed: %s", state.get("reason")
+                        )
+                except StateStoreError as exc:
+                    logger.warning("Periodic integrity verification failed: %s", exc)
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Periodic integrity verification error: %s", type(exc).__name__)
+
+        async def _maintenance_loop() -> None:
             while True:
                 await asyncio.sleep(TRANSIENT_CLEANUP_INTERVAL_SECONDS)
                 try:
-                    store.cleanup_transient_data()
+                    await asyncio.to_thread(store.run_maintenance)
                 except StateStoreError as exc:
-                    logger.warning("Periodic transient data cleanup failed: %s", exc)
+                    logger.warning("Periodic SQLite maintenance failed: %s", exc)
                 except Exception as exc:  # pragma: no cover - defensive background task
-                    logger.warning("Periodic transient data cleanup error: %s", type(exc).__name__)
+                    logger.warning("Periodic SQLite maintenance error: %s", type(exc).__name__)
 
         async def _backup_loop() -> None:
             while True:
                 await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
                 try:
-                    store.backup_database(keep=HOT_BACKUP_KEEP)
+                    await asyncio.to_thread(store.backup_database, keep=HOT_BACKUP_KEEP)
                 except StateStoreError as exc:
                     logger.warning("Periodic SQLite hot backup failed: %s", exc)
                 except Exception as exc:  # pragma: no cover - defensive background task
                     logger.warning("Periodic SQLite hot backup error: %s", type(exc).__name__)
 
-        cleanup_task = asyncio.create_task(_cleanup_loop())
-        backup_task = asyncio.create_task(_backup_loop())
+        background_tasks = [
+            asyncio.create_task(_integrity_loop()),
+            asyncio.create_task(_maintenance_loop()),
+            asyncio.create_task(_backup_loop()),
+        ]
         try:
             yield
         finally:
-            cleanup_task.cancel()
-            backup_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cleanup_task
-            with suppress(asyncio.CancelledError):
-                await backup_task
+            for task in background_tasks:
+                task.cancel()
+            await asyncio.gather(*background_tasks, return_exceptions=True)
             await _close_component(fetcher)
             await _close_component(backend)
             await _close_component(auditor)
@@ -347,7 +390,7 @@ def create_app(
             close_store = getattr(store, "close", None)
             if callable(close_store):
                 with suppress(Exception):
-                    close_store()
+                    await asyncio.to_thread(close_store)
             shutdown_extraction_pool()
             await notifier.aclose()
 
@@ -382,9 +425,15 @@ def create_app(
     app.state.l402 = l402_service
     app.state.rate_limiter = limiter
     app.state.notifier = notifier
+    app.state.topup_status = topup_status_service
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        if getattr(exc, "error_code", None) == "render_busy":
+            try:
+                await asyncio.to_thread(store.record_metric, "render_busy", _request_log_path(request))
+            except StateStoreError:
+                pass
         content: dict[str, Any] = dict(exc.details)
         content["error"] = exc.error_code
         content["message"] = exc.message
@@ -486,12 +535,33 @@ def create_app(
     # Discovery endpoints (free)
     # ------------------------------------------------------------------
 
-    def _cached_funnel() -> dict[str, Any]:
-        snapshot = converter.snapshot()
-        return store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+    funnel_cache: dict[str, Any] = {"version": None, "expires_at": 0.0, "value": None}
+    funnel_cache_lock = threading.Lock()
 
-    def _root_response(request: Request) -> Response:
-        funnel = _cached_funnel()
+    async def _cached_funnel() -> dict[str, Any]:
+        """TTL cache with immediate invalidation through the state-store mutation counter."""
+        version = store.mutation_version
+        now = time.monotonic()
+        with funnel_cache_lock:
+            cached_value = funnel_cache["value"]
+            if (
+                cached_value is not None
+                and funnel_cache["version"] == version
+                and now < float(funnel_cache["expires_at"])
+            ):
+                return cached_value
+        snapshot = converter.snapshot()
+        value = await asyncio.to_thread(
+            store.funnel_report, btc_eur_rate=snapshot.rate, rate_source=snapshot.source
+        )
+        with funnel_cache_lock:
+            funnel_cache["value"] = value
+            funnel_cache["version"] = version
+            funnel_cache["expires_at"] = time.monotonic() + FUNNEL_CACHE_TTL_SECONDS
+        return value
+
+    async def _root_response(request: Request) -> Response:
+        funnel = await _cached_funnel()
         document = build_root_index(settings, funnel)
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
         if prefers_html(request.headers.get("accept")):
@@ -504,12 +574,12 @@ def create_app(
 
     @app.get("/", tags=["discovery"], summary="Service index, price list and public counters")
     async def root(request: Request) -> Response:
-        return _root_response(request)
+        return await _root_response(request)
 
     # HEAD returns the same headers as GET with an empty body (Starlette suppresses the body).
     @app.api_route("/", methods=["HEAD"], include_in_schema=False)
     async def root_head(request: Request) -> Response:
-        return _root_response(request)
+        return await _root_response(request)
 
     favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
@@ -526,9 +596,8 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
-    def _badge_response(*, include_body: bool = True) -> Response:
-        snapshot = converter.snapshot()
-        funnel = store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+    async def _badge_response(*, include_body: bool = True) -> Response:
+        funnel = await _cached_funnel()
         body = build_sustainability_svg(settings, funnel).encode("utf-8")
         headers = {"Cache-Control": "no-store", "Content-Security-Policy": BADGE_CSP}
         if not include_body:
@@ -541,24 +610,32 @@ def create_app(
 
     @app.get("/badge/sustainability.svg", tags=["discovery"], summary="Live Level 1 sustainability badge")
     async def sustainability_badge() -> Response:
-        return _badge_response()
+        return await _badge_response()
 
     @app.api_route("/badge/sustainability.svg", methods=["HEAD"], include_in_schema=False)
     async def sustainability_badge_head() -> Response:
-        return _badge_response(include_body=False)
+        return await _badge_response(include_body=False)
 
     @app.get("/healthz", tags=["discovery"], summary="Health check")
-    async def healthz() -> dict[str, Any]:
-        if not store.quick_check():
-            raise HTTPException(status_code=503, detail="State database integrity check failed.")
-        if not store.verify_audit_chain():
-            raise HTTPException(status_code=503, detail="Audit hash chain verification failed.")
-        return {
-            "status": "ok",
+    async def healthz() -> Response:
+        # O(1), DB-free liveness: only the cached result of the background integrity worker.
+        state = store.integrity_state()
+        healthy = bool(state.get("ok")) and state.get("checked_at") is not None
+        payload = {
+            "status": "ok" if healthy else "error",
             "service": settings.app_name,
             "version": settings.api_version,
             "demo_mode": settings.demo_mode,
+            "integrity": {
+                "ok": healthy,
+                "quick_check": bool(state.get("quick_check")),
+                "audit_chain": bool(state.get("audit_chain")),
+                "checked_at": state.get("checked_at"),
+            },
         }
+        if not healthy:
+            return JSONResponse(status_code=503, content=payload)
+        return JSONResponse(status_code=200, content=payload)
 
     @app.get("/llms.txt", tags=["discovery"], summary="Instructions for LLMs and AI agents")
     async def llms_txt() -> PlainTextResponse:
@@ -585,7 +662,7 @@ def create_app(
     @app.get(ABOUT_PATH, tags=["discovery"], summary="About, prices and public counters")
     @app.api_route(ABOUT_PATH, methods=["HEAD"], include_in_schema=False)
     async def about() -> dict[str, Any]:
-        return build_about(settings, _cached_funnel())
+        return build_about(settings, await _cached_funnel())
 
     def _document_response(request: Request, title: str, document: dict[str, Any]) -> Response:
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
@@ -605,8 +682,8 @@ def create_app(
     @app.get(ECONOMICS_PATH, tags=["discovery"], summary="Cost model, cash rule and revenue counters")
     @app.api_route(ECONOMICS_PATH, methods=["HEAD"], include_in_schema=False)
     async def economics(request: Request) -> Any:
-        snapshot = await converter.refresh()
-        funnel = store.funnel_report(btc_eur_rate=snapshot.rate, rate_source=snapshot.source)
+        snapshot = converter.snapshot()
+        funnel = await _cached_funnel()
         document = build_economics(settings, snapshot.rate, snapshot.source, funnel)
         if request.method == "HEAD":
             return _document_response(request, "Economics", document)
@@ -690,20 +767,35 @@ def create_app(
         )
 
     @app.get("/topup/status", tags=["discovery"], summary="Settlement status of a top-up invoice", include_in_schema=False)
-    async def topup_status(payment_hash: str) -> dict[str, Any]:
+    async def topup_status(payment_hash: str, request: Request, response: Response) -> dict[str, Any]:
         normalized = payment_hash.strip().lower()
         if not _HEX64_RE.fullmatch(normalized):
             raise HTTPException(status_code=400, detail="payment_hash must be 64 hexadecimal characters.")
+        client_ip = get_client_ip(
+            request.scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+        )
+        service: TopupStatusService = request.app.state.topup_status
+        response.headers["Cache-Control"] = "no-store"
         try:
-            store.record_metric("topup_status_polled")
-        except StateStoreError:
-            pass
-        try:
-            status = await backend.get_payment_status(normalized)
-        except Exception as exc:
-            logger.warning("Top-up status lookup failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=503, detail="Payment status is temporarily unavailable.") from exc
-        return {"payment_hash": normalized, "paid": bool(status.paid)}
+            paid = await service.check(normalized, client_ip)
+        except UnknownPaymentHashError as exc:
+            raise HTTPException(status_code=404, detail="Unknown payment_hash.") from exc
+        except TopupStatusRateLimitedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many status polls from this client network. Retry later.",
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
+        except TopupStatusUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Payment status is temporarily unavailable.",
+                headers={"Retry-After": str(exc.retry_after)},
+            ) from exc
+        return {"payment_hash": normalized, "paid": paid}
 
     @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402)")
     @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402 JSON alias)")
@@ -772,7 +864,10 @@ def create_app(
         description=clean_spec.description,
         response_model=CleanMarkdownResponse,
     )
-    async def clean_markdown_endpoint(payload: UrlRequest, request: Request) -> CleanMarkdownResponse:
+    async def clean_markdown_endpoint(
+        payload: UrlRequest, request: Request, response: Response
+    ) -> CleanMarkdownResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
         extracted = await run_clean_markdown(page.text, page.url)
         markdown = str(extracted["markdown"])
@@ -794,7 +889,10 @@ def create_app(
         description=metadata_spec.description,
         response_model=ExtractMetadataResponse,
     )
-    async def extract_metadata_endpoint(payload: UrlRequest, request: Request) -> ExtractMetadataResponse:
+    async def extract_metadata_endpoint(
+        payload: UrlRequest, request: Request, response: Response
+    ) -> ExtractMetadataResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
         extracted = await run_extract_metadata(page.text, page.url)
         return ExtractMetadataResponse(
@@ -817,7 +915,10 @@ def create_app(
         description=render_spec.description,
         response_model=RenderExtractResponse,
     )
-    async def render_extract_endpoint(payload: RenderExtractRequest, request: Request) -> RenderExtractResponse:
+    async def render_extract_endpoint(
+        payload: RenderExtractRequest, request: Request, response: Response
+    ) -> RenderExtractResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
         rendered = await request.app.state.renderer.render(payload.url, payload.selectors)
         extracted = await run_clean_markdown(rendered.html, rendered.url)
         metadata = await run_extract_metadata(rendered.html, rendered.url)
@@ -851,7 +952,10 @@ def create_app(
         description=search_spec.description,
         response_model=WebSearchResponse,
     )
-    async def web_search_endpoint(payload: WebSearchRequest, request: Request) -> WebSearchResponse:
+    async def web_search_endpoint(
+        payload: WebSearchRequest, request: Request, response: Response
+    ) -> WebSearchResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
         service = request.app.state.search
         allow_paid_providers = request.scope.get("l402_auth") != "free"
         hits, backend_used = await service.search_with_backend(

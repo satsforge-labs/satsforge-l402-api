@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import math
@@ -265,8 +266,11 @@ class SqliteRateLimiter:
         self._window = float(window_seconds)
 
     async def check(self, key: str) -> RateLimitResult:
-        return self._store.check_rate_limit(
-            f"burst:{key}", limit=self._limit, window_seconds=self._window
+        return await asyncio.to_thread(
+            self._store.check_rate_limit,
+            f"burst:{key}",
+            limit=self._limit,
+            window_seconds=self._window,
         )
 
 
@@ -333,6 +337,12 @@ class RateLimitMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        if method in ("GET", "HEAD") and path == "/healthz":
+            # Liveness must stay O(1) and DB-free: no rate-limit or cooldown reads.
+            await self.app(scope, receive, send)
+            return
         client_ip = get_client_ip(
             scope,
             self._trust_proxy_headers,
@@ -340,7 +350,7 @@ class RateLimitMiddleware:
             trusted_proxy_hops=self._trusted_proxy_hops,
         )
         if self._store is not None:
-            cooldown = self._store.invalid_request_cooldown(client_ip)
+            cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, client_ip)
             if cooldown > 0:
                 # Blocked requests do not extend the cooldown, so one actor cannot lock a /24 forever.
                 retry_after = max(1, int(cooldown))
@@ -357,7 +367,7 @@ class RateLimitMiddleware:
                     headers={"Retry-After": str(retry_after)},
                 )
                 return
-            failure_cooldown = self._store.upstream_failure_cooldown(client_ip)
+            failure_cooldown = await asyncio.to_thread(self._store.upstream_failure_cooldown, client_ip)
             if failure_cooldown > 0:
                 # Uncharged upstream failures must not become a free stress test for Chromium
                 # or search providers. Blocked requests do not extend the cooldown.
@@ -413,12 +423,12 @@ class RateLimitMiddleware:
             status = status_holder["status"]
             if self._store is not None and status in (400, 405, 422):
                 try:
-                    self._store.record_invalid_request(client_ip)
+                    await asyncio.to_thread(self._store.record_invalid_request, client_ip)
                 except Exception:
                     logger.warning("Could not record an invalid request for fuzzing backoff.")
             elif self._store is not None and status in (502, 504):
                 try:
-                    self._store.record_upstream_failure(client_ip)
+                    await asyncio.to_thread(self._store.record_upstream_failure, client_ip)
                 except Exception:
                     logger.warning("Could not record an upstream failure for the failure cooldown.")
 

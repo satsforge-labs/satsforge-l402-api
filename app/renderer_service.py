@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import hmac
 import logging
+import time
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -24,6 +25,13 @@ from .catalog import RENDERER_RENDER_PATH, RENDERER_TOKEN_HEADER
 from .errors import AppError
 from .models import RenderExtractRequest
 from .renderer import PlaywrightRenderer
+from .renderer_auth import (
+    HEADER_NONCE,
+    HEADER_SIGNATURE,
+    HEADER_TIMESTAMP,
+    MAX_CLOCK_SKEW_SECONDS,
+    verify_render_request,
+)
 from .request_validation import validation_error_payload
 from .security import SafeResolver
 
@@ -79,8 +87,11 @@ def create_renderer_app(
     settings: RendererSettings | None = None,
     *,
     renderer: Any | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     settings = settings or RendererSettings()
+    now_fn = clock or time.time
+    used_nonces: dict[str, float] = {}
     resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
     owned_renderer = renderer is None
     if renderer is None:
@@ -153,8 +164,30 @@ def create_renderer_app(
             raw.extend(chunk)
             if len(raw) > MAX_RENDER_REQUEST_BYTES:
                 return _error_response(413, "payload_too_large", "Render request body is too large.")
+        body = bytes(raw)
+        timestamp = request.headers.get(HEADER_TIMESTAMP)
+        nonce = request.headers.get(HEADER_NONCE)
+        signature = request.headers.get(HEADER_SIGNATURE)
+        signature_error = verify_render_request(expected, timestamp, nonce, signature, body)
+        if signature_error is not None:
+            return _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
         try:
-            payload = RenderExtractRequest.model_validate_json(bytes(raw))
+            timestamp_value = int(str(timestamp))
+        except ValueError:
+            return _error_response(401, "unauthorized", "Invalid renderer timestamp.")
+        now = float(now_fn())
+        if abs(now - float(timestamp_value)) > MAX_CLOCK_SKEW_SECONDS:
+            return _error_response(401, "unauthorized", "Expired renderer timestamp.")
+        if nonce is None:
+            return _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
+        for key, expiry in list(used_nonces.items()):
+            if expiry <= now:
+                used_nonces.pop(key, None)
+        if nonce in used_nonces:
+            return _error_response(401, "unauthorized", "Replayed renderer nonce.")
+        used_nonces[nonce] = now + MAX_CLOCK_SKEW_SECONDS * 2.0
+        try:
+            payload = RenderExtractRequest.model_validate_json(body)
         except ValidationError as exc:
             return JSONResponse(
                 status_code=422,

@@ -338,13 +338,15 @@ class L402Service:
 
         kid = caveats.get("kid")
         computed_kid = _key_id(verified_secret)
+        # Always check the signing key id against the revocation list, including legacy
+        # macaroons that predate the optional kid caveat.
+        if computed_kid in self._revoked_kids:
+            self._burn_timing(preimage)
+            return ParsedToken(valid=False, reason="token_revoked")
         if kid is not None:
             if not _KID_RE.fullmatch(kid) or not hmac.compare_digest(kid, computed_kid):
                 self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
-            if kid in self._revoked_kids:
-                self._burn_timing(preimage)
-                return ParsedToken(valid=False, reason="token_revoked")
 
         kind = caveats.get("kind", "single")
         if kind == "single":

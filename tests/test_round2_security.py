@@ -170,15 +170,24 @@ def test_healthz_runs_quick_check_and_backup_exists_after_startup(tmp_path: Path
     with TestClient(app) as client:
         healthy = client.get("/healthz")
         assert healthy.status_code == 200
-        assert healthy.json() == {
-            "status": "ok",
-            "service": settings.app_name,
-            "version": settings.api_version,
-            "demo_mode": settings.demo_mode,
-        }
+        payload = healthy.json()
+        assert payload["status"] == "ok"
+        assert payload["service"] == settings.app_name
+        assert payload["version"] == settings.api_version
+        assert payload["demo_mode"] == settings.demo_mode
+        assert payload["integrity"]["ok"] is True
+        assert payload["integrity"]["quick_check"] is True
+        assert payload["integrity"]["audit_chain"] is True
+        assert payload["integrity"]["checked_at"].endswith("Z")
         backups = list((tmp_path / "backups").glob("*.sqlite3"))
         assert len(backups) == 1
+        assert (backups[0].with_name(backups[0].name + ".sha256")).is_file()
+        # /healthz is DB-free: a broken background worker must be reported through the cache.
         app.state.store.quick_check = lambda: False  # type: ignore[method-assign]
+        assert client.get("/healthz").status_code == 200
+        app.state.store.verify_audit_chain = lambda: False  # type: ignore[method-assign]
+        state = app.state.store.run_integrity_check()
+        assert state["ok"] is False and state["audit_chain"] is False
         unhealthy = client.get("/healthz")
         assert unhealthy.status_code == 503
 

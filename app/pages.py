@@ -293,7 +293,22 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
       if (/^ln/i.test(state.invoice)) {{
         var qrRes = await fetch(API_BASE + "/topup/qr.svg?invoice=" + encodeURIComponent(state.invoice));
         if (qrRes.ok) {{
-          qrEl.innerHTML = await qrRes.text();
+          var svgText = await qrRes.text();
+          var svgDoc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+          var svgRoot = svgDoc.documentElement;
+          if (svgRoot && svgRoot.nodeName.toLowerCase() === "svg" && !svgDoc.querySelector("parsererror")) {{
+            svgRoot.querySelectorAll("script, foreignObject").forEach(function (node) {{ node.remove(); }});
+            var nodes = [svgRoot].concat(Array.prototype.slice.call(svgRoot.querySelectorAll("*")));
+            nodes.forEach(function (node) {{
+              Array.prototype.slice.call(node.attributes || []).forEach(function (attr) {{
+                var name = attr.name.toLowerCase();
+                if (name.indexOf("on") === 0 || name === "style" || (name === "href" && attr.value.indexOf("#") !== 0 && attr.value.indexOf("data:image/") !== 0)) {{
+                  node.removeAttribute(attr.name);
+                }}
+              }});
+            }});
+            qrEl.replaceChildren(document.importNode(svgRoot, true));
+          }}
         }}
       }} else {{
         qrEl.textContent = "Demo invoice: not a payable BOLT-11 invoice, so there is no QR code to scan.";

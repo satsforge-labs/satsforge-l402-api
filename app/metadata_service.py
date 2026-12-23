@@ -23,6 +23,12 @@ _HTML_COMMENT_END_RE = re.compile(r"-->\s*$")
 MAX_JSON_LD_BLOCK_CHARS = 256_000
 MAX_JSON_LD_DEPTH = 32
 MAX_JSON_LD_BLOCKS = 64
+MAX_JSON_LD_OUTPUT_BYTES = 128_000
+MAX_JSON_LD_TOTAL_NODES = 1_500
+MAX_EXTERNAL_LINKS = 100
+MAX_EXTERNAL_LINK_URL_BYTES = 2_048
+MAX_EXTERNAL_LINK_TEXT_BYTES = 512
+MAX_EXTERNAL_LINK_REL_BYTES = 128
 
 
 def _within_depth_limit(value: Any, max_depth: int = MAX_JSON_LD_DEPTH) -> bool:
@@ -39,6 +45,69 @@ def _within_depth_limit(value: Any, max_depth: int = MAX_JSON_LD_DEPTH) -> bool:
             for item in current:
                 stack.append((item, depth + 1))
     return True
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _json_ld_size(value: Any) -> tuple[int, int]:
+    """Count JSON nodes/fields and serialized UTF-8 bytes for one JSON-LD block."""
+    nodes = 0
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        nodes += 1
+        if isinstance(current, dict):
+            nodes += len(current)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            nodes += len(current)
+            stack.extend(current)
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return nodes, len(encoded)
+
+
+def _bound_json_ld(value: Any) -> list[Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        return []
+    bounded: list[Any] = []
+    total_nodes = 0
+    total_bytes = 0
+    for block in value:
+        nodes, size = _json_ld_size(block)
+        if nodes > MAX_JSON_LD_TOTAL_NODES or size > MAX_JSON_LD_OUTPUT_BYTES:
+            continue
+        if total_nodes + nodes > MAX_JSON_LD_TOTAL_NODES:
+            break
+        if total_bytes + size > MAX_JSON_LD_OUTPUT_BYTES:
+            break
+        bounded.append(block)
+        total_nodes += nodes
+        total_bytes += size
+    return bounded
+
+
+def _bound_external_links(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    bounded: list[dict[str, str]] = []
+    for item in value[:MAX_EXTERNAL_LINKS]:
+        if not isinstance(item, dict):
+            continue
+        bounded.append(
+            {
+                "url": _truncate_utf8(str(item.get("url", "")), MAX_EXTERNAL_LINK_URL_BYTES),
+                "text": _truncate_utf8(str(item.get("text", "")), MAX_EXTERNAL_LINK_TEXT_BYTES),
+                "rel": _truncate_utf8(str(item.get("rel", "")), MAX_EXTERNAL_LINK_REL_BYTES),
+            }
+        )
+    return bounded
 
 
 def _host_key(hostname: str | None) -> str:
@@ -162,6 +231,8 @@ def _extract_external_links(soup: Any, base_url: str) -> list[dict[str, str]]:
         base_host = ""
     links: list[dict[str, str]] = []
     for anchor in soup.find_all("a", href=True):
+        if len(links) >= MAX_EXTERNAL_LINKS:
+            break
         href = str(anchor.get("href", "")).strip()
         if not href or href.startswith("#"):
             continue
@@ -183,11 +254,14 @@ def _extract_external_links(soup: Any, base_url: str) -> list[dict[str, str]]:
             rel_value = " ".join(str(token) for token in rel)
         else:
             rel_value = str(rel or "")
+        if len(absolute.encode("utf-8", errors="ignore")) > MAX_EXTERNAL_LINK_URL_BYTES:
+            continue
+        text = sanitize_extracted_text(normalize_whitespace(anchor.get_text(" ", strip=True)))
         links.append(
             {
-                "url": absolute,
-                "text": sanitize_extracted_text(normalize_whitespace(anchor.get_text(" ", strip=True))),
-                "rel": normalize_whitespace(rel_value),
+                "url": _truncate_utf8(absolute, MAX_EXTERNAL_LINK_URL_BYTES),
+                "text": _truncate_utf8(text, MAX_EXTERNAL_LINK_TEXT_BYTES),
+                "rel": _truncate_utf8(normalize_whitespace(rel_value), MAX_EXTERNAL_LINK_REL_BYTES),
             }
         )
     return links
@@ -207,8 +281,10 @@ def extract_metadata(html: str, url: str) -> dict[str, Any]:
             "language": sanitize_extracted_text(_extract_language(soup, open_graph)),
             "canonical_url": sanitize_extracted_text(canonical) if canonical else None,
             "open_graph": sanitize_value(open_graph),
-            "json_ld": sanitize_value(json_ld),
-            "external_links": sanitize_value(_extract_external_links(soup, url)),
+            "json_ld": _bound_json_ld(sanitize_value(json_ld)),
+            "external_links": _bound_external_links(
+                sanitize_value(_extract_external_links(soup, url))
+            ),
         }
     except RecursionError:
         return {

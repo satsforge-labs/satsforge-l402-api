@@ -73,11 +73,12 @@ class Settings(BaseSettings):
     free_render_daily_limit: int = Field(default=0, ge=0, le=100)
 
     # Invoice anti-flooding: per client network (IPv4 /24, IPv6 /48) open/unsettled invoices,
-    # hourly invoices per client network and
-    # globally, plus the NWC make_invoice concurrency limit.
+    # hourly invoices per client network, a global token bucket for new pending invoices
+    # (burst plus sustained hourly refill) and the NWC make_invoice concurrency limit.
     max_open_invoices_per_ip: int = Field(default=3, ge=1, le=100)
     max_invoices_per_ip_per_hour: int = Field(default=6, ge=1, le=1000)
-    max_invoices_global_per_hour: int = Field(default=30, ge=1, le=10_000)
+    max_invoices_global_burst: int = Field(default=60, ge=1, le=10_000)
+    max_invoices_global_per_hour: int = Field(default=120, ge=1, le=10_000)
     invoice_concurrency: int = Field(default=2, ge=1, le=20)
 
     # Prepaid L402 macaroons (multi-use credit). 12 months after the last activity.

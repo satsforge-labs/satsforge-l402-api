@@ -15,6 +15,7 @@ from typing import Any
 
 from .alerts import AlertNotifier
 from .config import Settings
+from .drill import format_drill_report, run_recovery_drill
 from .eur import SatsEurConverter
 from .state_store import StateStore
 
@@ -25,7 +26,46 @@ def _store(settings: Settings) -> StateStore:
         settings.revenue_goal_eur,
         fallback_btc_eur_rate=settings.fallback_btc_eur_rate,
         prepaid_expiry_seconds=settings.prepaid_macaroon_expiry_seconds,
+        ledger_hmac_key=settings.l402_secret_key.get_secret_value(),
     )
+
+
+async def _send_drill_alerts(settings: Settings, report: dict[str, Any]) -> None:
+    notifier = AlertNotifier(settings.alert_webhook_url)
+    if not notifier.enabled:
+        return
+    try:
+        if not report.get("ok"):
+            await notifier.send(
+                "recovery_drill_failed",
+                "The SQLite recovery drill failed.",
+                {"errors": report.get("errors", []), "backup": report.get("backup")},
+            )
+        if float(report.get("duration_ms", 0.0)) > 1000.0:
+            await notifier.send(
+                "slow_operation",
+                "The SQLite recovery drill exceeded its threshold.",
+                {"operation": "recovery_drill", "duration_ms": report.get("duration_ms")},
+            )
+    finally:
+        await notifier.aclose()
+
+
+def _run_drill() -> None:
+    settings = Settings()
+    report = run_recovery_drill(
+        settings.state_db_path,
+        backups_dir=settings.state_db_path.parent / "backups",
+        ledger_secret=settings.l402_secret_key.get_secret_value(),
+    )
+    if settings.alert_webhook_url:
+        try:
+            asyncio.run(_send_drill_alerts(settings, report))
+        except Exception:
+            pass
+    print(format_drill_report(report))
+    if not report.get("ok"):
+        raise SystemExit(1)
 
 
 def _verify_or_exit(store: StateStore, settings: Settings) -> None:
@@ -217,9 +257,12 @@ def main(argv: list[str] | None = None) -> None:
     group.add_argument("--digest", action="store_true", help="Show the last 24 hours and total digest.")
     group.add_argument("--export-csv", action="store_true", help="Export the hash-chained financial ledger as CSV.")
     group.add_argument("--verify", action="store_true", help="Verify the SHA-256 audit hash chain.")
+    group.add_argument("--drill", action="store_true", help="Restore the newest backup and verify it.")
     args = parser.parse_args(argv)
     if args.export_csv:
         _export_csv()
+    elif args.drill:
+        _run_drill()
     elif args.verify:
         settings = Settings()
         store = _store(settings)

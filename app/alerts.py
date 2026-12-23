@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -45,6 +46,13 @@ class AlertNotifier:
         self._cooldown_seconds = max(0.0, float(cooldown_seconds))
         self._last_emit: dict[str, float] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Bind the main event loop so worker threads can schedule alerts safely."""
+        with self._lock:
+            self._loop = loop
 
     @property
     def enabled(self) -> bool:
@@ -85,25 +93,13 @@ class AlertNotifier:
         finally:
             await client.aclose()
 
-    def emit(self, event: str, message: str, details: dict[str, Any] | None = None) -> None:
-        """Schedule an alert from sync or async code without blocking the caller.
-
-        Repeated emits for the same event inside the cooldown window are dropped, so a
-        failing /healthz probe cannot flood the webhook on every check.
-        """
-        if not self._url:
-            return
-        now = float(self._clock())
-        key = str(event)[:80]
-        last = self._last_emit.get(key)
-        if last is not None and now - last < self._cooldown_seconds:
-            logger.debug("Alert suppressed by cooldown: event=%s", key)
-            return
-        self._last_emit[key] = now
+    def _dispatch(self, key: str, message: str, details: dict[str, Any] | None) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            logger.warning("Alert suppressed outside an event loop: event=%s", str(event)[:80])
+            logger.warning("Alert suppressed outside an event loop: event=%s", key)
+            return
+        if loop.is_closed():
             return
         task = loop.create_task(self.send(key, message, details))
         self._tasks.add(task)
@@ -117,6 +113,35 @@ class AlertNotifier:
                     pass
 
         task.add_done_callback(_done)
+
+    def emit(self, event: str, message: str, details: dict[str, Any] | None = None) -> None:
+        """Schedule an alert from sync or async code, including worker threads."""
+        if not self._url:
+            return
+        now = float(self._clock())
+        key = str(event)[:80]
+        with self._lock:
+            last = self._last_emit.get(key)
+            if last is not None and now - last < self._cooldown_seconds:
+                logger.debug("Alert suppressed by cooldown: event=%s", key)
+                return
+            self._last_emit[key] = now
+            bound = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        loop = running or bound
+        if loop is None or loop.is_closed():
+            logger.warning("Alert suppressed outside an event loop: event=%s", key)
+            return
+        if running is loop:
+            self._dispatch(key, message, details)
+        else:
+            try:
+                loop.call_soon_threadsafe(self._dispatch, key, message, details)
+            except RuntimeError:
+                logger.warning("Alert loop unavailable: event=%s", key)
 
     async def flush(self, timeout_seconds: float = 3.5) -> None:
         """Wait briefly for pending alert tasks (used before a startup failure exits)."""

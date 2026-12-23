@@ -14,6 +14,7 @@ If the request ends without any response (client disconnect, exception), the cal
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -34,7 +35,7 @@ def build_billing_send_wrapper(
     send: Callable[..., Awaitable[None]],
     state: BillingState,
     settle: Callable[[], Awaitable[dict[str, str] | None]],
-    release: Callable[[], None],
+    release: Callable[[], Any],
     send_state_error: Callable[[], Awaitable[None]],
     on_failed: Callable[[int], None] | None = None,
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
@@ -43,6 +44,11 @@ def build_billing_send_wrapper(
     ``settle`` returns the billing headers to add, or ``None`` when the reservation could
     not be settled (a StateStoreError is treated the same way).
     """
+
+    async def _release() -> None:
+        result = release()
+        if inspect.isawaitable(result):
+            await result
 
     async def send_wrapper(message: dict[str, Any]) -> None:
         if state.suppress:
@@ -55,7 +61,7 @@ def build_billing_send_wrapper(
                 except StateStoreError:
                     extra_headers = None
                 if extra_headers is None:
-                    release()
+                    await _release()
                     state.finalized = True
                     state.suppress = True
                     await send_state_error()
@@ -66,7 +72,7 @@ def build_billing_send_wrapper(
                     response_headers[name] = value
                 response_headers["Cache-Control"] = "no-store"
             else:
-                release()
+                await _release()
                 state.finalized = True
                 if on_failed is not None:
                     on_failed(status_code)

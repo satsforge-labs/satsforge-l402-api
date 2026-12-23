@@ -211,8 +211,8 @@ def openapi_description(settings: Settings) -> str:
         "30 seconds are purged and failed invoice creation removes its slot. Invoice creation is limited to "
         f"{settings.max_open_invoices_per_ip} open invoices per client network, "
         f"{settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and "
-        f"{settings.max_invoices_global_per_hour} new invoices per hour globally "
-        "(HTTP 429 when exceeded).\n\n"
+        f"a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, "
+        f"{settings.max_invoices_global_per_hour}/hour sustained; HTTP 429 when exhausted).\n\n"
         "## L402 payment flow (single-use token)\n"
         "1. Send the request with JSON body and no `Authorization` header. The API replies with HTTP 402, "
         "the header `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"`, and a JSON body containing "
@@ -441,7 +441,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- Free-tier and fuzzing/abuse limits group IPv4 clients by /24 and IPv6 clients by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts, a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`) and a 256 KiB outbound request cap (`RENDER_MAX_OUTBOUND_BYTES`). Every request goes through a validating proxy with a shared pinned IP cache and `Alt-Svc` stripped. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
-            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and {settings.max_invoices_global_per_hour} per hour globally. A still-open invoice for the same network, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
+            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, {settings.max_invoices_global_per_hour}/hour sustained). A still-open invoice for the same network, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
             "## Fair billing",

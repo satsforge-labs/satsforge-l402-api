@@ -275,6 +275,7 @@ def test_v114_revenue_digest_cli_last_24h_totals_goal_shares_and_concentration(
         fallback_btc_eur_rate=75_000.0,
         clock=lambda: clock[0],
         free_tier_window_seconds=86_400,
+        ledger_hmac_key=TEST_SECRET,
     )
     try:
         # Old activity outside the rolling 24-hour window.

@@ -14,6 +14,14 @@ from .extractor import is_hidden_element, sanitize_extracted_text
 from .html_utils import extract_title, make_soup, normalize_whitespace
 
 MAX_PARSE_HTML_BYTES = 1_500_000
+MAX_MARKDOWN_OUTPUT_BYTES = 500_000
+
+
+def _truncate_markdown(value: str, max_bytes: int = MAX_MARKDOWN_OUTPUT_BYTES) -> str:
+    encoded = value.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +311,7 @@ def extract_clean_markdown(html: str, url: str) -> dict[str, object]:
     if not markdown:
         raise ContentExtractionError("No readable content could be extracted from the page.")
     markdown = sanitize_extracted_text(markdown)
+    markdown = _truncate_markdown(markdown)
     if not markdown.strip():
         raise ContentExtractionError("No readable content could be extracted from the page.")
     clean_title = sanitize_extracted_text(title) if title else None
