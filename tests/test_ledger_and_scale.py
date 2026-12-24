@@ -1714,7 +1714,7 @@ def test_forwarded_for_spoof_from_private_renderer_peer_is_ignored() -> None:
     assert get_client_ip(
         gateway_scope, True, trusted_proxy_ips="127.0.0.1/32,::1/128,172.30.0.1/32"
     ) == "203.0.113.7"
-    settings = Settings()
+    settings = Settings(_env_file=None, demo_mode=True)
     assert settings.trusted_proxy_ips == "127.0.0.1/32,::1/128"
 
 
