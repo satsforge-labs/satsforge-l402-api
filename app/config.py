@@ -16,7 +16,21 @@ from . import __version__
 # Fake values used ONLY while DEMO_MODE=true. Production startup rejects placeholder secrets.
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
 DEFAULT_L402_SECRET_KEY = "demo-only-insecure-secret-change-me-0000000000000000000000000000"
-_INSECURE_SECRET_MARKERS = ("change-me", "replace-with", "insecure", "demo-only")
+_INSECURE_SECRET_MARKERS = ("change-me", "replace-with", "insecure", "demo", "placeholder")
+
+
+def _validate_secret_value(value: str, name: str, *, allow_placeholder: bool = False) -> str:
+    """Reject short, placeholder and demo signing keys."""
+    if len(value) < 32:
+        raise ValueError(f"{name} must be at least 32 characters long.")
+    if not allow_placeholder:
+        lowered = value.lower()
+        if lowered == DEFAULT_DEMO_PREIMAGE or any(marker in lowered for marker in _INSECURE_SECRET_MARKERS):
+            raise ValueError(
+                f"{name} contains a placeholder or demo value. "
+                "Set a random secret of at least 32 characters before disabling DEMO_MODE."
+            )
+    return value
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_PAYLOAD_LIMIT_BYTES = 1_048_576
 
@@ -36,7 +50,7 @@ class Settings(BaseSettings):
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode
-    demo_mode: bool = True
+    demo_mode: bool = False
     demo_preimage: SecretStr = SecretStr(DEFAULT_DEMO_PREIMAGE)
     l402_secret_key: SecretStr = SecretStr(DEFAULT_L402_SECRET_KEY)
     # Optional comma-separated previous keys (verify-only) and revoked 8-char key ids.
@@ -87,7 +101,16 @@ class Settings(BaseSettings):
 
     # Paid-user protection: per target domain hourly limit and daily paid search cap.
     paid_per_domain_hourly_limit: int = Field(default=60, ge=0, le=100_000)
+    # Separate, more generous upper bound per target domain across all paying tokens.
+    paid_domain_global_hourly_limit: int = Field(default=600, ge=0, le=1_000_000)
     paid_web_search_daily_cap: int = Field(default=500, ge=0, le=1_000_000)
+
+    # Coarser invoice prefixes prevent one /16 (IPv4) or /32 (IPv6) from exhausting
+    # the global bucket. A share of the global bucket stays reserved for networks or
+    # tokens with settled payments.
+    max_open_invoices_per_prefix: int = Field(default=12, ge=1, le=10_000)
+    max_invoices_per_prefix_per_hour: int = Field(default=30, ge=1, le=100_000)
+    invoice_paying_reserve_percent: int = Field(default=20, ge=0, le=90)
 
     # Optional webhook alert for circuit-breaker and integrity failures (empty = disabled).
     alert_webhook_url: str = ""
@@ -236,8 +259,7 @@ class Settings(BaseSettings):
     def _validate_previous_keys(cls, value: str) -> str:
         keys = [part.strip() for part in value.split(",") if part.strip()]
         for key in keys:
-            if len(key) < 32:
-                raise ValueError("Each L402_PREVIOUS_SECRET_KEYS entry must be at least 32 characters long.")
+            _validate_secret_value(key, "Each L402_PREVIOUS_SECRET_KEYS entry", allow_placeholder=False)
         return ",".join(keys)
 
     @field_validator("l402_revoked_key_ids")
@@ -266,18 +288,14 @@ class Settings(BaseSettings):
         self.demo_preimage = SecretStr(preimage)
 
         secret = self.l402_secret_key.get_secret_value().strip()
-        if len(secret) < 32:
-            raise ValueError("L402_SECRET_KEY must be at least 32 characters long.")
+        _validate_secret_value(
+            secret,
+            "L402_SECRET_KEY",
+            allow_placeholder=self.demo_mode,
+        )
         self.l402_secret_key = SecretStr(secret)
 
         if not self.demo_mode:
-            lowered = secret.lower()
-            if any(marker in lowered for marker in _INSECURE_SECRET_MARKERS):
-                raise ValueError(
-                    "L402_SECRET_KEY still contains a placeholder value. "
-                    "Set a random secret of at least 32 characters before disabling DEMO_MODE."
-                )
-
             if self.lightning_provider == "lnbits":
                 if not self.lnbits_url:
                     raise ValueError("LNBITS_URL is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false.")

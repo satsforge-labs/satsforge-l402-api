@@ -3,7 +3,7 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "Agent web tools: web-search, render-extract, clean-markdown, DNS/TLS. L402 or 5,000 sats prepaid.",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"

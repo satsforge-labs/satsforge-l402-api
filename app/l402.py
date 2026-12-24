@@ -39,11 +39,22 @@ _PREPAID_CAVEAT_KEYS = frozenset(
 )
 _ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS | frozenset({"kid"})
 
-
 # _key_id is shared with receipts (imported above) so macaroons and receipts use the same kid.
 
-
+DEMO_MACAROON_KEY_LABEL = b"satsforge-l402-demo-macaroon-key-v1"
 PREPAID_RESOURCE = "prepaid"
+
+
+def derive_macaroon_key(secret: str, demo_mode: bool) -> str:
+    """Return the mode-specific macaroon signing key.
+
+    Live macaroons keep using the configured key so existing production tokens stay
+    valid after an upgrade. Demo macaroons use a key derived with a fixed domain
+    label, so a demo signature can never verify in live mode (and vice versa).
+    """
+    if not demo_mode:
+        return secret
+    return hmac.new(secret.encode("utf-8"), DEMO_MACAROON_KEY_LABEL, hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -119,20 +130,27 @@ class L402Service:
         self._settings = settings
         self._backend = backend
         self._now = now_fn or time.time
+        self._demo_mode = bool(settings.demo_mode)
         self._secret = settings.l402_secret_key.get_secret_value()
         # Only the primary key signs; previous keys are verify-only for zero-downtime rotation.
-        self._verify_secrets: tuple[str, ...] = tuple(
+        self._raw_verify_secrets: tuple[str, ...] = tuple(
             dict.fromkeys(
                 [self._secret, *parse_secret_list(settings.l402_previous_secret_keys)]
             )
         )
+        self._signing_secret = derive_macaroon_key(self._secret, self._demo_mode)
+        self._verify_pairs: tuple[tuple[str, str], ...] = tuple(
+            (raw, derive_macaroon_key(raw, self._demo_mode))
+            for raw in self._raw_verify_secrets
+        )
+        self._verify_secrets: tuple[str, ...] = tuple(derived for _raw, derived in self._verify_pairs)
         self._revoked_kids = parse_key_id_list(settings.l402_revoked_key_ids)
         self._primary_kid = _key_id(self._secret)
         # Fixed macaroon used solely to equalize verification cost on malformed inputs.
         self._dummy_macaroon = Macaroon(
             location=self._settings.public_base_url,
             identifier="l402:dummy",
-            key=self._secret,
+            key=self._signing_secret,
         )
 
     @property
@@ -151,7 +169,7 @@ class L402Service:
         macaroon = Macaroon(
             location=self._settings.public_base_url,
             identifier=f"l402:{payment_id}",
-            key=self._secret,
+            key=self._signing_secret,
         )
         for key, value in caveats.items():
             macaroon.add_first_party_caveat(f"{key}={value}")
@@ -197,6 +215,8 @@ class L402Service:
             str(getattr(invoice, "provider", "") or "").strip()
             or str(getattr(self._backend, "provider_name", "") or "").strip()
         )
+        if not self._demo_mode and provider.lower() == "demo":
+            raise LightningError("Demo Lightning provider is disabled when DEMO_MODE=false.")
         return invoice.invoice.strip(), payment_hash, expires_at, provider
 
     async def create_challenge(self, spec: EndpointSpec) -> PaymentChallenge:
@@ -307,12 +327,12 @@ class L402Service:
         verified_secret: str | None = None
         try:
             # pymacaroons compares the computed HMAC signature with hmac.compare_digest.
-            for candidate_secret in self._verify_secrets:
+            for raw_secret, candidate_secret in self._verify_pairs:
                 verifier = Verifier()
                 verifier.satisfy_general(allow_known_caveat)
                 try:
                     if verifier.verify(macaroon, candidate_secret):
-                        verified_secret = candidate_secret
+                        verified_secret = raw_secret
                         break
                 except Exception:
                     continue

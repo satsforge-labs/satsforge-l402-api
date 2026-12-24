@@ -4,12 +4,13 @@
 > DNS/TLS audits. Paid endpoints use Bitcoin Lightning L402 (HTTP 402) or prepaid credit.
 
 Base URL: https://satsforge.tail55ceab.ts.net
-Version: 1.1.5
+Version: 1.1.6
 
 ## Authentication
 
 Free discovery routes need no authentication. Every paid endpoint requires `Authorization: L402 <macaroon>:<preimage>`.
 Free tier responses do not need a header but are limited per client network.
+Live mode is the default (`DEMO_MODE=false`). Demo-provider tokens, prepaid macaroons and challenges are refused in live mode; demo and live macaroons use separate signing keys.
 
 ## Prices (fixed, sats)
 
@@ -55,13 +56,15 @@ Top-up flow:
    A successful single-use 200 includes `X-L402-Topup-Hint`; 5,000 sats of prepaid credit is cheaper for repeated calls.
 
 Fair billing: tokens, balances and free-tier slots are charged only on HTTP 200. Failed upstream calls are not charged.
-Invoice creation is capped at 3 open invoices per client network (IPv4 /24, IPv6 /48) and 6 per network per hour;
+Invoice creation is capped at 3 open invoices per client network (IPv4 /24, IPv6 /48) and 6 per network per hour.
+Unpaid entries also have coarse prefix caps of 12 open and 30 new invoices per hour (IPv4 /16, IPv6 /32),
+while paying networks and tokens skip those prefix caps;
 new pending invoices also use a global token bucket (default burst 60, sustained 120/hour; HTTP 429 above a limit)
-that sends a webhook alert at 80% use. An open invoice for the same network, endpoint and amount is reused without
+that reserves 20% for networks or tokens with settled payments and sends a webhook alert at 80% use. An open invoice for the same exact client IP (IPv4 /32, IPv6 /64), endpoint and amount is reused without
 consuming a token. A slow invoice call gets a 20-second total budget, and HTTP 402 is never returned unless the challenge was stored. `GET /topup/status` resolves known payment hashes in SQLite first (404 for unknown), shares a SQLite-backed cache and lookup lock across workers, rate-limits 15/min per (network, payment_hash), writes no per-poll metric row, and returns HTTP 503 with `Retry-After` to waiting polls if the lookup leader is cancelled. `/topup` and `/playground` poll every 8 seconds with capped exponential backoff on 429/5xx and stop on paid, 404 or page change; static GET pages use a separate 600/min read bucket. At most 2 requests per prepaid macaroon run concurrently across workers via SQLite `prepaid_holds`; a concurrent duplicate of a
 single-use token gets HTTP 401. After 3
 consecutive NWC invoice failures a 60-second breaker returns HTTP 503 + `Retry-After: 30` for new invoices while
-prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` and `L402_REVOKED_KEY_IDS`; run `python -m app.revenue --rekey-ledger` to re-sign the ledger with the current primary key in one `BEGIN IMMEDIATE` transaction before removing the old key. The actually used `alby_nwc`/`lnbits` provider is stored on tokens, payments and challenges, and fallback use is recorded for `--digest`.
+prepaid macaroons keep working. Key rotation uses `L402_PREVIOUS_SECRET_KEYS` and `L402_REVOKED_KEY_IDS`; previous keys get the same placeholder, demo and length checks as the primary key, and demo mode uses a separate derived signing key. Run `python -m app.revenue --rekey-ledger` to re-sign the ledger with the current primary key in one `BEGIN IMMEDIATE` transaction before removing the old key. The actually used `alby_nwc`/`lnbits` provider is stored on tokens, payments and challenges, and fallback use is recorded for `--digest`.
 
 ## Execution receipts
 

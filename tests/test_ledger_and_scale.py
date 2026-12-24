@@ -41,7 +41,7 @@ from app.drill import (
 )
 from app.errors import LightningError, RenderBusyError, RenderUnavailableError, StateStoreError
 from app.http_guards import RateLimitResult
-from app.l402 import L402Service, _key_id
+from app.l402 import L402Service, _key_id, derive_macaroon_key
 from app.ledger import (
     GENESIS_HASH,
     HMAC_MAC_META_KEY,
@@ -517,6 +517,7 @@ def test_invoice_token_bucket_burst_refill_alert_reuse_and_network_limit(tmp_pat
         alert_callback=lambda e, m, d: alerts.append((e, m, d)),
         invoice_global_burst=5,
         invoice_global_refill_per_hour=60.0,
+        invoice_paying_reserve_fraction=0.0,
     )
     store.initialize()
 
@@ -824,7 +825,11 @@ def test_l2_revoked_kid_rejects_legacy_macaroon_without_kid_caveat(tmp_path: Pat
     new_caveats = [caveat.caveat_id for caveat in Macaroon.deserialize(new_challenge.macaroon).caveats]
     assert f"kid={_key_id(TEST_SECRET)}" in new_caveats
 
-    legacy = Macaroon(location=revoked_settings.public_base_url, identifier="l402:legacy-id", key=OLD_SECRET)
+    legacy = Macaroon(
+        location=revoked_settings.public_base_url,
+        identifier="l402:legacy-id",
+        key=derive_macaroon_key(OLD_SECRET, revoked_settings.demo_mode),
+    )
     for key, value in {
         "payment_id": "legacy-id",
         "payment_hash": "a" * 64,
@@ -1491,7 +1496,7 @@ def test_examples_standalone_version_sync_without_app_import() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.CLIENT_VERSION == app.__version__ == "1.1.5"
+    assert module.CLIENT_VERSION == app.__version__ == "1.1.6"
 
     for path in (client_path, agent_path):
         source = path.read_text(encoding="utf-8")

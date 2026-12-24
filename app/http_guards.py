@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -104,22 +105,29 @@ def parse_ip_literal(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv
 IPv6_BUCKET_PREFIX = 48
 
 
-def normalize_client_ip(value: str | None) -> str | None:
+def normalize_client_ip(value: str | None, *, ipv6_prefix: int = IPv6_BUCKET_PREFIX) -> str | None:
     """Normalize a client IP for quotas and rate limiting.
 
-    IPv4 stays a single address (/32). IPv6 is reduced to its canonical /48 network
-    prefix, so every address inside one /48 shares the same free-tier and rate buckets.
+    IPv4 stays a single address (/32). IPv6 is reduced to ``ipv6_prefix`` (default /48),
+    so every address inside one /48 shares the same free-tier and rate buckets. Invoice
+    reuse asks for /64 to keep distinct hosts inside one /48 separate.
     """
     if not value:
         return None
     raw = value.strip()
     if not raw:
         return None
-    # Already normalized IPv6 /48 prefix: normalize again so callers stay idempotent.
-    if raw.endswith(f"/{IPv6_BUCKET_PREFIX}") and ":" in raw:
+    try:
+        prefix = int(ipv6_prefix)
+    except (TypeError, ValueError):
+        prefix = IPv6_BUCKET_PREFIX
+    if not 1 <= prefix <= 128:
+        prefix = IPv6_BUCKET_PREFIX
+    # Already normalized IPv6 prefix: normalize again so callers stay idempotent.
+    if raw.endswith(f"/{prefix}") and ":" in raw:
         try:
             network = ipaddress.IPv6Network(raw, strict=False)
-            if network.prefixlen == IPv6_BUCKET_PREFIX:
+            if network.prefixlen == prefix:
                 return str(network)
         except ValueError:
             return None
@@ -130,8 +138,46 @@ def normalize_client_ip(value: str | None) -> str | None:
         mapped = ip.ipv4_mapped
         if mapped is not None:
             return str(mapped)
-        return str(ipaddress.IPv6Network(f"{ip}/{IPv6_BUCKET_PREFIX}", strict=False))
+        return str(ipaddress.IPv6Network(f"{ip}/{prefix}", strict=False))
     return str(ip)
+
+
+def _normalized_ip_network(
+    raw: str,
+    *,
+    ipv4_prefix: int,
+    ipv6_prefix: int,
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """Parse an IP literal or CIDR and map IPv4-mapped IPv6 to the IPv4 family."""
+    if "/" not in raw:
+        ip = parse_ip_literal(raw)
+        if ip is None:
+            return None
+        if isinstance(ip, ipaddress.IPv6Address):
+            mapped = ip.ipv4_mapped
+            if mapped is not None:
+                return ipaddress.IPv4Network(f"{mapped}/{ipv4_prefix}", strict=False)
+            return ipaddress.IPv6Network(f"{ip}/{ipv6_prefix}", strict=False)
+        return ipaddress.IPv4Network(f"{ip}/{ipv4_prefix}", strict=False)
+    if ":" in raw:
+        try:
+            network = ipaddress.IPv6Network(raw, strict=False)
+        except ValueError:
+            return None
+        if network.prefixlen == 128:
+            mapped = network.network_address.ipv4_mapped
+            if mapped is not None:
+                return ipaddress.IPv4Network(f"{mapped}/{ipv4_prefix}", strict=False)
+        return ipaddress.IPv6Network(
+            f"{network.network_address}/{ipv6_prefix}", strict=False
+        )
+    try:
+        network4 = ipaddress.IPv4Network(raw, strict=False)
+    except ValueError:
+        return None
+    return ipaddress.IPv4Network(
+        f"{network4.network_address}/{ipv4_prefix}", strict=False
+    )
 
 
 def normalize_network_ip(value: str | None) -> str | None:
@@ -146,23 +192,64 @@ def normalize_network_ip(value: str | None) -> str | None:
     raw = value.strip()
     if not raw:
         return None
-    for suffix, family in (("/24", ipaddress.IPv4Network), ("/48", ipaddress.IPv6Network)):
-        if raw.endswith(suffix):
+    network = _normalized_ip_network(raw, ipv4_prefix=24, ipv6_prefix=IPv6_BUCKET_PREFIX)
+    return str(network) if network is not None else None
+
+
+def normalize_reuse_ip(value: str | None) -> str | None:
+    """Return the exact invoice-reuse key: IPv4 /32 or IPv6 /64.
+
+    Legacy /24 and /48 bucket strings return None so migrated rows stay isolated
+    reuse keys; rate-limit and quota buckets keep using normalize_network_ip.
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        if ":" in raw:
             try:
-                network = family(raw, strict=False)
-                if network.prefixlen == int(suffix[1:]):
-                    return str(network)
+                network = ipaddress.IPv6Network(raw, strict=False)
             except ValueError:
                 return None
+            if network.prefixlen < 64:
+                return None
+            mapped = network.network_address.ipv4_mapped
+            if mapped is not None and network.prefixlen == 128:
+                return str(mapped)
+            return str(
+                ipaddress.IPv6Network(
+                    f"{network.network_address}/64", strict=False
+                )
+            )
+        try:
+            network4 = ipaddress.IPv4Network(raw, strict=False)
+        except ValueError:
+            return None
+        if network4.prefixlen != 32:
+            return None
+        return str(network4.network_address)
     ip = parse_ip_literal(raw)
     if ip is None:
         return None
     if isinstance(ip, ipaddress.IPv6Address):
         mapped = ip.ipv4_mapped
         if mapped is not None:
-            return str(ipaddress.IPv4Network(f"{mapped}/24", strict=False))
-        return str(ipaddress.IPv6Network(f"{ip}/{IPv6_BUCKET_PREFIX}", strict=False))
-    return str(ipaddress.IPv4Network(f"{ip}/24", strict=False))
+            return str(mapped)
+        return str(ipaddress.IPv6Network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+def normalize_prefix_ip(value: str | None) -> str | None:
+    """Return the coarse invoice prefix: IPv4 /16 or IPv6 /32."""
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    network = _normalized_ip_network(raw, ipv4_prefix=16, ipv6_prefix=32)
+    return str(network) if network is not None else None
 
 
 _TRUSTED_PROXY_HEADERS = frozenset({"x-forwarded-for", "cf-connecting-ip", "x-real-ip"})
@@ -226,6 +313,7 @@ def get_client_ip(
     trusted_proxy_header: str = "X-Forwarded-For",
     trusted_proxy_hops: int = 1,
     trusted_proxy_ips: str | None = None,
+    ipv6_prefix: int = IPv6_BUCKET_PREFIX,
 ) -> str:
     """Return the client IP. Proxy headers are used only when explicitly trusted.
 
@@ -237,7 +325,7 @@ def get_client_ip(
     """
     client = scope.get("client")
     peer_host = str(client[0]) if client and client[0] else "unknown"
-    peer_ip = normalize_client_ip(peer_host) or peer_host
+    peer_ip = normalize_client_ip(peer_host, ipv6_prefix=ipv6_prefix) or peer_host
     if trust_proxy_headers and _is_trusted_proxy_peer(peer_host, trusted_proxy_ips):
         headers = Headers(scope=scope)
         header_name = (trusted_proxy_header or "").strip().lower()
@@ -259,19 +347,46 @@ def get_client_ip(
                 index -= 1
                 skipped += 1
             if index >= 0:
-                candidate = normalize_client_ip(parts[index])
+                candidate = normalize_client_ip(parts[index], ipv6_prefix=ipv6_prefix)
                 if candidate:
                     return candidate
             return peer_ip
         # Single-value headers: use the last non-empty header line, never the first.
         values = headers.getlist(header_name)
         for raw_value in reversed(values):
-            candidate = normalize_client_ip(str(raw_value))
+            candidate = normalize_client_ip(str(raw_value), ipv6_prefix=ipv6_prefix)
             if candidate:
                 return candidate
             if str(raw_value).strip():
                 break
     return peer_ip
+
+
+def l402_failure_token_id(authorization: str | None) -> str | None:
+    """Return a stable per-token id for paid deployment failure budgets."""
+    if not authorization:
+        return None
+    raw = authorization.strip()
+    scheme, separator, credentials = raw.partition(" ")
+    if not separator or scheme.upper() not in ("L402", "LSAT"):
+        return None
+    token = credentials.strip()
+    if not token:
+        return None
+    macaroon_token = token.rsplit(":", 1)[0] if ":" in token else token
+    try:
+        from pymacaroons import Macaroon
+
+        identifier = Macaroon.deserialize(macaroon_token).identifier
+        if isinstance(identifier, bytes):
+            identifier = identifier.decode("utf-8", errors="replace")
+        if isinstance(identifier, str) and identifier.startswith("l402:"):
+            payment_id = identifier.split(":", 1)[1].strip()
+            if payment_id:
+                return payment_id
+    except Exception:
+        pass
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
 
 
 @dataclass(frozen=True)
@@ -430,6 +545,8 @@ class RateLimitMiddleware:
             trusted_proxy_hops=self._trusted_proxy_hops,
             trusted_proxy_ips=self._trusted_proxy_ips,
         )
+        headers_in = Headers(scope=scope)
+        failure_token = l402_failure_token_id(headers_in.get("authorization"))
         try:
             if self._store is not None:
                 cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, client_ip)
@@ -449,7 +566,9 @@ class RateLimitMiddleware:
                         headers={"Retry-After": str(retry_after)},
                     )
                     return
-                failure_cooldown = await asyncio.to_thread(self._store.upstream_failure_cooldown, client_ip)
+                failure_cooldown = await asyncio.to_thread(
+                    self._store.upstream_failure_cooldown, client_ip, token_id=failure_token
+                )
                 if failure_cooldown > 0:
                     # Uncharged upstream failures must not become a free stress test for Chromium
                     # or search providers. Blocked requests do not extend the cooldown.
@@ -532,7 +651,9 @@ class RateLimitMiddleware:
                     logger.warning("Could not record an invalid request for fuzzing backoff.")
             elif self._store is not None and status in (502, 504):
                 try:
-                    await asyncio.to_thread(self._store.record_upstream_failure, client_ip)
+                    await asyncio.to_thread(
+                        self._store.record_upstream_failure, client_ip, token_id=failure_token
+                    )
                 except Exception:
                     logger.warning("Could not record an upstream failure for the failure cooldown.")
 

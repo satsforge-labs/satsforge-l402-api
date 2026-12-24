@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -62,7 +63,7 @@ def _challenge_record(
         "kind": "single",
         "macaroon": f"macaroon-{payment_id}",
         "invoice": f"lnbc-{payment_id}",
-        "payment_hash": payment_hash or f"{abs(hash(payment_id)) % (16**64):064x}",
+        "payment_hash": payment_hash or hashlib.sha256(payment_id.encode("utf-8")).hexdigest(),
         "expires_at": now_epoch + 300,
         "invoice_expires_at": now_epoch + 300,
         "provider": provider,
@@ -213,48 +214,80 @@ def test_late_save_challenge_rechecks_quota_and_never_orphans(tmp_path: Path) ->
     )
     assert reservation.allowed and reservation.pending_id
     clock[0] += 31.0
-    record = _challenge_record(reservation.pending_id or "late-1", "203.0.113.5")
+    record = _challenge_record(
+        reservation.pending_id or "late-1",
+        "203.0.113.5",
+        now_epoch=int(clock[0]),
+        payment_hash=hashlib.sha256(b"late-success").hexdigest(),
+    )
     assert store.save_challenge(
         record, pending_id=reservation.pending_id, max_open=1, max_per_ip_hour=6
     ) is True
-    conn = sqlite3.connect(str(tmp_path / "late.db"))
-    row = conn.execute(
-        "SELECT status FROM challenges WHERE payment_id = ?", (record["payment_id"],)
-    ).fetchone()
-    conn.close()
-    assert row == ("open",)
     store.close()
+    conn = sqlite3.connect(str(tmp_path / "late.db"))
+    try:
+        row = conn.execute(
+            "SELECT status FROM challenges WHERE payment_id = ?", (record["payment_id"],)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row == ("open",)
 
     # Failure path: while the Lightning call was slow, other workers filled the
     # open-invoice quota. save_challenge returns False and leaves no orphan row.
     clock2 = [1_700_000_000.0]
     db2 = tmp_path / "late2.db"
-    store2 = StateStore(db2, clock=lambda: clock2[0], invoice_global_burst=20)
+    store2 = StateStore(
+        db2,
+        clock=lambda: clock2[0],
+        invoice_global_burst=20,
+        invoice_paying_reserve_fraction=0.0,
+    )
     store2.initialize()
     assert store2.save_challenge(
-        _challenge_record("seed-open", "198.51.100.5", endpoint="/v1/extract-metadata")
+        _challenge_record(
+            "seed-open",
+            "198.51.100.5",
+            endpoint="/v1/extract-metadata",
+            now_epoch=int(clock2[0]),
+            payment_hash=hashlib.sha256(b"seed-open").hexdigest(),
+        )
     ) is True
     reservation2 = store2.reserve_invoice_slot(
         "198.51.100.5", "/v1/clean-markdown", 10, "single", max_open=2, max_per_ip_hour=6
     )
     assert reservation2.allowed and reservation2.pending_id
     assert store2.save_challenge(
-        _challenge_record("race-open", "198.51.100.5", endpoint="/v1/web-search", amount_sats=20)
+        _challenge_record(
+            "race-open",
+            "198.51.100.5",
+            endpoint="/v1/web-search",
+            amount_sats=20,
+            now_epoch=int(clock2[0]),
+            payment_hash=hashlib.sha256(b"race-open").hexdigest(),
+        )
     ) is True
     clock2[0] += 31.0
-    late_record = _challenge_record(reservation2.pending_id or "late-2", "198.51.100.5")
+    late_record = _challenge_record(
+        reservation2.pending_id or "late-2",
+        "198.51.100.5",
+        now_epoch=int(clock2[0]),
+        payment_hash=hashlib.sha256(b"late-race").hexdigest(),
+    )
     assert store2.save_challenge(
         late_record, pending_id=reservation2.pending_id, max_open=2, max_per_ip_hour=6
     ) is False
-    conn2 = sqlite3.connect(str(db2))
-    assert conn2.execute(
-        "SELECT COUNT(*) FROM challenges WHERE payment_id = ?", (late_record["payment_id"],)
-    ).fetchone()[0] == 0
-    assert conn2.execute(
-        "SELECT COUNT(*) FROM challenges WHERE status = 'pending'"
-    ).fetchone()[0] == 0
-    conn2.close()
     store2.close()
+    conn2 = sqlite3.connect(str(db2))
+    try:
+        assert conn2.execute(
+            "SELECT COUNT(*) FROM challenges WHERE payment_id = ?", (late_record["payment_id"],)
+        ).fetchone()[0] == 0
+        assert conn2.execute(
+            "SELECT COUNT(*) FROM challenges WHERE status = 'pending'"
+        ).fetchone()[0] == 0
+    finally:
+        conn2.close()
 
 
 def test_middleware_returns_429_when_challenge_cannot_be_stored(

@@ -45,7 +45,7 @@ from .catalog import ENDPOINTS, TOPUP_PATH
 from .drill import manifest_path, write_backup_manifest
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
-from .http_guards import RateLimitResult, normalize_network_ip
+from .http_guards import RateLimitResult, normalize_network_ip, normalize_prefix_ip, normalize_reuse_ip
 from .ledger import (
     GENESIS_HASH,
     HMAC_MAC_META_KEY,
@@ -132,6 +132,8 @@ _CHALLENGES_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS challenges (
         payment_id TEXT PRIMARY KEY,
         client_ip TEXT NOT NULL,
+        network TEXT NOT NULL DEFAULT '',
+        network_prefix TEXT NOT NULL DEFAULT '',
         endpoint TEXT NOT NULL,
         amount_sats INTEGER NOT NULL,
         kind TEXT NOT NULL CHECK (kind IN ('single', 'prepaid')),
@@ -149,6 +151,8 @@ _CHALLENGES_INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_challenges_lookup ON challenges(client_ip, endpoint, amount_sats, status, invoice_expires_at)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_created ON challenges(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_ip_created ON challenges(client_ip, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_challenges_network ON challenges(network, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_challenges_prefix ON challenges(network_prefix, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_payment_hash ON challenges(payment_hash)",
 )
 _NEW_CHALLENGES_TABLE_SQL = _CHALLENGES_TABLE_SQL.replace("IF NOT EXISTS ", "")
@@ -173,6 +177,14 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         table_name TEXT NOT NULL,
         action TEXT NOT NULL,
         at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS paid_networks (
+        network TEXT PRIMARY KEY,
+        first_paid_at REAL NOT NULL,
+        last_paid_at REAL NOT NULL,
+        settled_payments INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -452,6 +464,13 @@ class InvoiceSlotReservation:
     wait_pending: bool = False
 
 
+@dataclass(frozen=True)
+class PaidGuardResult:
+    allowed: bool
+    error: str | None = None
+    retry_after: int = 0
+
+
 class StateStore:
     """Durable SQLite state for tokens, prepaid balances, free tier and revenue."""
 
@@ -474,6 +493,7 @@ class StateStore:
         ledger_previous_hmac_keys: tuple[str, ...] | list[str] = (),
         invoice_global_burst: int = 60,
         invoice_global_refill_per_hour: float = 120.0,
+        invoice_paying_reserve_fraction: float = 0.2,
         archive_path: Path | None = None,
         ephemeral_db_path: Path | None = None,
         slow_thresholds: dict[str, float] | None = None,
@@ -504,6 +524,9 @@ class StateStore:
         )
         self._invoice_global_burst = max(1, int(invoice_global_burst))
         self._invoice_refill_per_hour = max(0.01, float(invoice_global_refill_per_hour))
+        self._invoice_paying_reserve_fraction = min(
+            0.9, max(0.0, float(invoice_paying_reserve_fraction))
+        )
         self._archive_path = Path(archive_path) if archive_path is not None else self._db_path.parent / "archive.sqlite3"
         self._slow_thresholds = {
             "funnel_report": SLOW_FUNNEL_SECONDS,
@@ -957,24 +980,48 @@ class StateStore:
                 try:
                     self._enable_wal(conn)
                     self._verify_integrity(conn)
-                    self._select_existing_ledger_key(conn)
-                    had_ledger_table = (
-                        conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_events'"
-                        ).fetchone()
-                        is not None
-                    )
-                    had_v115_schema = any(
-                        conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                            (table_name,),
-                        ).fetchone()
-                        is not None
-                        for table_name in ("integrity_events", "invoice_bucket")
-                    )
+                    # Detection, schema creation, migrations and trigger creation all run
+                    # inside one BEGIN IMMEDIATE transaction. A second process waits for
+                    # this lock and then sees the committed schema and triggers, instead
+                    # of racing CREATE TRIGGER on a fresh database.
                     with self._write_transaction(conn):
+                        had_ledger_table = (
+                            conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_events'"
+                            ).fetchone()
+                            is not None
+                        )
+                        had_v115_schema = any(
+                            conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                                (table_name,),
+                            ).fetchone()
+                            is not None
+                            for table_name in ("integrity_events", "invoice_bucket")
+                        )
+                        existing_tables = {
+                            str(row["name"])
+                            for row in conn.execute(
+                                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                            ).fetchall()
+                        }
+                        if "challenges" in existing_tables:
+                            existing_challenge_columns = {
+                                str(row["name"])
+                                for row in conn.execute("PRAGMA table_info(challenges)").fetchall()
+                            }
+                            for column_name, column_definition in (
+                                ("provider", "TEXT NOT NULL DEFAULT ''"),
+                                ("network", "TEXT NOT NULL DEFAULT ''"),
+                                ("network_prefix", "TEXT NOT NULL DEFAULT ''"),
+                            ):
+                                if column_name not in existing_challenge_columns:
+                                    conn.execute(
+                                        f"ALTER TABLE challenges ADD COLUMN {column_name} {column_definition}"
+                                    )
                         for statement in _STATE_SCHEMA_STATEMENTS:
                             conn.execute(statement)
+                        self._select_existing_ledger_key(conn)
                         prepaid_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(prepaid_macaroons)").fetchall()
@@ -1070,11 +1117,12 @@ class StateStore:
                                 conn.execute(f"DROP INDEX IF EXISTS {index_name}")
                             conn.execute(_NEW_CHALLENGES_TABLE_SQL)
                             conn.execute(
-                                "INSERT INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
-                                "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, created_at, status) "
-                                "SELECT payment_id, client_ip, endpoint, amount_sats, kind, macaroon, invoice, "
-                                "payment_hash, expires_at, invoice_expires_at, created_at, status "
-                                "FROM challenges_legacy"
+                                "INSERT INTO challenges(payment_id, client_ip, network, network_prefix, "
+                                "provider, endpoint, amount_sats, kind, macaroon, invoice, payment_hash, "
+                                "expires_at, invoice_expires_at, created_at, status) "
+                                "SELECT payment_id, client_ip, network, network_prefix, provider, endpoint, "
+                                "amount_sats, kind, macaroon, invoice, payment_hash, expires_at, "
+                                "invoice_expires_at, created_at, status FROM challenges_legacy"
                             )
                             conn.execute("DROP TABLE challenges_legacy")
                             for index_statement in _CHALLENGES_INDEX_STATEMENTS:
@@ -1087,17 +1135,50 @@ class StateStore:
                             conn.execute(
                                 "ALTER TABLE challenges ADD COLUMN provider TEXT NOT NULL DEFAULT ''"
                             )
-                        # Normalize legacy raw client IP values to their /24 or /48 network bucket.
+                        if "network" not in challenge_columns:
+                            conn.execute(
+                                "ALTER TABLE challenges ADD COLUMN network TEXT NOT NULL DEFAULT ''"
+                            )
+                        if "network_prefix" not in challenge_columns:
+                            conn.execute(
+                                "ALTER TABLE challenges ADD COLUMN network_prefix TEXT NOT NULL DEFAULT ''"
+                            )
+                        # Old rows stored a /24 or /48 bucket in client_ip. Backfill only
+                        # rows that still miss quota columns; keep legacy bucket strings as
+                        # isolated reuse keys and store raw addresses as exact /32 or /64 keys.
                         for challenge_row in conn.execute(
-                            "SELECT payment_id, client_ip FROM challenges WHERE client_ip != ''"
+                            "SELECT payment_id, client_ip, network, network_prefix FROM challenges "
+                            "WHERE client_ip != '' AND (network = '' OR network_prefix = '')"
                         ).fetchall():
-                            raw_bucket = str(challenge_row["client_ip"])
-                            normalized_bucket = normalize_network_ip(raw_bucket)
-                            if normalized_bucket and normalized_bucket != raw_bucket:
+                            old_client = str(challenge_row["client_ip"])
+                            old_network = str(challenge_row["network"] or "")
+                            old_prefix = str(challenge_row["network_prefix"] or "")
+                            network = (
+                                normalize_network_ip(old_network)
+                                or normalize_network_ip(old_client)
+                                or old_network
+                                or old_client
+                            )
+                            prefix = normalize_prefix_ip(network) or ""
+                            reuse_key = normalize_reuse_ip(old_client) or old_client
+                            if (
+                                reuse_key != old_client
+                                or network != old_network
+                                or prefix != old_prefix
+                            ):
                                 conn.execute(
-                                    "UPDATE challenges SET client_ip = ? WHERE payment_id = ?",
-                                    (normalized_bucket, str(challenge_row["payment_id"])),
+                                    "UPDATE challenges SET client_ip = ?, network = ?, "
+                                    "network_prefix = ? WHERE payment_id = ?",
+                                    (reuse_key, network, prefix, str(challenge_row["payment_id"])),
                                 )
+                        conn.execute(
+                            "INSERT OR IGNORE INTO paid_networks(network, first_paid_at, "
+                            "last_paid_at, settled_payments) SELECT c.network, MIN(p.created_at), "
+                            "MAX(p.created_at), COUNT(*) FROM payments p JOIN challenges c "
+                            "ON c.payment_id = p.payment_id WHERE c.network != '' "
+                            "AND lower(COALESCE(p.provider, '')) != 'demo' "
+                            "AND lower(COALESCE(c.provider, '')) != 'demo' GROUP BY c.network"
+                        )
                         if not had_ledger_table:
                             for table_name in _INTEGRITY_TRIGGER_TABLES:
                                 for action in _INTEGRITY_TRIGGER_ACTIONS:
@@ -1241,6 +1322,83 @@ class StateStore:
 
         return self._run_ephemeral("apply the shared rate limit", op)
 
+    def check_paid_guards(
+        self,
+        *,
+        token_id: str | None,
+        target_domain: str = "",
+        domain_limit: int = 0,
+        domain_global_limit: int = 0,
+        search_cap: int = 0,
+        is_search: bool = False,
+        consume: bool = True,
+    ) -> PaidGuardResult:
+        """Check paid domain and daily search limits without issuing an invoice first.
+
+        With ``consume=False`` this is a read-only pre-invoice check. After the invoice
+        reservation succeeds the same method runs with ``consume=True`` to record all
+        counters atomically.
+        """
+        domain = (target_domain or "").strip().lower().rstrip(".")
+        token_key = (token_id or "").strip()
+        per_token_limit = max(0, int(domain_limit))
+        global_limit = max(0, int(domain_global_limit))
+        daily_search_cap = max(0, int(search_cap))
+
+        def op(conn: sqlite3.Connection) -> PaidGuardResult:
+            now = self._now()
+            with self._write_transaction(conn):
+                checks: list[tuple[str, int, float, str]] = []
+                if domain and token_key and per_token_limit > 0:
+                    checks.append(
+                        (
+                            f"paid:domain:token:{token_key}:{domain}",
+                            per_token_limit,
+                            3600.0,
+                            "paid_domain_rate_limited",
+                        )
+                    )
+                if domain and global_limit > 0:
+                    checks.append(
+                        (
+                            f"paid:domain:global:{domain}",
+                            global_limit,
+                            3600.0,
+                            "paid_domain_rate_limited",
+                        )
+                    )
+                if is_search and daily_search_cap > 0:
+                    checks.append(
+                        ("paid:web_search", daily_search_cap, 86400.0, "paid_web_search_cap_reached")
+                    )
+                accepted: list[str] = []
+                for key, limit, window, error in checks:
+                    rows = conn.execute(
+                        "SELECT hit_at FROM rate_limits WHERE key = ? AND hit_at > ? "
+                        "ORDER BY hit_at ASC",
+                        (key, now - window),
+                    ).fetchall()
+                    if len(rows) >= limit:
+                        retry = max(
+                            1,
+                            math.ceil(float(rows[0]["hit_at"]) + window - now),
+                        )
+                        return PaidGuardResult(False, error, retry)
+                    accepted.append(key)
+                if consume:
+                    for key, _limit, window, _error in checks:
+                        conn.execute(
+                            "DELETE FROM rate_limits WHERE key = ? AND hit_at <= ?",
+                            (key, now - window),
+                        )
+                        conn.execute(
+                            "INSERT INTO rate_limits(key, hit_at) VALUES(?, ?)",
+                            (key, now),
+                        )
+                return PaidGuardResult(True)
+
+        return self._run_ephemeral("check paid usage limits", op)
+
     def invalid_request_cooldown(self, client_ip: str) -> int:
         """Return an exponential Retry-After cooldown after more than 10 parser errors in 60s."""
         network = normalize_network_ip(client_ip) or str(client_ip)
@@ -1313,9 +1471,19 @@ class StateStore:
 
         return self._run_ephemeral("record an invalid payload fingerprint", op)
 
-    def upstream_failure_cooldown(self, client_ip: str) -> int:
-        """Return an exponential Retry-After after more than 5 upstream 502/504 failures in 10 minutes."""
-        network = normalize_network_ip(client_ip) or str(client_ip)
+    def _failure_bucket(self, client_ip: str, token_id: str | None) -> str:
+        cleaned = (token_id or "").strip()
+        if cleaned:
+            return f"token:{cleaned[:128]}"
+        return normalize_network_ip(client_ip) or str(client_ip)
+
+    def upstream_failure_cooldown(self, client_ip: str, *, token_id: str | None = None) -> int:
+        """Return an exponential Retry-After after repeated upstream 502/504 failures.
+
+        Paid requests use a per-token bucket so one failing token cannot block other
+        paying clients on the same network. Free requests keep the network bucket.
+        """
+        network = self._failure_bucket(client_ip, token_id)
 
         def op(conn: sqlite3.Connection) -> int:
             now = self._now()
@@ -1334,9 +1502,9 @@ class StateStore:
 
         return self._run_ephemeral("read the upstream failure cooldown", op)
 
-    def record_upstream_failure(self, client_ip: str) -> None:
-        """Count one HTTP 502/504 upstream failure for the client network block."""
-        network = normalize_network_ip(client_ip) or str(client_ip)
+    def record_upstream_failure(self, client_ip: str, *, token_id: str | None = None) -> None:
+        """Count one HTTP 502/504 upstream failure for the token or client network block."""
+        network = self._failure_bucket(client_ip, token_id)
 
         def op(conn: sqlite3.Connection) -> None:
             now = self._now()
@@ -1579,6 +1747,33 @@ class StateStore:
 
         return self._run("reserve the payment token", op)
 
+    def _record_paid_network_in_tx(
+        self, conn: sqlite3.Connection, payment_id: str, now: float, provider: str = ""
+    ) -> None:
+        challenge = conn.execute(
+            "SELECT network, client_ip, provider FROM challenges WHERE payment_id = ?",
+            (payment_id,),
+        ).fetchone()
+        if challenge is None:
+            return
+        if (
+            str(provider or "").strip().lower() == "demo"
+            or str(challenge["provider"] or "").strip().lower() == "demo"
+        ):
+            return
+        network = str(challenge["network"] or "").strip()
+        if not network:
+            network = normalize_network_ip(str(challenge["client_ip"] or "")) or ""
+        if not network:
+            return
+        conn.execute(
+            "INSERT INTO paid_networks(network, first_paid_at, last_paid_at, settled_payments) "
+            "VALUES(?, ?, ?, 1) ON CONFLICT(network) DO UPDATE SET "
+            "last_paid_at = excluded.last_paid_at, "
+            "settled_payments = paid_networks.settled_payments + 1",
+            (network, now, now),
+        )
+
     def settle_token(
         self,
         payment_id: str,
@@ -1638,6 +1833,9 @@ class StateStore:
                     ),
                 )
                 self._refresh_ledger_revision_in_tx(conn)
+                self._record_paid_network_in_tx(
+                    conn, payment_id, now, str(row["provider"] or "")
+                )
                 conn.execute(
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
                     (payment_id,),
@@ -1671,6 +1869,28 @@ class StateStore:
     # ------------------------------------------------------------------
     # Prepaid macaroons: activation, holds and charges
     # ------------------------------------------------------------------
+
+    def token_uses_demo_provider(self, payment_id: str) -> bool:
+        """Return True when any stored token, payment or challenge used provider 'demo'.
+
+        Live mode uses this to refuse demo-credit tokens even when a token was signed
+        with a key that is now the live key.
+        """
+        cleaned = (payment_id or "").strip()
+        if not cleaned:
+            return False
+
+        def op(conn: sqlite3.Connection) -> bool:
+            rows = conn.execute(
+                "SELECT provider FROM tokens WHERE payment_id = ? "
+                "UNION ALL SELECT provider FROM prepaid_macaroons WHERE payment_id = ? "
+                "UNION ALL SELECT provider FROM payments WHERE payment_id = ? "
+                "UNION ALL SELECT provider FROM challenges WHERE payment_id = ?",
+                (cleaned, cleaned, cleaned, cleaned),
+            ).fetchall()
+            return any(str(row["provider"] or "").strip().lower() == "demo" for row in rows)
+
+        return self._run("read the token provider", op)
 
     def prepaid_status(self, payment_id: str) -> str | None:
         """Return "active", "expired" or None for a prepaid macaroon."""
@@ -1811,6 +2031,9 @@ class StateStore:
                         prev_hash,
                         row_hash,
                     ),
+                )
+                self._record_paid_network_in_tx(
+                    conn, payment_id, now, str(actual_provider or "")
                 )
                 conn.execute(
                     "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
@@ -2181,15 +2404,56 @@ class StateStore:
 
     @staticmethod
     def _reusable_challenge_in_tx(
-        conn: sqlite3.Connection, bucket: str, endpoint: str, amount_sats: int, kind: str, now_epoch: int
+        conn: sqlite3.Connection,
+        reuse_key: str,
+        endpoint: str,
+        amount_sats: int,
+        kind: str,
+        now_epoch: int,
+        *,
+        exclude_demo: bool = False,
     ) -> dict[str, Any] | None:
-        row = conn.execute(
+        sql = (
             "SELECT * FROM challenges WHERE client_ip = ? AND endpoint = ? AND amount_sats = ? "
             "AND kind = ? AND status = 'open' AND invoice_expires_at > ? "
-            "ORDER BY created_at DESC LIMIT 1",
-            (bucket, endpoint, int(amount_sats), kind, now_epoch),
-        ).fetchone()
+        )
+        params: list[Any] = [reuse_key, endpoint, int(amount_sats), kind, now_epoch]
+        if exclude_demo:
+            sql += "AND lower(provider) != 'demo' "
+        sql += "ORDER BY created_at DESC LIMIT 1"
+        row = conn.execute(sql, tuple(params)).fetchone()
         return dict(row) if row is not None else None
+
+    @staticmethod
+    def _is_paying_in_tx(
+        conn: sqlite3.Connection, network: str, token_id: str | None
+    ) -> bool:
+        """Return True when this network or token already has a settled payment."""
+        cleaned_token = (token_id or "").strip()
+        if cleaned_token:
+            for query in (
+                "SELECT 1 FROM payments WHERE payment_id = ? "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+                "SELECT 1 FROM tokens WHERE payment_id = ? AND status = 'spent' "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+                "SELECT 1 FROM prepaid_macaroons WHERE payment_id = ? "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+            ):
+                if conn.execute(query, (cleaned_token,)).fetchone() is not None:
+                    return True
+        if network:
+            if conn.execute(
+                "SELECT 1 FROM paid_networks WHERE network = ? LIMIT 1", (network,)
+            ).fetchone() is not None:
+                return True
+            if conn.execute(
+                "SELECT 1 FROM payments p JOIN challenges c ON c.payment_id = p.payment_id "
+                "WHERE c.network = ? AND lower(COALESCE(p.provider, '')) != 'demo' "
+                "AND lower(COALESCE(c.provider, '')) != 'demo' LIMIT 1",
+                (network,),
+            ).fetchone() is not None:
+                return True
+        return False
 
     def _resolve_invoice_bucket(
         self,
@@ -2255,6 +2519,10 @@ class StateStore:
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
         pending_open: int = 0,
         pending_ip_hour: int = 0,
         pending_global_hour: int = 0,
@@ -2262,9 +2530,10 @@ class StateStore:
     ) -> tuple[bool, int]:
         now_epoch = int(now)
         hour_ago = now - 3600.0
+        prefix = normalize_prefix_ip(bucket) or ""
         open_row = conn.execute(
             "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
-            "WHERE client_ip = ? AND ((status = 'open' AND invoice_expires_at > ?) "
+            "WHERE network = ? AND ((status = 'open' AND invoice_expires_at > ?) "
             "OR status = 'pending')",
             (bucket, now_epoch),
         ).fetchone()
@@ -2274,7 +2543,7 @@ class StateStore:
             return False, min(retry, 300)
         ip_row = conn.execute(
             "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges "
-            "WHERE client_ip = ? AND created_at > ?",
+            "WHERE network = ? AND created_at > ?",
             (bucket, hour_ago),
         ).fetchone()
         if int(ip_row["n"]) + pending_ip_hour >= max_per_ip_hour:
@@ -2282,6 +2551,28 @@ class StateStore:
             if ip_row["oldest"] is not None:
                 retry = max(1, math.ceil(float(ip_row["oldest"]) + 3600.0 - now))
             return False, retry
+        paying = self._is_paying_in_tx(conn, bucket, token_id)
+        if prefix and not paying:
+            prefix_open = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
+                "WHERE network_prefix = ? AND ((status = 'open' AND invoice_expires_at > ?) "
+                "OR status = 'pending')",
+                (prefix, now_epoch),
+            ).fetchone()
+            if int(prefix_open["n"]) + pending_open >= max(1, int(max_open_prefix)):
+                soonest = prefix_open["soonest"]
+                retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
+                return False, min(retry, 300)
+            prefix_hour = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges "
+                "WHERE network_prefix = ? AND created_at > ?",
+                (prefix, hour_ago),
+            ).fetchone()
+            if int(prefix_hour["n"]) + pending_ip_hour >= max(1, int(max_prefix_per_hour)):
+                retry = 60
+                if prefix_hour["oldest"] is not None:
+                    retry = max(1, math.ceil(float(prefix_hour["oldest"]) + 3600.0 - now))
+                return False, retry
 
         burst, refill = self._resolve_invoice_bucket(
             max_global_hour, global_burst, global_refill_per_hour
@@ -2294,8 +2585,17 @@ class StateStore:
         else:
             elapsed = max(0.0, float(now) - float(row["updated_at"]))
             tokens = min(float(burst), float(row["tokens"]) + elapsed * (refill / 3600.0))
+        fraction = (
+            self._invoice_paying_reserve_fraction
+            if paying_reserve_fraction is None
+            else min(0.9, max(0.0, float(paying_reserve_fraction)))
+        )
+        reserved = 0.0
+        if not paying and fraction > 0.0 and burst > 1:
+            reserved = float(max(1, int(burst * fraction)))
+        required = 1.0 + reserved
         available = tokens - float(pending_global_hour)
-        if available < 1.0:
+        if available < required:
             if consume:
                 conn.execute(
                     "INSERT INTO invoice_bucket(id, tokens, updated_at) VALUES(1, ?, ?) "
@@ -2303,7 +2603,7 @@ class StateStore:
                     (tokens, float(now)),
                 )
             rate_per_second = refill / 3600.0
-            retry = max(1, math.ceil((1.0 - max(0.0, available)) / rate_per_second))
+            retry = max(1, math.ceil((required - max(0.0, available)) / rate_per_second))
             return False, min(3600, retry)
         if not consume:
             return True, 0
@@ -2317,14 +2617,28 @@ class StateStore:
         return True, 0
 
     def reusable_challenge(
-        self, *, client_ip: str, endpoint: str, amount_sats: int, kind: str
+        self,
+        *,
+        client_ip: str,
+        endpoint: str,
+        amount_sats: int,
+        kind: str,
+        exclude_demo: bool = False,
     ) -> dict[str, Any] | None:
-        """Return an open, unexpired challenge for the same client network, endpoint and amount."""
-        bucket = normalize_network_ip(client_ip) or str(client_ip)
+        """Return an open challenge for the same exact client IP (/32 or /64), endpoint and amount."""
+        reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
         now_epoch = int(self._now())
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            return self._reusable_challenge_in_tx(conn, bucket, endpoint, amount_sats, kind, now_epoch)
+            return self._reusable_challenge_in_tx(
+                conn,
+                reuse_key,
+                endpoint,
+                amount_sats,
+                kind,
+                now_epoch,
+                exclude_demo=exclude_demo,
+            )
 
         return self._run("read a reusable invoice challenge", op)
 
@@ -2337,6 +2651,10 @@ class StateStore:
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
         pending_open: int = 0,
         pending_ip_hour: int = 0,
         pending_global_hour: int = 0,
@@ -2354,6 +2672,10 @@ class StateStore:
                 max_global_hour=max_global_hour,
                 global_burst=global_burst,
                 global_refill_per_hour=global_refill_per_hour,
+                max_open_prefix=max_open_prefix,
+                max_prefix_per_hour=max_prefix_per_hour,
+                paying_reserve_fraction=paying_reserve_fraction,
+                token_id=token_id,
                 pending_open=pending_open,
                 pending_ip_hour=pending_ip_hour,
                 pending_global_hour=pending_global_hour,
@@ -2446,14 +2768,23 @@ class StateStore:
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
+        exclude_demo: bool = False,
     ) -> InvoiceSlotReservation:
         """Atomically reuse an open challenge or reserve a token-bucket invoice slot.
 
         Only genuinely new invoices consume a global token; reusable open challenges
         and existing token holders pass without touching the bucket. Per-network limits
-        stay strict and all workers share the SQLite WAL bucket state.
+        stay strict; coarse per-prefix limits apply only to unpaid entries, while paying
+        networks and tokens skip them and use the reserved global bucket slice. All
+        workers share the SQLite WAL bucket state.
         """
         bucket = normalize_network_ip(client_ip) or str(client_ip)
+        prefix = normalize_prefix_ip(bucket) or ""
+        reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
         max_open = max(1, int(max_open))
         max_per_ip_hour = max(1, int(max_per_ip_hour))
 
@@ -2466,14 +2797,20 @@ class StateStore:
                     (now - PENDING_INVOICE_TTL_SECONDS,),
                 )
                 reusable = self._reusable_challenge_in_tx(
-                    conn, bucket, endpoint, amount_sats, kind, now_epoch
+                    conn,
+                    reuse_key,
+                    endpoint,
+                    amount_sats,
+                    kind,
+                    now_epoch,
+                    exclude_demo=exclude_demo,
                 )
                 if reusable is not None:
                     return InvoiceSlotReservation(allowed=True, challenge=reusable)
                 pending_row = conn.execute(
                     "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
                     "AND endpoint = ? AND amount_sats = ? AND kind = ? ORDER BY created_at ASC LIMIT 1",
-                    (bucket, str(endpoint), int(amount_sats), str(kind)),
+                    (reuse_key, str(endpoint), int(amount_sats), str(kind)),
                 ).fetchone()
                 if pending_row is not None:
                     # Another worker is creating this exact invoice. Wait for it to
@@ -2488,6 +2825,10 @@ class StateStore:
                     max_global_hour=max_global_hour,
                     global_burst=global_burst,
                     global_refill_per_hour=global_refill_per_hour,
+                    max_open_prefix=max_open_prefix,
+                    max_prefix_per_hour=max_prefix_per_hour,
+                    paying_reserve_fraction=paying_reserve_fraction,
+                    token_id=token_id,
                     consume=True,
                 )
                 if not allowed:
@@ -2495,13 +2836,15 @@ class StateStore:
                 pending_id = f"pending-{uuid.uuid4().hex}"
                 placeholder_expiry = now_epoch + 300
                 conn.execute(
-                    "INSERT INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
-                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, provider, "
-                    "created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, 'pending')",
+                    "INSERT INTO challenges(payment_id, client_ip, network, network_prefix, endpoint, "
+                    "amount_sats, kind, macaroon, invoice, payment_hash, expires_at, invoice_expires_at, "
+                    "provider, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, 'pending')",
                     (
                         pending_id,
+                        reuse_key,
                         bucket,
+                        prefix,
                         endpoint,
                         int(amount_sats),
                         kind,
@@ -2526,6 +2869,10 @@ class StateStore:
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
     ) -> bool:
         """Persist a freshly created invoice challenge and return True when stored.
 
@@ -2534,7 +2881,10 @@ class StateStore:
         full the method returns False so the caller can answer 429/503 instead of
         returning a 402 with an untracked invoice.
         """
-        bucket = normalize_network_ip(str(record.get("client_ip") or "")) or str(record.get("client_ip") or "")
+        raw_client_ip = str(record.get("client_ip") or "")
+        bucket = normalize_network_ip(raw_client_ip) or raw_client_ip
+        prefix = normalize_prefix_ip(bucket) or ""
+        reuse_key = normalize_reuse_ip(raw_client_ip) or raw_client_ip
         provider = str(record.get("provider") or "").strip()
 
         def op(conn: sqlite3.Connection) -> bool:
@@ -2553,7 +2903,7 @@ class StateStore:
                         "AND endpoint = ? AND amount_sats = ? AND kind = ? "
                         "ORDER BY created_at ASC LIMIT 1",
                         (
-                            bucket,
+                            reuse_key,
                             str(record["endpoint"]),
                             int(record["amount_sats"]),
                             str(record["kind"]),
@@ -2563,13 +2913,16 @@ class StateStore:
                         target_id = str(row["payment_id"])
                 if target_id is not None:
                     updated = conn.execute(
-                        "UPDATE challenges SET payment_id = ?, client_ip = ?, endpoint = ?, amount_sats = ?, "
+                        "UPDATE challenges SET payment_id = ?, client_ip = ?, network = ?, "
+                        "network_prefix = ?, endpoint = ?, amount_sats = ?, "
                         "kind = ?, macaroon = ?, invoice = ?, payment_hash = ?, expires_at = ?, "
                         "invoice_expires_at = ?, provider = ?, created_at = ?, status = 'open' "
                         "WHERE payment_id = ? AND status = 'pending'",
                         (
                             str(record["payment_id"]),
+                            reuse_key,
                             bucket,
+                            prefix,
                             str(record["endpoint"]),
                             int(record["amount_sats"]),
                             str(record["kind"]),
@@ -2595,18 +2948,24 @@ class StateStore:
                             max_global_hour=max_global_hour,
                             global_burst=global_burst,
                             global_refill_per_hour=global_refill_per_hour,
+                            max_open_prefix=max_open_prefix,
+                            max_prefix_per_hour=max_prefix_per_hour,
+                            paying_reserve_fraction=paying_reserve_fraction,
+                            token_id=token_id,
                             consume=True,
                         )
                         if not allowed:
                             return False
                 conn.execute(
-                    "INSERT OR REPLACE INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, "
-                    "macaroon, invoice, payment_hash, expires_at, invoice_expires_at, provider, "
-                    "created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                    "INSERT OR REPLACE INTO challenges(payment_id, client_ip, network, network_prefix, "
+                    "endpoint, amount_sats, kind, macaroon, invoice, payment_hash, expires_at, "
+                    "invoice_expires_at, provider, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
                     (
                         str(record["payment_id"]),
+                        reuse_key,
                         bucket,
+                        prefix,
                         str(record["endpoint"]),
                         int(record["amount_sats"]),
                         str(record["kind"]),

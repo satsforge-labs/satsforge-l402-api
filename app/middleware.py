@@ -51,6 +51,7 @@ from .http_guards import (
     _send_json,
     encode_json_response,
     get_client_ip,
+    l402_failure_token_id,
 )
 from .receipts import (
     RECEIPT_HEADER,
@@ -435,62 +436,61 @@ class L402Middleware:
         reason = getattr(exc, "reason", None)
         return reason if reason in ("lightning_backend_timeout", "lightning_circuit_open") else None
 
-    async def _enforce_paid_cost_guards(
+    async def _send_paid_guard_rejection(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        error: str,
+        retry_after: int,
+    ) -> None:
+        retry = max(1, int(retry_after))
+        if error == "paid_web_search_cap_reached":
+            payload = {
+                "error": "paid_web_search_cap_reached",
+                "message": "The daily paid web-search cap is reached. Retry after the window resets.",
+                "retry_after_seconds": retry,
+            }
+        else:
+            payload = {
+                "error": "paid_domain_rate_limited",
+                "message": "This target domain reached its hourly paid-call limit. Retry later.",
+                "retry_after_seconds": retry,
+            }
+        await _send_json(
+            scope,
+            receive,
+            send,
+            429,
+            payload,
+            headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+        )
+
+    async def _check_paid_cost_guards(
         self,
         scope: dict[str, Any],
         receive: Any,
         send: Any,
         spec: EndpointSpec,
         body: bytes,
+        *,
+        token_id: str | None,
+        consume: bool,
     ) -> bool:
-        """Apply per-domain and search caps after reservation and before the call."""
         settings = self._service.settings
         domain = _registrable_domain(_target_domain(spec, body))
+        is_search = spec.path == "/v1/web-search"
         try:
-            if domain and settings.paid_per_domain_hourly_limit > 0:
-                domain_limit = await asyncio.to_thread(
-                    self._store.check_rate_limit,
-                    f"paid:domain:{domain}",
-                    limit=settings.paid_per_domain_hourly_limit,
-                    window_seconds=3600.0,
-                )
-                if not domain_limit.allowed:
-                    retry = max(1, int(domain_limit.retry_after_seconds + 0.999))
-                    await _send_json(
-                        scope,
-                        receive,
-                        send,
-                        429,
-                        {
-                            "error": "paid_domain_rate_limited",
-                            "message": "This target domain reached its hourly paid-call limit. Retry later.",
-                            "retry_after_seconds": retry,
-                        },
-                        headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
-                    )
-                    return False
-            if spec.path == "/v1/web-search" and settings.paid_web_search_daily_cap > 0:
-                search_cap = await asyncio.to_thread(
-                    self._store.check_rate_limit,
-                    "paid:web_search",
-                    limit=settings.paid_web_search_daily_cap,
-                    window_seconds=86_400.0,
-                )
-                if not search_cap.allowed:
-                    retry = max(1, int(search_cap.retry_after_seconds + 0.999))
-                    await _send_json(
-                        scope,
-                        receive,
-                        send,
-                        429,
-                        {
-                            "error": "paid_web_search_cap_reached",
-                            "message": "The daily paid web-search cap is reached. Retry after the window resets.",
-                            "retry_after_seconds": retry,
-                        },
-                        headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
-                    )
-                    return False
+            result = await asyncio.to_thread(
+                self._store.check_paid_guards,
+                token_id=token_id,
+                target_domain=domain,
+                domain_limit=settings.paid_per_domain_hourly_limit,
+                domain_global_limit=settings.paid_domain_global_hourly_limit,
+                search_cap=settings.paid_web_search_daily_cap,
+                is_search=is_search,
+                consume=consume,
+            )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
             await self._send_unavailable(
@@ -501,7 +501,69 @@ class L402Middleware:
                 "The rate-limit state could not be updated. Try again shortly.",
             )
             return False
+        if not result.allowed:
+            await self._send_paid_guard_rejection(
+                scope,
+                receive,
+                send,
+                str(result.error or "paid_domain_rate_limited"),
+                result.retry_after,
+            )
+            return False
         return True
+
+    async def _enforce_paid_cost_guards(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+        *,
+        token_id: str | None = None,
+    ) -> bool:
+        """Apply per-token domain and global search caps after reservation and before the call."""
+        return await self._check_paid_cost_guards(
+            scope, receive, send, spec, body, token_id=token_id, consume=True
+        )
+
+    async def _precheck_paid_cost_guards(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+    ) -> bool:
+        """Check global domain and search caps before issuing a single-use 402 invoice."""
+        return await self._check_paid_cost_guards(
+            scope, receive, send, spec, body, token_id=None, consume=False
+        )
+
+    async def _reject_demo_token_in_live(
+        self, scope: dict[str, Any], receive: Any, send: Any, payment_id: str
+    ) -> bool:
+        """Return True when a demo-provider token must be rejected in live mode."""
+        if self._service.settings.demo_mode or not payment_id:
+            return False
+        try:
+            is_demo = await asyncio.to_thread(
+                self._store.token_uses_demo_provider, payment_id
+            )
+        except StateStoreError as exc:
+            logger.error("State store error while checking the token provider: %s", exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be read. Try again shortly.",
+            )
+            return True
+        if is_demo:
+            await self._send_unauthorized(scope, receive, send)
+            return True
+        return False
 
     async def _release_token_safely(self, payment_id: str) -> None:
         try:
@@ -617,13 +679,18 @@ class L402Middleware:
         extra_body: dict[str, Any] | None = None,
     ) -> None:
         settings = self._service.settings
+        # Invoice reuse uses the exact client IP (IPv4 /32, IPv6 /64); the store keeps
+        # the /24 and /48 network buckets for quota accounting.
         client_ip = get_client_ip(
             scope,
             settings.trust_proxy_headers,
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            ipv6_prefix=64,
         )
+        request_headers = Headers(scope=scope)
+        token_id = l402_failure_token_id(request_headers.get("authorization"))
         is_prepaid = spec.kind == "prepaid"
         amount = int(amount_sats or 0) if is_prepaid else spec.price_sats
         kind = "prepaid" if is_prepaid else "single"
@@ -636,6 +703,10 @@ class L402Middleware:
             "max_global_hour": settings.max_invoices_global_per_hour,
             "global_burst": settings.max_invoices_global_burst,
             "global_refill_per_hour": settings.max_invoices_global_per_hour,
+            "max_open_prefix": settings.max_open_invoices_per_prefix,
+            "max_prefix_per_hour": settings.max_invoices_per_prefix_per_hour,
+            "paying_reserve_fraction": settings.invoice_paying_reserve_percent / 100.0,
+            "token_id": token_id,
         }
         loop = asyncio.get_running_loop()
         wait_deadline = loop.time() + 25.0
@@ -647,6 +718,7 @@ class L402Middleware:
                     endpoint=spec.path,
                     amount_sats=amount,
                     kind=kind,
+                    exclude_demo=not settings.demo_mode,
                     **quota_limits,
                 )
                 if not slot.allowed:
@@ -699,6 +771,8 @@ class L402Middleware:
                     challenge = await self._service.create_topup_challenge(amount)
                 else:
                     challenge = await self._service.create_challenge(spec)
+                if not settings.demo_mode and str(challenge.provider or "").strip().lower() == "demo":
+                    raise LightningError("Demo Lightning provider is disabled when DEMO_MODE=false.")
                 payment_id = self._payment_id_from_macaroon(challenge.macaroon)
                 try:
                     saved = await asyncio.to_thread(
@@ -1066,6 +1140,8 @@ class L402Middleware:
             existing = self._service.parse_authorization(authorization)
             if existing.valid and existing.kind == "prepaid" and existing.amount_sats == amount_sats:
                 payment_id = existing.payment_id or ""
+                if await self._reject_demo_token_in_live(scope, receive, send, payment_id):
+                    return
                 try:
                     status = await asyncio.to_thread(self._store.prepaid_status, payment_id)
                     balance: int | None = None
@@ -1119,6 +1195,8 @@ class L402Middleware:
             return
         if token.amount_sats != amount_sats:
             await self._send_unauthorized(scope, receive, send)
+            return
+        if await self._reject_demo_token_in_live(scope, receive, send, token.payment_id or ""):
             return
         await self._activate_topup(
             scope, receive, send, token=token, amount_sats=amount_sats
@@ -1189,11 +1267,19 @@ class L402Middleware:
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
         )
+        body = await _read_request_body(receive)
+        if body is None:
+            return
+        rejection = _prevalidation_error(spec, body)
         # Scripting clients with an empty or default User-Agent skip the free tier.
         if _is_scripting_user_agent(headers.get("user-agent")):
+            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+                return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
         if settings.free_calls_per_window <= 0 or spec.path == "/v1/render-extract":
+            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+                return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
 
@@ -1210,6 +1296,8 @@ class L402Middleware:
             )
             return
         if not quota.allowed:
+            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+                return
             await self._issue_challenge(
                 scope,
                 receive,
@@ -1223,10 +1311,6 @@ class L402Middleware:
             )
             return
 
-        body = await _read_request_body(receive)
-        if body is None:
-            return
-        rejection = _prevalidation_error(spec, body)
         if rejection is not None:
             logger.info(
                 "Free request rejected before execution: endpoint=%s status=%d",
@@ -1262,6 +1346,8 @@ class L402Middleware:
                 reset_seconds = max(1, quota.reset_after_seconds)
             except StateStoreError:
                 reset_seconds = 1
+            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+                return
             await self._issue_challenge(
                 scope,
                 receive,
@@ -1332,6 +1418,8 @@ class L402Middleware:
         token = self._service.parse_authorization(authorization)
         if not token.valid:
             await self._send_unauthorized(scope, receive, send)
+            return
+        if await self._reject_demo_token_in_live(scope, receive, send, token.payment_id or ""):
             return
         if token.kind == "prepaid":
             await self._handle_prepaid_paid(scope, receive, send, spec, token)
@@ -1407,7 +1495,9 @@ class L402Middleware:
             return
         # Guard after a successful token reservation so replayed credentials cannot burn
         # a domain's hourly quota; a 429 releases the reservation without charging.
-        if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+        if not await self._enforce_paid_cost_guards(
+            scope, receive, send, spec, body, token_id=payment_id
+        ):
             await self._release_token_safely(payment_id)
             return
 
@@ -1561,7 +1651,9 @@ class L402Middleware:
             return
 
         hold_id = reservation.hold_id or ""
-        if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+        if not await self._enforce_paid_cost_guards(
+            scope, receive, send, spec, body, token_id=payment_id
+        ):
             await self._release_prepaid_hold_safely(hold_id)
             return
         target_text = normalized_request_target(spec, body)

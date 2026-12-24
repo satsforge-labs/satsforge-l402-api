@@ -28,7 +28,7 @@ from app.errors import (
 )
 from app.extractor import neutralize_delimiters, sanitize_extracted_text
 from app.http_guards import API_CSP, RequestLogMiddleware
-from app.l402 import L402Service, _key_id
+from app.l402 import L402Service, _key_id, derive_macaroon_key
 from app.lightning import (
     AlbyNwcBackend,
     FallbackLightningBackend,
@@ -118,7 +118,11 @@ def test_legacy_token_without_kid_caveat_still_verifies() -> None:
     service = L402Service(settings, backend)
     payment_hash = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
     payment_id = "legacy-payment-id"
-    macaroon = Macaroon(location=settings.public_base_url, identifier=f"l402:{payment_id}", key=OLD_SECRET)
+    macaroon = Macaroon(
+        location=settings.public_base_url,
+        identifier=f"l402:{payment_id}",
+        key=derive_macaroon_key(OLD_SECRET, settings.demo_mode),
+    )
     for key, value in {
         "payment_id": payment_id,
         "payment_hash": payment_hash,

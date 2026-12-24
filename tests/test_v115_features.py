@@ -200,10 +200,18 @@ def test_item4_atomic_invoice_slots_quota_promotion_and_migration(tmp_path: Path
         "invoice_expires_at": 1_700_000_300,
     }
     store.save_challenge(record, pending_id=first.pending_id)
-    rows = sqlite3.connect(str(db_path)).execute(
-        "SELECT payment_id, status FROM challenges WHERE client_ip = ?", ("203.0.113.0/24",)
-    ).fetchall()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT payment_id, status FROM challenges WHERE network = ?", ("203.0.113.0/24",)
+        ).fetchall()
+        keys = conn.execute(
+            "SELECT client_ip, network_prefix FROM challenges WHERE payment_id = 'pay-1'"
+        ).fetchall()
+    finally:
+        conn.close()
     assert rows == [("pay-1", "open")]
+    assert keys == [("203.0.113.9", "203.0.0.0/16")]
     reused = store.reserve_invoice_slot(
         "203.0.113.9", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6, max_global_hour=30
     )
@@ -620,8 +628,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     from app.catalog import HERO_TOPUP_SATS
 
     root = Path(__file__).resolve().parent.parent
-    assert app.__version__ == "1.1.5"
-    assert Settings(_env_file=None).api_version == "1.1.5"
+    assert app.__version__ == "1.1.6"
+    assert Settings(_env_file=None, demo_mode=True).api_version == "1.1.6"
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     glama = json.loads((root / "glama.json").read_text(encoding="utf-8"))
     smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
@@ -629,10 +637,11 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert server["version"] == glama["version"] == "1.1.5"
-    assert 'version: "1.1.5"' in smithery
+    assert server["version"] == glama["version"] == "1.1.6"
+    assert 'version: "1.1.6"' in smithery
     for text in (readme, security, llms):
-        assert "1.1.5" in text
+        assert "1.1.6" in text
+    assert "## [1.1.6] - 2026-12-23" in changelog
     assert "## [1.1.5] - 2026-12-22" in changelog
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert 145 <= len(readme.splitlines()) <= 165
@@ -655,7 +664,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     openapi = app_instance.openapi()
-    assert openapi["info"]["version"] == "1.1.5"
+    assert openapi["info"]["version"] == "1.1.6"
     paths = openapi["paths"]
     for spec in ENDPOINTS:
         assert spec.path in paths
@@ -668,8 +677,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         card = client.get("/.well-known/mcp/server-card.json").json()
         discovery = client.get("/.well-known/l402.json").json()
         live_llms = client.get("/llms.txt").text
-    assert manifest["version"] == card["version"] == discovery["version"] == "1.1.5"
+    assert manifest["version"] == card["version"] == discovery["version"] == "1.1.6"
     assert [tool["name"] for tool in manifest["tools"]] == [spec.mcp_tool for spec in ENDPOINTS]
     assert [tool["price_sats"] for tool in manifest["tools"]] == [spec.price_sats for spec in ENDPOINTS]
-    assert "Version: 1.1.5" in live_llms
+    assert "Version: 1.1.6" in live_llms
     assert "X-L402-Topup-Hint" in live_llms and "DuckDuckGo" in live_llms

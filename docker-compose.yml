@@ -29,8 +29,8 @@ services:
     init: true
     environment:
       # Only the API's own settings are passed in, interpolated from .env (or the
-      # process environment). Defaults mirror app/config.py so the stack also starts
-      # in demo mode without a .env file.
+      # process environment). Defaults mirror app/config.py: live mode is the default,
+      # so a real L402_SECRET_KEY (or an explicit DEMO_MODE=true) is required.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://satsforge.tail55ceab.ts.net}
       DEMO_MODE: ${DEMO_MODE:-false}
       DEMO_PREIMAGE: ${DEMO_PREIMAGE:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
@@ -58,11 +58,15 @@ services:
       FREE_RENDER_DAILY_LIMIT: ${FREE_RENDER_DAILY_LIMIT:-0}
       MAX_OPEN_INVOICES_PER_IP: ${MAX_OPEN_INVOICES_PER_IP:-3}
       MAX_INVOICES_PER_IP_PER_HOUR: ${MAX_INVOICES_PER_IP_PER_HOUR:-6}
+      MAX_OPEN_INVOICES_PER_PREFIX: ${MAX_OPEN_INVOICES_PER_PREFIX:-12}
+      MAX_INVOICES_PER_PREFIX_PER_HOUR: ${MAX_INVOICES_PER_PREFIX_PER_HOUR:-30}
       MAX_INVOICES_GLOBAL_BURST: ${MAX_INVOICES_GLOBAL_BURST:-60}
       MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-120}
+      INVOICE_PAYING_RESERVE_PERCENT: ${INVOICE_PAYING_RESERVE_PERCENT:-20}
       INVOICE_CONCURRENCY: ${INVOICE_CONCURRENCY:-2}
       PREPAID_MACAROON_EXPIRY_SECONDS: ${PREPAID_MACAROON_EXPIRY_SECONDS:-31536000}
       PAID_PER_DOMAIN_HOURLY_LIMIT: ${PAID_PER_DOMAIN_HOURLY_LIMIT:-60}
+      PAID_DOMAIN_GLOBAL_HOURLY_LIMIT: ${PAID_DOMAIN_GLOBAL_HOURLY_LIMIT:-600}
       PAID_WEB_SEARCH_DAILY_CAP: ${PAID_WEB_SEARCH_DAILY_CAP:-500}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}

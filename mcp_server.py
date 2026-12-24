@@ -35,9 +35,11 @@ Environment:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import posixpath
 import re
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -67,7 +69,7 @@ load_dotenv(override=False)
 DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 DEFAULT_MAX_SESSION_SATS = 500
-MCP_USER_AGENT = "SatsForge-MCP/1.1.5"
+MCP_USER_AGENT = "SatsForge-MCP/1.1.6"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
 _INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')
@@ -341,6 +343,53 @@ class L402Client:
         self.timeout = float(timeout)
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        # Single-use paid tokens kept only after a retryable follow-up failure, keyed
+        # by (canonical path, canonical JSON payload).
+        self._paid_token_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._paid_token_cache_limit = 256
+
+    @staticmethod
+    def _payment_cache_key(path: str, payload: dict[str, Any]) -> tuple[str, str]:
+        canonical_path = urlsplit(path).path or "/"
+        canonical_payload = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str
+        )
+        return canonical_path, canonical_payload
+
+    def _remember_paid_token(self, key: tuple[str, str], authorization: str) -> None:
+        self._paid_token_cache[key] = authorization
+        self._paid_token_cache.move_to_end(key)
+        while len(self._paid_token_cache) > self._paid_token_cache_limit:
+            self._paid_token_cache.popitem(last=False)
+
+    def _forget_paid_token(self, key: tuple[str, str]) -> None:
+        self._paid_token_cache.pop(key, None)
+
+    @staticmethod
+    def _is_uncertain_wallet_error(exc: BaseException) -> bool:
+        if isinstance(
+            exc,
+            (
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                httpx.TimeoutException,
+                httpx.NetworkError,
+            ),
+        ):
+            return True
+        name = type(exc).__name__.lower()
+        text = str(exc).lower()
+        markers = (
+            "timeout",
+            "timedout",
+            "connection",
+            "connecterror",
+            "network",
+            "readerror",
+            "brokenpipe",
+        )
+        return any(marker in name or marker in text for marker in markers)
 
     @staticmethod
     def _parse_prepaid_authorization(value: str | None) -> str | None:
@@ -443,6 +492,7 @@ class L402Client:
                 f"env=L402_MCP_MAX_SESSION_SATS={self.max_session_sats}). Raise L402_MCP_MAX_SESSION_SATS to allow more payments."
             )
 
+        payment_uncertain = False
         try:
             if self.invoice_payer is None and not self.nwc_url:
                 raise PaymentRequiredError(
@@ -455,6 +505,13 @@ class L402Client:
                 try:
                     preimage = await self.invoice_payer(invoice)
                 except Exception as exc:
+                    if self._is_uncertain_wallet_error(exc):
+                        payment_uncertain = True
+                        raise PaymentRequiredError(
+                            "Paying the Lightning invoice timed out or lost its connection "
+                            f"({type(exc).__name__}). The payment may have been sent, so the reserved "
+                            "sats stay counted against L402_MCP_MAX_SESSION_SATS."
+                        ) from exc
                     raise PaymentRequiredError(
                         f"Paying the Lightning invoice failed ({type(exc).__name__})."
                     ) from exc
@@ -466,12 +523,20 @@ class L402Client:
                 except PaymentRequiredError:
                     raise
                 except Exception as exc:
+                    if self._is_uncertain_wallet_error(exc):
+                        payment_uncertain = True
+                        raise PaymentRequiredError(
+                            "Paying the Lightning invoice via NWC timed out or lost its connection "
+                            f"({type(exc).__name__}). The payment may have been sent, so the reserved "
+                            "sats stay counted against L402_MCP_MAX_SESSION_SATS."
+                        ) from exc
                     raise PaymentRequiredError(
                         f"Paying the Lightning invoice via NWC failed ({type(exc).__name__})."
                     ) from exc
                 preimage = _normalize_preimage(preimage, "NWC wallet")
         except BaseException:
-            self.session_tracker.release(invoice_sats)
+            if not payment_uncertain:
+                self.session_tracker.release(invoice_sats)
             raise
         self.session_tracker.commit(invoice_sats)
         return preimage
@@ -501,10 +566,38 @@ class L402Client:
             raise ValueError("path must start with '/'")
         self._prevalidate_input(path, payload)
         url = f"{self.base_url}{path}"
+        cache_key = self._payment_cache_key(path, payload)
         request_headers = {"Accept": "application/json"}
         if self.prepaid_authorization:
             request_headers["Authorization"] = self.prepaid_authorization
         client = self._http_client()
+
+        cached_authorization = None if self.prepaid_authorization else self._paid_token_cache.get(cache_key)
+        if cached_authorization:
+            try:
+                cached_response = await client.post(
+                    url,
+                    json=payload,
+                    headers={"Accept": "application/json", "Authorization": cached_authorization},
+                )
+            except httpx.HTTPError as exc:
+                raise ApiError(
+                    f"Could not reach the API at {self.base_url} ({type(exc).__name__}).",
+                    retryable=True,
+                ) from exc
+            if cached_response.status_code == 200:
+                data = _safe_json_object(cached_response)
+                self._forget_paid_token(cache_key)
+                if data is None:
+                    raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+                return data
+            if cached_response.status_code in (401, 402):
+                self._forget_paid_token(cache_key)
+            else:
+                if cached_response.status_code not in (429, 502, 503, 504):
+                    self._forget_paid_token(cache_key)
+                raise _api_error_for_response(cached_response, prefix="Paid request failed")
+
         try:
             response = await client.post(url, json=payload, headers=request_headers)
         except httpx.HTTPError as exc:
@@ -533,6 +626,7 @@ class L402Client:
 
         challenge = _extract_challenge(response)
         preimage = await self._obtain_preimage(challenge, path=path)
+        authorization = f"L402 {challenge['macaroon']}:{preimage}"
 
         try:
             retry = await client.post(
@@ -540,10 +634,13 @@ class L402Client:
                 json=payload,
                 headers={
                     "Accept": "application/json",
-                    "Authorization": f"L402 {challenge['macaroon']}:{preimage}",
+                    "Authorization": authorization,
                 },
             )
         except httpx.HTTPError as exc:
+            # The invoice was paid and the single-use token is still unredeemed from
+            # the client's point of view; reuse it before paying a second invoice.
+            self._remember_paid_token(cache_key, authorization)
             raise ApiError(
                 f"Could not reach the API at {self.base_url} ({type(exc).__name__}).",
                 retryable=True,
@@ -565,6 +662,8 @@ class L402Client:
             raise PaymentRequiredError(
                 f"The API did not accept the L402 payment (reason: {reason}).{hint}"
             )
+        if retry.status_code in (429, 502, 503, 504):
+            self._remember_paid_token(cache_key, authorization)
         raise _api_error_for_response(retry, prefix="Paid request failed")
 
 

@@ -2,6 +2,20 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.6] - 2026-12-23
+
+### Payment safety
+- `DEMO_MODE` now defaults to `false` in `app/config.py` and `.env.example`. A process started without an explicit `DEMO_MODE=true` runs in live mode, where the example placeholder signing key is rejected.
+- Live mode refuses all tokens, prepaid macaroons and challenges with provider `demo` (HTTP 401 on paid and top-up calls, and open demo challenges are never reused). Demo and live macaroons use separate signing keys derived from the configured secret; live tokens keep the raw key so existing production tokens stay valid. Length and placeholder checks now apply to every key in `L402_PREVIOUS_SECRET_KEYS`.
+- Paid domain limits are scoped per `(token_id, target_domain)` with a separate global per-domain hourly cap (`PAID_DOMAIN_GLOBAL_HOURLY_LIMIT`, default 600). The global domain cap and daily paid web-search cap are checked before a single-use invoice is issued, so a client is not asked to pay for a request that would be refused immediately. Failed 502/504 upstream calls count against a per-token budget; free traffic keeps the network bucket.
+
+### Invoice and client reliability
+- Unpaid invoice creation has coarse prefix caps: 12 open and 30 new invoices per hour per IPv4 /16 or IPv6 /32 (`MAX_OPEN_INVOICES_PER_PREFIX`, `MAX_INVOICES_PER_PREFIX_PER_HOUR`). Paying networks and tokens skip those prefix caps and draw from the global invoice bucket, where 20% (`INVOICE_PAYING_RESERVE_PERCENT`) is reserved for networks or tokens with earlier settled payments.
+- Open 402 challenges are reused only for the exact client IP (IPv4 /32, IPv6 /64), endpoint and amount. Free-tier and invoice quotas stay grouped by IPv4 /24 and IPv6 /48. The `challenges` table records separate reuse, network and prefix columns; old rows migrate on startup.
+- MCP client keeps a paid single-use `L402 <macaroon>:<preimage>` token in memory per `(endpoint, canonical payload)` when the follow-up call fails with 429, 502, 503, 504 or a network error, and tries that token first on the next call instead of paying again. A wallet timeout or connection error after payment was sent keeps the reserved sats counted against `L402_MCP_MAX_SESSION_SATS`.
+- `StateStore.initialize()` performs schema detection, migrations and trigger creation in one `BEGIN IMMEDIATE` transaction, so concurrent first starts on an empty database serialize and cannot fail with an already-existing trigger.
+- Version 1.1.6 is synchronized across `server.json`, `glama.json`, `smithery.yaml`, README, SECURITY.md and llms.txt.
+
 ## [1.1.5] - 2026-12-22
 
 ### Execution receipts

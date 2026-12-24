@@ -334,7 +334,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
         store = stores[index % 2]
         barrier.wait(timeout=5.0)
         return store.reserve_invoice_slot(
-            f"203.0.113.{index + 1}",
+            "203.0.113.5",
             "/v1/clean-markdown",
             10,
             "single",
@@ -346,7 +346,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(reserve, range(8)))
-        # Same-network concurrent requests coalesce onto one pending slot and wait.
+        # Concurrent requests from the same exact IP coalesce onto one pending slot and wait.
         pending_results = [result for result in results if result.pending_id]
         waiting_results = [result for result in results if result.wait_pending]
         assert len(pending_results) == 1
@@ -356,7 +356,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
         try:
             pending = conn.execute(
                 "SELECT COUNT(*) FROM challenges WHERE status = 'pending' AND client_ip = ?",
-                ("203.0.113.0/24",),
+                ("203.0.113.5",),
             ).fetchone()[0]
         finally:
             conn.close()
@@ -365,7 +365,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
         for store in stores:
             store.close()
 
-    # IPv4 /24: reusable challenge and invoice quota are shared across addresses in one subnet.
+    # IPv4: reuse is per exact /32 address; invoice quota stays shared across the /24.
     net_db = tmp_path / "grouping.db"
     store = StateStore(net_db, 15.0, fallback_btc_eur_rate=75_000.0, clock=lambda: 1_700_000_000.0)
     store.initialize()
@@ -390,12 +390,19 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             pending_id=slot.pending_id,
         )
         reused = store.reusable_challenge(
-            client_ip="198.51.100.77",
+            client_ip="198.51.100.10",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
         )
         assert reused is not None and reused["payment_id"] == "pay-group"
+        other_ip = store.reusable_challenge(
+            client_ip="198.51.100.77",
+            endpoint="/v1/clean-markdown",
+            amount_sats=10,
+            kind="single",
+        )
+        assert other_ip is None
         assert store.invoice_quota("198.51.100.200", max_open=3, max_per_ip_hour=6)[0] is True
 
         # Two more open challenges from other addresses in the same /24 hit the shared open cap.
@@ -423,7 +430,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
     finally:
         store.close()
 
-    # IPv6 /48: rotating addresses in one prefix share the same quota and reusable challenge.
+    # IPv6: reuse is per exact /64; invoice quota stays shared across the /48.
     v6_db = tmp_path / "v6.db"
     v6_store = StateStore(v6_db, 15.0, fallback_btc_eur_rate=75_000.0, clock=lambda: 1_700_000_000.0)
     v6_store.initialize()
@@ -448,12 +455,19 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             pending_id=first.pending_id,
         )
         reused_v6 = v6_store.reusable_challenge(
-            client_ip="2001:db8:1:2::99",
+            client_ip="2001:db8:1:2::1",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
         )
         assert reused_v6 is not None and reused_v6["payment_id"] == "pay-v6"
+        other_v6 = v6_store.reusable_challenge(
+            client_ip="2001:db8:1:3::99",
+            endpoint="/v1/clean-markdown",
+            amount_sats=10,
+            kind="single",
+        )
+        assert other_v6 is None
         for index, address in enumerate(("2001:db8:1:2::2", "2001:db8:1:2::3")):
             v6_store.save_challenge(
                 {
@@ -642,18 +656,34 @@ def test_migration_normalizes_legacy_challenge_network_buckets(tmp_path: Path) -
         conn = sqlite3.connect(str(db_path))
         try:
             buckets = dict(conn.execute("SELECT payment_id, client_ip FROM challenges").fetchall())
+            quota_keys = dict(
+                conn.execute(
+                    "SELECT payment_id, network || '|' || network_prefix FROM challenges"
+                ).fetchall()
+            )
         finally:
             conn.close()
-        assert buckets == {"legacy-v4": "203.0.113.0/24", "legacy-v6": "2001:db8:1::/48"}
+        assert buckets == {"legacy-v4": "203.0.113.9", "legacy-v6": "2001:db8:1:2::/64"}
+        assert quota_keys == {
+            "legacy-v4": "203.0.113.0/24|203.0.0.0/16",
+            "legacy-v6": "2001:db8:1::/48|2001:db8::/32",
+        }
         reused_v4 = worker.reusable_challenge(
-            client_ip="203.0.113.77",
+            client_ip="203.0.113.9",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
         )
         assert reused_v4 is not None and reused_v4["payment_id"] == "legacy-v4"
+        other_v4 = worker.reusable_challenge(
+            client_ip="203.0.113.77",
+            endpoint="/v1/clean-markdown",
+            amount_sats=10,
+            kind="single",
+        )
+        assert other_v4 is None
         reused_v6 = worker.reusable_challenge(
-            client_ip="2001:db8:1:2::77",
+            client_ip="2001:db8:1:2::9",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",

@@ -121,7 +121,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "satsforge-mcp",
         "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api",
         "curl -sS -X POST",
-        "SatsForge-Playground/1.1.5",
+        "SatsForge-Playground/1.1.6",
         '"X-Playground-Client": "browser"',
         "X-Playground-Client: browser",
         "browser's standard User-Agent",
@@ -141,7 +141,7 @@ def test_playground_hostile_base_url_cannot_break_out_of_script_or_links() -> No
         public_base_url='https://api.example.test</script><script>alert(1)</script>"',
         free_calls_per_window=5,
         free_tier_window_seconds=86_400,
-        api_version="1.1.5",
+        api_version="1.1.6",
     )
     page = build_playground_page(hostile)  # type: ignore[arg-type]
     assert page.count("<script") == 1

@@ -103,7 +103,7 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         tavily_api_key="must-be-ignored",
     )
     assert settings.renderer_internal_token.get_secret_value() == "sidecar-secret"
-    assert settings.api_version == "1.1.5"
+    assert settings.api_version == "1.1.6"
     for forbidden in (
         "l402_secret_key",
         "alby_nwc_url",
@@ -137,7 +137,7 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     with TestClient(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.5"
+        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.6"
         assert client.get("/openapi.json").status_code == 404
 
         payload = {"url": "https://example.com/page"}
@@ -828,7 +828,11 @@ def _payment_id(challenge: dict[str, Any]) -> str:
 
 
 def test_replayed_single_use_token_cannot_burn_paid_domain_quota(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path, paid_per_domain_hourly_limit=2)
+    settings = make_settings(
+        tmp_path,
+        paid_per_domain_hourly_limit=2,
+        paid_domain_global_hourly_limit=2,
+    )
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     payload = {"url": "https://replay.test/a"}
     with TestClient(app) as client:
@@ -841,13 +845,22 @@ def test_replayed_single_use_token_cannot_burn_paid_domain_quota(tmp_path: Path)
         second = request_challenge(client, "/v1/clean-markdown", payload)
         ok2 = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(second))
         assert ok2.status_code == 200, ok2.text
-        third = request_challenge(client, "/v1/clean-markdown", payload)
-        blocked = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(third))
+        # The hourly limit is checked before a new single-use invoice is issued,
+        # so the client gets HTTP 429 without paying for a token that would be refused.
+        blocked = client.post("/v1/clean-markdown", json=payload)
         assert blocked.status_code == 429
         assert blocked.json()["error"] == "paid_domain_rate_limited"
-        # The rejected third token was released and can be retried after the window.
+        assert "invoice" not in blocked.json()
         store = app.state.store
         assert store.payment_count == 2
+        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        try:
+            open_challenges = conn.execute(
+                "SELECT COUNT(*) FROM challenges WHERE status = 'open'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert open_challenges == 0
 
 
 # ---------------------------------------------------------------------------
@@ -874,7 +887,7 @@ def test_alert_notifier_payload_and_failures(caplog: pytest.LogCaptureFixture) -
     sent = captured[0]
     assert str(sent.url) == "https://hooks.example/secret-path-token"
     assert sent.method == "POST"
-    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.5"
+    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.6"
     payload = json.loads(sent.content)
     assert payload["service"] == "satsforge-l402"
     assert payload["event"] == "nwc_circuit_open" and payload["message"] == "opened"
@@ -1094,7 +1107,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
 
 def test_pyproject_entrypoint_and_docs_contracts() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.5"
+    assert pyproject["project"]["version"] == "1.1.6"
     assert pyproject["project"]["scripts"]["satsforge-mcp"] == "mcp_server:main"
     assert "mcp_server" in pyproject["tool"]["setuptools"]["py-modules"]
     assert "app" in pyproject["tool"]["setuptools"]["packages"]
@@ -1136,6 +1149,7 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
         assert needle in security, needle
 
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [1.1.6] - 2026-12-23" in changelog
     assert "## [1.1.5] - 2026-12-22" in changelog
     assert "AGENTS.md" not in changelog
     assert not (ROOT / "AGENTS.md").exists()
