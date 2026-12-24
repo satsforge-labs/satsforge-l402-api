@@ -4,10 +4,12 @@ Every outbound connection:
 1. Accepts only http/https URLs on the standard port (80 or 443) without credentials.
 2. Rejects localhost names, single-label hosts and internal suffixes.
 3. Resolves DNS and rejects the target if ANY returned address is not globally routable.
-4. Connects to the validated IP through a pinned httpcore network backend, so the hostname
-   cannot be re-resolved to an internal address between validation and connection (DNS rebinding).
-   Cross-request keep-alive pooling is disabled (max_keepalive_connections=0 plus
-   Connection: close) so a pooled socket can never be reused after a DNS change.
+4. Shares the validated IP list with the pinned httpcore network backend for the current
+   request, so the hostname cannot be re-resolved between validation and connection (DNS
+   rebinding) and every hop performs one DNS lookup. Connections try each validated
+   address in order until one succeeds. Cross-request keep-alive pooling is disabled
+   (max_keepalive_connections=0 plus Connection: close) so a pooled socket can never be
+   reused after a DNS change.
 5. Validates every redirect target again and limits redirects, response size and time.
 """
 
@@ -22,8 +24,10 @@ import socket
 import ssl
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
@@ -199,6 +203,31 @@ class SafeResolver:
         return (await self.resolve_public_ips(host, port))[0]
 
 
+_PINNED_HOST_ADDRESSES: ContextVar[dict[tuple[str, int], tuple[str, ...]] | None] = ContextVar(
+    "l402_pinned_host_addresses", default=None
+)
+
+
+def _host_cache_key(host: str, port: int) -> tuple[str, int]:
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    return normalized.rstrip("."), int(port)
+
+
+@contextmanager
+def _pinned_resolution(host: str, port: int, addresses: list[str]) -> Iterator[None]:
+    """Share one validated DNS answer list with PinnedNetworkBackend in this task."""
+    current = _PINNED_HOST_ADDRESSES.get()
+    pinned = dict(current) if current else {}
+    pinned[_host_cache_key(host, port)] = tuple(addresses)
+    token = _PINNED_HOST_ADDRESSES.set(pinned)
+    try:
+        yield
+    finally:
+        _PINNED_HOST_ADDRESSES.reset(token)
+
+
 class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """httpcore backend that validates DNS and connects only to the validated IP.
 
@@ -219,14 +248,29 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
         host_text = host.decode("ascii") if isinstance(host, bytes) else str(host)
-        resolved_ips = await self._resolver.resolve_public_ips(host_text, port)
-        return await self._inner.connect_tcp(
-            host=resolved_ips[0],
-            port=port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+        key = _host_cache_key(host_text, port)
+        pinned = _PINNED_HOST_ADDRESSES.get()
+        if pinned and pinned.get(key):
+            resolved_ips: tuple[str, ...] | list[str] = pinned[key]
+        else:
+            resolved_ips = await self._resolver.resolve_public_ips(host_text, port)
+        if not resolved_ips:
+            raise HostResolutionError("No IP addresses were returned for the hostname.")
+        last_error: Exception | None = None
+        for address in resolved_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=address,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore.NetworkError, httpcore.TimeoutException) as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise HostResolutionError("No usable IP addresses were returned for the hostname.")
 
     async def connect_unix_socket(
         self,
@@ -504,7 +548,7 @@ class SafeFetcher:
             raise FetchError("Unsupported upstream request method.")
         target = parse_and_validate_url(url)
         try:
-            await self._resolver.resolve_public_ips(target.host, target.port)
+            resolved_ips = await self._resolver.resolve_public_ips(target.host, target.port)
         except HostResolutionError as exc:
             raise FetchError("Could not resolve the upstream hostname.") from exc
 
@@ -529,6 +573,17 @@ class SafeFetcher:
                 "pool": self._timeout,
             }
         }
+        with _pinned_resolution(target.host, target.port, resolved_ips):
+            return await self._stream_json_once(verb, target, request_headers, body, extensions)
+
+    async def _stream_json_once(
+        self,
+        verb: str,
+        target: UrlTarget,
+        request_headers: dict[str, str],
+        body: bytes | None,
+        extensions: dict[str, Any],
+    ) -> RawResponse:
         try:
             async with self._pool.stream(
                 verb, target.normalized, headers=request_headers, content=body, extensions=extensions
@@ -581,12 +636,13 @@ class SafeFetcher:
         redirects = 0
         while True:
             try:
-                # Validate and resolve before the request; the pinned backend resolves again at connect time.
-                await self._resolver.resolve_public_ips(target.host, target.port)
+                # One DNS lookup per hop; the pinned backend reuses this validated list.
+                resolved_ips = await self._resolver.resolve_public_ips(target.host, target.port)
             except HostResolutionError as exc:
                 raise FetchError("Could not resolve the upstream hostname.") from exc
 
-            raw = await self._fetch_once(target)
+            with _pinned_resolution(target.host, target.port, resolved_ips):
+                raw = await self._fetch_once(target)
 
             if raw.status in REDIRECT_STATUSES:
                 if redirects >= self._max_redirects:

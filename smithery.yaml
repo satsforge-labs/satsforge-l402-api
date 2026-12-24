@@ -2,7 +2,7 @@
 # Classic stdio startCommand format. Smithery and MCP directories read this file
 # from the repository root to index and start mcp_server.py.
 
-version: "1.1.6"
+version: "1.1.7"
 
 startCommand:
   type: stdio

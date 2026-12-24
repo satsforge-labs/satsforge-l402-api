@@ -746,6 +746,12 @@ class SafeBrowserProxy:
             if version not in ("HTTP/1.0", "HTTP/1.1"):
                 await self._send_error(writer, 400, "Bad Request")
                 return
+            tunnel_host = f"[{host}]" if ":" in host else host
+            try:
+                validate_target(f"https://{tunnel_host}:{port}/")
+            except AppError:
+                await self._send_error(writer, 403, "Forbidden")
+                return
             ip = await self._resolve_public(host, port)
             if ip is None:
                 await self._send_error(writer, 403, "Forbidden")

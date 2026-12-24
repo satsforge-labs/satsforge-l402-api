@@ -1098,7 +1098,7 @@ def test_remote_renderer_pooled_client_replicas_busy_metric_circuit_and_dns(
 
 
 # ---------------------------------------------------------------------------
-# AI adversary hardening: headers, caps, fixtures, fingerprint cooldown
+# Upstream hardening: headers, caps, fixtures, fingerprint cooldown
 # ---------------------------------------------------------------------------
 
 
@@ -1497,7 +1497,7 @@ def test_examples_standalone_version_sync_without_app_import() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.CLIENT_VERSION == app.__version__ == "1.1.6"
+    assert module.CLIENT_VERSION == app.__version__ == "1.1.7"
 
     for path in (client_path, agent_path):
         source = path.read_text(encoding="utf-8")

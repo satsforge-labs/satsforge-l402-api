@@ -39,6 +39,7 @@ BLOCKED_SUFFIXES = (
     ".home",
     ".intranet",
     ".corp",
+    ".onion",
 )
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")

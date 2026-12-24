@@ -75,7 +75,7 @@ load_dotenv(override=False)
 DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 DEFAULT_MAX_SESSION_SATS = 500
-MCP_USER_AGENT = "SatsForge-MCP/1.1.6"
+MCP_USER_AGENT = "SatsForge-MCP/1.1.7"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
 _INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')

@@ -103,7 +103,7 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         tavily_api_key="must-be-ignored",
     )
     assert settings.renderer_internal_token.get_secret_value() == "sidecar-secret"
-    assert settings.api_version == "1.1.6"
+    assert settings.api_version == "1.1.7"
     for forbidden in (
         "l402_secret_key",
         "alby_nwc_url",
@@ -137,7 +137,7 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     with TestClient(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.6"
+        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.7"
         assert client.get("/openapi.json").status_code == 404
 
         payload = {"url": "https://example.com/page"}
@@ -887,7 +887,7 @@ def test_alert_notifier_payload_and_failures(caplog: pytest.LogCaptureFixture) -
     sent = captured[0]
     assert str(sent.url) == "https://hooks.example/secret-path-token"
     assert sent.method == "POST"
-    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.6"
+    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.7"
     payload = json.loads(sent.content)
     assert payload["service"] == "satsforge-l402"
     assert payload["event"] == "nwc_circuit_open" and payload["message"] == "opened"
@@ -1107,7 +1107,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
 
 def test_pyproject_entrypoint_and_docs_contracts() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.6"
+    assert pyproject["project"]["version"] == "1.1.7"
     assert pyproject["project"]["scripts"]["satsforge-mcp"] == "mcp_server:main"
     assert "mcp_server" in pyproject["tool"]["setuptools"]["py-modules"]
     assert "app" in pyproject["tool"]["setuptools"]["packages"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from starlette.datastructures import Headers
 from .billing import BillingState, build_billing_send_wrapper
 from .catalog import TOPUP_PATH
@@ -420,7 +421,7 @@ class PaidMixin:
                 )
                 return
             if reservation.wait and loop.time() < wait_deadline:
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(random.uniform(0.08, 0.22))
                 continue
             break
         if reservation.wait:

@@ -20,13 +20,17 @@ from .state_store_base import (
     FreeCallReservation,
     FreeCallResult,
     FreeQuota,
-    IN_FLIGHT_TTL_SECONDS,
+    IN_FLIGHT_TTL_SECONDS as _BASE_IN_FLIGHT_TTL_SECONDS,
     PrepaidActivation,
     PrepaidChargeResult,
     PrepaidReservation,
     SettlementResult,
     logger,
 )
+
+# Token reservations and prepaid holds must outlive the longest request (endpoint
+# timeout plus the 60-second prepaid wait loop).
+IN_FLIGHT_TTL_SECONDS = max(150.0, float(_BASE_IN_FLIGHT_TTL_SECONDS))
 
 
 class PaymentsMixin:

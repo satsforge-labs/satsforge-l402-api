@@ -217,6 +217,9 @@ class AlbyNwcBackend:
         self._timeout_seconds = timeout
         self._sdk = sdk
         self._invoice_semaphore = asyncio.Semaphore(max(1, int(max_concurrent_invoices)))
+        # In-flight NWC calls share one WebSocket client. A timed-out call only
+        # shuts the client down when no other call is still using it.
+        self._active_operations = 0
         self._circuit_threshold = max(1, int(circuit_failure_threshold))
         self._circuit_cooldown = float(circuit_cooldown_seconds)
         self._clock = clock or time.monotonic
@@ -236,6 +239,21 @@ class AlbyNwcBackend:
             await asyncio.wait_for(client.shutdown(), timeout=2.0)
         except Exception:  # pragma: no cover - best-effort shutdown of relay connections
             logger.debug("NWC client shutdown raised an exception.", exc_info=True)
+
+    def _begin_nwc_operation(self) -> None:
+        self._active_operations += 1
+
+    def _end_nwc_operation(self) -> None:
+        self._active_operations = max(0, self._active_operations - 1)
+
+    async def _shutdown_client_if_idle(self) -> None:
+        if self._active_operations == 0:
+            await self._shutdown_client()
+        else:
+            logger.info(
+                "NWC timeout ignored for client shutdown: %d operation(s) still active.",
+                self._active_operations,
+            )
 
     def set_alert_callback(self, callback: Callable[[str, str, dict[str, Any]], Any] | None) -> None:
         self._alert_callback = callback
@@ -282,9 +300,13 @@ class AlbyNwcBackend:
                 self._invoice_semaphore.acquire(), timeout=self._timeout_seconds
             )
             try:
-                result = await asyncio.wait_for(
-                    self._nwc.make_invoice(request), timeout=self._timeout_seconds
-                )
+                self._begin_nwc_operation()
+                try:
+                    result = await asyncio.wait_for(
+                        self._nwc.make_invoice(request), timeout=self._timeout_seconds
+                    )
+                finally:
+                    self._end_nwc_operation()
             finally:
                 self._invoice_semaphore.release()
             payment_hash = _require_hash(getattr(result, "payment_hash", None), "NWC wallet")
@@ -309,7 +331,7 @@ class AlbyNwcBackend:
             raise
         except asyncio.TimeoutError as exc:
             self._record_create_failure()
-            await self._shutdown_client()
+            await self._shutdown_client_if_idle()
             logger.warning("NWC make_invoice timed out after %.1f seconds.", self._timeout_seconds)
             raise LightningTimeoutError("The Lightning wallet did not answer in time.") from exc
         except Exception as exc:
@@ -321,14 +343,24 @@ class AlbyNwcBackend:
     async def get_payment_status(self, payment_hash: str) -> PaymentStatus:
         normalized = _require_hash(payment_hash, "NWC wallet")
         request = self._sdk.LookupInvoiceRequest(payment_hash=normalized, invoice=None)
+        timeout_exc: asyncio.TimeoutError | None = None
+        failure_exc: Exception | None = None
+        result: Any = None
+        self._begin_nwc_operation()
         try:
             result = await asyncio.wait_for(self._nwc.lookup_invoice(request), timeout=self._timeout_seconds)
         except asyncio.TimeoutError as exc:
-            await self._shutdown_client()
-            logger.warning("NWC lookup_invoice timed out after %.1f seconds.", self._timeout_seconds)
-            raise LightningTimeoutError("The Lightning wallet did not answer in time.") from exc
+            timeout_exc = exc
         except Exception as exc:
-            raise LightningError(f"NWC lookup_invoice failed: {type(exc).__name__}.") from exc
+            failure_exc = exc
+        finally:
+            self._end_nwc_operation()
+        if timeout_exc is not None:
+            await self._shutdown_client_if_idle()
+            logger.warning("NWC lookup_invoice timed out after %.1f seconds.", self._timeout_seconds)
+            raise LightningTimeoutError("The Lightning wallet did not answer in time.") from timeout_exc
+        if failure_exc is not None:
+            raise LightningError(f"NWC lookup_invoice failed: {type(failure_exc).__name__}.") from failure_exc
         state = getattr(result, "state", None)
         state_name = getattr(state, "name", None) or str(state)
         paid = str(state_name).split(".")[-1].upper() == "SETTLED"

@@ -1014,7 +1014,7 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
 def test_glama_manifest_and_mcp_dockerfile_support_directory_inspection() -> None:
     glama = json.loads((ROOT / "glama.json").read_text(encoding="utf-8"))
     assert glama["$schema"] == "https://glama.ai/mcp/schemas/server.json"
-    assert glama["version"] == "1.1.6"
+    assert glama["version"] == "1.1.7"
     assert glama["maintainers"] == ["Paggayoue"]
     assert len(glama["maintainers"]) == len(set(glama["maintainers"]))
     assert glama["dockerfile"] == "Dockerfile.mcp"

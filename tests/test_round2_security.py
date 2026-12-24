@@ -1,4 +1,4 @@
-"""Second hardening round: key rotation, backups, CSP, AI-adversary defenses and error containment."""
+"""Second hardening round: key rotation, backups, CSP, injection defenses and error containment."""
 
 from __future__ import annotations
 
@@ -255,7 +255,7 @@ def test_csp_api_json_and_html_pages_with_script_hash(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AI-adversary defenses
+# Prompt-injection and delimiter defenses
 # ---------------------------------------------------------------------------
 
 

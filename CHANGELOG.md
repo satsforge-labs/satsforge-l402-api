@@ -2,6 +2,17 @@
 
 All notable changes to the L402 Web Tools API are documented in this file.
 
+## [1.1.7] - 2026-12-24
+
+### CI and reliability fixes
+- CI runs on a clean checkout without a production `.env`: pytest loads test-only settings before import, the multiprocessing state-store stress test passes isolated settings to spawned workers, and the Linux process-limit test mocks `resource.setrlimit` instead of lowering limits in the pytest process. The dependency audit and `pip check` steps stay unchanged.
+- `PinnedNetworkBackend` reuses the validated DNS answer list from `SafeFetcher` through a per-task context variable, so each request hop resolves DNS once. `connect_tcp` tries every validated address in order and falls back to the next address when the first connection fails; `request_json` uses the same pinned path.
+- `SafeBrowserProxy` runs `validate_target()` on CONNECT targets before DNS resolution, so the shared hostname and suffix blocklist (`.local`, `.internal`, `.onion`, metadata hostnames) applies to HTTPS tunnels as it does to plain HTTP. `.onion` is added to the shared blocked suffix list.
+- `IN_FLIGHT_TTL_SECONDS` is enforced at a minimum of 150 seconds in the payments mixin (600 by default), so token reservations, prepaid holds and activation locks outlive endpoint deadlines and the 60-second prepaid wait loop.
+- `AlbyNwcBackend` tracks active `make_invoice` and `lookup_invoice` calls and only shuts down the shared WebSocket client after a timeout when no other NWC call is in flight.
+- The prepaid hold wait loop sleeps `random.uniform(0.08, 0.22)` seconds instead of a fixed 20 ms, reducing SQLite read contention during parallel bursts.
+- Version 1.1.7 is synchronized across `app/__init__.py`, `pyproject.toml`, `server.json`, `glama.json`, `smithery.yaml`, `examples/l402_client.py`, `mcp_server.py`, `app/alerts.py`, `README.md`, `SECURITY.md`, `llms.txt` and the playground user agent.
+
 ## [1.1.6] - 2026-12-23
 
 ### Payment safety
