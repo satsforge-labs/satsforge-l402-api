@@ -44,7 +44,6 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import ValidationError
 
 try:
     from dotenv import load_dotenv
@@ -555,17 +554,11 @@ class L402Client:
             return
         try:
             prevalidate_paid_payload(spec, payload)
-        except ValidationError as exc:
-            errors = exc.errors()
-            first = errors[0] if errors else {}
-            location = ".".join(str(part) for part in first.get("loc", ())) or "input"
-            raise InvalidInputError(
-                f"Input rejected before any payment was attempted ({location}: {first.get('type', 'invalid')})."
-            ) from exc
         except AppError as exc:
-            validation_type = exc.details.get("validation_type")
+            details = exc.details if isinstance(exc.details, dict) else {}
+            validation_type = details.get("validation_type")
             if isinstance(validation_type, str) and validation_type:
-                location = str(exc.details.get("loc") or "input")
+                location = str(details.get("loc") or "input")
                 detail = f"{location}: {validation_type}"
             else:
                 detail = f"{exc.error_code}: {exc.message}"

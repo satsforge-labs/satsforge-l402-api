@@ -15,6 +15,12 @@ from typing import Any, Callable
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
 
+from .catalog import (
+    TOPUP_PAGE_PATH,
+    TOPUP_QR_PATH,
+    TOPUP_STATUS_PATH,
+    is_topup_failure_cooldown_exempt,
+)
 from .errors import StateStoreError
 
 logger = logging.getLogger("app.api")
@@ -401,7 +407,7 @@ class RateLimitResult:
 STATIC_READ_PATHS = frozenset(
     {
         "/",
-        "/topup",
+        TOPUP_PAGE_PATH,
         "/playground",
         "/about",
         "/economics",
@@ -423,8 +429,8 @@ STATIC_READ_PATHS = frozenset(
         "/.well-known/x402",
         "/.well-known/l402.json",
         "/.well-known/x402.json",
-        "/topup/qr.svg",
-        "/topup/status",
+        TOPUP_QR_PATH,
+        TOPUP_STATUS_PATH,
         "/openapi.json",
         "/docs",
         "/redoc",
@@ -432,19 +438,6 @@ STATIC_READ_PATHS = frozenset(
 )
 READ_RATE_LIMIT_REQUESTS = 600
 
-# Top-up endpoints must stay reachable for paying clients even when upstream errors
-# have triggered a failure cooldown for their IP or network.
-TOPUP_FAILURE_COOLDOWN_PATHS = frozenset({"/topup", "/v1/topup", "/topup/status"})
-
-
-def is_topup_failure_cooldown_exempt(method: str, path: str) -> bool:
-    """Return True for GET/HEAD /topup, POST /v1/topup and GET/HEAD /topup/status."""
-    verb = str(method or "").upper()
-    if path == "/v1/topup":
-        return verb == "POST"
-    if path in TOPUP_FAILURE_COOLDOWN_PATHS:
-        return verb in ("GET", "HEAD")
-    return False
 
 
 class SqliteRateLimiter:
@@ -614,7 +607,7 @@ class RateLimitMiddleware:
                             headers={"Retry-After": str(retry_after)},
                         )
                         return
-            status_lookup = method == "GET" and path == "/topup/status"
+            status_lookup = method == "GET" and path == TOPUP_STATUS_PATH
             if status_lookup:
                 # /topup/status has its own bucket per (network, payment_hash) in
                 # TopupStatusService (15/min), independent of the general API bucket.

@@ -1653,3 +1653,8 @@ def test_paid_input_prevalidation_covers_topup_amounts_and_mcp_error_details() -
             "/v1/web-search", {"query": "x" * 201}
         )
     assert "query: string_too_long" in str(exc_info.value)
+    with pytest.raises(mcp_server_module.InvalidInputError) as exc_info:
+        mcp_server_module.L402Client(base_url="https://api.example.test")._prevalidate_input(
+            "/v1/web-search", {"query": "   "}
+        )
+    assert "query: string_too_short" in str(exc_info.value)

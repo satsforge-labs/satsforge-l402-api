@@ -6,19 +6,41 @@ reviewed on its own without changing the database contract.
 
 from __future__ import annotations
 
-from .state_store_base import *  # noqa: F401,F403
+import hmac
+import json
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+from .errors import StateStoreError
+from .ledger import (
+    AuditResult,
+    GENESIS_HASH,
+    HMAC_MAC_META_KEY,
+    HMAC_START_META_KEY,
+    REVISION_META_KEY,
+    compute_dataset_mac,
+    compute_row_hash,
+    create_integrity_triggers,
+    drop_integrity_triggers,
+    hmac_start_mac,
+    linked_row_matches,
+    parse_revision_row,
+    revision_valid_for_key,
+    sign_ledger_revision,
+    verify_chain_in_connection,
+    verify_database_snapshot,
+)
 from .state_store_base import (
-    _EPHEMERAL_SCHEMA_STATEMENTS,
-    _EPHEMERAL_TABLE_NAMES,
-    _FUNNEL_ENDPOINTS,
+    INTEGRITY_STATE_META_KEY,
+    LEADER_LEASE_META_KEY,
+    TOPUP_STATUS_CACHE_MAX_ENTRIES,
     _INTEGRITY_TRIGGER_ACTIONS,
     _INTEGRITY_TRIGGER_TABLES,
-    _PAID_ENDPOINTS,
-    _SCHEMA_STATEMENTS,
-    _STATE_SCHEMA_STATEMENTS,
     _integrity_trigger_name,
     _integrity_trigger_sql,
     _normalize_sql,
+    logger,
 )
 
 
@@ -927,3 +949,114 @@ class IntegrityMixin:
             }
 
         return self._run("look up the receipt", op)
+
+    def rekey_ledger(self) -> dict[str, Any]:
+        """Re-sign the complete ledger, HMAC marker and revision with the primary key.
+
+        Runs in one BEGIN IMMEDIATE transaction. Integrity triggers are dropped while
+        rows are rewritten and recreated before commit, so an interrupted rekey rolls
+        back completely and never records false tamper events.
+        """
+        self.initialize()
+        primary = self._primary_ledger_key
+        primary_key_id = self._primary_revision_key_id
+        previous_key = self._ledger_key
+        previous_key_id = self._revision_key_id
+        self._ledger_key = primary
+        self._revision_key_id = primary_key_id
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                drop_integrity_triggers(conn)
+                rows = conn.execute(
+                    "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, "
+                    "eur_amount, payment_id, prev_hash, row_hash FROM ledger_events ORDER BY id ASC"
+                ).fetchall()
+                previous = GENESIS_HASH
+                planned: list[tuple[int, str, str, str, str]] = []
+                for row in rows:
+                    row_id = int(row["id"])
+                    old_hash = str(row["row_hash"])
+                    new_hash = compute_row_hash(
+                        primary,
+                        previous,
+                        float(row["created_at"]),
+                        str(row["event_type"]),
+                        str(row["endpoint"]),
+                        int(row["sats"]),
+                        float(row["btc_eur_rate"]),
+                        float(row["eur_amount"]),
+                        str(row["payment_id"]),
+                    )
+                    planned.append((row_id, str(row["prev_hash"]), previous, old_hash, new_hash))
+                    previous = new_hash
+                # Move ledger and linked payment rows to collision-free temporary hashes.
+                for row_id, _old_prev, _new_prev, old_hash, _new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET row_hash = ? WHERE id = ?",
+                        (f"rekey-ledger-{row_id}-{uuid.uuid4().hex}", row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-payment-{old_hash}", old_hash),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-charge-{old_hash}", old_hash),
+                    )
+                # Write the final HMAC chain and relink payments and charges.
+                for row_id, _old_prev, new_prev, old_hash, new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET prev_hash = ?, row_hash = ? WHERE id = ?",
+                        (new_prev, new_hash, row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-payment-{old_hash}"),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-charge-{old_hash}"),
+                    )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_START_META_KEY, "1"),
+                )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_MAC_META_KEY, hmac_start_mac(primary, 1)),
+                )
+                counts = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
+                ).fetchone()
+                row_count = int(counts["n"])
+                max_id = int(counts["max_id"])
+                payment_count, charge_count = self._dataset_counts(conn)
+                last_hash = previous if rows else GENESIS_HASH
+                revision = self._build_revision(
+                    conn,
+                    max_id=max_id,
+                    row_hash=last_hash,
+                    row_count=row_count,
+                    payment_count=payment_count,
+                    charge_count=charge_count,
+                )
+                self._write_revision_in_tx(conn, revision)
+                create_integrity_triggers(conn)
+                return {
+                    "rows": row_count,
+                    "payment_rows": payment_count,
+                    "charge_rows": charge_count,
+                    "key_id": primary_key_id,
+                    "last_hash": last_hash,
+                }
+
+        try:
+            result = self._run("rekey the ledger", op)
+        except BaseException:
+            self._ledger_key = previous_key
+            self._revision_key_id = previous_key_id
+            raise
+        return result

@@ -14,6 +14,7 @@ from .catalog import (
     MCP_UVX_COMMAND,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
+    TOPUP_PAGE_PATH,
     TOPUP_PATH,
     TOPUP_SPEC,
     EndpointSpec,
@@ -38,7 +39,6 @@ SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
 MCP_CARD_PATH = "/mcp.json"
 MCP_DOT_PATH = "/.mcp.json"
 ABOUT_PATH = "/about"
-TOPUP_PAGE_PATH = "/topup"
 PLAYGROUND_PAGE_PATH = "/playground"
 ECONOMICS_PATH = "/economics"
 TERMS_PATH = "/terms"

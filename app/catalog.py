@@ -235,8 +235,23 @@ ENDPOINTS_BY_ID: dict[str, EndpointSpec] = {spec.id: spec for spec in ENDPOINTS}
 
 # Prepaid credit: one multi-use macaroon per top-up. The 5,000-sat hero bundle is listed first.
 TOPUP_PATH = "/v1/topup"
+TOPUP_PAGE_PATH = "/topup"
+TOPUP_QR_PATH = "/topup/qr.svg"
+TOPUP_STATUS_PATH = "/topup/status"
 HERO_TOPUP_SATS = 5000
 TOPUP_AMOUNTS: tuple[int, ...] = (5000, 500, 100)
+# Top-up routes stay reachable for paying clients even during a failure cooldown.
+TOPUP_FAILURE_COOLDOWN_PATHS = frozenset({TOPUP_PAGE_PATH, TOPUP_PATH, TOPUP_STATUS_PATH})
+
+
+def is_topup_failure_cooldown_exempt(method: str, path: str) -> bool:
+    """Return True for GET/HEAD /topup, POST /v1/topup and GET/HEAD /topup/status."""
+    verb = str(method or "").upper()
+    if path == TOPUP_PATH:
+        return verb == "POST"
+    if path in TOPUP_FAILURE_COOLDOWN_PATHS:
+        return verb in ("GET", "HEAD")
+    return False
 
 
 def format_topup_amounts() -> str:

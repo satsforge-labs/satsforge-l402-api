@@ -37,8 +37,11 @@ from .catalog import (
     HERO_TOPUP_SATS,
     RENDER_SELECTORS_SCHEMA,
     TOPUP_AMOUNTS,
+    TOPUP_PAGE_PATH,
     TOPUP_PATH,
+    TOPUP_QR_PATH,
     TOPUP_SPEC,
+    TOPUP_STATUS_PATH,
     format_topup_amounts,
 )
 from .config import Settings
@@ -61,7 +64,6 @@ from .discovery import (
     SERVER_CARD_PATH,
     SITEMAP_PATH,
     TERMS_PATH,
-    TOPUP_PAGE_PATH,
     X402_DISCOVERY_JSON_PATH,
     X402_DISCOVERY_PATH,
     build_about,
@@ -866,7 +868,7 @@ def create_app(
     async def playground_page_head() -> Response:
         return _playground_response(include_body=False)
 
-    @app.get("/topup/qr.svg", tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
+    @app.get(TOPUP_QR_PATH, tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
     async def topup_qr(invoice: str) -> Response:
         try:
             svg = invoice_qr_svg(invoice.strip())
@@ -881,7 +883,7 @@ def create_app(
             },
         )
 
-    @app.get("/topup/status", tags=["discovery"], summary="Settlement status of a top-up invoice", include_in_schema=False)
+    @app.get(TOPUP_STATUS_PATH, tags=["discovery"], summary="Settlement status of a top-up invoice", include_in_schema=False)
     async def topup_status(payment_hash: str, request: Request, response: Response) -> dict[str, Any]:
         normalized = payment_hash.strip().lower()
         if not _HEX64_RE.fullmatch(normalized):

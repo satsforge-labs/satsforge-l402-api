@@ -458,9 +458,10 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         query = query.strip()
         _require_clean_text(query, "The query")
         if not 1 <= len(query) <= 200:
+            validation_type = "string_too_short" if len(query) < 1 else "string_too_long"
             raise AppError(
                 "query must be 1-200 printable characters.",
-                details={"loc": "query", "validation_type": "string_too_long"},
+                details={"loc": "query", "validation_type": validation_type},
             )
         max_results = payload.get("max_results", 5)
         if (

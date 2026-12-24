@@ -58,7 +58,7 @@ Top-up flow:
 Fair billing: tokens, balances and free-tier slots are charged only on HTTP 200. Failed upstream calls are not charged.
 Invoice creation is capped at 3 open invoices per client network (IPv4 /24, IPv6 /48) and 6 per network per hour.
 Unpaid entries also have coarse prefix caps of 12 open and 30 new invoices per hour (IPv4 /16, IPv6 /32),
-while paying networks and tokens skip those prefix caps;
+while paying networks and verified token holders skip those prefix caps;
 new pending invoices also use a global token bucket (default burst 60, sustained 120/hour; HTTP 429 above a limit)
 with 20% held as a hard floor for paying networks and verified settled token holders (`INVOICE_PAYING_RESERVE_PERCENT`).
 Unauthenticated 0-sat callers can never spend that reserved slice and only cryptographically verified tokens can claim
