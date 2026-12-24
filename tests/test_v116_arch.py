@@ -184,7 +184,7 @@ def test_per_task_cpu_timer_is_installed_and_cleared(monkeypatch: pytest.MonkeyP
         handlers[0][1](27, None)
 
 
-def test_worker_initializer_uses_lifetime_cpu_backstop() -> None:
+def test_worker_initializer_uses_lifetime_cpu_backstop(monkeypatch: pytest.MonkeyPatch) -> None:
     source = Path(extraction.__file__).read_text(encoding="utf-8")
     assert "RLIMIT_CPU, (WORKER_RLIMIT_CPU_SECONDS, WORKER_RLIMIT_CPU_SECONDS)" in source
     assert "WORKER_RLIMIT_CPU_SECONDS = 300" in source
@@ -192,9 +192,18 @@ def test_worker_initializer_uses_lifetime_cpu_backstop() -> None:
         return
     import resource
 
+    calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(
+        resource,
+        "setrlimit",
+        lambda which, limits: calls.append((which, limits)),
+    )
     extraction._worker_initializer()
-    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    assert soft == 300 and hard == 300
+    assert calls == [
+        (resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024)),
+        (resource.RLIMIT_CPU, (300, 300)),
+        (resource.RLIMIT_FSIZE, (0, 0)),
+    ]
 
 
 # ---------------------------------------------------------------------------

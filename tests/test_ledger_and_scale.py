@@ -1785,10 +1785,15 @@ def _stress_worker(db_path: str, key: str, worker_id: int, iterations: int) -> N
         store.close()
 
 
-def test_two_process_state_store_stress_shared_sqlite(tmp_path: Path) -> None:
+def test_two_process_state_store_stress_shared_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db = tmp_path / "multiprocess.db"
     key = "multiprocess-secret-" + "m" * 32
     iterations = 15
+    # Spawned workers import this module, which imports app.main and builds Settings().
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.setenv("STATE_DB_PATH", str(tmp_path / "worker-import.db"))
     context = multiprocessing.get_context("spawn")
     processes = [
         context.Process(target=_stress_worker, args=(str(db), key, worker_id, iterations))
