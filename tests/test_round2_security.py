@@ -409,7 +409,8 @@ def test_swarm_fingerprint_cooldown_and_fuzzing_backoff(tmp_path: Path) -> None:
 
     for _ in range(11):
         store.record_invalid_request("203.0.113.20")
-    assert store.invalid_request_cooldown("203.0.113.21") >= 5
+    assert store.invalid_request_cooldown("203.0.113.20") >= 5
+    assert store.invalid_request_cooldown("203.0.113.21") == 0
     assert store.invalid_request_cooldown("203.0.114.21") == 0
 
     settings = make_settings(tmp_path / "api", free_calls_per_window=5, free_domain_hourly_limit=0)
@@ -429,7 +430,7 @@ def test_swarm_fingerprint_cooldown_and_fuzzing_backoff(tmp_path: Path) -> None:
         assert first_block.headers["retry-after"] == "5"
         second_block = client.post("/v1/clean-markdown", json={})
         assert second_block.status_code == 429
-        # Blocked requests are not counted again, so one actor cannot extend the /24 cooldown.
+        # Blocked requests are not counted again, so one actor cannot extend its cooldown.
         assert int(second_block.headers["retry-after"]) == 5
 
 

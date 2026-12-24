@@ -1,0 +1,736 @@
+"""StateStore mixin: Invoice challenge reuse, anti-flooding quotas and ledger re-keying.
+
+Kept separate from the public StateStore facade so each area can be tested and
+reviewed on its own without changing the database contract.
+"""
+
+from __future__ import annotations
+
+from .state_store_base import *  # noqa: F401,F403
+from .state_store_base import (
+    _EPHEMERAL_SCHEMA_STATEMENTS,
+    _EPHEMERAL_TABLE_NAMES,
+    _FUNNEL_ENDPOINTS,
+    _INTEGRITY_TRIGGER_ACTIONS,
+    _INTEGRITY_TRIGGER_TABLES,
+    _PAID_ENDPOINTS,
+    _SCHEMA_STATEMENTS,
+    _STATE_SCHEMA_STATEMENTS,
+    _integrity_trigger_name,
+    _integrity_trigger_sql,
+    _normalize_sql,
+)
+
+
+class BillingMixin:
+    """Invoice challenge reuse, anti-flooding quotas and ledger re-keying."""
+
+    # ------------------------------------------------------------------
+    # Invoice challenge reuse and anti-flooding quotas
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _reusable_challenge_in_tx(
+        conn: sqlite3.Connection,
+        reuse_key: str,
+        endpoint: str,
+        amount_sats: int,
+        kind: str,
+        now_epoch: int,
+        *,
+        exclude_demo: bool = False,
+    ) -> dict[str, Any] | None:
+        sql = (
+            "SELECT * FROM challenges WHERE client_ip = ? AND endpoint = ? AND amount_sats = ? "
+            "AND kind = ? AND status = 'open' AND invoice_expires_at > ? "
+        )
+        params: list[Any] = [reuse_key, endpoint, int(amount_sats), kind, now_epoch]
+        if exclude_demo:
+            sql += "AND lower(provider) != 'demo' "
+        sql += "ORDER BY created_at DESC LIMIT 1"
+        row = conn.execute(sql, tuple(params)).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _is_paying_in_tx(
+        conn: sqlite3.Connection, network: str, token_id: str | None
+    ) -> bool:
+        """Return True when this network or token already has a settled payment."""
+        cleaned_token = (token_id or "").strip()
+        if cleaned_token:
+            for query in (
+                "SELECT 1 FROM payments WHERE payment_id = ? "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+                "SELECT 1 FROM tokens WHERE payment_id = ? AND status = 'spent' "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+                "SELECT 1 FROM prepaid_macaroons WHERE payment_id = ? "
+                "AND lower(COALESCE(provider, '')) != 'demo' LIMIT 1",
+            ):
+                if conn.execute(query, (cleaned_token,)).fetchone() is not None:
+                    return True
+        if network:
+            if conn.execute(
+                "SELECT 1 FROM paid_networks WHERE network = ? LIMIT 1", (network,)
+            ).fetchone() is not None:
+                return True
+            if conn.execute(
+                "SELECT 1 FROM payments p JOIN challenges c ON c.payment_id = p.payment_id "
+                "WHERE c.network = ? AND lower(COALESCE(p.provider, '')) != 'demo' "
+                "AND lower(COALESCE(c.provider, '')) != 'demo' LIMIT 1",
+                (network,),
+            ).fetchone() is not None:
+                return True
+        return False
+
+    def _resolve_invoice_bucket(
+        self,
+        max_global_hour: int | None,
+        global_burst: int | None,
+        global_refill_per_hour: float | None,
+    ) -> tuple[int, float]:
+        burst = int(global_burst) if global_burst is not None else int(self._invoice_global_burst)
+        if global_refill_per_hour is not None:
+            refill = float(global_refill_per_hour)
+        elif max_global_hour is not None:
+            refill = float(max_global_hour)
+        else:
+            refill = float(self._invoice_refill_per_hour)
+        return max(1, burst), max(0.01, refill)
+
+    def _update_invoice_bucket_alert(
+        self, conn: sqlite3.Connection, burst: int, tokens_after: float
+    ) -> None:
+        low = tokens_after <= float(burst) * 0.2 + 1e-9
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'invoice_bucket_alerted'"
+        ).fetchone()
+        alerted = row is not None and str(row["value"]) == "1"
+        if low and not alerted:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('invoice_bucket_alerted', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'"
+            )
+            details = {
+                "tokens_remaining": round(tokens_after, 3),
+                "burst": int(burst),
+                "usage_pct": round((1.0 - tokens_after / float(burst)) * 100.0, 1),
+            }
+            with self._invoice_alert_lock:
+                self._pending_invoice_alerts.append(details)
+        elif alerted and tokens_after >= float(burst) * 0.5:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('invoice_bucket_alerted', '0') "
+                "ON CONFLICT(key) DO UPDATE SET value = '0'"
+            )
+
+    def _drain_invoice_alerts(self) -> None:
+        with self._invoice_alert_lock:
+            if not self._pending_invoice_alerts:
+                return
+            alerts, self._pending_invoice_alerts = self._pending_invoice_alerts, []
+        for details in alerts:
+            self._emit_alert(
+                INVOICE_BUCKET_ALERT_EVENT,
+                "Global invoice quota token bucket reached 80% usage.",
+                details,
+            )
+
+    def _invoice_quota_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        bucket: str,
+        now: float,
+        *,
+        max_open: int,
+        max_per_ip_hour: int,
+        max_global_hour: int | None = None,
+        global_burst: int | None = None,
+        global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
+        pending_open: int = 0,
+        pending_ip_hour: int = 0,
+        pending_global_hour: int = 0,
+        consume: bool = True,
+    ) -> tuple[bool, int]:
+        now_epoch = int(now)
+        hour_ago = now - 3600.0
+        prefix = normalize_prefix_ip(bucket) or ""
+        open_row = conn.execute(
+            "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
+            "WHERE network = ? AND ((status = 'open' AND invoice_expires_at > ?) "
+            "OR status = 'pending')",
+            (bucket, now_epoch),
+        ).fetchone()
+        if int(open_row["n"]) + pending_open >= max_open:
+            soonest = open_row["soonest"]
+            retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
+            return False, min(retry, 300)
+        ip_row = conn.execute(
+            "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges "
+            "WHERE network = ? AND created_at > ?",
+            (bucket, hour_ago),
+        ).fetchone()
+        if int(ip_row["n"]) + pending_ip_hour >= max_per_ip_hour:
+            retry = 60
+            if ip_row["oldest"] is not None:
+                retry = max(1, math.ceil(float(ip_row["oldest"]) + 3600.0 - now))
+            return False, retry
+        paying = self._is_paying_in_tx(conn, bucket, token_id)
+        if prefix and not paying:
+            prefix_open = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
+                "WHERE network_prefix = ? AND ((status = 'open' AND invoice_expires_at > ?) "
+                "OR status = 'pending')",
+                (prefix, now_epoch),
+            ).fetchone()
+            if int(prefix_open["n"]) + pending_open >= max(1, int(max_open_prefix)):
+                soonest = prefix_open["soonest"]
+                retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
+                return False, min(retry, 300)
+            prefix_hour = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM challenges "
+                "WHERE network_prefix = ? AND created_at > ?",
+                (prefix, hour_ago),
+            ).fetchone()
+            if int(prefix_hour["n"]) + pending_ip_hour >= max(1, int(max_prefix_per_hour)):
+                retry = 60
+                if prefix_hour["oldest"] is not None:
+                    retry = max(1, math.ceil(float(prefix_hour["oldest"]) + 3600.0 - now))
+                return False, retry
+
+        burst, refill = self._resolve_invoice_bucket(
+            max_global_hour, global_burst, global_refill_per_hour
+        )
+        row = conn.execute(
+            "SELECT tokens, updated_at FROM invoice_bucket WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            tokens = float(burst)
+        else:
+            elapsed = max(0.0, float(now) - float(row["updated_at"]))
+            tokens = min(float(burst), float(row["tokens"]) + elapsed * (refill / 3600.0))
+        fraction = (
+            self._invoice_paying_reserve_fraction
+            if paying_reserve_fraction is None
+            else min(0.9, max(0.0, float(paying_reserve_fraction)))
+        )
+        # Strict separation: the reserved slice is a hard floor for everyone who is
+        # not a paying network or token holder. Unauthenticated 0-sat callers must
+        # leave at least this many tokens in the global bucket at all times.
+        reserved_floor = 0.0
+        if not paying and fraction > 0.0 and burst > 1:
+            reserved_floor = float(max(1, int(burst * fraction)))
+        required = 1.0 + reserved_floor
+        available = tokens - float(pending_global_hour)
+        if available < required:
+            if consume:
+                conn.execute(
+                    "INSERT INTO invoice_bucket(id, tokens, updated_at) VALUES(1, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at",
+                    (tokens, float(now)),
+                )
+            rate_per_second = refill / 3600.0
+            retry = max(1, math.ceil((required - max(0.0, available)) / rate_per_second))
+            return False, min(3600, retry)
+        if not consume:
+            return True, 0
+        tokens_after = tokens - 1.0
+        if not paying and tokens_after < reserved_floor - 1e-9:
+            # Defense in depth: never let a non-paying caller consume the reserve.
+            return False, 1
+        conn.execute(
+            "INSERT INTO invoice_bucket(id, tokens, updated_at) VALUES(1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at",
+            (tokens_after, float(now)),
+        )
+        self._update_invoice_bucket_alert(conn, burst, tokens_after)
+        return True, 0
+
+    def reusable_challenge(
+        self,
+        *,
+        client_ip: str,
+        endpoint: str,
+        amount_sats: int,
+        kind: str,
+        exclude_demo: bool = False,
+    ) -> dict[str, Any] | None:
+        """Return an open challenge for the same exact client IP (/32 or /64), endpoint and amount."""
+        reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
+        now_epoch = int(self._now())
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return self._reusable_challenge_in_tx(
+                conn,
+                reuse_key,
+                endpoint,
+                amount_sats,
+                kind,
+                now_epoch,
+                exclude_demo=exclude_demo,
+            )
+
+        return self._run("read a reusable invoice challenge", op)
+
+    def invoice_quota(
+        self,
+        client_ip: str,
+        *,
+        max_open: int = 3,
+        max_per_ip_hour: int = 6,
+        max_global_hour: int | None = None,
+        global_burst: int | None = None,
+        global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
+        pending_open: int = 0,
+        pending_ip_hour: int = 0,
+        pending_global_hour: int = 0,
+    ) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds) for creating a new invoice."""
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
+
+        def op(conn: sqlite3.Connection) -> tuple[bool, int]:
+            return self._invoice_quota_in_tx(
+                conn,
+                bucket,
+                self._now(),
+                max_open=max_open,
+                max_per_ip_hour=max_per_ip_hour,
+                max_global_hour=max_global_hour,
+                global_burst=global_burst,
+                global_refill_per_hour=global_refill_per_hour,
+                max_open_prefix=max_open_prefix,
+                max_prefix_per_hour=max_prefix_per_hour,
+                paying_reserve_fraction=paying_reserve_fraction,
+                token_id=token_id,
+                pending_open=pending_open,
+                pending_ip_hour=pending_ip_hour,
+                pending_global_hour=pending_global_hour,
+                consume=False,
+            )
+
+        return self._run("read the invoice quota", op)
+
+    def _archive_transient_rows(
+        self, metric_rows: list[sqlite3.Row], rate_rows: list[sqlite3.Row]
+    ) -> None:
+        if not metric_rows and not rate_rows:
+            return
+        self._archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archived_at = self._now()
+        archive = sqlite3.connect(str(self._archive_path), timeout=5.0)
+        try:
+            archive.execute(
+                "CREATE TABLE IF NOT EXISTS archived_metric_events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL, metric TEXT NOT NULL, "
+                "endpoint TEXT NOT NULL, archived_at REAL NOT NULL)"
+            )
+            archive.execute(
+                "CREATE TABLE IF NOT EXISTS archived_rate_limits ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, hit_at REAL NOT NULL, "
+                "archived_at REAL NOT NULL)"
+            )
+            if metric_rows:
+                archive.executemany(
+                    "INSERT INTO archived_metric_events(created_at, metric, endpoint, archived_at) "
+                    "VALUES(?, ?, ?, ?)",
+                    [(float(row["created_at"]), str(row["metric"]), str(row["endpoint"]), archived_at) for row in metric_rows],
+                )
+            if rate_rows:
+                archive.executemany(
+                    "INSERT INTO archived_rate_limits(key, hit_at, archived_at) VALUES(?, ?, ?)",
+                    [(str(row["key"]), float(row["hit_at"]), archived_at) for row in rate_rows],
+                )
+            archive.commit()
+        finally:
+            archive.close()
+
+    def cleanup_transient_data(self) -> None:
+        """Archive and delete expired metric/rate-limit rows and old transient rows."""
+        self.initialize()
+        now = self._now()
+        metric_cutoff = now - METRIC_RETENTION_SECONDS
+        rate_cutoff = now - RATE_LIMIT_RETENTION_SECONDS
+
+        def ephemeral_op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                metric_rows = conn.execute(
+                    "SELECT created_at, metric, endpoint FROM metric_events WHERE created_at <= ?",
+                    (metric_cutoff,),
+                ).fetchall()
+                rate_rows = conn.execute(
+                    "SELECT key, hit_at FROM rate_limits WHERE hit_at <= ?", (rate_cutoff,)
+                ).fetchall()
+                self._archive_transient_rows(metric_rows, rate_rows)
+                conn.execute(
+                    "DELETE FROM free_calls WHERE (status = 'used' AND used_at <= ?) "
+                    "OR (status = 'reserved' AND created_at <= ?)",
+                    (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
+                )
+                conn.execute("DELETE FROM rate_limits WHERE hit_at <= ?", (rate_cutoff,))
+                conn.execute("DELETE FROM invalid_requests WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute("DELETE FROM upstream_failures WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute("DELETE FROM metric_events WHERE created_at <= ?", (metric_cutoff,))
+                conn.execute("DELETE FROM fingerprint_cooldowns WHERE blocked_until <= ?", (now,))
+                conn.execute("DELETE FROM topup_status_cache WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM topup_locks WHERE expires_at <= ?", (now,))
+
+        self._run_ephemeral("clean up expired ephemeral rows", ephemeral_op)
+
+        def state_op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+
+        self._run("clean up expired state rows", state_op)
+
+    def reserve_invoice_slot(
+        self,
+        client_ip: str,
+        endpoint: str,
+        amount_sats: int,
+        kind: str,
+        *,
+        max_open: int = 3,
+        max_per_ip_hour: int = 6,
+        max_global_hour: int | None = None,
+        global_burst: int | None = None,
+        global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
+        exclude_demo: bool = False,
+    ) -> InvoiceSlotReservation:
+        """Atomically reuse an open challenge or reserve a token-bucket invoice slot.
+
+        Only reusable open challenges bypass the global bucket. Every genuinely new
+        invoice consumes one token. Per-network limits stay strict; coarse per-prefix
+        limits apply only to unpaid entries, while paying networks and verified token
+        holders skip them. The reserved share is a hard floor for everyone else, so
+        unauthenticated 0-sat callers can never spend it. All workers share the SQLite
+        WAL bucket state.
+        """
+        bucket = normalize_network_ip(client_ip) or str(client_ip)
+        prefix = normalize_prefix_ip(bucket) or ""
+        reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
+        max_open = max(1, int(max_open))
+        max_per_ip_hour = max(1, int(max_per_ip_hour))
+
+        def op(conn: sqlite3.Connection) -> InvoiceSlotReservation:
+            now = self._now()
+            now_epoch = int(now)
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
+                    (now - PENDING_INVOICE_TTL_SECONDS,),
+                )
+                reusable = self._reusable_challenge_in_tx(
+                    conn,
+                    reuse_key,
+                    endpoint,
+                    amount_sats,
+                    kind,
+                    now_epoch,
+                    exclude_demo=exclude_demo,
+                )
+                if reusable is not None:
+                    return InvoiceSlotReservation(allowed=True, challenge=reusable)
+                pending_row = conn.execute(
+                    "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
+                    "AND endpoint = ? AND amount_sats = ? AND kind = ? ORDER BY created_at ASC LIMIT 1",
+                    (reuse_key, str(endpoint), int(amount_sats), str(kind)),
+                ).fetchone()
+                if pending_row is not None:
+                    # Another worker is creating this exact invoice. Wait for it to
+                    # become reusable instead of creating a duplicate invoice.
+                    return InvoiceSlotReservation(allowed=True, wait_pending=True)
+                allowed, retry_after = self._invoice_quota_in_tx(
+                    conn,
+                    bucket,
+                    now,
+                    max_open=max_open,
+                    max_per_ip_hour=max_per_ip_hour,
+                    max_global_hour=max_global_hour,
+                    global_burst=global_burst,
+                    global_refill_per_hour=global_refill_per_hour,
+                    max_open_prefix=max_open_prefix,
+                    max_prefix_per_hour=max_prefix_per_hour,
+                    paying_reserve_fraction=paying_reserve_fraction,
+                    token_id=token_id,
+                    consume=True,
+                )
+                if not allowed:
+                    return InvoiceSlotReservation(allowed=False, retry_after=retry_after)
+                pending_id = f"pending-{uuid.uuid4().hex}"
+                placeholder_expiry = now_epoch + 300
+                conn.execute(
+                    "INSERT INTO challenges(payment_id, client_ip, network, network_prefix, endpoint, "
+                    "amount_sats, kind, macaroon, invoice, payment_hash, expires_at, invoice_expires_at, "
+                    "provider, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, 'pending')",
+                    (
+                        pending_id,
+                        reuse_key,
+                        bucket,
+                        prefix,
+                        endpoint,
+                        int(amount_sats),
+                        kind,
+                        placeholder_expiry,
+                        placeholder_expiry,
+                        now,
+                    ),
+                )
+                return InvoiceSlotReservation(allowed=True, pending_id=pending_id)
+
+        result = self._run("reserve an invoice slot", op)
+        self._drain_invoice_alerts()
+        return result
+
+    def save_challenge(
+        self,
+        record: dict[str, Any],
+        *,
+        pending_id: str | None = None,
+        max_open: int = 3,
+        max_per_ip_hour: int = 6,
+        max_global_hour: int | None = None,
+        global_burst: int | None = None,
+        global_refill_per_hour: float | None = None,
+        max_open_prefix: int = 12,
+        max_prefix_per_hour: int = 30,
+        paying_reserve_fraction: float | None = None,
+        token_id: str | None = None,
+    ) -> bool:
+        """Persist a freshly created invoice challenge and return True when stored.
+
+        A pending slot that expired during a slow Lightning call is checked against
+        the invoice quota and inserted in this same transaction. When the quota is
+        full the method returns False so the caller can answer 429/503 instead of
+        returning a 402 with an untracked invoice.
+        """
+        raw_client_ip = str(record.get("client_ip") or "")
+        bucket = normalize_network_ip(raw_client_ip) or raw_client_ip
+        prefix = normalize_prefix_ip(bucket) or ""
+        reuse_key = normalize_reuse_ip(raw_client_ip) or raw_client_ip
+        provider = str(record.get("provider") or "").strip()
+
+        def op(conn: sqlite3.Connection) -> bool:
+            now = self._now()
+            now_epoch = float(record.get("now_epoch", self._now()))
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
+                    (now - PENDING_INVOICE_TTL_SECONDS,),
+                )
+                target_id = pending_id
+                if target_id is None:
+                    row = conn.execute(
+                        "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
+                        "AND endpoint = ? AND amount_sats = ? AND kind = ? "
+                        "ORDER BY created_at ASC LIMIT 1",
+                        (
+                            reuse_key,
+                            str(record["endpoint"]),
+                            int(record["amount_sats"]),
+                            str(record["kind"]),
+                        ),
+                    ).fetchone()
+                    if row is not None:
+                        target_id = str(row["payment_id"])
+                if target_id is not None:
+                    updated = conn.execute(
+                        "UPDATE challenges SET payment_id = ?, client_ip = ?, network = ?, "
+                        "network_prefix = ?, endpoint = ?, amount_sats = ?, "
+                        "kind = ?, macaroon = ?, invoice = ?, payment_hash = ?, expires_at = ?, "
+                        "invoice_expires_at = ?, provider = ?, created_at = ?, status = 'open' "
+                        "WHERE payment_id = ? AND status = 'pending'",
+                        (
+                            str(record["payment_id"]),
+                            reuse_key,
+                            bucket,
+                            prefix,
+                            str(record["endpoint"]),
+                            int(record["amount_sats"]),
+                            str(record["kind"]),
+                            str(record["macaroon"]),
+                            str(record["invoice"]),
+                            str(record["payment_hash"]),
+                            int(record["expires_at"]),
+                            int(record["invoice_expires_at"]),
+                            provider,
+                            now,
+                            target_id,
+                        ),
+                    ).rowcount
+                    if updated:
+                        return True
+                    if pending_id is not None:
+                        allowed, _retry_after = self._invoice_quota_in_tx(
+                            conn,
+                            bucket,
+                            now,
+                            max_open=max_open,
+                            max_per_ip_hour=max_per_ip_hour,
+                            max_global_hour=max_global_hour,
+                            global_burst=global_burst,
+                            global_refill_per_hour=global_refill_per_hour,
+                            max_open_prefix=max_open_prefix,
+                            max_prefix_per_hour=max_prefix_per_hour,
+                            paying_reserve_fraction=paying_reserve_fraction,
+                            token_id=token_id,
+                            consume=True,
+                        )
+                        if not allowed:
+                            return False
+                conn.execute(
+                    "INSERT OR REPLACE INTO challenges(payment_id, client_ip, network, network_prefix, "
+                    "endpoint, amount_sats, kind, macaroon, invoice, payment_hash, expires_at, "
+                    "invoice_expires_at, provider, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                    (
+                        str(record["payment_id"]),
+                        reuse_key,
+                        bucket,
+                        prefix,
+                        str(record["endpoint"]),
+                        int(record["amount_sats"]),
+                        str(record["kind"]),
+                        str(record["macaroon"]),
+                        str(record["invoice"]),
+                        str(record["payment_hash"]),
+                        int(record["expires_at"]),
+                        int(record["invoice_expires_at"]),
+                        provider,
+                        now,
+                    ),
+                )
+                return True
+
+        saved = self._run("save the invoice challenge", op)
+        return bool(saved)
+
+    def delete_challenge(self, payment_id: str) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM challenges WHERE payment_id = ?", (payment_id,))
+
+        self._run("delete the invoice challenge", op)
+
+    def rekey_ledger(self) -> dict[str, Any]:
+        """Re-sign the complete ledger, HMAC marker and revision with the primary key.
+
+        Runs in one BEGIN IMMEDIATE transaction. Integrity triggers are dropped while
+        rows are rewritten and recreated before commit, so an interrupted rekey rolls
+        back completely and never records false tamper events.
+        """
+        self.initialize()
+        primary = self._primary_ledger_key
+        primary_key_id = self._primary_revision_key_id
+        previous_key = self._ledger_key
+        previous_key_id = self._revision_key_id
+        self._ledger_key = primary
+        self._revision_key_id = primary_key_id
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                drop_integrity_triggers(conn)
+                rows = conn.execute(
+                    "SELECT id, created_at, event_type, endpoint, sats, btc_eur_rate, "
+                    "eur_amount, payment_id, prev_hash, row_hash FROM ledger_events ORDER BY id ASC"
+                ).fetchall()
+                previous = GENESIS_HASH
+                planned: list[tuple[int, str, str, str, str]] = []
+                for row in rows:
+                    row_id = int(row["id"])
+                    old_hash = str(row["row_hash"])
+                    new_hash = compute_row_hash(
+                        primary,
+                        previous,
+                        float(row["created_at"]),
+                        str(row["event_type"]),
+                        str(row["endpoint"]),
+                        int(row["sats"]),
+                        float(row["btc_eur_rate"]),
+                        float(row["eur_amount"]),
+                        str(row["payment_id"]),
+                    )
+                    planned.append((row_id, str(row["prev_hash"]), previous, old_hash, new_hash))
+                    previous = new_hash
+                # Move ledger and linked payment rows to collision-free temporary hashes.
+                for row_id, _old_prev, _new_prev, old_hash, _new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET row_hash = ? WHERE id = ?",
+                        (f"rekey-ledger-{row_id}-{uuid.uuid4().hex}", row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-payment-{old_hash}", old_hash),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET row_hash = ? WHERE row_hash = ?",
+                        (f"rekey-charge-{old_hash}", old_hash),
+                    )
+                # Write the final HMAC chain and relink payments and charges.
+                for row_id, _old_prev, new_prev, old_hash, new_hash in planned:
+                    conn.execute(
+                        "UPDATE ledger_events SET prev_hash = ?, row_hash = ? WHERE id = ?",
+                        (new_prev, new_hash, row_id),
+                    )
+                    conn.execute(
+                        "UPDATE payments SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-payment-{old_hash}"),
+                    )
+                    conn.execute(
+                        "UPDATE prepaid_charges SET prev_hash = ?, row_hash = ? WHERE row_hash = ?",
+                        (new_prev, new_hash, f"rekey-charge-{old_hash}"),
+                    )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_START_META_KEY, "1"),
+                )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (HMAC_MAC_META_KEY, hmac_start_mac(primary, 1)),
+                )
+                counts = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id FROM ledger_events"
+                ).fetchone()
+                row_count = int(counts["n"])
+                max_id = int(counts["max_id"])
+                payment_count, charge_count = self._dataset_counts(conn)
+                last_hash = previous if rows else GENESIS_HASH
+                revision = self._build_revision(
+                    conn,
+                    max_id=max_id,
+                    row_hash=last_hash,
+                    row_count=row_count,
+                    payment_count=payment_count,
+                    charge_count=charge_count,
+                )
+                self._write_revision_in_tx(conn, revision)
+                create_integrity_triggers(conn)
+                return {
+                    "rows": row_count,
+                    "payment_rows": payment_count,
+                    "charge_rows": charge_count,
+                    "key_id": primary_key_id,
+                    "last_hash": last_hash,
+                }
+
+        try:
+            result = self._run("rekey the ledger", op)
+        except BaseException:
+            self._ledger_key = previous_key
+            self._revision_key_id = previous_key_id
+            raise
+        return result

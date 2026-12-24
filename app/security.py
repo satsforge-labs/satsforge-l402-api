@@ -20,12 +20,11 @@ import json
 import re
 import socket
 import ssl
-import unicodedata
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import certifi
 import httpcore
@@ -42,180 +41,22 @@ from .errors import (
     UpstreamTooLargeError,
 )
 
-ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
+from .input_policy import (
+    ALLOWED_SCHEMES_PORTS,
+    BLOCKED_HOSTNAMES,
+    BLOCKED_SUFFIXES,
+    NAT64_LOCAL_USE_NETWORK,
+    NAT64_WELL_KNOWN_NETWORK,
+    TargetURL as UrlTarget,
+    _is_blocked_ip,
+    _to_ascii_hostname,
+    is_blocked_ip,
+    is_ip_blocked,
+    validate_url_target,
+)
+
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-NAT64_WELL_KNOWN_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
-NAT64_LOCAL_USE_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
-
-BLOCKED_HOSTNAMES = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "ip6-localhost",
-        "ip6-loopback",
-        "metadata.google.internal",
-    }
-)
-BLOCKED_SUFFIXES = (
-    ".localhost",
-    ".local",
-    ".localdomain",
-    ".internal",
-    ".home.arpa",
-    ".lan",
-    ".home",
-    ".intranet",
-    ".corp",
-)
-_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-
-
-def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True unless the address is a normal, globally routable unicast address."""
-    if isinstance(ip, ipaddress.IPv6Address):
-        # NAT64 translates IPv4 destinations, including private ones, inside IPv6 space.
-        # RFC 6052 well-known and RFC 8215 local-use prefixes are never valid outbound targets.
-        if ip in NAT64_WELL_KNOWN_NETWORK or ip in NAT64_LOCAL_USE_NETWORK:
-            return True
-        mapped = ip.ipv4_mapped
-        if mapped is not None:
-            return _is_blocked_ip(mapped)
-        # 6to4 and Teredo can tunnel private IPv4 addresses inside a global-looking IPv6 address.
-        if ip.sixtofour is not None or ip.teredo is not None:
-            return True
-        if getattr(ip, "is_site_local", False):
-            return True
-    if (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_private
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return True
-    return not ip.is_global
-
-
-def is_ip_blocked(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Public helper: return True if value is not a public unicast IP address."""
-    try:
-        ip = ipaddress.ip_address(value)
-    except ValueError:
-        return True
-    return _is_blocked_ip(ip)
-
-
-_SCRIPT_RANGES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
-    ("latin", ((0x0041, 0x024F), (0x1E00, 0x1EFF))),
-    ("greek", ((0x0370, 0x03FF), (0x1F00, 0x1FFF))),
-    ("cyrillic", ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))),
-    ("hebrew", ((0x0590, 0x05FF),)),
-    ("arabic", ((0x0600, 0x06FF), (0x0750, 0x077F))),
-    ("han", ((0x4E00, 0x9FFF), (0x3400, 0x4DBF))),
-    ("kana", ((0x3040, 0x30FF),)),
-    ("hangul", ((0xAC00, 0xD7AF),)),
-)
-_CONFUSABLE_SCRIPTS = frozenset({"latin", "greek", "cyrillic"})
-
-
-def _script_of(ch: str) -> str | None:
-    code = ord(ch)
-    if code < 0x80:
-        return "latin" if ch.isalpha() else None
-    for name, ranges in _SCRIPT_RANGES:
-        if any(start <= code <= end for start, end in ranges):
-            return name
-    return None
-
-
-def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
-    scripts = {script for ch in label if (script := _script_of(ch)) is not None}
-    if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
-        raise SSRFBlockedError("Mixed-script (homograph) hostnames are not allowed.")
-    if decoded_punycode:
-        # Reject punycode labels that decode to a confusable script (Cyrillic/Greek),
-        # even when the label uses only that script, e.g. xn--80ak6aa92e.com.
-        if scripts & {"cyrillic", "greek"}:
-            raise SSRFBlockedError("Punycode homograph hostnames are not allowed.")
-        # Reject control/format characters hidden inside punycode labels.
-        if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
-            raise SSRFBlockedError("Punycode hostnames with hidden Unicode characters are not allowed.")
-    if any(unicodedata.category(ch) == "Mn" and ord(ch) < 0x0300 for ch in label):
-        raise SSRFBlockedError("Hostname contains suspicious combining characters.")
-
-
-def _to_ascii_hostname(hostname: str) -> str:
-    """Normalize a hostname or IP literal to lower-case ASCII, enforcing hostname policy."""
-    try:
-        host = unicodedata.normalize("NFC", hostname).strip().lower()
-    except (TypeError, ValueError) as exc:
-        raise InvalidURLError("The hostname is not valid.") from exc
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
-    host = host.rstrip(".")
-    if not host:
-        raise InvalidURLError("The URL hostname is empty.")
-    if "%" in host or "\\" in host:
-        raise SSRFBlockedError("Hostnames with zone identifiers or backslashes are not allowed.")
-
-    try:
-        literal = ipaddress.ip_address(host)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        if _is_blocked_ip(literal):
-            raise SSRFBlockedError("The target is a private, loopback, link-local or reserved IP address.")
-        return str(literal).lower()
-
-    if host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES):
-        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
-
-    if not host.isascii():
-        for label in host.split("."):
-            if not label:
-                continue
-            if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
-                raise InvalidURLError("The hostname contains hidden or invalid Unicode characters.")
-            _check_label_scripts(label)
-    try:
-        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
-    except UnicodeError as exc:
-        raise InvalidURLError("The hostname is not valid.") from exc
-    for label in ascii_host.split("."):
-        if label.startswith("xn--"):
-            try:
-                decoded = label[4:].encode("ascii").decode("punycode")
-            except UnicodeError as exc:
-                raise InvalidURLError("The hostname contains an invalid punycode label.") from exc
-            _check_label_scripts(unicodedata.normalize("NFC", decoded), decoded_punycode=True)
-        else:
-            _check_label_scripts(label)
-
-    if not ascii_host or len(ascii_host) > 253:
-        raise InvalidURLError("The hostname is empty or too long.")
-    if ascii_host in BLOCKED_HOSTNAMES or ascii_host.endswith(BLOCKED_SUFFIXES):
-        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
-    if "." not in ascii_host:
-        raise SSRFBlockedError("Single-label and local hostnames are not allowed.")
-    labels = ascii_host.split(".")
-    for label in labels:
-        if not _LABEL_RE.fullmatch(label):
-            raise InvalidURLError("The hostname contains an invalid label.")
-    # Block shorthand numeric hosts such as 127.1 or 0177.0.0.1 before any resolver sees them.
-    if labels[-1].isdigit():
-        raise SSRFBlockedError("Hostnames with a numeric top-level label are not allowed.")
-    return ascii_host
-
-
-@dataclass(frozen=True)
-class UrlTarget:
-    original: str
-    normalized: str
-    scheme: str
-    host: str
-    port: int
 
 
 def validate_target(url: str) -> UrlTarget:
@@ -223,47 +64,7 @@ def validate_target(url: str) -> UrlTarget:
 
     Validates URL syntax, scheme, standard port, credentials and hostname without doing DNS.
     """
-    if not isinstance(url, str):
-        raise InvalidURLError("The URL must be a string.")
-    raw = unicodedata.normalize("NFC", url.strip())
-    if not raw:
-        raise InvalidURLError("The URL must not be empty.")
-    if len(raw) > 2048:
-        raise InvalidURLError("The URL is too long (maximum 2048 characters).")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-        raise InvalidURLError("The URL must not contain whitespace or control characters.")
-    if "\\" in raw:
-        raise InvalidURLError("Backslashes are not allowed in URLs.")
-
-    try:
-        parts = urlsplit(raw)
-        hostname = parts.hostname
-        port = parts.port
-    except ValueError as exc:
-        raise InvalidURLError("The URL is not valid.") from exc
-
-    scheme = parts.scheme.lower()
-    if scheme not in ALLOWED_SCHEMES_PORTS:
-        raise InvalidURLError("Only http:// and https:// URLs are allowed.")
-    if not hostname or not parts.netloc:
-        raise InvalidURLError("The URL must include a hostname.")
-    if parts.username is not None or parts.password is not None:
-        raise InvalidURLError("URLs with embedded credentials are not allowed.")
-
-    expected_port = ALLOWED_SCHEMES_PORTS[scheme]
-    if port is None:
-        port = expected_port
-    if port != expected_port:
-        raise SSRFBlockedError(
-            "Only the standard port is allowed for this scheme (80 for http, 443 for https)."
-        )
-
-    ascii_host = _to_ascii_hostname(hostname)
-    host_for_netloc = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
-    path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
-    query = quote(parts.query, safe="=&?/:;+,%@!$'()*-._~[]")
-    normalized = urlunsplit((scheme, host_for_netloc, path, query, ""))
-    return UrlTarget(original=raw, normalized=normalized, scheme=scheme, host=ascii_host, port=port)
+    return validate_url_target(url)
 
 
 def parse_and_validate_url(url: str) -> UrlTarget:

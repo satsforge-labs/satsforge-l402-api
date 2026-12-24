@@ -296,6 +296,9 @@ class Settings(BaseSettings):
         self.l402_secret_key = SecretStr(secret)
 
         if not self.demo_mode:
+            renderer_token = self.renderer_internal_token.get_secret_value().strip()
+            _validate_secret_value(renderer_token, "RENDERER_INTERNAL_TOKEN", allow_placeholder=False)
+            self.renderer_internal_token = SecretStr(renderer_token)
             if self.lightning_provider == "lnbits":
                 if not self.lnbits_url:
                     raise ValueError("LNBITS_URL is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false.")

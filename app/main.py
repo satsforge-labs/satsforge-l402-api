@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import inspect
 import logging
+import math
 import re
 import threading
 import time
@@ -106,6 +107,7 @@ from .http_guards import (
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
     get_client_ip,
+    normalize_network_ip,
 )
 from .page_security import strict_page_csp
 from .pages import (
@@ -134,6 +136,8 @@ FUNNEL_CACHE_TTL_SECONDS = 20.0
 HOT_BACKUP_KEEP = 50
 LEADER_LEASE_TTL_SECONDS = 30.0
 LEADER_HEARTBEAT_INTERVAL_SECONDS = 10.0
+VERIFY_RECEIPT_RATE_LIMIT = 15
+VERIFY_RECEIPT_RATE_WINDOW_SECONDS = 60.0
 
 from .middleware import L402Middleware
 from .models import (
@@ -969,13 +973,16 @@ def create_app(
         summary="Verify a signed execution receipt (free)",
         description=(
             "Checks the HMAC-SHA256 signature, key id status and optional response SHA-256 of an "
-            "X-L402-Receipt token and confirms that the receipt is anchored in the state.db ledger. "
-            "Returns HTTP 400 with a uniform error for tampered, revoked or unknown receipts."
+            "X-L402-Receipt token, reads the cached background integrity state and recomputes the "
+            "HMAC of the indexed ledger row in O(1). Returns HTTP 400 with a uniform error for "
+            "tampered, revoked or unknown receipts and HTTP 429 when the 15/min per-network, "
+            "per-receipt limit is exceeded."
         ),
         response_model=VerifyReceiptResponse,
         responses={
             400: {"description": "Invalid, tampered, revoked or unknown receipt."},
             422: {"description": "Malformed request body."},
+            429: {"description": "Too many verification requests for this network and receipt id."},
             503: {"description": "State database temporarily unavailable."},
         },
     )
@@ -995,9 +1002,35 @@ def create_app(
             str(verified["response_sha256"]), payload.response_sha256
         ):
             return invalid
+        client_ip = get_client_ip(
+            request.scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
+        )
+        network = normalize_network_ip(client_ip) or client_ip
+        receipt_id = str(verified["receipt_id"])
         try:
+            rate_result = await asyncio.to_thread(
+                request.app.state.store.check_rate_limit,
+                f"verify_receipt:{network}:{receipt_id}",
+                limit=VERIFY_RECEIPT_RATE_LIMIT,
+                window_seconds=VERIFY_RECEIPT_RATE_WINDOW_SECONDS,
+            )
+            if not rate_result.allowed:
+                retry_after = max(1, math.ceil(rate_result.retry_after_seconds))
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "rate_limit_exceeded",
+                        "message": "Too many receipt verification requests. Retry later.",
+                        "retry_after_seconds": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
             record = await asyncio.to_thread(
-                request.app.state.store.receipt_lookup, str(verified["receipt_id"])
+                request.app.state.store.receipt_lookup, receipt_id
             )
         except StateStoreError as exc:
             logger.error("Receipt lookup failed: %s", exc)

@@ -44,8 +44,14 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx
-from dotenv import load_dotenv
 from pydantic import ValidationError
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    # The minimal MCP-only image installs just mcp and httpx.
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
 
 from app.bolt11 import (
     SessionSpendTracker,
@@ -54,9 +60,10 @@ from app.bolt11 import (
     parse_bolt11_amount_sats,
     verify_bech32,
 )
+
 from app.catalog import ENDPOINTS_BY_PATH
 from app.errors import AppError
-from app.request_validation import prevalidate_paid_payload
+from app.input_policy import prevalidate_paid_payload
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -556,8 +563,14 @@ class L402Client:
                 f"Input rejected before any payment was attempted ({location}: {first.get('type', 'invalid')})."
             ) from exc
         except AppError as exc:
+            validation_type = exc.details.get("validation_type")
+            if isinstance(validation_type, str) and validation_type:
+                location = str(exc.details.get("loc") or "input")
+                detail = f"{location}: {validation_type}"
+            else:
+                detail = f"{exc.error_code}: {exc.message}"
             raise InvalidInputError(
-                f"Input rejected before any payment was attempted ({exc.error_code}: {exc.message})."
+                f"Input rejected before any payment was attempted ({detail})."
             ) from exc
 
     async def post_paid(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:

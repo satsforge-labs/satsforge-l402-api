@@ -1,0 +1,482 @@
+"""Shared target, selector and paid-input policy for the API and MCP client.
+
+This module uses only the standard library plus app.catalog and app.errors so the
+minimal MCP image can run the same validation code as the production API.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
+
+from .catalog import MAX_SELECTOR_KEYS, MAX_SELECTORS_PER_KEY, TOPUP_AMOUNTS
+from .errors import AppError, InvalidDomainError, InvalidURLError, SSRFBlockedError
+
+ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
+NAT64_WELL_KNOWN_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+NAT64_LOCAL_USE_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+    }
+)
+BLOCKED_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+    ".home",
+    ".intranet",
+    ".corp",
+)
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MAX_SELECTOR_LENGTH = 200
+MAX_SELECTOR_SEGMENTS = 6
+MAX_ATTRIBUTE_BRACKETS = 3
+
+
+def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True unless the address is a normal, globally routable unicast address."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        # NAT64 translates IPv4 destinations, including private ones, inside IPv6 space.
+        # RFC 6052 well-known and RFC 8215 local-use prefixes are never valid outbound targets.
+        if ip in NAT64_WELL_KNOWN_NETWORK or ip in NAT64_LOCAL_USE_NETWORK:
+            return True
+        mapped = ip.ipv4_mapped
+        if mapped is not None:
+            return is_blocked_ip(mapped)
+        # 6to4 and Teredo can tunnel private IPv4 addresses inside a global-looking IPv6 address.
+        if ip.sixtofour is not None or ip.teredo is not None:
+            return True
+        if getattr(ip, "is_site_local", False):
+            return True
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_private
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    return not ip.is_global
+
+
+# Backward-compatible private alias used by app.security.
+_is_blocked_ip = is_blocked_ip
+
+
+def is_ip_blocked(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Public helper: return True if value is not a public unicast IP address."""
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        return True
+    return is_blocked_ip(ip)
+
+
+_SCRIPT_RANGES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
+    ("latin", ((0x0041, 0x024F), (0x1E00, 0x1EFF))),
+    ("greek", ((0x0370, 0x03FF), (0x1F00, 0x1FFF))),
+    ("cyrillic", ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))),
+    ("hebrew", ((0x0590, 0x05FF),)),
+    ("arabic", ((0x0600, 0x06FF), (0x0750, 0x077F))),
+    ("han", ((0x4E00, 0x9FFF), (0x3400, 0x4DBF))),
+    ("kana", ((0x3040, 0x30FF),)),
+    ("hangul", ((0xAC00, 0xD7AF),)),
+)
+_CONFUSABLE_SCRIPTS = frozenset({"latin", "greek", "cyrillic"})
+
+
+def _script_of(ch: str) -> str | None:
+    code = ord(ch)
+    if code < 0x80:
+        return "latin" if ch.isalpha() else None
+    for name, ranges in _SCRIPT_RANGES:
+        if any(start <= code <= end for start, end in ranges):
+            return name
+    return None
+
+
+def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
+    scripts = {script for ch in label if (script := _script_of(ch)) is not None}
+    if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
+        raise SSRFBlockedError("Mixed-script (homograph) hostnames are not allowed.")
+    if decoded_punycode:
+        # Reject punycode labels that decode to a confusable script (Cyrillic/Greek),
+        # even when the label uses only that script, e.g. xn--80ak6aa92e.com.
+        if scripts & {"cyrillic", "greek"}:
+            raise SSRFBlockedError("Punycode homograph hostnames are not allowed.")
+        # Reject control/format characters hidden inside punycode labels.
+        if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
+            raise SSRFBlockedError("Punycode hostnames with hidden Unicode characters are not allowed.")
+    if any(unicodedata.category(ch) == "Mn" and ord(ch) < 0x0300 for ch in label):
+        raise SSRFBlockedError("Hostname contains suspicious combining characters.")
+
+
+def _to_ascii_hostname(hostname: str) -> str:
+    """Normalize a hostname or IP literal to lower-case ASCII, enforcing hostname policy."""
+    try:
+        host = unicodedata.normalize("NFC", hostname).strip().lower()
+    except (TypeError, ValueError) as exc:
+        raise InvalidURLError("The hostname is not valid.") from exc
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    host = host.rstrip(".")
+    if not host:
+        raise InvalidURLError("The URL hostname is empty.")
+    if "%" in host or "\\" in host:
+        raise SSRFBlockedError("Hostnames with zone identifiers or backslashes are not allowed.")
+
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if is_blocked_ip(literal):
+            raise SSRFBlockedError("The target is a private, loopback, link-local or reserved IP address.")
+        return str(literal).lower()
+
+    if host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
+
+    if not host.isascii():
+        for label in host.split("."):
+            if not label:
+                continue
+            if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
+                raise InvalidURLError("The hostname contains hidden or invalid Unicode characters.")
+            _check_label_scripts(label)
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise InvalidURLError("The hostname is not valid.") from exc
+    for label in ascii_host.split("."):
+        if label.startswith("xn--"):
+            try:
+                decoded = label[4:].encode("ascii").decode("punycode")
+            except UnicodeError as exc:
+                raise InvalidURLError("The hostname contains an invalid punycode label.") from exc
+            _check_label_scripts(unicodedata.normalize("NFC", decoded), decoded_punycode=True)
+        else:
+            _check_label_scripts(label)
+
+    if not ascii_host or len(ascii_host) > 253:
+        raise InvalidURLError("The hostname is empty or too long.")
+    if ascii_host in BLOCKED_HOSTNAMES or ascii_host.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal hostnames are not allowed.")
+    if "." not in ascii_host:
+        raise SSRFBlockedError("Single-label and local hostnames are not allowed.")
+    labels = ascii_host.split(".")
+    for label in labels:
+        if not _LABEL_RE.fullmatch(label):
+            raise InvalidURLError("The hostname contains an invalid label.")
+    # Block shorthand numeric hosts such as 127.1 or 0177.0.0.1 before any resolver sees them.
+    if labels[-1].isdigit():
+        raise SSRFBlockedError("Hostnames with a numeric top-level label are not allowed.")
+    return ascii_host
+
+
+@dataclass(frozen=True)
+class TargetURL:
+    original: str
+    normalized: str
+    scheme: str
+    host: str
+    port: int
+
+
+def validate_url_target(url: str) -> TargetURL:
+    """Canonical outbound URL policy shared by fetchers, search, browser guard and MCP."""
+    if not isinstance(url, str):
+        raise InvalidURLError("The URL must be a string.")
+    raw = unicodedata.normalize("NFC", url.strip())
+    if not raw:
+        raise InvalidURLError("The URL must not be empty.")
+    if len(raw) > 2048:
+        raise InvalidURLError("The URL is too long (maximum 2048 characters).")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise InvalidURLError("The URL must not contain whitespace or control characters.")
+    if "\\" in raw:
+        raise InvalidURLError("Backslashes are not allowed in URLs.")
+
+    try:
+        parts = urlsplit(raw)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidURLError("The URL is not valid.") from exc
+
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES_PORTS:
+        raise InvalidURLError("Only http:// and https:// URLs are allowed.")
+    if not hostname or not parts.netloc:
+        raise InvalidURLError("The URL must include a hostname.")
+    if parts.username is not None or parts.password is not None:
+        raise InvalidURLError("URLs with embedded credentials are not allowed.")
+
+    expected_port = ALLOWED_SCHEMES_PORTS[scheme]
+    if port is None:
+        port = expected_port
+    if port != expected_port:
+        raise SSRFBlockedError(
+            "Only the standard port is allowed for this scheme (80 for http, 443 for https)."
+        )
+
+    ascii_host = _to_ascii_hostname(hostname)
+    host_for_netloc = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
+    path = quote(parts.path or "/", safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="=&?/:;+,%@!$'()*-._~[]")
+    normalized = urlunsplit((scheme, host_for_netloc, path, query, ""))
+    return TargetURL(original=raw, normalized=normalized, scheme=scheme, host=ascii_host, port=port)
+
+
+def validate_domain_target(raw: str) -> tuple[str, str]:
+    """Validate a bare domain name. Returns (display_name, ascii_idna_name)."""
+    if not isinstance(raw, str):
+        raise InvalidDomainError("The domain must be a string.")
+    display = unicodedata.normalize("NFC", raw).strip().lower()
+    while display.endswith("."):
+        display = display[:-1]
+    if not display:
+        raise InvalidDomainError("The domain must not be empty.")
+    if len(display) > 253:
+        raise InvalidDomainError("The domain is too long (maximum 253 characters).")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in display):
+        raise InvalidDomainError("The domain must not contain whitespace or control characters.")
+    if any(unicodedata.category(ch) == "Cf" for ch in display):
+        raise InvalidDomainError("The domain must not contain hidden Unicode characters.")
+    if "://" in display or any(ch in display for ch in ("/", "@", ":", "\\", "%")):
+        raise InvalidDomainError(
+            "Enter a bare domain name like example.com (no scheme, path, port or credentials)."
+        )
+
+    try:
+        literal = ipaddress.ip_address(display)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        raise InvalidDomainError("IP addresses are not accepted; provide a domain name.")
+
+    if display in BLOCKED_HOSTNAMES or display.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal domains are not allowed.")
+    if "." not in display:
+        raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
+
+    try:
+        ascii_preview = display.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise InvalidDomainError("The domain name is not valid.") from exc
+    preview_labels = ascii_preview.split(".")
+    if all(label.isdigit() for label in preview_labels) or preview_labels[-1].isdigit():
+        raise InvalidDomainError("IP addresses and numeric-only hostnames are not accepted; provide a domain name.")
+    try:
+        # Always apply the same hostname policy as validate_url_target(), including for
+        # already-ASCII labels such as xn--... punycode homographs.
+        ascii_domain = _to_ascii_hostname(display)
+    except SSRFBlockedError:
+        raise
+    except InvalidURLError as exc:
+        raise InvalidDomainError(str(exc)) from exc
+    if not ascii_domain or len(ascii_domain) > 253:
+        raise InvalidDomainError("The domain is too long (maximum 253 characters).")
+    if ascii_domain in BLOCKED_HOSTNAMES or ascii_domain.endswith(BLOCKED_SUFFIXES):
+        raise SSRFBlockedError("Local and internal domains are not allowed.")
+    if "." not in ascii_domain:
+        raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
+
+    labels = ascii_domain.split(".")
+    if any(not _LABEL_RE.fullmatch(label) for label in labels):
+        raise InvalidDomainError("The domain name contains an invalid label.")
+    if all(label.isdigit() for label in labels) or labels[-1].isdigit():
+        raise InvalidDomainError("IP addresses and numeric-only hostnames are not accepted; provide a domain name.")
+    return display, ascii_domain
+
+
+def reject_control_chars(value: str, label: str) -> None:
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain null bytes.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} must not contain control characters.")
+    if any(0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069 for ch in value):
+        raise ValueError(f"{label} must not contain Unicode bidi control characters.")
+
+
+def selector_segment_count(selector: str) -> int:
+    """Count segment starts separated by whitespace, combinators or comma lists."""
+    segments = 0
+    in_segment = False
+    square_depth = 0
+    for char in selector:
+        if char == "[":
+            square_depth += 1
+        elif char == "]" and square_depth > 0:
+            square_depth -= 1
+        if square_depth == 0 and (char.isspace() or char in ">+~,"):
+            in_segment = False
+            continue
+        if not in_segment:
+            segments += 1
+            in_segment = True
+    return segments
+
+
+def _balanced_delimiters(selector: str) -> bool:
+    stack: list[str] = []
+    quote_char: str | None = None
+    escaped = False
+    pairs = {")": "(", "]": "["}
+    for char in selector:
+        if quote_char is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote_char:
+                quote_char = None
+            continue
+        if char in ('"', "'"):
+            quote_char = char
+        elif char in "([":
+            stack.append(char)
+        elif char in ")]":
+            if not stack or stack.pop() != pairs[char]:
+                return False
+    return quote_char is None and not stack
+
+
+def validate_css_selector_rules(selector: str, key: str) -> str:
+    """Apply the shared selector policy. CSS syntax itself is checked by the API model."""
+    if not isinstance(selector, str):
+        raise ValueError(f"Selector for '{key}' must be a string.")
+    cleaned = selector.strip()
+    if not cleaned:
+        raise ValueError(f"Selector for '{key}' must not be empty.")
+    if len(cleaned) > MAX_SELECTOR_LENGTH:
+        raise ValueError(
+            f"Selector for '{key}' is too long (maximum {MAX_SELECTOR_LENGTH} characters)."
+        )
+    reject_control_chars(cleaned, f"Selector for '{key}'")
+    if selector_segment_count(cleaned) > MAX_SELECTOR_SEGMENTS:
+        raise ValueError(
+            f"Selector for '{key}' has too many combinator segments (maximum {MAX_SELECTOR_SEGMENTS})."
+        )
+    if cleaned.count("[") > MAX_ATTRIBUTE_BRACKETS:
+        raise ValueError(
+            f"Selector for '{key}' has too many attribute selectors (maximum {MAX_ATTRIBUTE_BRACKETS})."
+        )
+    lowered = cleaned.lower().replace(" ", "")
+    if lowered.count(":has(") > 1 or lowered.count(":not(") > 1:
+        raise ValueError(f"Selector for '{key}' must not use nested :has() or :not() pseudo-selectors.")
+    if not _balanced_delimiters(cleaned):
+        raise ValueError(f"Selector for '{key}' is not a valid CSS selector.")
+    return cleaned
+
+
+def validate_render_selectors(selectors: Any) -> None:
+    if selectors is None:
+        return
+    if not isinstance(selectors, dict) or len(selectors) > MAX_SELECTOR_KEYS:
+        raise AppError(f"selectors must be an object with at most {MAX_SELECTOR_KEYS} keys.")
+    for key, value in selectors.items():
+        if not isinstance(key, str) or not SELECTOR_KEY_RE.fullmatch(key):
+            raise AppError(
+                "Selector keys must be 1-64 characters: letters, digits, '_', '-' or '.'."
+            )
+        if isinstance(value, list):
+            values = value
+        else:
+            values = [value]
+        if not values or len(values) > MAX_SELECTORS_PER_KEY or not all(
+            isinstance(item, str) for item in values
+        ):
+            raise AppError(
+                f"each selector must be a string or a list of at most {MAX_SELECTORS_PER_KEY} strings."
+            )
+        for item in values:
+            try:
+                validate_css_selector_rules(item, key)
+            except ValueError as exc:
+                raise AppError(str(exc)) from exc
+
+
+def _require_clean_text(value: str, label: str) -> None:
+    try:
+        reject_control_chars(value, label)
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+
+
+def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
+    """Validate an already-parsed JSON payload before the MCP client attempts payment."""
+    if not isinstance(payload, dict):
+        raise AppError("Request body must be a JSON object.")
+    field = str(getattr(spec, "input_field", ""))
+    if field == "url":
+        if set(payload) != {"url"}:
+            raise AppError("The request must contain only the url field.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+    elif field == "domain":
+        if set(payload) != {"domain"}:
+            raise AppError("The request must contain only the domain field.")
+        domain = payload.get("domain")
+        if not isinstance(domain, str):
+            raise AppError("domain must be a string.")
+        _require_clean_text(domain, "The domain")
+        validate_domain_target(domain.strip())
+    elif field == "render":
+        if not set(payload) <= {"url", "selectors"} or "url" not in payload:
+            raise AppError("The request needs url and may contain selectors.")
+        url = payload["url"]
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        validate_render_selectors(payload.get("selectors"))
+    elif field == "search":
+        if not set(payload) <= {"query", "max_results"} or "query" not in payload:
+            raise AppError("The request needs query and may contain max_results.")
+        query = payload.get("query")
+        if not isinstance(query, str):
+            raise AppError("query must be a string.")
+        query = query.strip()
+        _require_clean_text(query, "The query")
+        if not 1 <= len(query) <= 200:
+            raise AppError(
+                "query must be 1-200 printable characters.",
+                details={"loc": "query", "validation_type": "string_too_long"},
+            )
+        max_results = payload.get("max_results", 5)
+        if (
+            isinstance(max_results, bool)
+            or not isinstance(max_results, int)
+            or not 1 <= max_results <= 10
+        ):
+            raise AppError("max_results must be an integer from 1 to 10.")
+    elif field == "amount_sats":
+        if set(payload) != {"amount_sats"}:
+            raise AppError("The request must contain only the amount_sats field.")
+        amount_sats = payload.get("amount_sats")
+        if (
+            isinstance(amount_sats, bool)
+            or not isinstance(amount_sats, int)
+            or amount_sats not in TOPUP_AMOUNTS
+        ):
+            allowed = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
+            raise AppError(f"amount_sats must be one of {allowed}.")

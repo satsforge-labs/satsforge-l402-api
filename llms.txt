@@ -60,7 +60,9 @@ Invoice creation is capped at 3 open invoices per client network (IPv4 /24, IPv6
 Unpaid entries also have coarse prefix caps of 12 open and 30 new invoices per hour (IPv4 /16, IPv6 /32),
 while paying networks and tokens skip those prefix caps;
 new pending invoices also use a global token bucket (default burst 60, sustained 120/hour; HTTP 429 above a limit)
-that reserves 20% for networks or tokens with settled payments and sends a webhook alert at 80% use. An open invoice for the same exact client IP (IPv4 /32, IPv6 /64), endpoint and amount is reused without
+with 20% held as a hard floor for paying networks and verified settled token holders (`INVOICE_PAYING_RESERVE_PERCENT`).
+Unauthenticated 0-sat callers can never spend that reserved slice and only cryptographically verified tokens can claim
+token-holder status; a webhook alert fires at 80% use. An open invoice for the same exact client IP (IPv4 /32, IPv6 /64), endpoint and amount is reused without
 consuming a token. A slow invoice call gets a 20-second total budget, and HTTP 402 is never returned unless the challenge was stored. `GET /topup/status` resolves known payment hashes in SQLite first (404 for unknown), shares a SQLite-backed cache and lookup lock across workers, rate-limits 15/min per (network, payment_hash), writes no per-poll metric row, and returns HTTP 503 with `Retry-After` to waiting polls if the lookup leader is cancelled. `/topup` and `/playground` poll every 8 seconds with capped exponential backoff on 429/5xx and stop on paid, 404 or page change; static GET pages use a separate 600/min read bucket. At most 2 requests per prepaid macaroon run concurrently across workers via SQLite `prepaid_holds`; a concurrent duplicate of a
 single-use token gets HTTP 401. After 3
 consecutive NWC invoice failures a 60-second breaker returns HTTP 503 + `Retry-After: 30` for new invoices while
@@ -73,9 +75,11 @@ calls) returns `X-L402-Receipt: <base64url(payload)>.<base64url(hmac-sha256)>`. 
 `receipt_id` (16 hex), `endpoint`, `target_sha256` (SHA-256 of the normalized target/query, never the raw URL),
 `response_sha256` (SHA-256 of the exact response bytes), `sats_charged`, `ts` (Unix seconds) and `kid` (8-hex key id).
 Verify a receipt for free with `POST /v1/verify-receipt` and body `{"receipt": "<token>"}` (optional
-`"response_sha256": "<64-hex>"`). Success returns `{"valid": true, "receipt_id": "...", "endpoint": "...",
-"sats_charged": 15, "ts": 1798061671, "ledger_anchored": true}`; tampered, revoked or unknown receipts return
-HTTP 400 with `{"error": "invalid_receipt", "message": "..."}`. Receipts expose hashes only, never IPs, macaroons
+`"response_sha256": "<64-hex>"`). Verification reads the cached background integrity state and recomputes the HMAC of
+the indexed receipt ledger row in O(1) without a full chain scan, rate-limits 15 requests/minute per (network, receipt_id)
+with HTTP 429, and returns HTTP 400 with `{"error": "invalid_receipt", "message": "..."}` for tampered, revoked or
+unknown receipts. Success returns `{"valid": true, "receipt_id": "...", "endpoint": "...",
+"sats_charged": 15, "ts": 1798061671, "ledger_anchored": true}`. Receipts expose hashes only, never IPs, macaroons
 or preimages, and are anchored in `state.db` (`receipts` plus `ledger_events.receipt_id`) in the same transaction as
 the charge. `L402_PREVIOUS_SECRET_KEYS` verify during rotation and `L402_REVOKED_KEY_IDS` are rejected.
 
@@ -96,8 +100,8 @@ null-byte/control-character rejection and fuzzing cooldown apply. HTTP 429/503 J
 Every client network gets 5 free light calls (metadata, Markdown, search, DNS/TLS) per 24 hours. IPv4 networks are
 grouped by /24, IPv6 by /48; `/v1/render-extract` is always paid. Global caps: 250 free calls per 24 hours,
 50 free web searches per 24 hours and 3 free calls per hour per target domain. Identical (endpoint, target)
-fingerprints are capped at 5 per minute and enter a global 300-second cooldown across /24 boundaries; more than 10 schema errors (400/405/422) per network in 60 seconds
-trigger an escalating HTTP 429 cooldown. Empty User-Agent or scripting agents (`curl/`, `python-requests/`,
+fingerprints are capped at 5 per minute and enter a global 300-second cooldown across /24 boundaries; more than 10 schema errors (400/405/422) from one client IP (IPv4 /32, IPv6 /64) in 60 seconds
+trigger an escalating HTTP 429 cooldown, with a much higher coarse /24 or /48 brake only for real floods. Empty User-Agent or scripting agents (`curl/`, `python-requests/`,
 `go-http-client/`, `wget/`) skip the free tier and get HTTP 402. Free responses include `X-Free-Calls-Remaining`,
 `X-Free-Calls-Limit` and `X-Free-Calls-Reset`; calls four and five send `X-L402-Topup-Hint`. Response bodies stay
 free of billing footers. Free web searches use DuckDuckGo only. Invalid input and failed upstream calls do not
@@ -164,7 +168,9 @@ parser, session spend cap and `CLIENT_VERSION` matching `app.__version__`): `dom
 - Web search in auto mode tries Tavily, Brave, DuckDuckGo Lite, then DuckDuckGo HTML; Tavily and Brave need API keys
   and are skipped on the free tier. Titles and snippets are sanitized before truncation. With no keys, search depends
   on DuckDuckGo and can fail with HTTP 502 `search_upstream_failed` without charge. More than 5 upstream 502/504
-  failures from one network in 10 minutes trigger an HTTP 429 cooldown (15 s up to 300 s).
+  failures from one client IP (IPv4 /32, IPv6 /64) in 10 minutes trigger an HTTP 429 cooldown (15 s up to 300 s); only
+  failures after a valid free-tier quota or paid auth check count, `GET /topup`, `POST /v1/topup` and `GET /topup/status`
+  are excluded from failure cooldowns, and a much higher coarse /24 or /48 brake only applies to real floods.
 - Only public http/https URLs on ports 80/443 are fetched; every redirect is re-validated (max 3 hops) and DNS is
   pinned; NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) are blocked; compression ratios above 20:1 are rejected. DNS/TLS audits use one shared 12-second DNS/TLS deadline. HTML parsing runs in a bounded process pool (2 workers, 4.0 s
   deadline, 300 s lifetime CPU backstop, 3.5 s per-task ITIMER_PROF timer, 1.5 MB input; fetch and render downloads abort at 1,500,000 bytes). Extracted Markdown and metadata apply NFKC normalization, collapse whitespace, strip Markdown heading/quote/list prefixes, then strip

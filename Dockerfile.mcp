@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+
+# Minimal MCP stdio image for directory inspection and local MCP clients.
+# The production API and renderer images stay in Dockerfile.
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS mcp
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net
+
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --no-create-home --home-dir /app --shell /usr/sbin/nologin app \
+    && mkdir -p /app \
+    && chown -R app:app /app
+
+WORKDIR /app
+
+# Only the MCP client dependencies are needed; the API stack stays out of this image.
+RUN pip install --no-cache-dir mcp==2.4.0 httpx==0.29.0 \
+    && find /usr/local/lib/python3.14/site-packages -type d -name "__pycache__" -prune -exec rm -rf {} +
+
+COPY --chown=root:root mcp_server.py /app/mcp_server.py
+COPY --chown=root:root app/bolt11.py /app/app/bolt11.py
+COPY --chown=root:root app/catalog.py /app/app/catalog.py
+COPY --chown=root:root app/errors.py /app/app/errors.py
+COPY --chown=root:root app/input_policy.py /app/app/input_policy.py
+COPY --chown=root:root pyproject.toml /app/pyproject.toml
+
+USER 10001:10001
+
+CMD ["python", "mcp_server.py"]

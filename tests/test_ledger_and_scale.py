@@ -30,6 +30,7 @@ import app.cli as cli
 import app.main as main_module
 import app.seccomp as seccomp_module
 import app.state_store as state_store_module
+import app.state_store_integrity as state_store_integrity_module
 from app.alerts import AlertNotifier
 from app.catalog import ENDPOINTS_BY_PATH, HERO_TOPUP_SATS, TOPUP_AMOUNTS, TOPUP_SPEC
 from app.config import Settings
@@ -239,13 +240,13 @@ def test_hmac_legacy_incremental_and_direct_deletion_detection(
 
     # Incremental verification after one append must not run the full chain scan.
     calls = {"full": 0}
-    original_verify = state_store_module.verify_chain_in_connection
+    original_verify = state_store_integrity_module.verify_chain_in_connection
 
     def counting_verify(*args: Any, **kwargs: Any) -> Any:
         calls["full"] += 1
         return original_verify(*args, **kwargs)
 
-    monkeypatch.setattr(state_store_module, "verify_chain_in_connection", counting_verify)
+    monkeypatch.setattr(state_store_integrity_module, "verify_chain_in_connection", counting_verify)
     assert store.reserve_token(
         payment_id="pay-3",
         payment_hash="0" * 63 + "3",
@@ -260,7 +261,7 @@ def test_hmac_legacy_incremental_and_direct_deletion_detection(
     revision = json.loads(conn.execute("SELECT value FROM meta WHERE key = ?", (REVISION_META_KEY,)).fetchone()[0])
     assert revision["max_id"] == 3 and revision["row_count"] == 3
     conn.close()
-    monkeypatch.setattr(state_store_module, "verify_chain_in_connection", original_verify)
+    monkeypatch.setattr(state_store_integrity_module, "verify_chain_in_connection", original_verify)
 
     # A direct tail deletion is detected immediately from ledger_revision, even
     # when an attacker first removes the integrity triggers.
@@ -333,7 +334,7 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
         provider="demo",
     ) == "reserved"
     assert store.settle_token("snap-1") is not None
-    original_verify_snapshot = state_store_module.verify_database_snapshot
+    original_verify_snapshot = state_store_integrity_module.verify_database_snapshot
     injected = {"done": False}
 
     def concurrent_writer_snapshot(conn_arg: sqlite3.Connection, ledger_key: Any) -> Any:
@@ -350,7 +351,7 @@ def test_verify_audit_chain_reads_one_snapshot_during_concurrent_write(
             assert second_store.settle_token("snap-2") is not None
         return original_verify_snapshot(conn_arg, ledger_key)
 
-    monkeypatch.setattr(state_store_module, "verify_database_snapshot", concurrent_writer_snapshot)
+    monkeypatch.setattr(state_store_integrity_module, "verify_database_snapshot", concurrent_writer_snapshot)
     events: list[tuple[str, str, dict[str, Any]]] = []
     store._alert_callback = lambda e, m, d: events.append((e, m, d))
     assert store.verify_audit_chain() is True

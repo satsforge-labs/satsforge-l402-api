@@ -414,6 +414,7 @@ def make_prod_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "lightning_provider": "lnbits",
         "lnbits_url": "https://lnbits.example.test",
         "lnbits_invoice_key": SecretStr("lnbits-invoice-key-for-tests"),
+        "renderer_internal_token": SecretStr("renderer-test-token-" + "r" * 32),
     }
     values.update(overrides)
     return make_settings(tmp_path, **values)

@@ -136,23 +136,3 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         _check_semantics(spec, TopupRequest.model_validate_json(body))
         return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
-
-
-def prevalidate_paid_payload(spec: EndpointSpec, payload: Any) -> None:
-    """Validate an already-parsed JSON payload (used by the MCP client before paying)."""
-    if spec.input_field == "url":
-        _check_semantics(spec, UrlRequest.model_validate(payload))
-        return
-    if spec.input_field == "domain":
-        _check_semantics(spec, DomainRequest.model_validate(payload))
-        return
-    if spec.input_field == "render":
-        _check_semantics(spec, RenderExtractRequest.model_validate(payload))
-        return
-    if spec.input_field == "search":
-        _check_semantics(spec, WebSearchRequest.model_validate(payload))
-        return
-    if spec.input_field == "amount_sats":
-        _check_semantics(spec, TopupRequest.model_validate(payload))
-        return
-    raise ValueError(f"Endpoint {spec.path} has no request validator.")

@@ -451,8 +451,8 @@ def test_item8_upstream_502_504_cooldown_and_http_429(tmp_path: Path) -> None:
     for _ in range(10):
         store.record_upstream_failure("203.0.113.5")
     assert store.upstream_failure_cooldown("203.0.113.5") == 300
-    # Same /24 shares the bucket; another network is unaffected.
-    assert store.upstream_failure_cooldown("203.0.113.200") == 300
+    # Cooldowns are per exact client; /24 neighbors and other networks are unaffected.
+    assert store.upstream_failure_cooldown("203.0.113.200") == 0
     assert store.upstream_failure_cooldown("198.51.100.5") == 0
     store.close()
 

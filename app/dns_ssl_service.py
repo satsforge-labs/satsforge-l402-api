@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import math
-import re
 import ssl
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -20,86 +17,18 @@ import dns.resolver
 from cryptography import x509
 from cryptography.x509.oid import ExtensionOID, NameOID
 
-from .errors import HostResolutionError, InvalidDomainError, InvalidURLError, SSRFBlockedError, UpstreamTimeoutError
-from .security import (
-    BLOCKED_HOSTNAMES,
-    BLOCKED_SUFFIXES,
-    SafeResolver,
-    _to_ascii_hostname,
-    is_ip_blocked,
-)
+from .errors import HostResolutionError, SSRFBlockedError, UpstreamTimeoutError
+from .input_policy import validate_domain_target
+from .security import SafeResolver, is_ip_blocked
 
 logger = logging.getLogger(__name__)
 
-_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _VALID_DMARC_POLICIES = frozenset({"none", "quarantine", "reject"})
-
-
-# ---------------------------------------------------------------------------
-# Domain validation and DNS
-# ---------------------------------------------------------------------------
 
 
 def validate_domain(raw: str) -> tuple[str, str]:
     """Validate a bare domain name. Returns (display_name, ascii_idna_name)."""
-    if not isinstance(raw, str):
-        raise InvalidDomainError("The domain must be a string.")
-    display = unicodedata.normalize("NFC", raw).strip().lower()
-    while display.endswith("."):
-        display = display[:-1]
-    if not display:
-        raise InvalidDomainError("The domain must not be empty.")
-    if len(display) > 253:
-        raise InvalidDomainError("The domain is too long (maximum 253 characters).")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in display):
-        raise InvalidDomainError("The domain must not contain whitespace or control characters.")
-    if any(unicodedata.category(ch) == "Cf" for ch in display):
-        raise InvalidDomainError("The domain must not contain hidden Unicode characters.")
-    if "://" in display or any(ch in display for ch in ("/", "@", ":", "\\", "%")):
-        raise InvalidDomainError(
-            "Enter a bare domain name like example.com (no scheme, path, port or credentials)."
-        )
-
-    try:
-        literal = ipaddress.ip_address(display)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        raise InvalidDomainError("IP addresses are not accepted; provide a domain name.")
-
-    if display in BLOCKED_HOSTNAMES or display.endswith(BLOCKED_SUFFIXES):
-        raise SSRFBlockedError("Local and internal domains are not allowed.")
-    if "." not in display:
-        raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
-
-    try:
-        ascii_preview = display.encode("idna").decode("ascii").lower().rstrip(".")
-    except UnicodeError as exc:
-        raise InvalidDomainError("The domain name is not valid.") from exc
-    preview_labels = ascii_preview.split(".")
-    if all(label.isdigit() for label in preview_labels) or preview_labels[-1].isdigit():
-        raise InvalidDomainError("IP addresses and numeric-only hostnames are not accepted; provide a domain name.")
-    try:
-        # Always apply the same hostname policy as validate_target(), including for
-        # already-ASCII labels such as xn--... punycode homographs.
-        ascii_domain = _to_ascii_hostname(display)
-    except SSRFBlockedError:
-        raise
-    except InvalidURLError as exc:
-        raise InvalidDomainError(str(exc)) from exc
-    if not ascii_domain or len(ascii_domain) > 253:
-        raise InvalidDomainError("The domain is too long (maximum 253 characters).")
-    if ascii_domain in BLOCKED_HOSTNAMES or ascii_domain.endswith(BLOCKED_SUFFIXES):
-        raise SSRFBlockedError("Local and internal domains are not allowed.")
-    if "." not in ascii_domain:
-        raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
-
-    labels = ascii_domain.split(".")
-    if any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
-        raise InvalidDomainError("The domain name contains an invalid label.")
-    if all(label.isdigit() for label in labels) or labels[-1].isdigit():
-        raise InvalidDomainError("IP addresses and numeric-only hostnames are not accepted; provide a domain name.")
-    return display, ascii_domain
+    return validate_domain_target(raw)
 
 
 @dataclass

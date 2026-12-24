@@ -432,6 +432,20 @@ STATIC_READ_PATHS = frozenset(
 )
 READ_RATE_LIMIT_REQUESTS = 600
 
+# Top-up endpoints must stay reachable for paying clients even when upstream errors
+# have triggered a failure cooldown for their IP or network.
+TOPUP_FAILURE_COOLDOWN_PATHS = frozenset({"/topup", "/v1/topup", "/topup/status"})
+
+
+def is_topup_failure_cooldown_exempt(method: str, path: str) -> bool:
+    """Return True for GET/HEAD /topup, POST /v1/topup and GET/HEAD /topup/status."""
+    verb = str(method or "").upper()
+    if path == "/v1/topup":
+        return verb == "POST"
+    if path in TOPUP_FAILURE_COOLDOWN_PATHS:
+        return verb in ("GET", "HEAD")
+    return False
+
 
 class SqliteRateLimiter:
     """Shared sliding-window limiter backed by the SQLite WAL state store.
@@ -545,13 +559,26 @@ class RateLimitMiddleware:
             trusted_proxy_hops=self._trusted_proxy_hops,
             trusted_proxy_ips=self._trusted_proxy_ips,
         )
+        cooldown_ip = client_ip
+        if ":" in client_ip:
+            # Cooldowns use the exact client: IPv4 /32 or IPv6 /64, not the /24 or /48
+            # quota bucket, so one noisy client cannot lock its neighbors.
+            cooldown_ip = get_client_ip(
+                scope,
+                self._trust_proxy_headers,
+                trusted_proxy_header=self._trusted_proxy_header,
+                trusted_proxy_hops=self._trusted_proxy_hops,
+                trusted_proxy_ips=self._trusted_proxy_ips,
+                ipv6_prefix=64,
+            )
+        topup_exempt = is_topup_failure_cooldown_exempt(method, path)
         headers_in = Headers(scope=scope)
         failure_token = l402_failure_token_id(headers_in.get("authorization"))
         try:
             if self._store is not None:
-                cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, client_ip)
+                cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, cooldown_ip)
                 if cooldown > 0:
-                    # Blocked requests do not extend the cooldown, so one actor cannot lock a /24 forever.
+                    # Blocked requests do not extend the cooldown, so one actor cannot lock a client forever.
                     retry_after = max(1, int(cooldown))
                     await _send_json(
                         scope,
@@ -566,26 +593,27 @@ class RateLimitMiddleware:
                         headers={"Retry-After": str(retry_after)},
                     )
                     return
-                failure_cooldown = await asyncio.to_thread(
-                    self._store.upstream_failure_cooldown, client_ip, token_id=failure_token
-                )
-                if failure_cooldown > 0:
-                    # Uncharged upstream failures must not become a free stress test for Chromium
-                    # or search providers. Blocked requests do not extend the cooldown.
-                    retry_after = max(1, int(failure_cooldown))
-                    await _send_json(
-                        scope,
-                        receive,
-                        send,
-                        429,
-                        {
-                            "error": "rate_limit_exceeded",
-                            "message": "Too many upstream failures from this network. Slow down and retry later.",
-                            "retry_after_seconds": retry_after,
-                        },
-                        headers={"Retry-After": str(retry_after)},
+                if not topup_exempt:
+                    failure_cooldown = await asyncio.to_thread(
+                        self._store.upstream_failure_cooldown, cooldown_ip, token_id=failure_token
                     )
-                    return
+                    if failure_cooldown > 0:
+                        # Uncharged upstream failures must not become a free stress test for Chromium
+                        # or search providers. Blocked requests do not extend the cooldown.
+                        retry_after = max(1, int(failure_cooldown))
+                        await _send_json(
+                            scope,
+                            receive,
+                            send,
+                            429,
+                            {
+                                "error": "rate_limit_exceeded",
+                                "message": "Too many upstream failures from this client. Slow down and retry later.",
+                                "retry_after_seconds": retry_after,
+                            },
+                            headers={"Retry-After": str(retry_after)},
+                        )
+                        return
             status_lookup = method == "GET" and path == "/topup/status"
             if status_lookup:
                 # /topup/status has its own bucket per (network, payment_hash) in
@@ -646,13 +674,20 @@ class RateLimitMiddleware:
             status = status_holder["status"]
             if self._store is not None and status in (400, 405, 422):
                 try:
-                    await asyncio.to_thread(self._store.record_invalid_request, client_ip)
+                    await asyncio.to_thread(self._store.record_invalid_request, cooldown_ip)
                 except Exception:
                     logger.warning("Could not record an invalid request for fuzzing backoff.")
-            elif self._store is not None and status in (502, 504):
+            elif (
+                self._store is not None
+                and status in (502, 504)
+                and not topup_exempt
+                and str(scope.get("l402_auth") or "") in ("free", "single", "prepaid")
+            ):
+                # Only a request that passed the free-tier quota or paid auth check may
+                # feed the upstream failure budget; unauthenticated errors never count.
                 try:
                     await asyncio.to_thread(
-                        self._store.record_upstream_failure, client_ip, token_id=failure_token
+                        self._store.record_upstream_failure, cooldown_ip, token_id=failure_token
                     )
                 except Exception:
                     logger.warning("Could not record an upstream failure for the failure cooldown.")

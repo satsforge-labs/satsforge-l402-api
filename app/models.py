@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any, Literal
 
 from bs4 import BeautifulSoup
@@ -14,65 +13,18 @@ from .catalog import (
     TOPUP_AMOUNTS,
     format_topup_amounts,
 )
+from .input_policy import (
+    SELECTOR_KEY_RE as _SELECTOR_KEY_RE,
+    reject_control_chars as _reject_control_chars,
+    validate_css_selector_rules,
+)
 
-_SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MAX_SELECTORS = MAX_SELECTOR_KEYS
 _MAX_SELECTORS_PER_KEY = MAX_SELECTORS_PER_KEY
-_MAX_SELECTOR_LENGTH = 200
-_MAX_SELECTOR_SEGMENTS = 6
-_MAX_ATTRIBUTE_BRACKETS = 3
-
-
-def _selector_segment_count(selector: str) -> int:
-    """Count segment starts separated by whitespace, combinators or comma lists.
-
-    Combinators inside :not()/:has() and comma-separated selector lists count too,
-    so complex pseudo arguments cannot bypass the complexity bound.
-    """
-    segments = 0
-    in_segment = False
-    square_depth = 0
-    for char in selector:
-        if char == "[":
-            square_depth += 1
-        elif char == "]" and square_depth > 0:
-            square_depth -= 1
-        if square_depth == 0 and (char.isspace() or char in ">+~,"):
-            in_segment = False
-            continue
-        if not in_segment:
-            segments += 1
-            in_segment = True
-    return segments
-
-
-def _reject_control_chars(value: str, label: str) -> None:
-    if "\x00" in value:
-        raise ValueError(f"{label} must not contain null bytes.")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise ValueError(f"{label} must not contain control characters.")
-    if any(0x202A <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069 for ch in value):
-        raise ValueError(f"{label} must not contain Unicode bidi control characters.")
 
 
 def _validate_css_selector(selector: str, key: str) -> str:
-    cleaned = selector.strip()
-    if not cleaned:
-        raise ValueError(f"Selector for '{key}' must not be empty.")
-    if len(cleaned) > _MAX_SELECTOR_LENGTH:
-        raise ValueError(f"Selector for '{key}' is too long (maximum {_MAX_SELECTOR_LENGTH} characters).")
-    _reject_control_chars(cleaned, f"Selector for '{key}'")
-    if _selector_segment_count(cleaned) > _MAX_SELECTOR_SEGMENTS:
-        raise ValueError(
-            f"Selector for '{key}' has too many combinator segments (maximum {_MAX_SELECTOR_SEGMENTS})."
-        )
-    if cleaned.count("[") > _MAX_ATTRIBUTE_BRACKETS:
-        raise ValueError(
-            f"Selector for '{key}' has too many attribute selectors (maximum {_MAX_ATTRIBUTE_BRACKETS})."
-        )
-    lowered = cleaned.lower().replace(" ", "")
-    if lowered.count(":has(") > 1 or lowered.count(":not(") > 1:
-        raise ValueError(f"Selector for '{key}' must not use nested :has() or :not() pseudo-selectors.")
+    cleaned = validate_css_selector_rules(selector, key)
     try:
         BeautifulSoup("", "html.parser").select(cleaned)
     except Exception as exc:

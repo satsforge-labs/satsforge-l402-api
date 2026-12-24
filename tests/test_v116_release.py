@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,16 +22,24 @@ from pydantic import SecretStr, ValidationError
 from pymacaroons import Macaroon
 
 import mcp_server as mcp_server_module
+import app.state_store_core as state_store_core
 from app.bolt11 import SessionSpendTracker
 from app.catalog import ENDPOINTS_BY_PATH
 from app.config import DEFAULT_DEMO_PREIMAGE, Settings
+from app.dns_ssl_service import validate_domain
+from app.errors import InvalidDomainError, InvalidURLError, SSRFBlockedError, UpstreamTimeoutError
 from app.http_guards import (
+    RateLimitMiddleware,
+    SqliteRateLimiter,
     l402_failure_token_id,
     normalize_network_ip,
     normalize_prefix_ip,
     normalize_reuse_ip,
 )
 from app.l402 import L402Service, _key_id, derive_macaroon_key
+from app.models import RenderExtractRequest
+from app.receipts import RECEIPT_HEADER, VERIFY_RECEIPT_PATH
+from app.security import validate_target
 from app.state_store import StateStore
 from test_suite import (
     INVOICE_5,
@@ -42,9 +52,11 @@ from test_suite import (
     auth_headers,
     macaroon_payment_id,
     make_app,
+    make_free_settings,
     make_macaroon,
     make_prod_settings,
     make_settings,
+    paid_post,
     prepaid_session,
 )
 
@@ -212,6 +224,36 @@ def test_live_backend_demo_provider_is_refused_at_invoice_creation(tmp_path: Pat
     assert app.state.store.total_sats == 0
 
 
+def test_live_mode_requires_strong_renderer_internal_token(tmp_path: Path) -> None:
+    bad_tokens = (
+        "",
+        "short-token",
+        "x" * 31,
+        "change-me-" + "x" * 32,
+        "replace-with-" + "x" * 32,
+        "insecure-" + "x" * 32,
+        "demo-" + "x" * 32,
+        "placeholder-" + "x" * 32,
+    )
+    for token in bad_tokens:
+        with pytest.raises(ValidationError):
+            make_prod_settings(tmp_path, renderer_internal_token=SecretStr(token))
+    settings = make_prod_settings(
+        tmp_path, renderer_internal_token=SecretStr("  " + "r" * 32 + "  ")
+    )
+    assert settings.renderer_internal_token.get_secret_value() == "r" * 32
+    # Demo mode keeps accepting the short fake token used by local tests.
+    demo = make_settings(tmp_path, renderer_internal_token=SecretStr("sidecar-token"))
+    assert demo.renderer_internal_token.get_secret_value() == "sidecar-token"
+
+
+def test_ci_workflow_runs_dependency_audit() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pip-audit -r requirements.txt" in workflow
+    assert "pip check" in workflow
+    assert "branches: [main]" in workflow
+
+
 def test_previous_secret_keys_reject_short_placeholder_and_demo_values(tmp_path: Path) -> None:
     bad_keys = (
         "too-short-key",
@@ -310,6 +352,196 @@ def test_paid_domain_guards_are_per_token_with_global_ceiling_and_preinvoice(tmp
         assert limited.json()["error"] == "paid_domain_rate_limited"
 
 
+def test_prepaid_challenge_paths_enforce_paid_domain_ceiling_before_invoice(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(
+        tmp_path,
+        paid_per_domain_hourly_limit=5,
+        paid_domain_global_hourly_limit=1,
+    )
+    backend = FakeLightningBackend()
+    app = make_app(
+        settings,
+        lightning_backend=backend,
+        fetcher=FakeFetcher(),
+        auditor=FakeAuditor(),
+    )
+    future = int(time.time()) + 3600
+
+    def prepaid_caveats(payment_id: str, amount_sats: int, payment_hash: str) -> dict[str, str]:
+        return {
+            "kind": "prepaid",
+            "payment_id": payment_id,
+            "payment_hash": payment_hash,
+            "amount_sats": str(amount_sats),
+            "resource": "prepaid",
+            "expires_at": str(future),
+            "invoice_expires_at": str(future),
+        }
+
+    inactive_id = "inactive-prepaid"
+    inactive_preimage = hashlib.sha256(inactive_id.encode()).hexdigest()
+    inactive_hash = hashlib.sha256(bytes.fromhex(inactive_preimage)).hexdigest()
+    inactive_macaroon = make_macaroon(
+        f"l402:{inactive_id}", prepaid_caveats(inactive_id, 100, inactive_hash)
+    )
+
+    payload = {"url": "https://example.com/article"}
+    with TestClient(app) as client:
+        topup, _ = prepaid_session(client, 100)
+        headers = auth_headers(topup)
+        first = client.post("/v1/clean-markdown", json=payload, headers=headers)
+        assert first.status_code == 200, first.text
+        # Spend 85 of the remaining 90 sats on other domains, leaving 5 sats so a
+        # clean-markdown call needs a top-up while example.com is already capped at 1.
+        for index in range(17):
+            spent = client.post(
+                "/v1/extract-metadata",
+                json={"url": f"https://d{index}.com/page"},
+                headers=headers,
+            )
+            assert spent.status_code == 200, spent.text
+        invoices_before = len(backend.invoices)
+        # A low-balance prepaid token and an unactivated prepaid token must both get
+        # HTTP 429 before any new single-use invoice is created for the capped domain.
+        inactive_headers = {
+            "Authorization": f"L402 {inactive_macaroon}:{inactive_preimage}"
+        }
+        for request_headers in (headers, inactive_headers):
+            blocked = client.post("/v1/clean-markdown", json=payload, headers=request_headers)
+            assert blocked.status_code == 429, blocked.text
+            assert blocked.json()["error"] == "paid_domain_rate_limited"
+            assert "invoice" not in blocked.json()
+            assert len(backend.invoices) == invoices_before
+
+
+def test_mcp_minimal_fallback_validates_public_targets_like_production(tmp_path: Path) -> None:
+    for bad_url in (
+        "https://xn--pypal-4ve.com/",
+        "https://xn--80ak6aa92e.com/",
+        "https://ex\u0430mple.com/",
+        "https://exa\u202emple.com/",
+    ):
+        with pytest.raises((SSRFBlockedError, InvalidURLError)):
+            validate_target(bad_url)
+    for bad_domain in ("xn--pypal-4ve.com", "xn--80ak6aa92e.com", "ex\u0430mple.com"):
+        with pytest.raises((SSRFBlockedError, InvalidDomainError)):
+            validate_domain(bad_domain)
+    for bad_selector in (
+        {"h1": ":has(:has(:has(a)))"},
+        {"bad key!": "a"},
+        {"h1": ["a", "b", "c", "d"]},
+        {"h1": "div["},
+    ):
+        with pytest.raises(ValidationError):
+            RenderExtractRequest.model_validate(
+                {"url": "https://example.com", "selectors": bad_selector}
+            )
+
+    minimal = tmp_path / "minimal"
+    (minimal / "app").mkdir(parents=True)
+    shutil.copyfile(ROOT / "mcp_server.py", minimal / "mcp_server.py")
+    for module in ("bolt11.py", "catalog.py", "errors.py", "input_policy.py"):
+        shutil.copyfile(ROOT / "app" / module, minimal / "app" / module)
+    script = (
+        "import mcp_server\n"
+        "def ok(path, payload):\n"
+        "    spec = mcp_server._catalog_spec_for_path(path)\n"
+        "    try:\n"
+        "        mcp_server.prevalidate_paid_payload(spec, payload)\n"
+        "    except mcp_server.AppError:\n"
+        "        return False\n"
+        "    return True\n"
+        "assert ok('/v1/clean-markdown', {'url': 'https://example.com/page'})\n"
+        "assert ok('/v1/clean-markdown', {'url': 'https://8.8.8.8/'})\n"
+        "assert ok('/v1/dns-ssl-audit', {'domain': 'example.com'})\n"
+        "assert ok('/v1/render-extract', {'url': 'https://example.com/app', "
+        "'selectors': {'price': '.price', 'titles': ['h2.title']}})\n"
+        "for url in (\n"
+        "    'http://127.0.0.1/',\n"
+        "    'https://10.0.0.1/a',\n"
+        "    'http://localhost/',\n"
+        "    'https://example.com:8443/',\n"
+        "    'http://user:pass@example.com/',\n"
+        "    'https://example.local/',\n"
+        "    'http://[::1]/',\n"
+        "    'https://169.254.169.254/latest',\n"
+        "    'https://xn--pypal-4ve.com/',\n"
+        "    'https://xn--80ak6aa92e.com/',\n"
+        "    'https://ex\\u0430mple.com/',\n"
+        "    'https://exa\\u202emple.com/',\n"
+        "):\n"
+        "    assert not ok('/v1/clean-markdown', {'url': url}), url\n"
+        "for domain in (\n"
+        "    '127.0.0.1',\n"
+        "    'localhost',\n"
+        "    'example.local',\n"
+        "    'https://example.com',\n"
+        "    'xn--pypal-4ve.com',\n"
+        "    'xn--80ak6aa92e.com',\n"
+        "    'ex\\u0430mple.com',\n"
+        "):\n"
+        "    assert not ok('/v1/dns-ssl-audit', {'domain': domain}), domain\n"
+        "for payload in (\n"
+        "    {'url': 'https://example.com', 'selectors': {'h1': ':has(:has(:has(a)))'}},\n"
+        "    {'url': 'https://example.com', 'selectors': {'bad key!': 'a'}},\n"
+        "    {'url': 'https://example.com', 'selectors': {'h1': ['a', 'b', 'c', 'd']}},\n"
+        "    {'url': 'https://example.com', 'selectors': {'h1': 'div['}},\n"
+        "):\n"
+        "    assert not ok('/v1/render-extract', payload), payload\n"
+        "print('FALLBACK_OK')\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(minimal)
+    env.pop("L402_API_BASE_URL", None)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=minimal,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FALLBACK_OK" in result.stdout
+
+
+def test_paid_guard_precheck_reads_without_write_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = StateStore(tmp_path / "guards.db")
+    store.initialize()
+    try:
+        calls: list[Any] = []
+        original = store._write_transaction
+
+        def tracking(conn: Any) -> Any:
+            calls.append(conn)
+            return original(conn)
+
+        monkeypatch.setattr(store, "_write_transaction", tracking)
+        kwargs: dict[str, Any] = {
+            "token_id": "token-a",
+            "target_domain": "example.com",
+            "domain_limit": 2,
+            "domain_global_limit": 3,
+            "search_cap": 2,
+            "is_search": False,
+        }
+        assert store.check_paid_guards(consume=False, **kwargs).allowed is True
+        assert calls == []
+        assert store.check_paid_guards(consume=True, **kwargs).allowed is True
+        assert len(calls) == 1
+        assert store.check_paid_guards(consume=True, **kwargs).allowed is True
+        assert len(calls) == 2
+        blocked = store.check_paid_guards(consume=False, **kwargs)
+        assert blocked.allowed is False and blocked.error == "paid_domain_rate_limited"
+        assert len(calls) == 2
+    finally:
+        store.close()
+
+
 def test_upstream_failure_budget_is_scoped_per_token(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "failures.db")
     store.initialize()
@@ -319,10 +551,12 @@ def test_upstream_failure_budget_is_scoped_per_token(tmp_path: Path) -> None:
         assert store.upstream_failure_cooldown("203.0.113.5", token_id="token-a") == 15
         assert store.upstream_failure_cooldown("203.0.113.5", token_id="token-b") == 0
         assert store.upstream_failure_cooldown("203.0.113.200") == 0
-        # Unauthenticated/free traffic keeps the shared network bucket.
+        # Unauthenticated/free traffic uses the exact client IP bucket.
         for _ in range(6):
             store.record_upstream_failure("203.0.113.5")
-        assert store.upstream_failure_cooldown("203.0.113.200") == 15
+        assert store.upstream_failure_cooldown("203.0.113.5") == 15
+        assert store.upstream_failure_cooldown("203.0.113.200") == 0
+        assert store.upstream_failure_cooldown("203.0.113.5", token_id="token-b") == 0
     finally:
         store.close()
     macaroon = make_macaroon("l402:paid-token-id", {})
@@ -777,6 +1011,43 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
         store.close()
 
 
+def test_glama_manifest_and_mcp_dockerfile_support_directory_inspection() -> None:
+    glama = json.loads((ROOT / "glama.json").read_text(encoding="utf-8"))
+    assert glama["$schema"] == "https://glama.ai/mcp/schemas/server.json"
+    assert glama["version"] == "1.1.6"
+    assert glama["maintainers"] == ["Paggayoue"]
+    assert len(glama["maintainers"]) == len(set(glama["maintainers"]))
+    assert glama["dockerfile"] == "Dockerfile.mcp"
+
+    production = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    mcp_dockerfile = (ROOT / "Dockerfile.mcp").read_text(encoding="utf-8")
+    base = re.search(r"FROM (python:3\.14-slim@sha256:[0-9a-f]{64})", production)
+    assert base is not None
+    assert f"FROM {base.group(1)}" in mcp_dockerfile
+    assert "RUN pip install --no-cache-dir mcp==2.4.0 httpx==0.29.0" in mcp_dockerfile
+    for line in (
+        "COPY --chown=root:root mcp_server.py /app/mcp_server.py",
+        "COPY --chown=root:root app/bolt11.py /app/app/bolt11.py",
+        "COPY --chown=root:root app/catalog.py /app/app/catalog.py",
+        "COPY --chown=root:root app/errors.py /app/app/errors.py",
+        "COPY --chown=root:root app/input_policy.py /app/app/input_policy.py",
+        "COPY --chown=root:root pyproject.toml /app/pyproject.toml",
+        'CMD ["python", "mcp_server.py"]',
+        "L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net",
+    ):
+        assert line in mcp_dockerfile
+    for forbidden in (
+        "uvicorn",
+        "fastapi",
+        "playwright",
+        "requirements.txt",
+        "nostr-sdk",
+        "trafilatura",
+    ):
+        assert forbidden not in mcp_dockerfile
+    assert "Dockerfile.mcp" in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
 def test_ip_normalization_helpers_handle_ipv6_prefix_networks() -> None:
     assert normalize_network_ip("2001:db8::/32") == "2001:db8::/48"
     assert normalize_prefix_ip("2001:db8::/32") == "2001:db8::/32"
@@ -1033,3 +1304,352 @@ def test_api_issues_separate_invoices_for_two_addresses_in_one_subnet(tmp_path: 
             conn.close()
         assert sorted(row[0] for row in rows) == ["203.0.113.10", "203.0.113.20"]
         assert {row[1] for row in rows} == {"203.0.113.0/24"}
+
+
+# ---------------------------------------------------------------------------
+# v1.1.6 final micro-fixes: cooldown scoping, O(1) receipt checks, invoice reserve
+# ---------------------------------------------------------------------------
+
+
+def test_cooldowns_are_keyed_to_exact_client_and_keep_ipv6_slash64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert (
+        state_store_core.INVALID_REQUEST_EMERGENCY_THRESHOLD
+        >= 10 * state_store_core.INVALID_REQUEST_THRESHOLD
+    )
+    assert (
+        state_store_core.UPSTREAM_FAILURE_EMERGENCY_THRESHOLD
+        >= 10 * state_store_core.UPSTREAM_FAILURE_THRESHOLD
+    )
+    store = StateStore(tmp_path / "cooldowns.db")
+    store.initialize()
+    try:
+        for _ in range(11):
+            store.record_invalid_request("203.0.113.20")
+        assert store.invalid_request_cooldown("203.0.113.20") >= 5
+        assert store.invalid_request_cooldown("203.0.113.21") == 0
+        for _ in range(11):
+            store.record_invalid_request("2001:db8:1:2::5")
+        assert store.invalid_request_cooldown("2001:db8:1:2::99") >= 5
+        assert store.invalid_request_cooldown("2001:db8:1:3::99") == 0
+
+        for _ in range(6):
+            store.record_upstream_failure("203.0.113.5")
+        assert store.upstream_failure_cooldown("203.0.113.5") == 15
+        assert store.upstream_failure_cooldown("203.0.113.200") == 0
+        assert store.upstream_failure_cooldown("203.0.113.6") == 0
+        for _ in range(6):
+            store.record_upstream_failure("2001:db8:2:3::5")
+        assert store.upstream_failure_cooldown("2001:db8:2:3::99") == 15
+        assert store.upstream_failure_cooldown("2001:db8:2:4::99") == 0
+
+        # The coarse /24 emergency brake only engages above its much higher threshold.
+        monkeypatch.setattr(state_store_core, "INVALID_REQUEST_EMERGENCY_THRESHOLD", 4)
+        for index in range(5):
+            store.record_invalid_request(f"198.51.100.{10 + index}")
+        assert store.invalid_request_cooldown("198.51.100.99") >= 5
+        assert store.invalid_request_cooldown("198.51.101.99") == 0
+
+        monkeypatch.setattr(state_store_core, "UPSTREAM_FAILURE_EMERGENCY_THRESHOLD", 4)
+        for index in range(5):
+            store.record_upstream_failure(f"198.52.100.{10 + index}")
+        assert store.upstream_failure_cooldown("198.52.100.99") >= 15
+        assert store.upstream_failure_cooldown("198.52.101.99") == 0
+    finally:
+        store.close()
+
+
+def test_upstream_failures_need_valid_quota_and_topup_paths_bypass_cooldown(
+    tmp_path: Path,
+) -> None:
+    store = StateStore(tmp_path / "middleware.db")
+    store.initialize()
+
+    async def _run(
+        app: Any, method: str, path: str, ip: str = "203.0.113.7"
+    ) -> int:
+        limiter = SqliteRateLimiter(store, 1000, 60)
+        middleware = RateLimitMiddleware(
+            app, limiter=limiter, read_limiter=limiter, store=store
+        )
+        scope = {
+            "type": "http",
+            "method": method,
+            "path": path,
+            "client": (ip, 12345),
+            "headers": [],
+            "state": {},
+        }
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await middleware(scope, receive, send)
+        starts = [message for message in sent if message["type"] == "http.response.start"]
+        return int(starts[0]["status"])
+
+    async def anonymous_failure(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 502, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def free_failure(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope["l402_auth"] = "free"
+        await send({"type": "http.response.start", "status": 502, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    try:
+        # A 502 without a valid free/paid auth or quota context must not count.
+        for _ in range(6):
+            assert asyncio.run(_run(anonymous_failure, "POST", "/v1/clean-markdown")) == 502
+        assert store.upstream_failure_cooldown("203.0.113.7") == 0
+
+        # A request that passed the free-tier quota check does count.
+        for _ in range(6):
+            assert asyncio.run(_run(free_failure, "POST", "/v1/clean-markdown")) == 502
+        assert store.upstream_failure_cooldown("203.0.113.7") == 15
+        assert asyncio.run(_run(free_failure, "POST", "/v1/clean-markdown")) == 429
+
+        # All top-up paths stay reachable for the same client during the cooldown.
+        assert asyncio.run(_run(free_failure, "GET", "/topup")) == 502
+        assert asyncio.run(_run(free_failure, "POST", "/v1/topup")) == 502
+        assert asyncio.run(_run(free_failure, "GET", "/topup/status")) == 502
+    finally:
+        store.close()
+
+
+def test_topup_page_and_api_stay_reachable_during_upstream_cooldown(tmp_path: Path) -> None:
+    directory = tmp_path / "topup-cooldown"
+    directory.mkdir()
+    settings = make_free_settings(directory)
+    app = make_app(
+        settings,
+        fetcher=FakeFetcher(error=UpstreamTimeoutError("upstream timeout")),
+        auditor=FakeAuditor(),
+    )
+    headers = {"User-Agent": "Mozilla/5.0 v116-test", "Accept": "application/json"}
+    with TestClient(app) as client:
+        for index in range(6):
+            failed = client.post(
+                "/v1/clean-markdown",
+                json={"url": f"https://example.com/{index}"},
+                headers=headers,
+            )
+            assert failed.status_code in (502, 504), failed.text
+        blocked = client.post(
+            "/v1/clean-markdown",
+            json={"url": "https://example.com/blocked"},
+            headers=headers,
+        )
+        assert blocked.status_code == 429
+
+        assert client.get("/topup").status_code == 200
+        status = client.get("/topup/status", params={"payment_hash": "a" * 64})
+        assert status.status_code in (200, 404), status.text
+        challenge = client.post("/v1/topup", json={"amount_sats": 5000})
+        assert challenge.status_code == 402, challenge.text
+
+
+def test_verify_receipt_uses_cached_integrity_and_indexed_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(tmp_path, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        paid = paid_post(client, "/v1/extract-metadata", {"url": "https://example.com/article"})
+        assert paid.status_code == 200, paid.text
+        token = paid.headers[RECEIPT_HEADER.lower()]
+
+        def fail_if_full_snapshot(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("verify-receipt must not run a full ledger snapshot")
+
+        monkeypatch.setattr(app.state.store, "_verify_chain_snapshot", fail_if_full_snapshot)
+        verified = client.post(VERIFY_RECEIPT_PATH, json={"receipt": token})
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["ledger_anchored"] is True
+
+
+def test_verify_receipt_rate_limit_is_per_network_and_receipt_id(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, trust_proxy_headers=True, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        first = paid_post(client, "/v1/extract-metadata", {"url": "https://example.com/one"})
+        second = paid_post(client, "/v1/extract-metadata", {"url": "https://example.com/two"})
+        assert first.status_code == 200 and second.status_code == 200
+        token_one = first.headers[RECEIPT_HEADER.lower()]
+        token_two = second.headers[RECEIPT_HEADER.lower()]
+        headers_one = {"X-Forwarded-For": "203.0.113.10"}
+        for _ in range(15):
+            allowed = client.post(
+                VERIFY_RECEIPT_PATH, json={"receipt": token_one}, headers=headers_one
+            )
+            assert allowed.status_code == 200, allowed.text
+        limited = client.post(
+            VERIFY_RECEIPT_PATH, json={"receipt": token_one}, headers=headers_one
+        )
+        assert limited.status_code == 429
+        assert limited.json()["error"] == "rate_limit_exceeded"
+        assert int(limited.headers["retry-after"]) >= 1
+
+        # Another receipt id from the same network and another network for the same
+        # receipt id each have their own 15/min bucket.
+        other_receipt = client.post(
+            VERIFY_RECEIPT_PATH, json={"receipt": token_two}, headers=headers_one
+        )
+        assert other_receipt.status_code == 200
+        other_network = client.post(
+            VERIFY_RECEIPT_PATH,
+            json={"receipt": token_one},
+            headers={"X-Forwarded-For": "198.51.100.10"},
+        )
+        assert other_network.status_code == 200
+
+
+def test_unauthenticated_invoice_bucket_never_touches_paying_reserve(tmp_path: Path) -> None:
+    store = StateStore(
+        tmp_path / "strict-reserve.db",
+        clock=lambda: 1_700_000_000.0,
+        invoice_global_burst=10,
+        invoice_global_refill_per_hour=60.0,
+        invoice_paying_reserve_fraction=0.2,
+    )
+    store.initialize()
+    try:
+        now = 1_700_000_000.0
+        paid_hash = hashlib.sha256(b"paid-network").hexdigest()
+        assert store.save_challenge(
+            {
+                "payment_id": "paid-network",
+                "client_ip": "198.51.101.99",
+                "endpoint": "/v1/clean-markdown",
+                "amount_sats": 10,
+                "kind": "single",
+                "macaroon": "mac-paid",
+                "invoice": "lnbc-paid",
+                "payment_hash": paid_hash,
+                "expires_at": int(now) + 300,
+                "invoice_expires_at": int(now) + 300,
+                "provider": "lnbits",
+            }
+        )
+        assert (
+            store.reserve_token(
+                payment_id="paid-network",
+                payment_hash=paid_hash,
+                endpoint="/v1/clean-markdown",
+                amount_sats=10,
+                provider="lnbits",
+            )
+            == "reserved"
+        )
+        assert store.settle_token("paid-network") is not None
+
+        # 10 burst with 20% reserve leaves 8 tokens for unauthenticated callers.
+        for index in range(8):
+            slot = store.reserve_invoice_slot(
+                f"198.51.{100 + index}.1",
+                "/v1/clean-markdown",
+                10,
+                "single",
+                max_open=3,
+                max_per_ip_hour=6,
+                max_open_prefix=12,
+                max_prefix_per_hour=30,
+            )
+            assert slot.allowed is True and slot.pending_id is not None
+
+        for blocked_ip, token_id in (
+            ("198.51.200.1", None),
+            ("198.51.201.1", "unknown-spoofed-token"),
+        ):
+            denied = store.reserve_invoice_slot(
+                blocked_ip,
+                "/v1/clean-markdown",
+                10,
+                "single",
+                max_open=3,
+                max_per_ip_hour=6,
+                max_open_prefix=12,
+                max_prefix_per_hour=30,
+                token_id=token_id,
+            )
+            assert denied.allowed is False and denied.retry_after >= 1
+
+        conn = sqlite3.connect(str(tmp_path / "strict-reserve.db"))
+        try:
+            tokens = conn.execute("SELECT tokens FROM invoice_bucket WHERE id = 1").fetchone()[0]
+        finally:
+            conn.close()
+        assert abs(float(tokens) - 2.0) < 1e-9
+
+        # A paying network can use one reserved token.
+        paying = store.reserve_invoice_slot(
+            "198.51.101.99",
+            "/v1/extract-metadata",
+            5,
+            "single",
+            max_open=3,
+            max_per_ip_hour=6,
+            max_open_prefix=1,
+            max_prefix_per_hour=1,
+        )
+        assert paying.allowed is True and paying.pending_id is not None
+
+        # A settled prepaid token holder on a fresh network can use the last reserved token.
+        activated = store.activate_prepaid(
+            payment_id="prepaid-holder",
+            payment_hash="b" * 64,
+            amount_sats=5000,
+            provider="lnbits",
+        )
+        assert activated.activated_now is True
+        holder = store.reserve_invoice_slot(
+            "203.0.113.50",
+            "/v1/extract-metadata",
+            5,
+            "single",
+            max_open=3,
+            max_per_ip_hour=6,
+            max_open_prefix=1,
+            max_prefix_per_hour=1,
+            token_id="prepaid-holder",
+        )
+        assert holder.allowed is True and holder.pending_id is not None
+
+        conn = sqlite3.connect(str(tmp_path / "strict-reserve.db"))
+        try:
+            tokens = conn.execute("SELECT tokens FROM invoice_bucket WHERE id = 1").fetchone()[0]
+        finally:
+            conn.close()
+        assert abs(float(tokens)) < 1e-9
+    finally:
+        store.close()
+
+
+
+def test_paid_input_prevalidation_covers_topup_amounts_and_mcp_error_details() -> None:
+    from types import SimpleNamespace
+
+    from app.errors import AppError
+    from app.input_policy import prevalidate_paid_payload
+
+    spec = SimpleNamespace(input_field="amount_sats", path="/v1/topup")
+    prevalidate_paid_payload(spec, {"amount_sats": 5000})
+    for bad_payload in (
+        {"amount_sats": 123},
+        {"amount_sats": True},
+        {"amount_sats": 5000, "extra": 1},
+        {},
+        [],
+    ):
+        with pytest.raises(AppError):
+            prevalidate_paid_payload(spec, bad_payload)
+    with pytest.raises(mcp_server_module.InvalidInputError) as exc_info:
+        mcp_server_module.L402Client(base_url="https://api.example.test")._prevalidate_input(
+            "/v1/web-search", {"query": "x" * 201}
+        )
+    assert "query: string_too_long" in str(exc_info.value)

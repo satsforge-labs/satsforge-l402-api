@@ -375,3 +375,24 @@ def test_topup_activation_requires_valid_payment_before_receipt(tmp_path: Path) 
         assert RECEIPT_HEADER.lower() not in wrong.headers
         assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM receipts") == [{"n": 0}]
         assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM ledger_events") == [{"n": 0}]
+
+
+def test_verify_receipt_rejects_row_hash_tampering_without_waiting_for_integrity_loop(
+    tmp_path: Path,
+) -> None:
+    settings = make_settings(tmp_path, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        paid = paid_post(client, "/v1/extract-metadata", {"url": "https://example.com/article"})
+        assert paid.status_code == 200, paid.text
+        token = paid.headers[RECEIPT_HEADER.lower()]
+        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        try:
+            drop_integrity_triggers(conn)
+            conn.execute("UPDATE ledger_events SET row_hash = ? WHERE id = 1", ("f" * 64,))
+            conn.commit()
+        finally:
+            conn.close()
+        result = client.post("/v1/verify-receipt", json={"receipt": token})
+        assert result.status_code == 400
+        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
