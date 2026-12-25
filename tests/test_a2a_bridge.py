@@ -467,7 +467,7 @@ def test_a2a_render_is_never_free_and_l402_tokens_stay_bound_to_one_tool(tmp_pat
         assert app.state.store.total_sats == 10
 
 
-def test_a2a_fair_billing_free_and_paid_failures_are_not_charged(tmp_path: Path) -> None:
+def test_a2a_fair_billing_consumes_free_slot_and_preserves_paid_failures(tmp_path: Path) -> None:
     fetcher = FakeFetcher(error=FetchError("upstream down"))
     settings = make_free_settings(tmp_path / "free", free_domain_hourly_limit=0)
     app = make_app(
@@ -485,7 +485,8 @@ def test_a2a_fair_billing_free_and_paid_failures_are_not_charged(tmp_path: Path)
         assert error["code"] == -32000
         assert data["error"] == "upstream_fetch_failed"
         assert "x-l402-paid-sats" not in failed_free.headers
-        assert db_rows(tmp_path / "free", "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
+        assert db_rows(tmp_path / "free", "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 1}]
+        assert app.state.store.free_quota("testclient").remaining == 4
 
         fetcher.error = None
         ssrf = client.post(
@@ -497,7 +498,7 @@ def test_a2a_fair_billing_free_and_paid_failures_are_not_charged(tmp_path: Path)
         error, data = _error_data(ssrf)
         assert error["code"] == -32003
         assert data["error"] == "ssrf_blocked"
-        assert db_rows(tmp_path / "free", "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
+        assert db_rows(tmp_path / "free", "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 1}]
         assert len(fetcher.calls) == 1
         assert fetcher.calls[0]["url"] == "https://example.com/article"
 
@@ -880,7 +881,7 @@ def test_a2a_alias_path_security_fair_billing_and_prompt_injection_matrix(tmp_pa
         error, data = _error_data(failed)
         assert error["code"] == -32000 and data["error"] == "upstream_fetch_failed"
         assert "x-l402-paid-sats" not in failed.headers
-        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 1}]
 
         fetcher.error = None
         ssrf = client.post(
@@ -891,7 +892,7 @@ def test_a2a_alias_path_security_fair_billing_and_prompt_injection_matrix(tmp_pa
         assert ssrf.status_code == 403, ssrf.text
         error, data = _error_data(ssrf)
         assert error["code"] == -32003 and data["error"] == "ssrf_blocked"
-        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 1}]
 
         injected = client.post(
             path,
@@ -899,7 +900,7 @@ def test_a2a_alias_path_security_fair_billing_and_prompt_injection_matrix(tmp_pa
             headers=A2A_HEADERS,
         )
         assert injected.status_code == 200, injected.text
-        assert injected.headers["x-free-calls-remaining"] == "4"
+        assert injected.headers["x-free-calls-remaining"] == "3"
         artifact = _artifact_data(injected)
         raw = json.dumps(injected.json(), ensure_ascii=False)
         assert "Visible safe text" in artifact["markdown"]
@@ -928,7 +929,7 @@ def test_a2a_alias_path_security_fair_billing_and_prompt_injection_matrix(tmp_pa
         assert blocked.status_code == 429
         assert blocked.json()["error"] == "rate_limit_exceeded"
         assert int(blocked.headers["retry-after"]) >= 5
-    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 1}]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 2}]
     assert [call["url"] for call in fetcher.calls] == [
         "https://example.com/article",
         "https://example.com/inject",

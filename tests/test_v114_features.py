@@ -42,7 +42,7 @@ from test_suite import (
 
 A2A_HEADERS = {"User-Agent": "v114-regression-agent/1.0"}
 UNAUTHORIZED_BODY = {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
-SECRET_OLD_KEY = "b" * 64
+SECRET_OLD_KEY = "3a8e2f6c9d1b4e7052c9a3f6d8b1e4075c2f9a3d6e8b1c4075a2f9d3e6b8c1f4"
 
 
 def _a2a_message(tool: str, arguments: dict[str, Any], request_id: str = "v114-1") -> dict[str, Any]:
@@ -78,6 +78,8 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
     assert locs == [f"{PUBLIC_BASE}{path}" for path in SITEMAP_PATHS]
     assert set(locs) == {
         f"{PUBLIC_BASE}/",
+        f"{PUBLIC_BASE}/docs",
+        f"{PUBLIC_BASE}/redoc",
         f"{PUBLIC_BASE}/topup",
         f"{PUBLIC_BASE}/playground",
         f"{PUBLIC_BASE}/pricing",
@@ -88,10 +90,17 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/privacy",
         f"{PUBLIC_BASE}/legal",
         f"{PUBLIC_BASE}/llms.txt",
+        f"{PUBLIC_BASE}/llms-full.txt",
+        f"{PUBLIC_BASE}/robots.txt",
         f"{PUBLIC_BASE}/openapi.json",
-        f"{PUBLIC_BASE}/.well-known/l402.json",
+        f"{PUBLIC_BASE}/.well-known/ai-plugin.json",
+        f"{PUBLIC_BASE}/.well-known/agent.json",
         f"{PUBLIC_BASE}/.well-known/agent-card.json",
+        f"{PUBLIC_BASE}/.well-known/mcp.json",
         f"{PUBLIC_BASE}/.well-known/mcp/server-card.json",
+        f"{PUBLIC_BASE}/.well-known/x402",
+        f"{PUBLIC_BASE}/.well-known/x402.json",
+        f"{PUBLIC_BASE}/.well-known/l402.json",
     }
     assert head.status_code == 200
     assert head.content == b""
@@ -506,14 +515,14 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert GLAMA_URL in readme
-    assert "Version 1.1.7" in readme and "version-1.1.7" in readme
-    assert 145 <= len(readme.splitlines()) <= 165
+    assert "Version 1.1.8" in readme and "version-1.1.8" in readme
+    assert 160 <= len(readme.splitlines()) <= 200
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
     assert "Co-Authored-" + "By" not in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert "v1.1.7" in security and 40 <= len(security.splitlines()) <= 55
+    assert "v1.1.8" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.7" in llms and "/contact" in llms and "/sitemap.xml" in llms
+    assert "Version: 1.1.8" in llms and "/contact" in llms and "/sitemap.xml" in llms
     assert "no public `/metrics` endpoint" in readme

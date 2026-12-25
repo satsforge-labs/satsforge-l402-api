@@ -13,8 +13,16 @@ from .catalog import (
     topup_value_breakdown,
 )
 from .config import Settings
-from .eur import sats_to_eur
+from .eur import sats_to_eur, sats_to_usd
 from .page_security import script_sha256
+
+
+def _format_usd(value: float) -> str:
+    """Format a small USD estimate compactly, keeping two decimals for cents and up."""
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"${amount:,.2f}"
+    return f"${amount:.4f}"
 
 
 def topup_script_sha256(settings: Settings) -> str:
@@ -56,17 +64,20 @@ def build_document_page(settings: Settings, title: str, document: dict | str) ->
 """
 
 
-def build_topup_page(settings: Settings) -> str:
+def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -> str:
     base = html.escape(settings.public_base_url, quote=True)
     amounts_json = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
     demo = "true" if settings.demo_mode else "false"
     hero = HERO_TOPUP_SATS
+    usd_rate = float(settings.fallback_btc_usd_rate if btc_usd_rate is None else btc_usd_rate)
     hero_summary = html.escape(format_topup_value(), quote=True)
+    hero_usd = _format_usd(sats_to_usd(hero, usd_rate))
     buttons = []
     for amount in TOPUP_AMOUNTS:
         label = f"{amount:,} sats"
         if amount == HERO_TOPUP_SATS:
             label += " (recommended)"
+        label += f" ({_format_usd(sats_to_usd(amount, usd_rate))})"
         css = "primary" if amount == HERO_TOPUP_SATS else ""
         buttons.append(
             f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
@@ -114,7 +125,7 @@ def build_topup_page(settings: Settings) -> str:
 <main>
   <h1>Top up prepaid credit</h1>
   <p>Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie.</p>
-  <p class="muted">Recommended bundle: {hero_summary}</p>
+  <p class="muted">Recommended bundle: {hero_summary} Approx. {hero_usd} at 1 BTC = ${usd_rate:,.2f}.</p>
   <section class="card" id="quickstart">
     <h2>1-Minute Agent Quickstart</h2>
     <ol class="steps">
@@ -465,7 +476,12 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
 """
 
 
-def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
+def build_landing_page(
+    settings: Settings,
+    funnel: dict | None = None,
+    *,
+    btc_usd_rate: float | None = None,
+) -> str:
     """Render the self-contained HTML landing page for browsers on GET /.
 
     The page has no script tags, external stylesheets, web fonts, images or
@@ -475,6 +491,7 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
     base = html.escape(settings.public_base_url, quote=True)
     funnel = funnel or {}
     rate = float(funnel.get("eur_rate") or settings.fallback_btc_eur_rate)
+    usd_rate = float(settings.fallback_btc_usd_rate if btc_usd_rate is None else btc_usd_rate)
     goal_eur = float(funnel.get("goal_eur") or settings.revenue_goal_eur)
     total_eur = float(funnel.get("total_eur") or 0.0)
     realized_eur = float(funnel.get("realized_revenue_eur") or 0.0)
@@ -488,18 +505,21 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
     pricing_rows = []
     for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
         eur = sats_to_eur(spec.price_sats, rate)
+        usd = sats_to_usd(spec.price_sats, usd_rate)
         pricing_rows.append(
             "<tr>"
             f"<td>{html.escape(spec.name, quote=True)}</td>"
             f"<td><code>{html.escape(spec.method, quote=True)} {html.escape(spec.path, quote=True)}</code></td>"
             f"<td class=\"num\">{spec.price_sats} sats</td>"
             f"<td class=\"num\">EUR {eur:.4f}</td>"
+            f"<td class=\"num\">{html.escape(_format_usd(usd), quote=True)}</td>"
             f"<td>{html.escape(spec.summary, quote=True)}</td>"
             "</tr>"
         )
     pricing_html = "\n        ".join(pricing_rows)
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
     hero_summary = html.escape(format_topup_value(HERO_TOPUP_SATS), quote=True)
+    hero_usd = _format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate))
     amount_links = ", ".join(f"{amount:,} sats" for amount in TOPUP_AMOUNTS)
     free_calls = settings.free_calls_per_window
     free_hours = round(settings.free_tier_window_seconds / 3600)
@@ -584,10 +604,10 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
   </ul>
 
   <h2>Fixed pricing</h2>
-  <p class="muted">Prices are fixed in sats. EUR values use the current reference rate of 1 BTC = EUR {rate:,.2f}.</p>
+  <p class="muted">Prices are fixed in sats. EUR values use the current reference rate of 1 BTC = EUR {rate:,.2f}; USD values use 1 BTC = ${usd_rate:,.2f}.</p>
   <table>
     <thead>
-      <tr><th>Tool</th><th>Endpoint</th><th>Price</th><th>EUR equivalent</th><th>What it returns</th></tr>
+      <tr><th>Tool</th><th>Endpoint</th><th>Price</th><th>EUR equivalent</th><th>USD equivalent</th><th>What it returns</th></tr>
     </thead>
     <tbody>
         {pricing_html}
@@ -596,7 +616,7 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
 
   <section class="card cta">
     <h2 style="margin-top:0">5,000-sat prepaid bundle</h2>
-    <p>{hero_summary}</p>
+    <p>{hero_summary} Approx. {hero_usd} at 1 BTC = ${usd_rate:,.2f}.</p>
     <p class="muted">Calls included in the {HERO_TOPUP_SATS:,}-sat bundle: {calls['extract_metadata']:,} metadata, {calls['clean_markdown']:,} clean-markdown, {calls['dns_ssl_audit']:,} DNS/TLS audits, {calls['web_search']:,} web searches or {calls['render_extract']:,} JS-renders. Other top-up amounts: {amount_links}.</p>
     <a class="button" href="{base}/topup">Open the top-up page</a>
     <a class="button" href="{base}/playground">Open the live playground</a>
@@ -619,7 +639,7 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
       <tr><td>Account and credentials</td><td>Sign-up, API key, often a credit card</td><td>No account; L402 header per call or prepaid macaroon</td></tr>
       <tr><td>Commitment</td><td>Monthly plan or prepaid credits, with overage tiers</td><td>Pay per successful call at 5, 10, 15, 20 or 35 sats</td></tr>
       <tr><td>Failed requests</td><td>Often billed or counted against quota</td><td>Not charged; failed paid calls do not deduct sats</td></tr>
-      <tr><td>Entry cost</td><td>Free trials usually need an account and card</td><td>{free_calls} free calls per network, then a {HERO_TOPUP_SATS:,}-sat bundle (EUR {sats_to_eur(HERO_TOPUP_SATS, rate):.2f})</td></tr>
+      <tr><td>Entry cost</td><td>Free trials usually need an account and card</td><td>{free_calls} free calls per network, then a {HERO_TOPUP_SATS:,}-sat bundle (EUR {sats_to_eur(HERO_TOPUP_SATS, rate):.2f}, approx. {hero_usd})</td></tr>
       <tr><td>Tracking</td><td>Cookies, analytics and usage dashboards</td><td>No cookies, no external scripts, no third-party trackers; aggregate counters only</td></tr>
     </tbody>
   </table>
@@ -646,6 +666,87 @@ def build_landing_page(settings: Settings, funnel: dict | None = None) -> str:
   </section>
 
   <footer>No external scripts, fonts, images or trackers are loaded on this page. <a href="{base}">JSON index</a> &middot; <a href="{base}/playground">Playground</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/terms">Terms</a> &middot; <a href="{base}/privacy">Privacy</a> &middot; <a href="{base}/legal">Fair billing</a></footer>
+</main>
+</body>
+</html>
+"""
+
+
+def build_pricing_page(settings: Settings, document: dict) -> str:
+    """Render a strict-CSP, script-free HTML pricing sheet with sats, EUR and USD."""
+    base = html.escape(settings.public_base_url, quote=True)
+    eur_rate = float(document.get("btc_eur_rate") or settings.fallback_btc_eur_rate)
+    usd_rate = float(document.get("btc_usd_rate") or settings.fallback_btc_usd_rate)
+    recommended_usd = _format_usd(
+        float(document.get("recommended_topup_usd") or sats_to_usd(HERO_TOPUP_SATS, usd_rate))
+    )
+    endpoint_rows: list[str] = []
+    for entry in document.get("endpoints") or ():
+        eur = float(entry.get("estimated_eur") or 0.0)
+        usd = float(entry.get("price_usd") or 0.0)
+        endpoint_rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(entry.get('name', '')), quote=True)}</td>"
+            f"<td><code>{html.escape(str(entry.get('method', 'POST')), quote=True)} "
+            f"{html.escape(str(entry.get('path', '')), quote=True)}</code></td>"
+            f"<td class=\"num\">{int(entry.get('price_sats', 0))} sats</td>"
+            f"<td class=\"num\">EUR {eur:.4f}</td>"
+            f"<td class=\"num\">{html.escape(_format_usd(usd), quote=True)}</td>"
+            "</tr>"
+        )
+    tier_rows: list[str] = []
+    tiers = (document.get("prepaid_topup") or {}).get("tiers") or ()
+    for tier in tiers:
+        tier_rows.append(
+            "<tr>"
+            f"<td class=\"num\">{int(tier.get('amount_sats', 0)):,} sats</td>"
+            f"<td class=\"num\">EUR {float(tier.get('estimated_eur') or 0.0):.4f}</td>"
+            f"<td class=\"num\">{html.escape(_format_usd(float(tier.get('estimated_usd') or 0.0)), quote=True)}</td>"
+            "</tr>"
+        )
+    endpoints_html = "\n        ".join(endpoint_rows)
+    tiers_html = "\n        ".join(tier_rows)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pricing - {html.escape(settings.app_name, quote=True)}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
+  main {{ max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }}
+  h1 {{ font-size: 1.5rem; margin: 0 0 8px; }}
+  h2 {{ font-size: 1.1rem; margin: 26px 0 8px; }}
+  a {{ color: #0b57d0; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; background: #fff; font-size: 0.92rem; }}
+  th, td {{ border: 1px solid #d9d9d4; padding: 8px; text-align: left; vertical-align: top; }}
+  th {{ background: #ecece7; font-weight: 600; }}
+  td.num {{ text-align: right; white-space: nowrap; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+  .muted {{ color: #55554f; font-size: 0.9rem; }}
+</style>
+</head>
+<body>
+<main>
+<h1>Pricing</h1>
+<p class="muted">Fixed satoshi prices with display-only EUR and USD estimates at 1 BTC = EUR {eur_rate:,.2f} and 1 BTC = ${usd_rate:,.2f}.</p>
+<h2>Paid endpoints</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Endpoint</th><th>Price</th><th>EUR equivalent</th><th>USD equivalent</th></tr></thead>
+  <tbody>
+        {endpoints_html}
+  </tbody>
+</table>
+<h2>Prepaid top-up bundles</h2>
+<p class="muted">Recommended bundle: 5,000 sats ({recommended_usd}).</p>
+<table>
+  <thead><tr><th>Amount</th><th>EUR estimate</th><th>USD estimate</th></tr></thead>
+  <tbody>
+        {tiers_html}
+  </tbody>
+</table>
+<p class="muted">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only.</p>
+<p><a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/api/pricing">JSON pricing</a></p>
 </main>
 </body>
 </html>

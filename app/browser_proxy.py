@@ -327,7 +327,9 @@ class SafeBrowserProxy:
         """Relay bytes in one direction until EOF, error or a session/outbound cap."""
         try:
             while True:
-                chunk = await reader.read(_STREAM_CHUNK)
+                chunk = await asyncio.wait_for(
+                    reader.read(_STREAM_CHUNK), timeout=_PROXY_IO_TIMEOUT
+                )
                 if not chunk:
                     break
                 if not self._account(len(chunk)):
@@ -338,7 +340,7 @@ class SafeBrowserProxy:
                 await writer.drain()
         except asyncio.CancelledError:
             raise
-        except (ConnectionError, OSError):
+        except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
             pass
         finally:
             self._close_writer(writer)

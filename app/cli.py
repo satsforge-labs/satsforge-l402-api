@@ -11,11 +11,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import json
 import sys
 from typing import Any
 
 from .alerts import AlertNotifier
-from .config import Settings
+from .config import Settings, _validate_secret_value
 from .drill import drill_summary, format_drill_report, run_recovery_drill
 from .eur import SatsEurConverter
 from .state_store import StateStore
@@ -306,6 +307,78 @@ def _print_digest() -> None:
     )
 
 
+def _format_config_error(exc: BaseException) -> str:
+    """Return a safe configuration error message without secret values."""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            messages: list[str] = []
+            for item in errors():
+                message = str(item.get("msg", "")).strip()
+                if message.startswith("Value error, "):
+                    message = message[len("Value error, ") :]
+                if message:
+                    messages.append(message)
+            if messages:
+                return "; ".join(dict.fromkeys(messages))
+        except Exception:
+            pass
+    text = str(exc).strip()
+    return text or type(exc).__name__
+
+
+def check_prod_config() -> None:
+    """Fail-closed live configuration pre-flight without printing secret values."""
+    try:
+        settings = Settings()
+    except Exception as exc:
+        print(_format_config_error(exc), file=sys.stderr)
+        raise SystemExit(1) from None
+    try:
+        if settings.demo_mode:
+            raise ValueError("DEMO_MODE must be false for a production configuration.")
+        _validate_secret_value(
+            settings.l402_secret_key.get_secret_value(), "L402_SECRET_KEY", allow_placeholder=False
+        )
+        _validate_secret_value(
+            settings.renderer_internal_token.get_secret_value(),
+            "RENDERER_INTERNAL_TOKEN",
+            allow_placeholder=False,
+        )
+        if not settings.renderer_url:
+            raise ValueError("RENDERER_URL is required for a production configuration.")
+        provider = settings.lightning_provider
+        if provider == "alby_nwc":
+            nwc_url = settings.alby_nwc_url.get_secret_value().strip()
+            if not nwc_url.startswith("nostr+walletconnect://"):
+                raise ValueError("ALBY_NWC_URL must be a nostr+walletconnect:// connection string.")
+        elif provider == "lnbits":
+            if not settings.lnbits_url:
+                raise ValueError("LNBITS_URL is required when LIGHTNING_PROVIDER=lnbits.")
+            lnbits_key = settings.resolved_lnbits_key
+            if not lnbits_key:
+                raise ValueError(
+                    "LNBITS_API_KEY or LNBITS_INVOICE_KEY is required when LIGHTNING_PROVIDER=lnbits."
+                )
+            _validate_secret_value(
+                lnbits_key, "LNBITS_INVOICE_KEY or LNBITS_API_KEY", allow_placeholder=False
+            )
+        else:
+            raise ValueError("LIGHTNING_PROVIDER must be alby_nwc or lnbits.")
+    except Exception as exc:
+        print(_format_config_error(exc), file=sys.stderr)
+        raise SystemExit(1) from None
+    print(
+        json.dumps(
+            {"ok": True, "mode": "live", "lightning_provider": provider},
+            separators=(",", ":"),
+        )
+    )
+
+
+_check_prod_config = check_prod_config
+
+
 def _print_integrity() -> None:
     settings = Settings()
     store = _store(settings)
@@ -337,9 +410,16 @@ def main(argv: list[str] | None = None) -> None:
         help="Re-sign ledger rows, HMAC marker and revision with the current primary secret.",
     )
     group.add_argument("--drill", action="store_true", help="Restore the newest backup and verify it.")
+    group.add_argument(
+        "--check-prod-config",
+        action="store_true",
+        help="Validate live production settings without printing secrets (exit 0 or 1).",
+    )
     parser.add_argument("--confirm", action="store_true", help="Required for --reset-integrity-events.")
     args = parser.parse_args(argv)
-    if args.reset_integrity_events:
+    if args.check_prod_config:
+        check_prod_config()
+    elif args.reset_integrity_events:
         if not args.confirm:
             print("--reset-integrity-events requires --confirm.", file=sys.stderr)
             raise SystemExit(2)

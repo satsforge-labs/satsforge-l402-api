@@ -146,29 +146,36 @@ class PaidMixin:
             )
             return
 
-        # Mark the request as free before the route runs so services can reserve paid
-        # provider credits and downstream code can see the billing tier.
+        # Commit the free-tier slot before the route can reach an upstream target. A
+        # failing or hostile response must consume quota so it cannot be replayed for free.
         scope["l402_auth"] = "free"
         scope["l402_context"] = "free_call"
+        try:
+            result = await asyncio.to_thread(
+                self._store.commit_free_call, reservation.reservation_id
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._release_free_safely(reservation.reservation_id)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The free call could not be recorded. Try again shortly.",
+            )
+            return
+        scope["l402_context"] = f"free_remaining:{result.remaining}"
+        headers = {
+            "X-Free-Calls-Remaining": str(result.remaining),
+            "X-Free-Calls-Limit": str(result.limit),
+            "X-Free-Calls-Reset": str(result.reset_after_seconds),
+        }
+        if result.limit == 5 and result.remaining in (0, 1):
+            headers["X-L402-Topup-Hint"] = f"{settings.public_base_url}{TOPUP_PATH}"
         state = BillingState()
 
         async def settle(_response_body: bytes) -> dict[str, str] | None:
-            try:
-                result = await asyncio.to_thread(
-                    self._store.commit_free_call, reservation.reservation_id
-                )
-            except StateStoreError as exc:
-                logger.error("State store error on %s: %s", spec.path, exc)
-                return None
-            headers = {
-                "X-Free-Calls-Remaining": str(result.remaining),
-                "X-Free-Calls-Limit": str(result.limit),
-                "X-Free-Calls-Reset": str(result.reset_after_seconds),
-            }
-            if result.limit == 5 and result.remaining in (0, 1):
-                headers["X-L402-Topup-Hint"] = f"{settings.public_base_url}{TOPUP_PATH}"
-            scope["l402_auth"] = "free"
-            scope["l402_context"] = f"free_remaining:{result.remaining}"
             return headers
 
         async def send_state_error() -> None:
@@ -185,17 +192,13 @@ class PaidMixin:
             send=send,
             state=state,
             settle=settle,
-            release=lambda: self._release_free_safely(reservation.reservation_id),
+            release=lambda: None,
             send_state_error=send_state_error,
             on_failed=lambda status: logger.info(
-                "Free request failed with HTTP %d; free call not used: endpoint=%s", status, spec.path
+                "Free request failed with HTTP %d; free call consumed: endpoint=%s", status, spec.path
             ),
         )
-        try:
-            await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
-        finally:
-            if not state.finalized:
-                await self._release_free_safely(reservation.reservation_id)
+        await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
 
     async def _handle_authorized_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, authorization: str

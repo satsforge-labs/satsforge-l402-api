@@ -31,5 +31,28 @@ jobs:
           pip-audit -r requirements.txt
           pip check
 
+      - name: Validate seccomp profile
+        run: python -m app.seccomp
+
+      - name: Validate production config pre-flight
+        run: |
+          set +e
+          python -m app.revenue --check-prod-config >/tmp/prod-config-default.out 2>/tmp/prod-config-default.err
+          default_status=$?
+          set -e
+          if [ "$default_status" -ne 1 ]; then
+            echo "Expected exit code 1 on default environment, got $default_status"
+            cat /tmp/prod-config-default.out /tmp/prod-config-default.err
+            exit 1
+          fi
+          DEMO_MODE=false \
+          L402_SECRET_KEY=f5d329aa626e3217ee6f411c5ae39305063448fa031b98b8fdc4c99b759b5542 \
+          RENDERER_INTERNAL_TOKEN=4b82ae061c93d64577594f2726143355aebd048f4f2d471276f609f4a05859a0 \
+          RENDERER_URL=http://renderer-gateway:8000 \
+          LIGHTNING_PROVIDER=lnbits \
+          LNBITS_URL=https://lnbits.example.invalid \
+          LNBITS_INVOICE_KEY=4bba82500a04107f26186ecbee352d4ab9194d59addb5d389517c06590e34583 \
+          python -m app.revenue --check-prod-config
+
       - name: Run test suite
         run: pytest -q

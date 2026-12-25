@@ -208,7 +208,7 @@ async function fireNextTimer() {
   assert(paymentBox.hidden === true, "payment box starts hidden");
   assert(qrEl.hidden === true, "qr starts hidden");
   assert(curlEl.textContent.includes("curl -sS -X POST https://api.example.test/v1/extract-metadata \\"), "initial curl");
-  assert(curlEl.textContent.includes('SatsForge-Playground/1.1.7'), "curl playground UA");
+  assert(curlEl.textContent.includes('SatsForge-Playground/1.1.8'), "curl playground UA");
   assert(curlEl.textContent.includes("'Content-Type: application/json'"), "curl content type");
   assert(curlEl.textContent.includes("-d '{\"url\":\"https://example.com\"}'"), "curl payload");
   const mcp = JSON.parse(mcpEl.textContent);

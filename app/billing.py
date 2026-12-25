@@ -1,18 +1,19 @@
 """Billing finalizer shared by the free tier, single-use tokens and prepaid credit.
 
-Each paid mode reserves its unit (free-call slot, single-use token or prepaid hold)
-before the request runs. For HTTP 200 responses the finalizer buffers the response
-body, settles the reservation with that exact body (so a receipt can commit to its
-SHA-256), adds the billing and receipt headers and then releases the buffered
-response:
+Paid modes reserve their unit (single-use token or prepaid hold) before the request
+runs. For HTTP 200 responses the finalizer buffers the response body, settles the
+reservation with that exact body (so a receipt can commit to its SHA-256), adds the
+billing and receipt headers and then releases the buffered response:
 
 - HTTP 200: settle the reservation and add the mode's billing headers.
 - Any other status: release the reservation and pass the response through untouched.
 - State-store failure while settling: suppress the original response and send a 503
   ``state_store_unavailable`` so a client is never charged without a recorded payment.
 
-If the request ends without any response (client disconnect, exception), the caller's
-``finally`` block releases the reservation.
+Free-tier slots are committed before the downstream call; the finalizer only attaches
+their quota headers to a successful response. If a paid request ends without any
+response (client disconnect, exception), the caller's ``finally`` block releases the
+reservation.
 """
 
 from __future__ import annotations

@@ -153,7 +153,7 @@ def test_rekey_ledger_appends_during_rotation_and_drills_previous_key(tmp_path: 
 
 def test_per_task_cpu_timer_is_installed_and_cleared(monkeypatch: pytest.MonkeyPatch) -> None:
     assert extraction.WORKER_RLIMIT_CPU_SECONDS == 300
-    assert extraction.WORKER_TASK_CPU_SECONDS == 3.5
+    assert extraction.WORKER_TASK_CPU_SECONDS == 1.5
 
     monkeypatch.setattr(extraction, "_task_timer_supported", lambda: True)
     monkeypatch.setattr(extraction.signal, "SIGPROF", 27, raising=False)
@@ -178,7 +178,7 @@ def test_per_task_cpu_timer_is_installed_and_cleared(monkeypatch: pytest.MonkeyP
 
     with pytest.raises(ValueError, match="boom"):
         extraction._run_timed_job(job, ())
-    assert timer_calls == [(2, 3.5), (2, 0)]
+    assert timer_calls == [(2, 1.5), (2, 0)]
     assert handlers[0][0] == 27 and callable(handlers[0][1])
     with pytest.raises(extraction.ExtractionTimeoutError):
         handlers[0][1](27, None)

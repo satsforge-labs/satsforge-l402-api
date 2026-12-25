@@ -7,6 +7,7 @@ Tools exposed to MCP clients:
 - clean_markdown(url)
 - extract_metadata(url)
 - dns_ssl_audit(domain)
+- check_balance(authorization=None)  (free, read-only; uses L402_MCP_AUTHORIZATION by default)
 
 The API gives every client network (IPv4 /24, IPv6 /48) 5 free light calls per
 rolling 24 hours. After that the client handles HTTP 402 automatically:
@@ -75,7 +76,7 @@ load_dotenv(override=False)
 DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 DEFAULT_MAX_SESSION_SATS = 500
-MCP_USER_AGENT = "SatsForge-MCP/1.1.7"
+MCP_USER_AGENT = "SatsForge-MCP/1.1.8"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MACAROON_RE = re.compile(r'macaroon="((?:[^"\\]|\\.)*)"')
 _INVOICE_RE = re.compile(r'invoice="((?:[^"\\]|\\.)*)"')
@@ -566,6 +567,44 @@ class L402Client:
                 f"Input rejected before any payment was attempted ({detail})."
             ) from exc
 
+    async def check_balance(self, authorization: str | None = None) -> dict[str, Any]:
+        """Call the free prepaid balance endpoint with an explicit or saved header."""
+        if authorization is not None:
+            try:
+                chosen = self._parse_prepaid_authorization(authorization)
+            except ValueError as exc:
+                raise PaymentRequiredError(str(exc)) from exc
+        else:
+            chosen = self.prepaid_authorization
+        if not chosen:
+            raise PaymentRequiredError(
+                "Checking the prepaid balance needs an L402 Authorization header. Pass "
+                "authorization='L402 <macaroon>:<preimage>' or set L402_MCP_AUTHORIZATION."
+            )
+        client = self._http_client()
+        try:
+            response = await client.post(
+                f"{self.base_url}/v1/prepaid/balance",
+                json={},
+                headers={"Accept": "application/json", "Authorization": chosen},
+            )
+        except httpx.HTTPError as exc:
+            raise ApiError(
+                f"Could not reach the API at {self.base_url} ({type(exc).__name__}).",
+                retryable=True,
+            ) from exc
+        if response.status_code == 200:
+            data = _safe_json_object(response)
+            if data is None:
+                raise ApiError("The API returned HTTP 200 with a non-JSON body.")
+            return data
+        if response.status_code in (401, 402):
+            raise PaymentRequiredError(
+                "The API did not accept the prepaid L402 token for check_balance. "
+                "Use an active prepaid macaroon and preimage, or buy credit at /topup."
+            )
+        raise _api_error_for_response(response, prefix="Balance check failed")
+
     async def post_paid(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Call a paid POST endpoint and automatically handle one HTTP 402 challenge."""
         if not path.startswith("/"):
@@ -685,9 +724,11 @@ mcp = MCPServer(
         "certificate details and security findings for a domain (15 sats). Every client network (IPv4 /24, IPv6 /48) "
         "gets 5 free light calls per rolling 24 hours; render-extract is always paid. After that, calls are paid with Bitcoin Lightning via "
         "L402 (HTTP 402). This MCP server handles 402 automatically: demo mode uses demo_preimage; real payments "
-        "use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Failed upstream "
-        "calls are not charged. Agents can also buy prepaid credit at POST /v1/topup (5,000, 500 or 100 sats) and "
-        "reuse one macaroon, or set L402_MCP_AUTHORIZATION to spend an active prepaid balance."
+        "use L402_MCP_NWC_URL (Nostr Wallet Connect) with a price cap in L402_MCP_MAX_PRICE_SATS. Paid tokens and "
+        "balances are charged only on HTTP 200; accepted free calls consume their free-tier slot before the upstream "
+        "fetch. Agents can also buy prepaid credit at POST /v1/topup (5,000, 500 or 100 sats) and "
+        "reuse one macaroon, or set L402_MCP_AUTHORIZATION to spend an active prepaid balance. "
+        "check_balance is a free read-only tool that reports the remaining prepaid balance and per-tool call counts."
     ),
 )
 
@@ -713,6 +754,22 @@ async def close_mcp_session() -> None:
     _SESSION_CLIENT = None
     if client is not None:
         await client.aclose()
+
+
+@mcp.tool()
+async def check_balance(authorization: str | None = None) -> dict[str, Any]:
+    """Check the remaining prepaid L402 balance and per-tool call counts (free, read-only, no charge).
+
+    Args:
+        authorization: Optional 'L402 <macaroon>:<preimage>' header value. Defaults to L402_MCP_AUTHORIZATION.
+    """
+    global _SESSION_CLIENT
+    try:
+        if _SESSION_CLIENT is None:
+            _SESSION_CLIENT = L402Client(session_tracker=_SESSION_TRACKER)
+        return await _SESSION_CLIENT.check_balance(authorization)
+    except (InvalidInputError, PaymentRequiredError, ApiError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()

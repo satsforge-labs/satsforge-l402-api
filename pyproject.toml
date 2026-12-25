@@ -4,14 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "satsforge-mcp"
-version = "1.1.7"
+version = "1.1.8"
 description = "MCP stdio server and L402 client for the SatsForge L402 Web Tools API."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Paggayoue" }]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
 dependencies = [
   "httpx==0.29.0",
+  "pymacaroons==0.13.0",
   "httpcore==1.0.9",
   "beautifulsoup4==4.15.0",
   "dnspython==2.9.2",

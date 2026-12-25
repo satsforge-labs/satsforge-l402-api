@@ -35,6 +35,8 @@ from .catalog import (
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
     HERO_TOPUP_SATS,
+    PREPAID_BALANCE_PATH,
+    PREPAID_BALANCE_SPEC,
     RENDER_SELECTORS_SCHEMA,
     TOPUP_AMOUNTS,
     TOPUP_PAGE_PATH,
@@ -54,6 +56,7 @@ from .discovery import (
     ECONOMICS_PATH,
     L402_DISCOVERY_PATH,
     LEGAL_PATH,
+    LLMS_FULL_PATH,
     MCP_CARD_PATH,
     MCP_DOT_PATH,
     MODELS_PATH,
@@ -72,6 +75,7 @@ from .discovery import (
     build_contact,
     build_economics,
     build_legal,
+    build_llms_full_txt,
     build_llms_txt,
     build_mcp_manifest,
     build_mcp_server_card,
@@ -91,13 +95,13 @@ from .dns_ssl_service import DnsSslAuditor, SystemDnsClient
 from .errors import AppError
 from .extraction import (
     ExtractionTimeoutError,
+    prewarm_extraction_pool,
     run_clean_markdown,
     run_extract_metadata,
-    shutdown_extraction_pool,
 )
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
-from .eur import SatsEurConverter
+from .eur import SatsEurConverter, SatsUsdConverter
 from .http_guards import (
     API_CSP,
     HSTS_HEADER,
@@ -115,10 +119,12 @@ from .page_security import strict_page_csp
 from .pages import (
     build_document_page,
     build_landing_page,
+    build_pricing_page,
     build_topup_page,
     topup_script_sha256,
 )
 from .playground import build_playground_page, playground_script_sha256
+from .prepaid_balance import check_prepaid_balance
 from .qr import invoice_qr_svg
 from .receipts import (
     RECEIPT_HEADER,
@@ -223,6 +229,7 @@ def create_app(
     renderer: Any | None = None,
     search_service: Any | None = None,
     eur_converter: SatsEurConverter | None = None,
+    usd_converter: SatsUsdConverter | None = None,
     now_fn: Callable[[], float] | None = None,
     alert_notifier: AlertNotifier | None = None,
 ) -> FastAPI:
@@ -251,6 +258,11 @@ def create_app(
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
+        cache_ttl_seconds=settings.btc_eur_cache_seconds,
+        timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
+    )
+    usd_converter = usd_converter or SatsUsdConverter(
+        settings.fallback_btc_usd_rate,
         cache_ttl_seconds=settings.btc_eur_cache_seconds,
         timeout_seconds=settings.btc_eur_ticker_timeout_seconds,
     )
@@ -482,6 +494,8 @@ def create_app(
                 except Exception as exc:  # pragma: no cover - defensive background task
                     logger.warning("Periodic SQLite recovery drill error: %s", type(exc).__name__)
 
+        await prewarm_extraction_pool()
+
         background_tasks = [
             asyncio.create_task(_leader_heartbeat()),
             asyncio.create_task(_integrity_loop()),
@@ -506,11 +520,14 @@ def create_app(
             if callable(close_store):
                 with suppress(Exception):
                     await asyncio.to_thread(close_store)
-            shutdown_extraction_pool()
             await notifier.aclose()
 
     app = FastAPI(
-        title=settings.app_name,
+        title=f"{settings.app_name}: L402 M2M API for AI Agents",
+        summary=(
+            "L402 Lightning micropayments, web metadata extraction, clean markdown scraping "
+            "and autonomous agent tools"
+        ),
         version=settings.api_version,
         description=openapi_description(settings),
         openapi_url="/openapi.json",
@@ -518,12 +535,20 @@ def create_app(
         redoc_url="/redoc",
         lifespan=lifespan,
         openapi_tags=[
-            {"name": "discovery", "description": "Free, self-describing endpoints. No payment required."},
+            {
+                "name": "discovery",
+                "description": (
+                    "Free discovery, OpenAPI, LLM, MCP and A2A endpoints for autonomous agent tools. "
+                    "No payment required."
+                ),
+            },
             {
                 "name": "paid",
                 "description": (
-                    "Pay-per-call endpoints protected by L402 (HTTP 402). Prices are in satoshis. "
-                    "Each client network (IPv4 /24, IPv6 /48) gets a free tier before payment starts; render is always paid."
+                    "L402 Lightning micropayments pay-per-call endpoints for web metadata extraction, "
+                    "clean markdown scraping, JavaScript rendering, web search and DNS/TLS audits for "
+                    "autonomous AI agents. Prices are in satoshis; each client network (IPv4 /24, IPv6 /48) "
+                    "gets a free tier before payment starts, and render is always paid."
                 ),
             },
         ],
@@ -532,6 +557,7 @@ def create_app(
     app.state.settings = settings
     app.state.store = store
     app.state.eur_converter = converter
+    app.state.usd_converter = usd_converter
     app.state.lightning_backend = backend
     app.state.fetcher = fetcher
     app.state.auditor = auditor
@@ -588,10 +614,10 @@ def create_app(
     async def extraction_timeout_handler(request: Request, exc: ExtractionTimeoutError) -> JSONResponse:
         logger.warning("Extraction deadline exceeded on %s %s", request.method, _request_log_path(request))
         return JSONResponse(
-            status_code=504,
+            status_code=502,
             content={
-                "error": "upstream_timeout",
-                "message": "HTML parsing exceeded the 4.0 second deadline.",
+                "error": "extraction_timeout",
+                "message": "HTML parsing exceeded the 2.0 second deadline.",
             },
             headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
         )
@@ -679,17 +705,27 @@ def create_app(
 
     async def _root_response(request: Request) -> Response:
         funnel = await _cached_funnel()
-        document = build_root_index(settings, funnel)
+        usd_snapshot = await usd_converter.refresh()
+        document = build_root_index(
+            settings,
+            funnel,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
         if prefers_html(request.headers.get("accept")):
             return Response(
-                content=build_landing_page(settings, funnel),
+                content=build_landing_page(settings, funnel, btc_usd_rate=usd_snapshot.rate),
                 media_type="text/html; charset=utf-8",
                 headers=headers,
             )
         return JSONResponse(content=document, headers=headers)
 
-    @app.get("/", tags=["discovery"], summary="Service index, price list and public counters")
+    @app.get(
+        "/",
+        tags=["discovery"],
+        summary="L402 M2M API service index, prices and autonomous agent tools",
+    )
     async def root(request: Request) -> Response:
         return await _root_response(request)
 
@@ -725,7 +761,11 @@ def create_app(
             headers=headers,
         )
 
-    @app.get("/badge/sustainability.svg", tags=["discovery"], summary="Live Level 1 sustainability badge")
+    @app.get(
+        "/badge/sustainability.svg",
+        tags=["discovery"],
+        summary="Live L402 sustainability badge for autonomous agent tools",
+    )
     async def sustainability_badge() -> Response:
         return await _badge_response()
 
@@ -733,7 +773,7 @@ def create_app(
     async def sustainability_badge_head() -> Response:
         return await _badge_response(include_body=False)
 
-    @app.get("/healthz", tags=["discovery"], summary="Health check")
+    @app.get("/healthz", tags=["discovery"], summary="Liveness check for the L402 M2M API")
     async def healthz() -> Response:
         # O(1), DB-free liveness: only the cached result of the background integrity worker.
         state = store.integrity_state()
@@ -754,29 +794,51 @@ def create_app(
             return JSONResponse(status_code=503, content=payload)
         return JSONResponse(status_code=200, content=payload)
 
-    @app.get("/llms.txt", tags=["discovery"], summary="Instructions for LLMs and AI agents")
+    @app.get("/llms.txt", tags=["discovery"], summary="L402 M2M API instructions, Lightning micropayments and autonomous agent tools for LLMs")
     async def llms_txt() -> PlainTextResponse:
         return PlainTextResponse(build_llms_txt(settings), media_type="text/plain; charset=utf-8")
 
-    @app.get("/.well-known/ai-plugin.json", tags=["discovery"], summary="AI plugin manifest")
+    @app.get(
+        LLMS_FULL_PATH,
+        tags=["discovery"],
+        summary="Complete L402 M2M API guide with request and response examples for AI agents",
+    )
+    async def llms_full_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            build_llms_full_txt(settings), media_type="text/plain; charset=utf-8"
+        )
+
+    @app.get("/.well-known/ai-plugin.json", tags=["discovery"], summary="AI plugin manifest for L402 Lightning micropayments and autonomous agent tools")
     async def ai_plugin_manifest() -> dict[str, Any]:
         return build_ai_plugin(settings)
 
-    @app.get("/.well-known/mcp.json", tags=["discovery"], summary="MCP server and tool manifest")
-    @app.get(MCP_CARD_PATH, tags=["discovery"], summary="MCP server manifest (alias)")
-    @app.get(MCP_DOT_PATH, tags=["discovery"], summary="MCP server manifest (alias)")
+    @app.get("/.well-known/mcp.json", tags=["discovery"], summary="MCP server manifest for L402 M2M API and autonomous agent tools")
+    @app.get(
+        MCP_CARD_PATH,
+        tags=["discovery"],
+        summary="MCP server manifest for the L402 M2M API and autonomous agent tools (alias)",
+    )
+    @app.get(
+        MCP_DOT_PATH,
+        tags=["discovery"],
+        summary="MCP server manifest for the L402 M2M API and autonomous agent tools (alias)",
+    )
     @app.api_route(MCP_CARD_PATH, methods=["HEAD"], include_in_schema=False)
     @app.api_route(MCP_DOT_PATH, methods=["HEAD"], include_in_schema=False)
     @app.api_route("/.well-known/mcp.json", methods=["HEAD"], include_in_schema=False)
     async def mcp_server_manifest() -> dict[str, Any]:
         return build_mcp_manifest(settings)
 
-    @app.get(SERVER_CARD_PATH, tags=["discovery"], summary="MCP server card")
+    @app.get(SERVER_CARD_PATH, tags=["discovery"], summary="MCP server card for L402 Lightning micropayments and autonomous agent tools")
     @app.api_route(SERVER_CARD_PATH, methods=["HEAD"], include_in_schema=False)
     async def mcp_server_card() -> dict[str, Any]:
         return build_mcp_server_card(settings)
 
-    @app.get(ABOUT_PATH, tags=["discovery"], summary="About, prices and public counters")
+    @app.get(
+        ABOUT_PATH,
+        tags=["discovery"],
+        summary="About the L402 M2M API, prices and public counters for autonomous agent tools",
+    )
     @app.api_route(ABOUT_PATH, methods=["HEAD"], include_in_schema=False)
     async def about() -> dict[str, Any]:
         return build_about(settings, await _cached_funnel())
@@ -796,42 +858,75 @@ def create_app(
             )
         return JSONResponse(content=document, headers=headers)
 
-    @app.get(ECONOMICS_PATH, tags=["discovery"], summary="Cost model, cash rule and revenue counters")
+    @app.get(
+        ECONOMICS_PATH,
+        tags=["discovery"],
+        summary="L402 Lightning micropayments cost model, cash rule and revenue counters",
+    )
     @app.api_route(ECONOMICS_PATH, methods=["HEAD"], include_in_schema=False)
     async def economics(request: Request) -> Any:
         snapshot = converter.snapshot()
+        usd_snapshot = await usd_converter.refresh()
         funnel = await _cached_funnel()
-        document = build_economics(settings, snapshot.rate, snapshot.source, funnel)
+        document = build_economics(
+            settings,
+            snapshot.rate,
+            snapshot.source,
+            funnel,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
         if request.method == "HEAD":
             return _document_response(request, "Economics", document)
         return _document_response(request, "Economics", document)
 
-    @app.get(TERMS_PATH, tags=["discovery"], summary="Terms of service")
+    @app.get(
+        TERMS_PATH,
+        tags=["discovery"],
+        summary="Terms of service for the L402 M2M API and autonomous agent tools",
+    )
     @app.api_route(TERMS_PATH, methods=["HEAD"], include_in_schema=False)
     async def terms(request: Request) -> Any:
         return _document_response(request, "Terms of service", build_terms(settings))
 
-    @app.get(PRIVACY_PATH, tags=["discovery"], summary="Privacy statement")
+    @app.get(
+        PRIVACY_PATH,
+        tags=["discovery"],
+        summary="Privacy statement for the L402 M2M API and autonomous agent tools",
+    )
     @app.api_route(PRIVACY_PATH, methods=["HEAD"], include_in_schema=False)
     async def privacy(request: Request) -> Any:
         return _document_response(request, "Privacy statement", build_privacy(settings))
 
-    @app.get(LEGAL_PATH, tags=["discovery"], summary="Fair billing and refund policy")
+    @app.get(
+        LEGAL_PATH,
+        tags=["discovery"],
+        summary="L402 Lightning micropayments fair billing and refund policy",
+    )
     @app.api_route(LEGAL_PATH, methods=["HEAD"], include_in_schema=False)
     async def legal(request: Request) -> Any:
         return _document_response(request, "Fair billing and refund policy", build_legal(settings))
 
-    @app.get(CONTACT_PATH, tags=["discovery"], summary="Project contact, security reporting and discovery links")
+    @app.get(
+        CONTACT_PATH,
+        tags=["discovery"],
+        summary="Contact, security reporting and discovery links for autonomous agent tools",
+    )
     @app.api_route(CONTACT_PATH, methods=["HEAD"], include_in_schema=False)
     async def contact(request: Request) -> Any:
         return _document_response(request, "Contact", build_contact(settings))
 
-    @app.get(TOPUP_PAGE_PATH, tags=["discovery"], summary="Prepaid top-up page with Lightning QR code")
+    @app.get(
+        TOPUP_PAGE_PATH,
+        tags=["discovery"],
+        summary="Prepaid L402 top-up page with Lightning QR code for autonomous agent tools",
+    )
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def topup_page() -> Response:
         csp = strict_page_csp(topup_script_sha256(settings))
+        usd_snapshot = await usd_converter.refresh()
         return Response(
-            content=build_topup_page(settings),
+            content=build_topup_page(settings, btc_usd_rate=usd_snapshot.rate),
             media_type="text/html; charset=utf-8",
             headers={
                 "Cache-Control": "no-store",
@@ -859,7 +954,7 @@ def create_app(
     @app.get(
         PLAYGROUND_PAGE_PATH,
         tags=["discovery"],
-        summary="Live browser test page for metadata and DNS/TLS calls",
+        summary="Live L402 browser test page for web metadata extraction and DNS/TLS calls",
     )
     async def playground_page() -> Response:
         return _playground_response()
@@ -915,14 +1010,21 @@ def create_app(
             ) from exc
         return {"payment_hash": normalized, "paid": paid}
 
-    @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402)")
-    @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (x402 JSON alias)")
-    @app.get(L402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 payment discovery (L402)")
+    @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 L402 Lightning micropayments and pricing discovery")
+    @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 L402 Lightning micropayments discovery (JSON alias)")
+    @app.get(L402_DISCOVERY_PATH, tags=["discovery"], summary="L402 Lightning micropayments, pricing and agent tools discovery")
     async def payment_discovery_document() -> dict[str, Any]:
         snapshot = await converter.refresh()
-        return build_payment_discovery(settings, snapshot.rate, snapshot.source)
+        usd_snapshot = await usd_converter.refresh()
+        return build_payment_discovery(
+            settings,
+            snapshot.rate,
+            snapshot.source,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
 
-    @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and agents")
+    @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and autonomous agent tools")
     async def robots_txt() -> PlainTextResponse:
         return PlainTextResponse(build_robots_txt(settings), media_type="text/plain; charset=utf-8")
 
@@ -937,7 +1039,7 @@ def create_app(
             headers=headers,
         )
 
-    @app.get(SITEMAP_PATH, tags=["discovery"], summary="XML sitemap of public pages and discovery endpoints")
+    @app.get(SITEMAP_PATH, tags=["discovery"], summary="XML sitemap of L402 M2M discovery and documentation URLs")
     async def sitemap_xml() -> Response:
         return _sitemap_response()
 
@@ -945,34 +1047,77 @@ def create_app(
     async def sitemap_xml_head() -> Response:
         return _sitemap_response(include_body=False)
 
-    @app.get(AGENT_CARD_PATH, tags=["discovery"], summary="A2A Agent Card")
-    @app.get(AGENT_CARD_ALIAS_PATH, tags=["discovery"], summary="A2A Agent Card (alias)")
+    @app.get(AGENT_CARD_PATH, tags=["discovery"], summary="A2A Agent Card for L402 Lightning micropayments and autonomous agent tools")
+    @app.get(
+        AGENT_CARD_ALIAS_PATH,
+        tags=["discovery"],
+        summary="A2A Agent Card for L402 Lightning micropayments and autonomous agent tools (alias)",
+    )
     async def agent_card() -> dict[str, Any]:
         return build_agent_card(settings)
 
     async def _pricing_document() -> dict[str, Any]:
         snapshot = await converter.refresh()
-        return build_pricing(settings, snapshot.rate, snapshot.source)
+        usd_snapshot = await usd_converter.refresh()
+        return build_pricing(
+            settings,
+            snapshot.rate,
+            snapshot.source,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
 
-    @app.get(PRICING_PATH, tags=["discovery"], summary="Pricing sheet in satoshis and euro")
-    @app.get("/api/pricing", tags=["discovery"], summary="Pricing sheet (alias)")
-    async def pricing() -> dict[str, Any]:
-        return await _pricing_document()
+    @app.get(PRICING_PATH, tags=["discovery"], summary="L402 Lightning micropayments pricing sheet in satoshis, euro and US dollars")
+    @app.get(
+        "/api/pricing",
+        tags=["discovery"],
+        summary="L402 Lightning micropayments pricing sheet for autonomous agent tools (alias)",
+    )
+    async def pricing(request: Request) -> Any:
+        document = await _pricing_document()
+        if prefers_html(request.headers.get("accept")):
+            headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+            return Response(
+                content=build_pricing_page(settings, document),
+                media_type="text/html; charset=utf-8",
+                headers=headers,
+            )
+        return JSONResponse(content=document, headers={"Vary": "Accept", "Cache-Control": "no-store"})
 
-    @app.get(MODELS_PATH, tags=["discovery"], summary="OpenAI-compatible capability catalog")
-    @app.get("/api/models", tags=["discovery"], summary="OpenAI-compatible capability catalog (alias)")
+    @app.get(MODELS_PATH, tags=["discovery"], summary="OpenAI-compatible L402 M2M capability catalog for autonomous agent tools")
+    @app.get(
+        "/api/models",
+        tags=["discovery"],
+        summary="OpenAI-compatible L402 M2M capability catalog for autonomous agent tools (alias)",
+    )
     async def models_catalog() -> dict[str, Any]:
-        return build_models_catalog(settings)
+        usd_snapshot = await usd_converter.refresh()
+        return build_models_catalog(
+            settings,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
 
-    @app.get(TOPUP_PATH, tags=["discovery"], summary="Prepaid credit top-up information")
+    @app.get(
+        TOPUP_PATH,
+        tags=["discovery"],
+        summary="Prepaid L402 credit top-up information for autonomous agent tools",
+    )
     async def topup_info() -> dict[str, Any]:
         snapshot = await converter.refresh()
-        return build_topup_info(settings, snapshot.rate, snapshot.source)
+        usd_snapshot = await usd_converter.refresh()
+        return build_topup_info(
+            settings,
+            snapshot.rate,
+            snapshot.source,
+            btc_usd_rate=usd_snapshot.rate,
+            usd_rate_source=usd_snapshot.source,
+        )
 
     @app.post(
         VERIFY_RECEIPT_PATH,
         tags=["discovery"],
-        summary="Verify a signed execution receipt (free)",
+        summary="Verify a signed L402 execution receipt for autonomous agent tools (free)",
         description=(
             "Checks the HMAC-SHA256 signature, key id status and optional response SHA-256 of an "
             "X-L402-Receipt token, reads the cached background integrity state and recomputes the "
@@ -1056,6 +1201,29 @@ def create_app(
             "ledger_anchored": True,
         }
 
+    @app.post(
+        PREPAID_BALANCE_PATH,
+        tags=["discovery"],
+        summary="Check prepaid L402 balance for autonomous agent tools (free, read-only)",
+        description=PREPAID_BALANCE_SPEC.description,
+    )
+    async def prepaid_balance_endpoint(request: Request) -> Any:
+        result = await check_prepaid_balance(
+            scope=request.scope,
+            authorization=request.headers.get("authorization"),
+            settings=settings,
+            l402_service=request.app.state.l402,
+            store=store,
+        )
+        if result.status_code == 200:
+            request.scope["l402_auth"] = "prepaid"
+            request.scope["l402_context"] = "balance_check"
+        return JSONResponse(
+            content=result.content,
+            status_code=result.status_code,
+            headers=result.headers,
+        )
+
     # ------------------------------------------------------------------
     # Paid endpoints (protected by L402Middleware)
     # ------------------------------------------------------------------
@@ -1065,8 +1233,14 @@ def create_app(
     @app.post(
         clean_spec.path,
         tags=["paid"],
-        summary=f"{clean_spec.name} ({clean_spec.price_sats} sats)",
-        description=clean_spec.description,
+        summary=(
+            f"{clean_spec.name} ({clean_spec.price_sats} sats): L402 clean markdown scraping "
+            "for autonomous agent tools"
+        ),
+        description=(
+            f"{clean_spec.description} L402 Lightning micropayments or the free tier; "
+            "autonomous agent tools receive LLM-ready Markdown."
+        ),
         response_model=CleanMarkdownResponse,
     )
     async def clean_markdown_endpoint(
@@ -1090,8 +1264,14 @@ def create_app(
     @app.post(
         metadata_spec.path,
         tags=["paid"],
-        summary=f"{metadata_spec.name} ({metadata_spec.price_sats} sats)",
-        description=metadata_spec.description,
+        summary=(
+            f"{metadata_spec.name} ({metadata_spec.price_sats} sats): L402 web metadata extraction "
+            "for autonomous agent tools"
+        ),
+        description=(
+            f"{metadata_spec.description} L402 Lightning micropayments or the free tier for "
+            "autonomous agent tools."
+        ),
         response_model=ExtractMetadataResponse,
     )
     async def extract_metadata_endpoint(
@@ -1116,8 +1296,14 @@ def create_app(
     @app.post(
         render_spec.path,
         tags=["paid"],
-        summary=f"{render_spec.name} ({render_spec.price_sats} sats)",
-        description=render_spec.description,
+        summary=(
+            f"{render_spec.name} ({render_spec.price_sats} sats): L402 JavaScript rendering and "
+            "clean markdown scraping for autonomous agent tools"
+        ),
+        description=(
+            f"{render_spec.description} L402 Lightning micropayments for autonomous agent tools; "
+            "clean Markdown scraping and web metadata extraction in sandboxed Chromium."
+        ),
         response_model=RenderExtractResponse,
     )
     async def render_extract_endpoint(
@@ -1153,8 +1339,14 @@ def create_app(
     @app.post(
         search_spec.path,
         tags=["paid"],
-        summary=f"{search_spec.name} ({search_spec.price_sats} sats)",
-        description=search_spec.description,
+        summary=(
+            f"{search_spec.name} ({search_spec.price_sats} sats): L402 live web search for "
+            "autonomous agent tools"
+        ),
+        description=(
+            f"{search_spec.description} L402 Lightning micropayments or the free tier for "
+            "autonomous agent tools."
+        ),
         response_model=WebSearchResponse,
     )
     async def web_search_endpoint(
@@ -1182,8 +1374,14 @@ def create_app(
     @app.post(
         audit_spec.path,
         tags=["paid"],
-        summary=f"{audit_spec.name} ({audit_spec.price_sats} sats)",
-        description=audit_spec.description,
+        summary=(
+            f"{audit_spec.name} ({audit_spec.price_sats} sats): L402 DNS and TLS audit for "
+            "autonomous agent tools"
+        ),
+        description=(
+            f"{audit_spec.description} L402 Lightning micropayments or the free tier for "
+            "autonomous agent tools."
+        ),
         response_model=DnsSslReport,
     )
     async def dns_ssl_audit_endpoint(payload: DomainRequest, request: Request) -> DnsSslReport:
@@ -1193,7 +1391,7 @@ def create_app(
     @app.post(
         A2A_PATH,
         tags=["paid"],
-        summary="A2A JSON-RPC 2.0 bridge (L402)",
+        summary="A2A JSON-RPC 2.0 bridge for L402 M2M API and autonomous agent tools",
         description=(
             "JSON-RPC 2.0 bridge for A2A agents. Accepts message/send, tasks/send, tools/call or a direct "
             "tool name with DataPart or TextPart input and runs the same five L402 tools, free tier and "
@@ -1203,8 +1401,8 @@ def create_app(
     @app.post(
         A2A_MESSAGE_SEND_PATH,
         tags=["paid"],
-        summary="A2A message/send bridge (L402)",
-        description="Alias of POST /a2a for A2A message/send JSON-RPC 2.0 requests.",
+        summary="A2A message/send bridge for L402 M2M API and autonomous agent tools",
+        description="Alias of POST /a2a for A2A message/send JSON-RPC 2.0 L402 agent requests.",
     )
     async def a2a_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
         # L402Middleware handles /a2a and /v1/message:send before routing. The route exists
@@ -1214,7 +1412,10 @@ def create_app(
     @app.post(
         TOPUP_PATH,
         tags=["paid"],
-        summary=f"Prepaid credit top-up ({format_topup_amounts()} sats)",
+        summary=(
+            f"Prepaid credit top-up for L402 Lightning micropayments and autonomous agent tools "
+            f"({format_topup_amounts()} sats)"
+        ),
         description=TOPUP_SPEC.description,
         response_model=TopupResponse,
     )
@@ -1233,10 +1434,12 @@ def create_app(
         schema = get_openapi(
             title=app.title,
             version=app.version,
+            summary=app.summary,
             description=openapi_description(settings),
             routes=app.routes,
             tags=app.openapi_tags,
         )
+        schema["info"]["summary"] = app.summary
         schema["servers"] = [{"url": settings.public_base_url, "description": "Public base URL"}]
         components = schema.setdefault("components", {})
         # Keep the generated selectors schema identical to the catalog schema served to agents.

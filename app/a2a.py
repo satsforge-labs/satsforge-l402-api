@@ -22,6 +22,7 @@ from starlette.responses import Response
 from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
+    PREPAID_BALANCE_SPEC,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
     EndpointSpec,
@@ -37,8 +38,9 @@ A2A_PATH = "/a2a"
 A2A_MESSAGE_SEND_PATH = "/v1/message:send"
 A2A_PATHS: tuple[str, ...] = (A2A_PATH, A2A_MESSAGE_SEND_PATH)
 TOOL_SPECS: dict[str, EndpointSpec] = {spec.mcp_tool: spec for spec in ENDPOINTS}
+FREE_TOOL_SPECS: dict[str, EndpointSpec] = {PREPAID_BALANCE_SPEC.mcp_tool: PREPAID_BALANCE_SPEC}
 SEND_METHODS = ("message/send", "tasks/send")
-A2A_METHODS: tuple[str, ...] = (*SEND_METHODS, "tools/call", *TOOL_SPECS)
+A2A_METHODS: tuple[str, ...] = (*SEND_METHODS, "tools/call", *TOOL_SPECS, *FREE_TOOL_SPECS)
 _MAX_JSON_DEPTH = 32
 _MAX_TEXT_PART_LENGTH = 32_768
 _METHOD_RE = re.compile(r"^[A-Za-z0-9_./-]{1,64}$")
@@ -286,6 +288,7 @@ class A2ARequest:
     arguments_body: bytes
     context_id: str | None = None
     endpoint_path: str = A2A_PATH
+    authorization: str | None = None
 
 
 def build_error_envelope(
@@ -361,10 +364,29 @@ def _load_text_part_object(text: str) -> dict[str, Any]:
 def _resolve_tool(name: Any) -> EndpointSpec:
     if not isinstance(name, str) or not name or len(name) > 64 or _has_forbidden_control(name):
         raise _InvalidParams("Invalid params: tool must be an allowed tool name.")
-    spec = TOOL_SPECS.get(name)
+    spec = TOOL_SPECS.get(name) or FREE_TOOL_SPECS.get(name)
     if spec is None:
-        raise _InvalidParams("Invalid params: unknown tool. Allowed tools: " + ", ".join(TOOL_SPECS) + ".")
+        allowed = ", ".join((*TOOL_SPECS, *FREE_TOOL_SPECS))
+        raise _InvalidParams("Invalid params: unknown tool. Allowed tools: " + allowed + ".")
     return spec
+
+
+def _balance_authorization(arguments: dict[str, Any]) -> str | None:
+    """Validate optional authorization for the free check_balance tool."""
+    extra = set(arguments) - {"authorization"}
+    if extra:
+        raise _InvalidParams("Invalid params: check_balance accepts only the optional authorization field.")
+    authorization = arguments.get("authorization")
+    if authorization is None:
+        return None
+    if not isinstance(authorization, str):
+        raise _InvalidParams("Invalid params: authorization must be a string.")
+    cleaned = authorization.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 4096 or _has_forbidden_control(cleaned):
+        raise _InvalidParams("Invalid params: authorization contains forbidden characters or is too long.")
+    return cleaned
 
 
 def _extract_container(container: Any, *, allow_name: bool = False) -> tuple[EndpointSpec, dict[str, Any]]:
@@ -422,18 +444,24 @@ def _parse_part(raw: Any) -> tuple[EndpointSpec, dict[str, Any]]:
 
 def _parse_method_payload(
     method: str, params: dict[str, Any]
-) -> tuple[EndpointSpec, dict[str, Any], str | None]:
+) -> tuple[EndpointSpec, dict[str, Any], str | None, str | None]:
     if method in SEND_METHODS:
         try:
             send_params = A2ASendParams.model_validate(params)
         except ValidationError as exc:
             raise _InvalidParams("Invalid params: message envelope failed validation.", _pydantic_details(exc)) from exc
         spec, arguments = _parse_part(send_params.message.parts[0])
-        return spec, arguments, send_params.message.contextId
+        if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool:
+            authorization = _balance_authorization(arguments)
+            return spec, {}, send_params.message.contextId, authorization
+        return spec, arguments, send_params.message.contextId, None
     if method == "tools/call":
         spec, arguments = _extract_container(params, allow_name=True)
-        return spec, arguments, None
-    spec = TOOL_SPECS[method]
+        if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool:
+            authorization = _balance_authorization(arguments)
+            return spec, {}, None, authorization
+        return spec, arguments, None, None
+    spec = TOOL_SPECS.get(method) or FREE_TOOL_SPECS[method]
     if set(params) == {"arguments"}:
         raw_arguments = params.get("arguments")
         if not isinstance(raw_arguments, dict):
@@ -441,7 +469,10 @@ def _parse_method_payload(
         arguments = raw_arguments
     else:
         arguments = params
-    return spec, arguments, None
+    if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool:
+        authorization = _balance_authorization(arguments)
+        return spec, {}, None, authorization
+    return spec, arguments, None, None
 
 
 def parse_a2a_request(body: bytes, *, endpoint_path: str = A2A_PATH) -> A2ARequest:
@@ -461,7 +492,7 @@ def parse_a2a_request(body: bytes, *, endpoint_path: str = A2A_PATH) -> A2AReque
     if method not in A2A_METHODS:
         raise A2ARequestError(400, -32601, "Method not found.", request_id=request_id)
     try:
-        spec, arguments, context_id = _parse_method_payload(method, envelope.params)
+        spec, arguments, context_id, authorization = _parse_method_payload(method, envelope.params)
         arguments_body = json.dumps(
             arguments, ensure_ascii=True, allow_nan=False, separators=(",", ":")
         ).encode("ascii")
@@ -476,6 +507,7 @@ def parse_a2a_request(body: bytes, *, endpoint_path: str = A2A_PATH) -> A2AReque
         arguments_body=arguments_body,
         context_id=context_id,
         endpoint_path=endpoint_path,
+        authorization=authorization,
     )
 
 
@@ -665,7 +697,7 @@ class A2AEndpointBridge:
 
     The JSON-RPC envelope is fully built, sanitized and ASCII-encoded first. Only then
     is it sent to the billing wrapper, so a serialization failure is a non-200 error
-    and releases the free slot, single-use token or prepaid hold without charging.
+    and releases the single-use token or prepaid hold without charging; an accepted free call already committed its slot.
     """
 
     def __init__(

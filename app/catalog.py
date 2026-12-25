@@ -235,6 +235,14 @@ ENDPOINTS_BY_ID: dict[str, EndpointSpec] = {spec.id: spec for spec in ENDPOINTS}
 
 # Prepaid credit: one multi-use macaroon per top-up. The 5,000-sat hero bundle is listed first.
 TOPUP_PATH = "/v1/topup"
+PREPAID_BALANCE_PATH = "/v1/prepaid/balance"
+BALANCE_TOOL_ORDER: tuple[str, ...] = (
+    "extract_metadata",
+    "clean_markdown",
+    "dns_ssl_audit",
+    "web_search",
+    "render_extract",
+)
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
 TOPUP_STATUS_PATH = "/topup/status"
@@ -293,6 +301,13 @@ def build_quick_topup(base_url: str) -> dict[str, Any]:
     }
 
 
+def prepaid_remaining_calls(balance_sats: int) -> dict[str, int]:
+    """Return how many calls of each paid tool the remaining balance covers."""
+    balance = max(0, int(balance_sats))
+    by_tool = {spec.mcp_tool: spec for spec in ENDPOINTS}
+    return {name: balance // by_tool[name].price_sats for name in BALANCE_TOOL_ORDER}
+
+
 def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
     """Human-readable sentence for the bundle value, shared by docs and pages."""
     labels = {
@@ -338,6 +353,45 @@ TOPUP_SPEC = EndpointSpec(
     output_fields=("status", "amount_sats", "balance_sats", "payment_id", "expires_at", "message"),
     mcp_tool="",
     kind="prepaid",
+)
+
+PREPAID_BALANCE_SPEC = EndpointSpec(
+    id="prepaid-balance",
+    path=PREPAID_BALANCE_PATH,
+    method="POST",
+    name="Prepaid Balance",
+    price_sats=0,
+    summary="Check the remaining prepaid L402 balance and per-tool call counts (free).",
+    description=(
+        "Validates a prepaid L402 Authorization header and returns the current balance, "
+        "initial top-up amount, sliding expiry, remaining call counts per paid tool, a "
+        "low-balance flag and the recommended 5,000-sat top-up action. This endpoint is "
+        "free and does not deduct credit."
+    ),
+    input_field="",
+    input_example={},
+    input_schema={
+        "type": "object",
+        "properties": {
+            "authorization": {
+                "type": "string",
+                "description": "Optional L402 <macaroon>:<preimage> header value for A2A calls.",
+            }
+        },
+        "additionalProperties": False,
+    },
+    output_fields=(
+        "valid",
+        "payment_id",
+        "balance_sats",
+        "initial_sats",
+        "expires_at",
+        "remaining_calls",
+        "low_balance",
+        "quick_topup",
+    ),
+    mcp_tool="check_balance",
+    kind="free",
 )
 
 SERVICE_TAGLINE = (

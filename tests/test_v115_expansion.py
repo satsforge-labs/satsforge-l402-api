@@ -103,7 +103,7 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         tavily_api_key="must-be-ignored",
     )
     assert settings.renderer_internal_token.get_secret_value() == "sidecar-secret"
-    assert settings.api_version == "1.1.7"
+    assert settings.api_version == "1.1.8"
     for forbidden in (
         "l402_secret_key",
         "alby_nwc_url",
@@ -137,7 +137,7 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     with TestClient(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.7"
+        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.8"
         assert client.get("/openapi.json").status_code == 404
 
         payload = {"url": "https://example.com/page"}
@@ -400,12 +400,12 @@ def test_memory_error_maps_to_extraction_resource_error(monkeypatch: pytest.Monk
     assert error.status_code == 422 and error.error_code == "extraction_resource_limit"
 
 
-def test_resource_error_does_not_consume_free_call(
+def test_resource_error_consumes_free_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = make_free_settings(
         tmp_path,
-        free_calls_per_window=1,
+        free_calls_per_window=2,
         free_domain_hourly_limit=0,
         paid_per_domain_hourly_limit=0,
     )
@@ -887,7 +887,7 @@ def test_alert_notifier_payload_and_failures(caplog: pytest.LogCaptureFixture) -
     sent = captured[0]
     assert str(sent.url) == "https://hooks.example/secret-path-token"
     assert sent.method == "POST"
-    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.7"
+    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.8"
     payload = json.loads(sent.content)
     assert payload["service"] == "satsforge-l402"
     assert payload["event"] == "nwc_circuit_open" and payload["message"] == "opened"
@@ -1107,7 +1107,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
 
 def test_pyproject_entrypoint_and_docs_contracts() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.7"
+    assert pyproject["project"]["version"] == "1.1.8"
     assert pyproject["project"]["scripts"]["satsforge-mcp"] == "mcp_server:main"
     assert "mcp_server" in pyproject["tool"]["setuptools"]["py-modules"]
     assert "app" in pyproject["tool"]["setuptools"]["packages"]
@@ -1131,10 +1131,10 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
         "js_page_extractor.py",
     ):
         assert example in readme
-    assert 145 <= len(readme.splitlines()) <= 165
+    assert 160 <= len(readme.splitlines()) <= 200
 
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert 40 <= len(security.splitlines()) <= 55
+    assert 45 <= len(security.splitlines()) <= 75
     assert "TIOCSTI" not in security and "0x5412" not in security
     assert "TIOCSTI" not in readme and "TIOCLINUX" not in readme
     for needle in (
@@ -1151,8 +1151,10 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.6] - 2026-12-23" in changelog
     assert "## [1.1.5] - 2026-12-22" in changelog
-    assert "AGENTS.md" not in changelog
-    assert not (ROOT / "AGENTS.md").exists()
+    assert "AGENTS.md" in changelog
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    for needle in ("APP_VERSION", "CHANGELOG.md", "README.md", "Paggayoue", "pytest"):
+        assert needle in agents, needle
 
     server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
     meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]

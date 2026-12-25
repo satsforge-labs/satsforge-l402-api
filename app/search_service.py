@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from .errors import AppError, SearchError
 from .extractor import sanitize_extracted_text
 from .html_utils import make_soup, normalize_whitespace
+from .offload import make_executor, run_bounded
 from .security import parse_and_validate_url
 
 SEARCH_BACKENDS: dict[str, str] = {
@@ -42,6 +43,8 @@ TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DUCKDUCKGO_ORDER = ("duckduckgo_lite", "duckduckgo_html")
 MAX_TITLE_LENGTH = 300
 MAX_SNIPPET_LENGTH = 500
+SEARCH_HTML_PARSE_TIMEOUT_SECONDS = 2.0
+_SEARCH_HTML_PARSE_EXECUTOR = make_executor(2, "l402-search-parse")
 
 # Markers found on DuckDuckGo CAPTCHA / bot-challenge interstitials and block pages.
 _BOT_CHALLENGE_MARKERS: tuple[str, ...] = (
@@ -204,6 +207,17 @@ def parse_lite_results(html: str, max_results: int) -> tuple[list[SearchHit], bo
         if "no results" in text:
             recognized = True
     return hits, recognized
+
+
+def _parse_duckduckgo_page(
+    backend: str, html: str, max_results: int
+) -> tuple[list[SearchHit], bool, bool]:
+    if backend == "duckduckgo_lite":
+        hits, recognized = parse_lite_results(html, max_results)
+    else:
+        hits, recognized = parse_html_results(html, max_results)
+    challenge = not recognized and _is_bot_challenge_html(html)
+    return hits, recognized, challenge
 
 
 def parse_brave_results(payload: Any, max_results: int) -> tuple[list[SearchHit], bool]:
@@ -375,12 +389,19 @@ class WebSearchService:
         status_code = int(getattr(page, "status_code", 200))
         if status_code != 200:
             raise _ProviderError("The search provider blocked the request.")
-        if backend == "duckduckgo_lite":
-            hits, recognized = parse_lite_results(html, max_results)
-        else:
-            hits, recognized = parse_html_results(html, max_results)
+        try:
+            hits, recognized, challenge = await run_bounded(
+                _SEARCH_HTML_PARSE_EXECUTOR,
+                SEARCH_HTML_PARSE_TIMEOUT_SECONDS,
+                _parse_duckduckgo_page,
+                backend,
+                html,
+                max_results,
+            )
+        except TimeoutError as exc:
+            raise _ProviderError("The search provider response took too long to parse.") from exc
         if not recognized:
-            if _is_bot_challenge_html(html):
+            if challenge:
                 raise _ProviderError("The search provider returned a bot challenge.", challenge=True)
             raise _ProviderError("The search provider returned an unexpected response.")
         return hits, backend

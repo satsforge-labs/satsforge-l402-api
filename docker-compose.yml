@@ -46,6 +46,7 @@ services:
       NWC_TIMEOUT_SECONDS: ${NWC_TIMEOUT_SECONDS:-10}
       REVENUE_GOAL_EUR: ${REVENUE_GOAL_EUR:-15.00}
       FALLBACK_BTC_EUR_RATE: ${FALLBACK_BTC_EUR_RATE:-75000}
+      FALLBACK_BTC_USD_RATE: ${FALLBACK_BTC_USD_RATE:-80000}
       BTC_EUR_CACHE_SECONDS: ${BTC_EUR_CACHE_SECONDS:-900}
       BTC_EUR_TICKER_TIMEOUT_SECONDS: ${BTC_EUR_TICKER_TIMEOUT_SECONDS:-5}
       # Persist the SQLite state database (tokens, prepaid balances, free tier, ledger, revenue) in the named volume.
@@ -160,8 +161,14 @@ services:
     mem_limit: 64m
     memswap_limit: 64m
     cpus: 0.25
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
     pids_limit: 32
     read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:

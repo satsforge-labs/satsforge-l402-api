@@ -1497,7 +1497,7 @@ def test_examples_standalone_version_sync_without_app_import() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.CLIENT_VERSION == app.__version__ == "1.1.7"
+    assert module.CLIENT_VERSION == app.__version__ == "1.1.8"
 
     for path in (client_path, agent_path):
         source = path.read_text(encoding="utf-8")
@@ -1541,7 +1541,7 @@ def _seed_two_settlements(db: Path, key: str) -> StateStore:
 
 
 def test_ledger_marker_deletion_downgrade_and_trigger_loss_fail_closed(tmp_path: Path) -> None:
-    key = "audit-followup-ledger-secret-" + "q" * 16
+    key = "ledger-regression-secret-" + "q" * 16
 
     # 1. Deleting the marker/MAC and rewriting every row to legacy SHA-256 must fail.
     downgrade_db = tmp_path / "downgrade.db"

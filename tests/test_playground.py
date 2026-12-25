@@ -121,7 +121,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "satsforge-mcp",
         "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api",
         "curl -sS -X POST",
-        "SatsForge-Playground/1.1.7",
+        "SatsForge-Playground/1.1.8",
         '"X-Playground-Client": "browser"',
         "X-Playground-Client: browser",
         "browser's standard User-Agent",
@@ -141,7 +141,7 @@ def test_playground_hostile_base_url_cannot_break_out_of_script_or_links() -> No
         public_base_url='https://api.example.test</script><script>alert(1)</script>"',
         free_calls_per_window=5,
         free_tier_window_seconds=86_400,
-        api_version="1.1.7",
+        api_version="1.1.8",
     )
     page = build_playground_page(hostile)  # type: ignore[arg-type]
     assert page.count("<script") == 1
@@ -326,9 +326,9 @@ def test_playground_is_listed_in_sitemap_discovery_navigation_and_docs(tmp_path:
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "/playground" in readme
-    assert 145 <= len(readme.splitlines()) <= 165
+    assert 160 <= len(readme.splitlines()) <= 200
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "/playground" in security and 40 <= len(security.splitlines()) <= 55
+    assert "/playground" in security and 45 <= len(security.splitlines()) <= 75
     repository_llms = (ROOT / "llms.txt").read_text(encoding="utf-8")
     assert "https://satsforge.tail55ceab.ts.net/playground" in repository_llms
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

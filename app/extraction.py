@@ -1,8 +1,10 @@
 """Bounded subprocess execution for HTML parsing and CSS selector extraction.
 
 Parsing hostile or very large HTML is CPU-heavy. These helpers run it in a small
-ProcessPoolExecutor (two workers) with a hard 4.0 second deadline per request so the
-event loop stays free for /healthz, payments and other clients.
+ProcessPoolExecutor (two workers prewarmed at app startup) with a hard 2.0 second
+deadline per request so the event loop stays free for /healthz, payments and other
+clients. A process pool is intentional instead of a worker thread because Linux
+workers can be killed and run under address-space, CPU and file-size limits.
 """
 
 from __future__ import annotations
@@ -23,11 +25,11 @@ from .markdown_service import MAX_PARSE_HTML_BYTES
 
 logger = logging.getLogger("app.extract")
 
-EXTRACTION_TIMEOUT_SECONDS = 4.0
+EXTRACTION_TIMEOUT_SECONDS = 2.0
 EXTRACTION_WORKERS = 2
 WORKER_RLIMIT_AS_BYTES = 256 * 1024 * 1024
 WORKER_RLIMIT_CPU_SECONDS = 300
-WORKER_TASK_CPU_SECONDS = 3.5
+WORKER_TASK_CPU_SECONDS = 1.5
 WORKER_RLIMIT_FSIZE_BYTES = 0
 
 _pool: ProcessPoolExecutor | None = None
@@ -136,18 +138,25 @@ def _get_pool() -> ProcessPoolExecutor:
     return _pool
 
 
-async def _ensure_warm(loop: asyncio.AbstractEventLoop, pool: ProcessPoolExecutor) -> None:
+async def _ensure_warm(
+    loop: asyncio.AbstractEventLoop,
+    pool: ProcessPoolExecutor,
+    *,
+    timeout_seconds: float | None = None,
+) -> None:
     """Start both workers before the parsing deadline begins.
 
-    Worker interpreter startup is not HTML parsing. On Windows spawn startup can take
-    longer than a strict parse budget under load, so it gets a bounded startup grace
-    (five times the parse deadline, clamped to 1-10 s); the actual parse still has
-    exactly EXTRACTION_TIMEOUT_SECONDS.
+    Worker interpreter startup is not HTML parsing. Requests allow up to five times the
+    parse deadline (clamped to 1-10 s); app startup prewarming gets 30 s for slow
+    container hosts. The actual parse still has exactly EXTRACTION_TIMEOUT_SECONDS.
     """
     global _warmed_pool
     if _warmed_pool is pool:
         return
-    grace = max(1.0, min(10.0, float(EXTRACTION_TIMEOUT_SECONDS) * 5.0))
+    if timeout_seconds is None:
+        grace = max(1.0, min(10.0, float(EXTRACTION_TIMEOUT_SECONDS) * 5.0))
+    else:
+        grace = max(1.0, float(timeout_seconds))
     try:
         async with asyncio.timeout(grace):
             await asyncio.gather(
@@ -166,7 +175,7 @@ async def _ensure_warm(loop: asyncio.AbstractEventLoop, pool: ProcessPoolExecuto
 
 
 def shutdown_extraction_pool() -> None:
-    """Stop worker processes (called from app shutdown and at interpreter exit)."""
+    """Stop worker processes at interpreter exit or from tests."""
     global _pool, _pool_lock, _warmed_pool
     pool = _pool
     _pool = None
@@ -232,8 +241,10 @@ async def _run(job: Any, *args: Any) -> Any:
             pool = _get_pool()
         await _ensure_warm(loop, pool)
         try:
-            async with asyncio.timeout(EXTRACTION_TIMEOUT_SECONDS):
-                return await loop.run_in_executor(pool, _run_timed_job, job, args)
+            return await asyncio.wait_for(
+                loop.run_in_executor(pool, _run_timed_job, job, args),
+                timeout=EXTRACTION_TIMEOUT_SECONDS,
+            )
         except TimeoutError as exc:
             # A timed-out parse cannot be cancelled in Python, so the pool is replaced.
             # Other requests that shared the stale pool get one fresh retry instead of a 500.
@@ -273,3 +284,17 @@ async def run_extract_structured(
 ) -> dict[str, Any]:
     """Run CSS selector extraction in the bounded process pool."""
     return await _run(_structured_job, html, selectors)
+
+
+async def prewarm_extraction_pool() -> None:
+    """Start both parser workers at app startup so the first request parses immediately."""
+    global _pool_lock
+    if _pool_lock is None:
+        _pool_lock = asyncio.Lock()
+    loop = asyncio.get_running_loop()
+    try:
+        async with _pool_lock:
+            pool = _get_pool()
+        await _ensure_warm(loop, pool, timeout_seconds=30.0)
+    except (ExtractionTimeoutError, ExtractionResourceError) as exc:
+        logger.warning("Extraction worker prewarm failed: %s", exc)

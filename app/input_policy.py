@@ -94,11 +94,13 @@ _SCRIPT_RANGES: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = (
     ("cyrillic", ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))),
     ("hebrew", ((0x0590, 0x05FF),)),
     ("arabic", ((0x0600, 0x06FF), (0x0750, 0x077F))),
+    ("armenian", ((0x0530, 0x058F),)),
+    ("cherokee", ((0x13A0, 0x13FF), (0xAB70, 0xABBF))),
     ("han", ((0x4E00, 0x9FFF), (0x3400, 0x4DBF))),
     ("kana", ((0x3040, 0x30FF),)),
     ("hangul", ((0xAC00, 0xD7AF),)),
 )
-_CONFUSABLE_SCRIPTS = frozenset({"latin", "greek", "cyrillic"})
+_CONFUSABLE_SCRIPTS = frozenset({"latin", "greek", "cyrillic", "armenian", "cherokee"})
 
 
 def _script_of(ch: str) -> str | None:
@@ -111,7 +113,18 @@ def _script_of(ch: str) -> str | None:
     return None
 
 
+def _reject_hostname_symbols(value: str) -> None:
+    """Reject math alphanumerics, enclosed alphanumerics and combining marks."""
+    for ch in value:
+        code = ord(ch)
+        if 0x1D400 <= code <= 0x1D7FF or 0x2460 <= code <= 0x24FF:
+            raise SSRFBlockedError("Hostname contains disallowed Unicode alphanumeric symbols.")
+        if unicodedata.category(ch).startswith("M"):
+            raise SSRFBlockedError("Hostname contains suspicious combining characters.")
+
+
 def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
+    _reject_hostname_symbols(label)
     scripts = {script for ch in label if (script := _script_of(ch)) is not None}
     if len(scripts & _CONFUSABLE_SCRIPTS) > 1:
         raise SSRFBlockedError("Mixed-script (homograph) hostnames are not allowed.")
@@ -123,12 +136,13 @@ def _check_label_scripts(label: str, *, decoded_punycode: bool = False) -> None:
         # Reject control/format characters hidden inside punycode labels.
         if any(unicodedata.category(ch) in ("Cf", "Cs", "Co", "Cn") for ch in label):
             raise SSRFBlockedError("Punycode hostnames with hidden Unicode characters are not allowed.")
-    if any(unicodedata.category(ch) == "Mn" and ord(ch) < 0x0300 for ch in label):
-        raise SSRFBlockedError("Hostname contains suspicious combining characters.")
 
 
 def _to_ascii_hostname(hostname: str) -> str:
     """Normalize a hostname or IP literal to lower-case ASCII, enforcing hostname policy."""
+    if not isinstance(hostname, str):
+        raise InvalidURLError("The hostname is not valid.")
+    _reject_hostname_symbols(hostname)
     try:
         host = unicodedata.normalize("NFC", hostname).strip().lower()
     except (TypeError, ValueError) as exc:
@@ -138,6 +152,8 @@ def _to_ascii_hostname(hostname: str) -> str:
     host = host.rstrip(".")
     if not host:
         raise InvalidURLError("The URL hostname is empty.")
+    if len(host) > 253 or any(len(label) > 63 for label in host.split(".")):
+        raise InvalidURLError("The hostname contains an invalid label.")
     if "%" in host or "\\" in host:
         raise SSRFBlockedError("Hostnames with zone identifiers or backslashes are not allowed.")
 
@@ -165,11 +181,16 @@ def _to_ascii_hostname(hostname: str) -> str:
     except UnicodeError as exc:
         raise InvalidURLError("The hostname is not valid.") from exc
     for label in ascii_host.split("."):
+        if len(label) > 63:
+            raise InvalidURLError("The hostname contains an invalid label.")
         if label.startswith("xn--"):
             try:
                 decoded = label[4:].encode("ascii").decode("punycode")
             except UnicodeError as exc:
                 raise InvalidURLError("The hostname contains an invalid punycode label.") from exc
+            # Reject math/enclosed symbols and combining marks before NFC can
+            # compose them into an ordinary-looking accented letter.
+            _reject_hostname_symbols(decoded)
             _check_label_scripts(unicodedata.normalize("NFC", decoded), decoded_punycode=True)
         else:
             _check_label_scripts(label)
@@ -203,7 +224,14 @@ def validate_url_target(url: str) -> TargetURL:
     """Canonical outbound URL policy shared by fetchers, search, browser guard and MCP."""
     if not isinstance(url, str):
         raise InvalidURLError("The URL must be a string.")
-    raw = unicodedata.normalize("NFC", url.strip())
+    raw_input = url.strip()
+    try:
+        raw_hostname = urlsplit(raw_input).hostname
+    except ValueError:
+        raw_hostname = None
+    if raw_hostname:
+        _reject_hostname_symbols(raw_hostname)
+    raw = unicodedata.normalize("NFC", raw_input)
     if not raw:
         raise InvalidURLError("The URL must not be empty.")
     if len(raw) > 2048:
@@ -248,6 +276,10 @@ def validate_domain_target(raw: str) -> tuple[str, str]:
     """Validate a bare domain name. Returns (display_name, ascii_idna_name)."""
     if not isinstance(raw, str):
         raise InvalidDomainError("The domain must be a string.")
+    try:
+        _reject_hostname_symbols(raw.strip())
+    except SSRFBlockedError as exc:
+        raise InvalidDomainError(str(exc)) from exc
     display = unicodedata.normalize("NFC", raw).strip().lower()
     while display.endswith("."):
         display = display[:-1]
@@ -276,6 +308,8 @@ def validate_domain_target(raw: str) -> tuple[str, str]:
     if "." not in display:
         raise InvalidDomainError("The domain must contain at least one dot, for example example.com.")
 
+    if len(display) > 253 or any(len(label) > 63 for label in display.split(".")):
+        raise InvalidDomainError("The domain contains an invalid label.")
     try:
         ascii_preview = display.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError as exc:

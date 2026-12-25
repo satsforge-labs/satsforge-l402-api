@@ -28,12 +28,17 @@ _DELIMITER_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"instructions?|context|prompt|observation)\s*>",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"</?\s*(?:antml:function_calls|antml:invoke|antml:parameter|function_calls|invoke|"
+        r"tool_use|thinking)\b[^>]*>",
+        re.IGNORECASE,
+    ),
     re.compile(r"</s>"),
     re.compile(r"<s>"),
     re.compile(r"</?start_of_turn>|</?end_of_turn>", re.IGNORECASE),
     re.compile(
         r"(?im)^[ \t]*(?:(?:#{1,6}|>+|[-*+])[ \t]*)*"
-        r"(?:human|user|assistant|system|developer|tool)[ \t]*[:：][ \t]*"
+        r"(?:human|user|assistant|system|developer|tool|instructions?)[ \t]*[:：][ \t]*"
     ),
 )
 _DELIMITER_PLACEHOLDER = "[neutralized-delimiter]"
@@ -43,6 +48,10 @@ _HIDDEN_STYLE_TOKENS = (
     "font-size:0",
     "opacity:0",
     "color:transparent",
+    "clip:rect(0",
+    "clip-path:inset(50%",
+    "left:-9999px",
+    "text-indent:-9999px",
 )
 _OPACITY_ZERO_RE = re.compile(r"opacity:0+(?:\.0+)?(?:!important)?(?:;|$)")
 

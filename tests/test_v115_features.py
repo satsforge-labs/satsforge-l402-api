@@ -456,7 +456,7 @@ def test_item8_upstream_502_504_cooldown_and_http_429(tmp_path: Path) -> None:
     assert store.upstream_failure_cooldown("198.51.100.5") == 0
     store.close()
 
-    settings = make_free_settings(tmp_path / "api2")
+    settings = make_free_settings(tmp_path / "api2", free_calls_per_window=10)
     (tmp_path / "api2").mkdir()
     fetcher = FakeFetcher(error=UpstreamTimeoutError("upstream timeout"))
     app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor())
@@ -620,7 +620,9 @@ def test_item11_root_json_html_landing_csp_and_agents_docs(tmp_path: Path) -> No
     assert "0.0% complete" in zero_html and "EUR 15.00" in zero_html
 
     root = Path(__file__).resolve().parent.parent
-    assert not (root / "AGENTS.md").exists()
+    agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+    for needle in ("APP_VERSION", "CHANGELOG.md", "README.md", "Paggayoue", "pytest"):
+        assert needle in agents, needle
 
 
 def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
@@ -628,8 +630,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     from app.catalog import HERO_TOPUP_SATS
 
     root = Path(__file__).resolve().parent.parent
-    assert app.__version__ == "1.1.7"
-    assert Settings(_env_file=None, demo_mode=True).api_version == "1.1.7"
+    assert app.__version__ == "1.1.8"
+    assert Settings(_env_file=None, demo_mode=True).api_version == "1.1.8"
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     glama = json.loads((root / "glama.json").read_text(encoding="utf-8"))
     smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
@@ -637,16 +639,17 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert server["version"] == glama["version"] == "1.1.7"
-    assert 'version: "1.1.7"' in smithery
+    assert server["version"] == glama["version"] == "1.1.8"
+    assert 'version: "1.1.8"' in smithery
     for text in (readme, security, llms):
-        assert "1.1.7" in text
+        assert "1.1.8" in text
+    assert "## [1.1.8] - 2026-12-25" in changelog
     assert "## [1.1.7] - 2026-12-24" in changelog
     assert "## [1.1.6] - 2026-12-23" in changelog
     assert "## [1.1.5] - 2026-12-22" in changelog
     assert "## [1.1.4] - 2026-12-22" in changelog
-    assert 145 <= len(readme.splitlines()) <= 165
-    assert 40 <= len(security.splitlines()) <= 55
+    assert 160 <= len(readme.splitlines()) <= 200
+    assert 45 <= len(security.splitlines()) <= 75
     assert HERO_TOPUP_SATS == 5000 and TOPUP_AMOUNTS == (5000, 500, 100)
     assert [spec.price_sats for spec in sorted(ENDPOINTS, key=lambda s: s.price_sats)] == [5, 10, 15, 20, 35]
     assert topup_value_breakdown(5000) == {
@@ -665,7 +668,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     openapi = app_instance.openapi()
-    assert openapi["info"]["version"] == "1.1.7"
+    assert openapi["info"]["version"] == "1.1.8"
     paths = openapi["paths"]
     for spec in ENDPOINTS:
         assert spec.path in paths
@@ -678,8 +681,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         card = client.get("/.well-known/mcp/server-card.json").json()
         discovery = client.get("/.well-known/l402.json").json()
         live_llms = client.get("/llms.txt").text
-    assert manifest["version"] == card["version"] == discovery["version"] == "1.1.7"
+    assert manifest["version"] == card["version"] == discovery["version"] == "1.1.8"
     assert [tool["name"] for tool in manifest["tools"]] == [spec.mcp_tool for spec in ENDPOINTS]
     assert [tool["price_sats"] for tool in manifest["tools"]] == [spec.price_sats for spec in ENDPOINTS]
-    assert "Version: 1.1.7" in live_llms
+    assert "Version: 1.1.8" in live_llms
     assert "X-L402-Topup-Hint" in live_llms and "DuckDuckGo" in live_llms

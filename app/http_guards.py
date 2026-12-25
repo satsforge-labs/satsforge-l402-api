@@ -25,6 +25,8 @@ from .errors import StateStoreError
 
 logger = logging.getLogger("app.api")
 
+BODY_READ_TIMEOUT_SECONDS = 10.0
+
 
 SECURITY_HEADERS = {
     "X-Powered-By": "SatsForge-L402",
@@ -819,31 +821,42 @@ class BodySizeLimitMiddleware:
 
         chunks: list[bytes] = []
         total = 0
-        while True:
-            message = await receive()
-            message_type = message.get("type")
-            if message_type == "http.disconnect":
-                return
-            if message_type != "http.request":
-                continue
-            chunk = message.get("body", b"") or b""
-            total += len(chunk)
-            if total > self._max_bytes:
-                await _send_json(
-                    scope,
-                    receive,
-                    send,
-                    413,
-                    {
-                        "error": "payload_too_large",
-                        "message": f"Request body exceeds the maximum size of {self._max_bytes} bytes.",
-                        "max_bytes": self._max_bytes,
-                    },
-                )
-                return
-            chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
+        try:
+            async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+                while True:
+                    message = await receive()
+                    message_type = message.get("type")
+                    if message_type == "http.disconnect":
+                        return
+                    if message_type != "http.request":
+                        continue
+                    chunk = message.get("body", b"") or b""
+                    total += len(chunk)
+                    if total > self._max_bytes:
+                        await _send_json(
+                            scope,
+                            receive,
+                            send,
+                            413,
+                            {
+                                "error": "payload_too_large",
+                                "message": f"Request body exceeds the maximum size of {self._max_bytes} bytes.",
+                                "max_bytes": self._max_bytes,
+                            },
+                        )
+                        return
+                    chunks.append(chunk)
+                    if not message.get("more_body", False):
+                        break
+        except TimeoutError:
+            await _send_json(
+                scope,
+                receive,
+                send,
+                408,
+                {"error": "request_timeout", "message": "Request body timed out."},
+            )
+            return
 
         body = b"".join(chunks)
         delivered = False

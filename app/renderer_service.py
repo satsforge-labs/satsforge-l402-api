@@ -92,6 +92,7 @@ def create_renderer_app(
 ) -> FastAPI:
     settings = settings or RendererSettings()
     now_fn = clock or time.time
+    service_started_at = float(now_fn())
     used_nonces: dict[str, float] = {}
     resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
     owned_renderer = renderer is None
@@ -176,6 +177,8 @@ def create_renderer_app(
             timestamp_value = int(str(timestamp))
         except ValueError:
             return _error_response(401, "unauthorized", "Invalid renderer timestamp.")
+        if timestamp_value < int(service_started_at) - 1:
+            return _error_response(401, "unauthorized", "Expired renderer timestamp.")
         now = float(now_fn())
         if abs(now - float(timestamp_value)) > MAX_CLOCK_SKEW_SECONDS:
             return _error_response(401, "unauthorized", "Expired renderer timestamp.")

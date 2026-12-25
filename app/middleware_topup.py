@@ -13,7 +13,7 @@ from .a2a import (
     parse_a2a_request,
     send_jsonrpc_response,
 )
-from .catalog import TOPUP_PATH, TOPUP_SPEC
+from .catalog import PREPAID_BALANCE_PATH, PREPAID_BALANCE_SPEC, TOPUP_PATH, TOPUP_SPEC
 from .errors import LightningError, StateStoreError
 from .http_guards import _send_json, encode_json_response
 from .middleware_helpers import (
@@ -56,9 +56,29 @@ class TopupMixin:
         # Fair Billing wrapper, validators and service function as POST /v1/*.
         # The inner scope keeps the outer request path intact for logs and errors.
         inner_scope = dict(scope)
+        inner_scope["a2a_original_path"] = path
+        if a2a_request.spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool:
+            # Free read-only balance check: no free-tier slot, no billing wrapper.
+            inner_scope["path"] = PREPAID_BALANCE_PATH
+            inner_scope["raw_path"] = PREPAID_BALANCE_PATH.encode("ascii")
+            chosen = a2a_request.authorization
+            if chosen:
+                headers = [
+                    (name, value)
+                    for name, value in inner_scope.get("headers", [])
+                    if name.lower() != b"authorization"
+                ]
+                headers.append((b"authorization", chosen.encode("latin-1")))
+                inner_scope["headers"] = headers
+            try:
+                await self.app(inner_scope, _replay_body(b"{}"), bridge)
+            finally:
+                for key in ("l402_auth", "l402_context"):
+                    if key in inner_scope:
+                        scope[key] = inner_scope[key]
+            return
         inner_scope["path"] = a2a_request.spec.path
         inner_scope["raw_path"] = a2a_request.spec.path.encode("ascii")
-        inner_scope["a2a_original_path"] = path
         inner_scope["a2a_endpoint_bridge"] = endpoint_bridge
         try:
             await self._handle_paid(

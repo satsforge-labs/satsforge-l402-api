@@ -45,6 +45,7 @@ from .errors import (
     UpstreamTooLargeError,
 )
 
+from .offload import make_executor, run_bounded
 from .input_policy import (
     ALLOWED_SCHEMES_PORTS,
     BLOCKED_HOSTNAMES,
@@ -61,6 +62,60 @@ from .input_policy import (
 
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 HTML_CONTENT_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+HTML_CHARSET_ALLOWLIST = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "ascii",
+        "us-ascii",
+        "iso-8859-1",
+        "latin-1",
+        "latin1",
+        "windows-1252",
+        "cp1252",
+        "iso-8859-2",
+        "iso-8859-15",
+        "windows-1250",
+        "windows-1251",
+        "koi8-r",
+        "shift_jis",
+        "shift-jis",
+        "euc-jp",
+        "iso-2022-jp",
+        "gbk",
+        "gb2312",
+        "gb18030",
+        "big5",
+        "euc-kr",
+    }
+)
+_HTML_CHARSET_CODECS = {
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "ascii": "ascii",
+    "us-ascii": "ascii",
+    "iso-8859-1": "iso-8859-1",
+    "latin-1": "iso-8859-1",
+    "latin1": "iso-8859-1",
+    "windows-1252": "cp1252",
+    "cp1252": "cp1252",
+    "iso-8859-2": "iso-8859-2",
+    "iso-8859-15": "iso-8859-15",
+    "windows-1250": "cp1250",
+    "windows-1251": "cp1251",
+    "koi8-r": "koi8-r",
+    "shift_jis": "shift_jis",
+    "shift-jis": "shift_jis",
+    "euc-jp": "euc_jp",
+    "iso-2022-jp": "iso2022_jp",
+    "gbk": "gbk",
+    "gb2312": "gb2312",
+    "gb18030": "gb18030",
+    "big5": "big5",
+    "euc-kr": "euc_kr",
+}
+HTML_DECODE_TIMEOUT_SECONDS = 2.0
+_HTML_DECODE_EXECUTOR = make_executor(4, "l402-html-decode")
 
 
 def validate_target(url: str) -> UrlTarget:
@@ -386,31 +441,49 @@ def _decompress_body(raw: bytes, encoding: str, max_bytes: int) -> bytes:
     raise FetchError(f"Unsupported upstream Content-Encoding: {encoding}.")
 
 
+def _normalize_charset(value: str) -> str:
+    return value.strip().strip("\"'").strip().lower()
+
+
+def _declared_charset(body: bytes, content_type: str) -> str:
+    match = re.search(
+        r"charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", content_type or "", re.IGNORECASE
+    )
+    if match:
+        return _normalize_charset(match.group(1))
+    head = body[:8192].decode("ascii", errors="ignore")
+    match = re.search(
+        r"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", head, re.IGNORECASE
+    )
+    if not match:
+        match = re.search(
+            r"<meta[^>]+content\s*=\s*['\"][^'\"]*charset\s*=\s*([A-Za-z0-9_.:-]+)",
+            head,
+            re.IGNORECASE,
+        )
+    return _normalize_charset(match.group(1)) if match else ""
+
+
 def _decode_html(body: bytes, content_type: str) -> str:
-    """Decode HTML bytes using the HTTP charset, a meta charset, or UTF-8."""
+    """Decode HTML bytes only with an allowlisted linear-time web codec."""
     if body.startswith(b"\xef\xbb\xbf"):
         return body.decode("utf-8-sig", errors="replace")
-    charset: str | None = None
-    match = re.search(r"charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", content_type or "", re.IGNORECASE)
-    if match:
-        charset = match.group(1)
-    if not charset:
-        head = body[:8192].decode("ascii", errors="ignore")
-        match = re.search(r"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9_.:-]+)", head, re.IGNORECASE)
-        if not match:
-            match = re.search(
-                r"<meta[^>]+content\s*=\s*['\"][^'\"]*charset\s*=\s*([A-Za-z0-9_.:-]+)",
-                head,
-                re.IGNORECASE,
-            )
-        if match:
-            charset = match.group(1)
-    if charset:
-        try:
-            return body.decode(charset, errors="replace")
-        except (LookupError, UnicodeError):
-            pass
-    return body.decode("utf-8", errors="replace")
+    charset = _declared_charset(body, content_type)
+    codec = _HTML_CHARSET_CODECS[charset] if charset in HTML_CHARSET_ALLOWLIST else "utf-8"
+    return body.decode(codec, errors="replace")
+
+
+async def _decode_html_bounded(body: bytes, content_type: str) -> str:
+    try:
+        return await run_bounded(
+            _HTML_DECODE_EXECUTOR,
+            HTML_DECODE_TIMEOUT_SECONDS,
+            _decode_html,
+            body,
+            content_type,
+        )
+    except TimeoutError as exc:
+        raise FetchError("The upstream HTML document took too long to decode.") from exc
 
 
 class SafeFetcher:
@@ -668,7 +741,7 @@ class SafeFetcher:
                     f"The upstream resource is not HTML (Content-Type: {media_type})."
                 )
 
-            text = _decode_html(raw.body, content_type_header)
+            text = await _decode_html_bounded(raw.body, content_type_header)
             return FetchedPage(
                 requested_url=url.strip(),
                 url=target.normalized,

@@ -5,4 +5,6 @@ import warnings
 warnings.filterwarnings("ignore", message=r".*SOCKS support in urllib3.*", category=Warning)
 warnings.filterwarnings("ignore", category=Warning, module=r"urllib3\.contrib\.socks")
 
-__version__ = "1.1.7"
+from .config import APP_VERSION
+
+__version__ = APP_VERSION

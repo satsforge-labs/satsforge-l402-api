@@ -19,11 +19,14 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 
 from .errors import HostResolutionError, SSRFBlockedError, UpstreamTimeoutError
 from .input_policy import validate_domain_target
+from .offload import make_executor, run_bounded
 from .security import SafeResolver, is_ip_blocked
 
 logger = logging.getLogger(__name__)
 
 _VALID_DMARC_POLICIES = frozenset({"none", "quarantine", "reject"})
+CERT_PARSE_TIMEOUT_SECONDS = 2.0
+_CERT_PARSE_EXECUTOR = make_executor(2, "l402-cert-parse")
 
 
 def validate_domain(raw: str) -> tuple[str, str]:
@@ -345,6 +348,9 @@ def hostname_matches(pattern: str, hostname: str) -> bool:
     host = str(hostname).strip().lower().rstrip(".")
     if not candidate or not host:
         return False
+    for value in (candidate, host):
+        if len(value) > 253 or any(len(label) > 63 for label in value.split(".")):
+            return False
     try:
         if not candidate.isascii():
             candidate = candidate.encode("idna").decode("ascii").lower()
@@ -549,7 +555,17 @@ async def _inspect_tls_endpoint(
         return result
 
     try:
-        cert_info = analyze_certificate(der, hostname, now=now)
+        cert_info = await run_bounded(
+            _CERT_PARSE_EXECUTOR,
+            CERT_PARSE_TIMEOUT_SECONDS,
+            analyze_certificate,
+            der,
+            hostname,
+            now=now,
+        )
+    except TimeoutError:
+        result["error"] = "The server certificate took too long to parse."
+        return result
     except ValueError:
         result["error"] = "The server presented an unparsable TLS certificate."
         return result

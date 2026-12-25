@@ -59,7 +59,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 # The renderer has no SQLite state, no macaroon secret and no wallet settings.
 # It only answers token-authenticated requests from the API over internal_renderer.
-CMD ["uvicorn", "app.renderer_service:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers", "--no-access-log"]
+CMD ["uvicorn", "app.renderer_service:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-keep-alive", "5", "--limit-concurrency", "128", "--no-server-header", "--no-proxy-headers", "--no-access-log"]
 
 # ---------------------------------------------------------------------------
 # Stage 3 (api): minimal API runtime without Chromium, database on api_data
@@ -97,4 +97,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # balances and the hash-chained ledger durable. One worker keeps billing and the
 # renderer HTTP client deterministic.
 # --no-proxy-headers: client IP trust is controlled by TRUST_PROXY_HEADERS in the app.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-server-header", "--no-proxy-headers", "--no-access-log"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-keep-alive", "5", "--limit-concurrency", "128", "--no-server-header", "--no-proxy-headers", "--no-access-log"]

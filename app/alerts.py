@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import APP_VERSION
+
 logger = logging.getLogger("app.alerts")
 
 
@@ -83,7 +85,7 @@ class AlertNotifier:
             response = await client.post(
                 self._url,
                 json=payload,
-                headers={"Content-Type": "application/json", "User-Agent": "SatsForge-Alerts/1.1.7"},
+                headers={"Content-Type": "application/json", "User-Agent": f"SatsForge-Alerts/{APP_VERSION}"},
             )
             return 200 <= int(response.status_code) < 300
         except Exception as exc:

@@ -28,8 +28,9 @@ class L402Middleware(CoreMixin, TopupMixin, PaidMixin):
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
     Billing rules:
-    - Free tier: the first ``FREE_CALLS_PER_WINDOW`` successful calls per client network (IPv4 /24, IPv6 /48) in the
-      rolling window are free. Invalid input and failed upstream calls do not use a slot.
+    - Free tier: the first ``FREE_CALLS_PER_WINDOW`` accepted calls per client network (IPv4 /24, IPv6 /48) in the
+      rolling window are free. Invalid input is rejected before reservation; once accepted, the slot is committed
+      before the upstream fetch so failed or hostile upstream responses still consume quota.
     - Single-use token: reserved while the request runs and marked spent only when the
       response is HTTP 200. A failed upstream fetch leaves the token unused.
     - Prepaid macaroon: the endpoint price is held during the request and deducted only

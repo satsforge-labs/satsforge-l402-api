@@ -1,4 +1,4 @@
-"""Fair-billing suite: HTTP 200 charges once; every failure charges 0 sats and 0 free calls."""
+"""Fair-billing suite: HTTP 200 charges once; failures charge 0 sats and accepted free calls consume quota."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ def test_invalid_input_charges_zero_free_calls_and_zero_sats(tmp_path: Path) -> 
         assert app.state.store.payment_count == 1
 
 
-def test_failed_free_call_does_not_use_a_free_slot(tmp_path: Path) -> None:
+def test_failed_free_call_consumes_a_free_slot(tmp_path: Path) -> None:
     fetcher = FakeFetcher(error=UpstreamTimeoutError("slow upstream"))
     settings = make_settings(tmp_path, free_calls_per_window=5, free_domain_hourly_limit=0)
     app = make_app(settings, lightning_backend=FakeLightningBackend(), fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
@@ -132,11 +132,11 @@ def test_failed_free_call_does_not_use_a_free_slot(tmp_path: Path) -> None:
     with TestClient(app) as client:
         failed = client.post("/v1/clean-markdown", json=payload)
         assert failed.status_code == 504
-        assert app.state.store.free_quota("127.0.0.1", "/v1/clean-markdown").remaining == 5
+        assert app.state.store.free_quota("testclient", "/v1/clean-markdown").remaining == 4
         fetcher.error = None
         ok = client.post("/v1/clean-markdown", json=payload)
         assert ok.status_code == 200
-        assert ok.headers["x-free-calls-remaining"] == "4"
+        assert ok.headers["x-free-calls-remaining"] == "3"
         assert app.state.store.payment_count == 0
 
 

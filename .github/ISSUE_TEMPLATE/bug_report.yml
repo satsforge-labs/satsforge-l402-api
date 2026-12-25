@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a reproducible problem with the API, MCP server or documentation.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste secrets, preimages, macaroons, wallet connection strings or a real `.env` file.
+        For security vulnerabilities, follow SECURITY.md instead of opening a public issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: A short description of the observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Call POST /v1/...
+        2. See status code ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of GET /healthz, or the MCP user agent version.
+      placeholder: 1.1.8
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or response body
+      description: Remove Authorization headers, secrets, personal data and payment preimages before posting.
+      render: text

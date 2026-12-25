@@ -354,6 +354,26 @@ class PaymentsMixin:
 
         return self._run("read the prepaid balance", op)
 
+    def prepaid_details(self, payment_id: str) -> dict[str, Any] | None:
+        """Read the balance, initial amount and expiry of an activated prepaid token."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT payment_id, amount_sats, balance_sats, expires_at "
+                "FROM prepaid_macaroons WHERE payment_id = ?",
+                (payment_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            expires_at = row["expires_at"]
+            return {
+                "payment_id": str(row["payment_id"]),
+                "initial_sats": int(row["amount_sats"]),
+                "balance_sats": int(row["balance_sats"]),
+                "expires_at": int(expires_at) if expires_at is not None else None,
+            }
+
+        return self._run("read the prepaid details", op)
+
     def lock_prepaid_activation(self, payment_id: str) -> str:
         """Lock a top-up activation so two workers cannot credit it twice.
 
@@ -793,7 +813,7 @@ class PaymentsMixin:
         return self._run_ephemeral("reserve a free call", op)
 
     def commit_free_call(self, reservation_id: int) -> FreeCallResult:
-        """Mark a reserved free call as used after a successful response."""
+        """Mark a reserved free call as used before the upstream fetch runs."""
         def op(conn: sqlite3.Connection) -> FreeCallResult:
             now = self._now()
             with self._write_transaction(conn):

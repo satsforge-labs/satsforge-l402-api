@@ -127,9 +127,11 @@ def test_ssrf_dns_rebinding_redirect_chain_and_hop_limit(monkeypatch: pytest.Mon
 
 
 def test_ssrf_unicode_nfc_homograph_and_punycode_desync_lock() -> None:
-    # NFC normalization turns decomposed characters into their canonical form.
-    target = validate_target("https://mu\u0308nchen.de/path")
+    # Precomposed IDN labels are normalized to punycode; combining marks are rejected raw.
+    target = validate_target("https://m\u00fcnchen.de/path")
     assert target.host == "xn--mnchen-3ya.de"
+    with pytest.raises((SSRFBlockedError, InvalidURLError)):
+        validate_target("https://mu\u0308nchen.de/path")
     # Mixed Latin + Cyrillic lookalikes are rejected.
     with pytest.raises((SSRFBlockedError, InvalidURLError)):
         validate_target("https://p\u0430ypal.com/")

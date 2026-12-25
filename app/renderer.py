@@ -122,7 +122,7 @@ _MEDIA_EXTENSIONS = frozenset(
     }
 )
 
-_RENDER_HARD_GRACE_SECONDS = 1.0
+_RENDER_HARD_GRACE_SECONDS = 1.5
 _CLEANUP_TIMEOUT_SECONDS = 0.5
 
 _BROWSER_LOCKDOWN_SCRIPT = "".join(
@@ -430,10 +430,36 @@ class PlaywrightRenderer:
             if broken:
                 await self._close_browser_locked()
 
+    async def _cancel_popup_tasks(self) -> None:
+        """Cancel and await popup-close tasks that are still running."""
+        # Let popup-close coroutines that are already runnable finish their first turn
+        # before cancelling anything that is still pending.
+        await asyncio.sleep(0)
+        tasks = [task for task in list(self._popup_tasks) if not task.done()]
+        for task in list(self._popup_tasks):
+            if task.done():
+                self._popup_tasks.discard(task)
+        if not tasks:
+            return
+        for task in tasks:
+            task.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=_CLEANUP_TIMEOUT_SECONDS,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            pass
+        finally:
+            for task in tasks:
+                self._popup_tasks.discard(task)
+
     async def close(self) -> None:
-        """Close the pooled browser and Playwright driver cleanly."""
+        """Close the pooled browser, popup tasks and Playwright driver cleanly."""
+        await self._cancel_popup_tasks()
         async with self._pool_lock:
             await self._close_browser_locked()
+        await self._cancel_popup_tasks()
 
     # ------------------------------------------------------------------
     # Per-request guards and rendering
@@ -747,6 +773,10 @@ class PlaywrightRenderer:
                     except Exception:
                         pass
         finally:
+            try:
+                await self._cancel_popup_tasks()
+            except Exception:
+                pass
             try:
                 await asyncio.wait_for(proxy.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
             except Exception:

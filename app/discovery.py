@@ -12,6 +12,8 @@ from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
+    PREPAID_BALANCE_PATH,
+    PREPAID_BALANCE_SPEC,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
     TOPUP_PAGE_PATH,
@@ -24,7 +26,7 @@ from .catalog import (
     topup_hero_bundle,
 )
 from .config import Settings
-from .eur import sats_to_eur
+from .eur import sats_to_eur, sats_to_usd
 from .receipts import VERIFY_RECEIPT_PATH
 
 AGENT_CARD_PATH = "/.well-known/agent.json"
@@ -33,6 +35,23 @@ X402_DISCOVERY_PATH = "/.well-known/x402"
 X402_DISCOVERY_JSON_PATH = "/.well-known/x402.json"
 L402_DISCOVERY_PATH = "/.well-known/l402.json"
 ROBOTS_PATH = "/robots.txt"
+LLMS_FULL_PATH = "/llms-full.txt"
+CRAWLER_AGENTS: tuple[str, ...] = (
+    "GPTBot",
+    "ClaudeBot",
+    "PerplexityBot",
+    "Google-Extended",
+    "Googlebot",
+    "Bingbot",
+)
+CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
+    "/",
+    "/docs",
+    "/openapi.json",
+    "/llms.txt",
+    "/llms-full.txt",
+    "/.well-known/*",
+)
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
 SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
@@ -52,6 +71,8 @@ SECURITY_MD_URL = f"{REPOSITORY_URL}/blob/main/SECURITY.md"
 GLAMA_URL = "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api"
 SITEMAP_PATHS: tuple[str, ...] = (
     "/",
+    "/docs",
+    "/redoc",
     "/topup",
     "/playground",
     "/pricing",
@@ -62,10 +83,17 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/privacy",
     "/legal",
     "/llms.txt",
+    "/llms-full.txt",
+    "/robots.txt",
     "/openapi.json",
-    "/.well-known/l402.json",
+    "/.well-known/ai-plugin.json",
+    "/.well-known/agent.json",
     "/.well-known/agent-card.json",
+    "/.well-known/mcp.json",
     "/.well-known/mcp/server-card.json",
+    "/.well-known/x402",
+    "/.well-known/x402.json",
+    "/.well-known/l402.json",
 )
 PROVIDER_NAME = "SatsForge Labs"
 PROVIDER_URL = REPOSITORY_URL
@@ -78,6 +106,7 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
     base = settings.public_base_url
     return {
         "llms_txt": f"{base}/llms.txt",
+        "llms_full_txt": f"{base}{LLMS_FULL_PATH}",
         "openapi": f"{base}/openapi.json",
         "ai_plugin": f"{base}/.well-known/ai-plugin.json",
         "mcp_manifest": f"{base}/.well-known/mcp.json",
@@ -111,6 +140,35 @@ def _window_label(seconds: int) -> str:
         hours = seconds // 3600
         return "1 hour" if hours == 1 else f"{hours} hours"
     return f"{seconds} seconds"
+
+
+def _resolve_usd_rate(
+    settings: Settings, btc_usd_rate: float | None, usd_rate_source: str | None
+) -> tuple[float, str]:
+    rate = float(settings.fallback_btc_usd_rate if btc_usd_rate is None else btc_usd_rate)
+    return rate, str(usd_rate_source or "fallback")
+
+
+def _usd(sats: int, rate: float) -> float:
+    """Convert satoshis to a rounded display-only USD amount."""
+    return round(sats_to_usd(sats, rate), 8)
+
+
+def _free_tools(settings: Settings) -> list[dict[str, Any]]:
+    base = settings.public_base_url
+    return [
+        {
+            "name": PREPAID_BALANCE_SPEC.mcp_tool,
+            "title": PREPAID_BALANCE_SPEC.name,
+            "description": PREPAID_BALANCE_SPEC.summary,
+            "price_sats": 0,
+            "endpoint": f"{base}{PREPAID_BALANCE_PATH}",
+            "method": "POST",
+            "a2a_method": PREPAID_BALANCE_SPEC.mcp_tool,
+            "input_schema": PREPAID_BALANCE_SPEC.input_schema,
+            "output_fields": list(PREPAID_BALANCE_SPEC.output_fields),
+        }
+    ]
 
 
 def _free_tier_summary(settings: Settings) -> dict[str, Any]:
@@ -165,6 +223,8 @@ def openapi_description(settings: Settings) -> str:
     window = _window_label(settings.free_tier_window_seconds)
     return (
         f"{SERVICE_TAGLINE}\n\n"
+        "Autonomous AI-agent tools over an L402 M2M API: Lightning micropayments, web metadata extraction, "
+        "clean Markdown scraping, live web search, JavaScript rendering and DNS/TLS audits.\n\n"
         "## Paid endpoints\n"
         f"{_price_list()}\n\n"
         "## A2A JSON-RPC 2.0 bridge\n"
@@ -195,7 +255,9 @@ def openapi_description(settings: Settings) -> str:
         "return `X-L402-Topup-Hint` pointing at /v1/topup. Response bodies stay free of billing footers, and free "
         "web searches use DuckDuckGo only so paid provider "
         "credits stay reserved for paid calls. Input validation and SSRF "
-        "checks run on free calls too; invalid input or a failed upstream call does not use a free call. When "
+        "checks run on free calls too and rejected input uses no slot. Accepted free calls commit their slot "
+        "before the upstream fetch, so failing or malicious upstream responses still consume quota; paid "
+        "tokens and prepaid balances are charged only on HTTP 200. When "
         "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
         f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": {HERO_TOPUP_SATS}}}` (recommended; allowed: "
@@ -205,6 +267,8 @@ def openapi_description(settings: Settings) -> str:
         "paid endpoint: each successful call deducts that endpoint's price and returns "
         "`X-L402-Balance-Remaining`. A prepaid macaroon expires 12 months after the last activity; "
         "activation and every successful prepaid charge renew the expiry. At most two concurrent calls per prepaid macaroon run across workers through SQLite holds, and `GET /topup/status` shares a DB cache and lock with a 15/min bucket per (network, payment_hash). "
+        f"Free balance check: `POST {PREPAID_BALANCE_PATH}` with an active prepaid `Authorization` header returns the "
+        "balance, sliding expiry, per-tool call counts, a low-balance flag and the recommended 5,000-sat top-up. "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
         f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
         "client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one; "
@@ -250,6 +314,7 @@ def openapi_description(settings: Settings) -> str:
         "for a CLI report in sats and euro, or `python -m app.revenue --digest` for a 24-hour and total digest. Use `python -m app.revenue --rekey-ledger` to re-sign the ledger with the current primary key after rotation, and `--verify`, `--integrity` or `--drill` for chain, status and backup verification.\n\n"
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
+        f"- {base}/llms-full.txt: complete API guide with request/response examples.\n"
         f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
         f"- {base}/openapi.json: this OpenAPI 3.1 schema (operation extensions `x-price-sats`).\n"
         f"- {base}/.well-known/ai-plugin.json: AI plugin manifest.\n"
@@ -275,8 +340,11 @@ def openapi_description(settings: Settings) -> str:
         "- Only public http/https URLs on ports 80 and 443 are fetched. Localhost, private, loopback, "
         "link-local, reserved and NAT64 IPv6 addresses are blocked before every request and on every redirect "
         "(DNS pinning prevents rebinding). The whole fetch (DNS, connect, redirects and body) has a hard "
-        "deadline. HTML parsing runs in a bounded process pool with a 4 second deadline, a 300 second lifetime CPU backstop, a 3.5 second per-task CPU timer and a 1.5 MB input "
-        "cap. The fetch and search endpoints do not execute JavaScript.\n"
+        "deadline. HTML decoding maps only allowlisted linear-time web charsets in a bounded worker thread "
+        "with a 2 second timeout; HTML parsing runs in a prewarmed bounded process pool with a 2 second "
+        "deadline, a 300 second lifetime CPU backstop, a 1.5 second per-task CPU timer and a 1.5 MB input "
+        "cap; TLS certificate parsing runs in a bounded two-worker thread pool with a 2 second deadline and "
+        "hostname labels are capped before IDNA encoding. The fetch and search endpoints do not execute JavaScript.\n"
         "- `POST /v1/render-extract` uses a pooled warm sandboxed headless Chromium browser with a fresh, "
         "isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders and a "
         "2-second queue timeout (HTTP 503 with `Retry-After: 5`). Image, media and font requests are aborted, "
@@ -314,7 +382,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"Version: {settings.api_version}",
         "",
         "## Discovery (free, no payment)",
-        f"- [{base}/llms.txt]({base}/llms.txt): this file.",
+        f"- [{base}/llms.txt]({base}/llms.txt): compact instructions for LLMs and agents.",
+        f"- [{base}/llms-full.txt]({base}/llms-full.txt): complete API guide with request/response examples.",
         f"- [{base}/robots.txt]({base}/robots.txt): crawler policy welcoming AI crawlers and agents.",
         f"- [{base}/openapi.json]({base}/openapi.json): OpenAPI schema with `x-price-sats` extensions and the `L402` security scheme.",
         f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest (paid endpoints require L402).",
@@ -336,9 +405,19 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
         f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
-        f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR estimates and instructions (GET is free; POST creates an L402 invoice challenge).",
+        f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR and USD estimates and instructions (GET is free; POST creates an L402 invoice challenge).\n"
+        f"- [{base}{PREPAID_BALANCE_PATH}]({base}{PREPAID_BALANCE_PATH}): free prepaid balance check (`POST` with `Authorization: L402 <macaroon>:<preimage>`; returns balance, expiry, remaining calls and `quick_topup`).\n"
+        f"- [{base}/v1/models]({base}/v1/models) prices and `/pricing`, `/.well-known/x402` and `/economics` include USD display fields (`price_usd`, `recommended_topup_usd`, `btc_usd_rate`, `btc_usd_source`); the ledger and revenue goal stay in EUR.",
         f"- [{base}/v1/verify-receipt]({base}/v1/verify-receipt): free receipt verification (`POST` with `{{\"receipt\": \"<token>\"}}`; optional `response_sha256`).",
         f"- [{base}/healthz]({base}/healthz): health check.",
+        "",
+        "## Quick example",
+        "",
+        f"Request: `POST {base}/v1/extract-metadata`",
+        'Body: `{"url":"https://example.com/article"}`',
+        "Free success: `HTTP 200` with `X-Free-Calls-Remaining: 4`, `X-Free-Calls-Limit: 5` and JSON metadata (`title`, `language`, `canonical_url`, `open_graph`, `json_ld`, `external_links`).",
+        'Paid challenge: `HTTP 402` with `WWW-Authenticate: L402 macaroon="<macaroon>", invoice="<bolt11-invoice>"`; retry with `Authorization: L402 <macaroon>:<preimage>` to get `HTTP 200` with `X-L402-Paid-Sats: 5` and `X-L402-Receipt`.',
+        f"Full examples: {base}/llms-full.txt.",
         "",
         "## Free tier",
         "",
@@ -351,7 +430,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
-                "- Input validation and SSRF checks run on free calls too. Invalid input or a failed upstream call does not use a free call.",
+                "- Input validation and SSRF checks run on free calls too; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 200.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
                 "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
                 "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are skipped only behind a trusted proxy peer.",
@@ -461,6 +540,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "- A single-use token is marked spent only after the request succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token stays unused until `expires_at`.",
             "- A prepaid balance is deducted only after the request succeeds with HTTP 200. A failed call leaves the balance untouched.",
+            "- Free-tier slots are committed before the upstream fetch; accepted calls consume their slot even when the upstream fails or returns hostile HTML.",
             "- Input validation (JSON schema, URL syntax, blocked hosts and domains) runs before any token is spent or balance is deducted.",
             "",
         ]
@@ -490,7 +570,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         [
             "## MCP server (for AI agents)",
             "",
-            "The repository ships `mcp_server.py` (MCP over stdio) with five tools: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`.",
+            "The repository ships `mcp_server.py` (MCP over stdio) with five tools for paid calls: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`, plus the free read-only tool `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
             mcp_payment_line,
             "The MCP client keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
@@ -503,7 +583,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`). Static GET pages use a separate 600/min read bucket and `/topup/status` uses 15/min per (network, payment_hash); if the top-up status lookup leader is cancelled, waiting requests return HTTP 503 with `Retry-After`.",
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
             "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline. DNS/TLS audits use one shared 12-second DNS/TLS deadline.",
-            "- HTML parsing runs in a bounded process pool (two workers, 4 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
+            "- HTML decoding uses an explicit linear-time charset allowlist in a bounded worker thread with a 2 second timeout; unknown charsets fall back to UTF-8. HTML parsing runs in a bounded process pool (two workers, 2 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
             "- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an exponential HTTP 429 cooldown (15 seconds up to 300 seconds).",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
             "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
@@ -517,6 +597,62 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     return "\n".join(lines)
 
 
+def build_llms_full_txt(
+    settings: Settings, endpoints: tuple[EndpointSpec, ...] = ENDPOINTS
+) -> str:
+    base = settings.public_base_url
+    lines = [
+        build_llms_txt(settings, endpoints).rstrip(),
+        "",
+        "## Exact request and response examples",
+        "",
+        "### Extract metadata (free tier then L402)",
+        "",
+        f"Request: `POST {base}/v1/extract-metadata`",
+        "Header: `Content-Type: application/json`",
+        'Body: `{"url":"https://example.com/article"}`',
+        "",
+        "Free-tier success: `HTTP/1.1 200 OK`",
+        "Headers: `X-Free-Calls-Remaining: 4`, `X-Free-Calls-Limit: 5`, `X-Free-Calls-Reset: 86400`, `X-Content-Trust: untrusted`",
+        'Body: `{"requested_url":"https://example.com/article","url":"https://example.com/article","title":"Example Domain","language":"en","canonical_url":"https://example.com/article","open_graph":{},"json_ld":null,"external_links":[]}`',
+        "",
+        "Payment challenge: `HTTP/1.1 402 Payment Required`",
+        'Header: `WWW-Authenticate: L402 macaroon="<macaroon>", invoice="<bolt11-invoice>"`',
+        'Body fields: `error`, `reason`, `message`, `endpoint`, `method`, `price_sats` (5), `currency`, `payment_hash`, `invoice`, `macaroon`, `expires_at`, `quick_topup`, `instructions`',
+        "",
+        "### L402 Lightning payment flow",
+        "",
+        f"1. Send `POST {base}/v1/extract-metadata` without `Authorization` and receive `HTTP 402` with a 5-sat BOLT-11 invoice and macaroon.",
+        "2. Pay the invoice with any Lightning wallet and keep the 64-hex preimage.",
+        "3. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
+        "Response: `HTTP/1.1 200 OK` with `X-L402-Paid-Sats: 5` and `X-L402-Receipt: <base64url(payload)>.<base64url(sig)>`.",
+        "",
+        "### Clean Markdown example",
+        "",
+        f"Request: `POST {base}/v1/clean-markdown`",
+        'Body: `{"url":"https://example.com/article"}`',
+        'Response: `{"requested_url":"https://example.com/article","url":"https://example.com/article","title":"Example Domain","markdown":"# Example Domain\\n\\n...","word_count":138,"markdown_characters":512}`',
+        "",
+        "### Prepaid top-up example",
+        "",
+        f"Request: `POST {base}/v1/topup`",
+        'Body: `{"amount_sats":5000}`',
+        'Response `402`: `WWW-Authenticate: L402 macaroon="<topup-macaroon>", invoice="<bolt11-invoice>"`; body contains `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at`, `quick_topup`, `instructions`.',
+        "After paying, repeat with `Authorization: L402 <topup-macaroon>:<preimage>`; `200` body includes `balance_sats` and header `X-L402-Balance-Remaining: 5000`.",
+        "",
+        "### Endpoint request bodies",
+        "",
+    ]
+    for spec in endpoints:
+        body = json.dumps(spec.input_example, separators=(",", ":"))
+        fields = ", ".join(f"`{field}`" for field in spec.output_fields)
+        lines.append(
+            f"- `POST {base}{spec.path}` ({spec.price_sats} sats): `{body}`; response fields: {fields}."
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def build_ai_plugin(settings: Settings) -> dict[str, Any]:
     base = settings.public_base_url
     links = _discovery_links(settings)
@@ -524,6 +660,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
     window = _window_label(settings.free_tier_window_seconds)
     return {
         "schema_version": "v1",
+        "version": settings.api_version,
         "name_for_human": "L402 Web Tools",
         "name_for_model": "l402_web_tools",
         "description_for_human": (
@@ -546,8 +683,9 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
             f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats; {HERO_TOPUP_SATS} sats recommended: {format_topup_value()}) and reuse one macaroon; each "
-            "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Failed upstream calls are "
-            f"not charged. Read {base}/llms.txt or {base}/openapi.json for full instructions. An MCP server is "
+            "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Paid tokens and prepaid "
+            "balances are charged only on HTTP 200; accepted free calls consume their free-tier slot before the "
+            f"upstream fetch. Read {base}/llms.txt, {base}/llms-full.txt or {base}/openapi.json for full instructions. An MCP server is "
             f"described at {base}/.well-known/mcp.json."
         ),
         "auth": {
@@ -579,6 +717,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
 
 
 def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
+    """Build the MCP manifest with five paid tools and free read-only tools."""
     base = settings.public_base_url
     links = _discovery_links(settings)
     window = _window_label(settings.free_tier_window_seconds)
@@ -650,6 +789,7 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             }
         },
         "tools": tools,
+        "free_tools": _free_tools(settings),
         "payment": {
             "protocol": "L402",
             "currency": "satoshi",
@@ -678,37 +818,12 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
 
 def build_robots_txt(settings: Settings) -> str:
     base = settings.public_base_url
-    lines = [
-        "# robots.txt for SatsForge L402 Web Tools API",
-        "# AI crawlers and agents are welcome. Discovery documents are free and need no payment.",
-        "User-agent: *",
-        "Allow: /",
-        "",
-        "# Discovery documents for AI crawlers and agents:",
-        f"# LLM instructions: {base}/llms.txt",
-        f"# OpenAPI schema: {base}/openapi.json",
-        f"# MCP manifest: {base}/.well-known/mcp.json",
-        f"# MCP server card: {base}{SERVER_CARD_PATH}",
-        f"# A2A Agent Card: {base}{AGENT_CARD_PATH}",
-        f"# A2A Agent Card alias: {base}{AGENT_CARD_ALIAS_PATH}",
-        f"# A2A JSON-RPC endpoint: {base}{A2A_PATH} (alias {base}{A2A_MESSAGE_SEND_PATH})",
-        f"# HTTP 402 payment discovery: {base}{X402_DISCOVERY_PATH}",
-        f"# HTTP 402 payment discovery (JSON alias): {base}{X402_DISCOVERY_JSON_PATH}",
-        f"# L402 payment discovery: {base}{L402_DISCOVERY_PATH}",
-        f"# Pricing: {base}/pricing",
-        f"# Models catalog: {base}/v1/models",
-        f"# Top-up page: {base}{TOPUP_PAGE_PATH}",
-        f"# Playground page: {base}{PLAYGROUND_PAGE_PATH}",
-        f"# About: {base}{ABOUT_PATH}",
-        f"# Economics: {base}{ECONOMICS_PATH}",
-        f"# Terms: {base}{TERMS_PATH}",
-        f"# Privacy: {base}{PRIVACY_PATH}",
-        f"# Legal: {base}{LEGAL_PATH}",
-        f"# Contact page: {base}{CONTACT_PATH}",
-        f"# Contact: {CONTACT_URL}",
-        f"Sitemap: {base}{SITEMAP_PATH}",
-        "",
-    ]
+    lines = ["User-agent: *", "Allow: /", ""]
+    for agent in CRAWLER_AGENTS:
+        lines.append(f"User-agent: {agent}")
+        lines.extend(f"Allow: {path}" for path in CRAWLER_ALLOW_PATHS)
+        lines.append("")
+    lines.extend([f"Sitemap: {base}{SITEMAP_PATH}", ""])
     return "\n".join(lines)
 
 
@@ -848,6 +963,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
             "agent_card": f"{base}{AGENT_CARD_PATH}",
             "agent_card_alias": f"{base}{AGENT_CARD_ALIAS_PATH}",
             "llms_txt": f"{base}/llms.txt",
+            "llms_full_txt": f"{base}{LLMS_FULL_PATH}",
         },
         "provider": {"organization": PROVIDER_NAME, "url": PROVIDER_URL},
         "documentationUrl": f"{base}/llms.txt",
@@ -914,6 +1030,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         },
         "badge": f"{base}/badge/sustainability.svg",
         "skills": skills,
+        "free_tools": _free_tools(settings),
         "pricing": {
             "currency": "sat",
             "endpoint": f"{base}{PRICING_PATH}",
@@ -923,20 +1040,29 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     }
 
 
-def _topup_tiers(rate: float) -> list[dict[str, Any]]:
+def _topup_tiers(rate: float, usd_rate: float) -> list[dict[str, Any]]:
     return [
         {
             "amount_sats": amount,
             "estimated_eur": round(sats_to_eur(amount, rate), 8),
+            "estimated_usd": _usd(amount, usd_rate),
         }
         for amount in TOPUP_AMOUNTS
     ]
 
 
-def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "fallback") -> dict[str, Any]:
-    """Build the machine-readable pricing sheet in satoshis and euro."""
+def build_pricing(
+    settings: Settings,
+    btc_eur_rate: float,
+    rate_source: str = "fallback",
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
+) -> dict[str, Any]:
+    """Build the machine-readable pricing sheet in satoshis, euro and US dollars."""
     base = settings.public_base_url
     rate = float(btc_eur_rate)
+    usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     endpoints = []
     for spec in ENDPOINTS:
         endpoints.append(
@@ -948,6 +1074,7 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
                 "name": spec.name,
                 "price_sats": spec.price_sats,
                 "estimated_eur": round(sats_to_eur(spec.price_sats, rate), 8),
+                "price_usd": _usd(spec.price_sats, usd_rate),
             }
         )
     prepaid = _prepaid_summary(settings)
@@ -956,6 +1083,10 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
         "btc_eur_rate": rate,
         "btc_eur_rate_source": rate_source,
         "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "btc_usd_rate": usd_rate,
+        "btc_usd_source": usd_source,
+        "btc_usd_cache_seconds": settings.btc_eur_cache_seconds,
+        "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
         "free_tier": _free_tier_summary(settings),
         "endpoints": endpoints,
         "prepaid_topup": {
@@ -965,7 +1096,7 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
             "recommended_sats": prepaid["recommended_sats"],
             "hero_bundle": prepaid["hero_bundle"],
             "topup_page": f"{base}{TOPUP_PAGE_PATH}",
-            "tiers": _topup_tiers(rate),
+            "tiers": _topup_tiers(rate, usd_rate),
             "balance_header": prepaid["balance_header"],
             "multi_use": prepaid["multi_use"],
             "macaroon_expiry_seconds": prepaid["macaroon_expiry_seconds"],
@@ -976,10 +1107,21 @@ def build_pricing(settings: Settings, btc_eur_rate: float, rate_source: str = "f
 
 
 def build_payment_discovery(
-    settings: Settings, btc_eur_rate: float, rate_source: str = "fallback"
+    settings: Settings,
+    btc_eur_rate: float,
+    rate_source: str = "fallback",
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
 ) -> dict[str, Any]:
     """Build the free HTTP 402 payment discovery document from the pricing sheet."""
-    pricing = build_pricing(settings, btc_eur_rate, rate_source)
+    pricing = build_pricing(
+        settings,
+        btc_eur_rate,
+        rate_source,
+        btc_usd_rate=btc_usd_rate,
+        usd_rate_source=usd_rate_source,
+    )
     descriptions = {spec.path: spec.description for spec in ENDPOINTS}
     endpoints = [
         {**entry, "description": descriptions[entry["path"]]}
@@ -995,6 +1137,10 @@ def build_payment_discovery(
         "btc_eur_rate": pricing["btc_eur_rate"],
         "btc_eur_rate_source": pricing["btc_eur_rate_source"],
         "btc_eur_cache_seconds": pricing["btc_eur_cache_seconds"],
+        "btc_usd_rate": pricing["btc_usd_rate"],
+        "btc_usd_source": pricing["btc_usd_source"],
+        "btc_usd_cache_seconds": pricing["btc_usd_cache_seconds"],
+        "recommended_topup_usd": pricing["recommended_topup_usd"],
         "demo_mode": settings.demo_mode,
         "payment": {
             "protocol": "L402",
@@ -1059,22 +1205,34 @@ def build_payment_discovery(
     }
 
 
-def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str = "fallback") -> dict[str, Any]:
+def build_topup_info(
+    settings: Settings,
+    btc_eur_rate: float,
+    rate_source: str = "fallback",
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
+) -> dict[str, Any]:
     """Build the free GET /v1/topup discovery document for prepaid credit."""
     base = settings.public_base_url
     rate = float(btc_eur_rate)
+    usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     return {
         "currency": "sat",
         "btc_eur_rate": rate,
         "btc_eur_rate_source": rate_source,
         "btc_eur_cache_seconds": settings.btc_eur_cache_seconds,
+        "btc_usd_rate": usd_rate,
+        "btc_usd_source": usd_source,
+        "btc_usd_cache_seconds": settings.btc_eur_cache_seconds,
+        "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
         "endpoint": f"{base}{TOPUP_PATH}",
         "method": TOPUP_SPEC.method,
         "amounts_sats": list(TOPUP_AMOUNTS),
         "recommended_sats": HERO_TOPUP_SATS,
         "hero_bundle": topup_hero_bundle(),
         "topup_page": f"{base}{TOPUP_PAGE_PATH}",
-        "tiers": _topup_tiers(rate),
+        "tiers": _topup_tiers(rate, usd_rate),
         "macaroon_validity_seconds": settings.prepaid_macaroon_expiry_seconds,
         "macaroon_validity_days": round(settings.prepaid_macaroon_expiry_seconds / 86400, 2),
         "invoice_expiry_seconds": settings.invoice_expiry_seconds,
@@ -1092,10 +1250,16 @@ def build_topup_info(settings: Settings, btc_eur_rate: float, rate_source: str =
     }
 
 
-def build_models_catalog(settings: Settings) -> dict[str, Any]:
+def build_models_catalog(
+    settings: Settings,
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
+) -> dict[str, Any]:
     """Build an OpenAI-compatible /v1/models catalog for the five web tools."""
     base = settings.public_base_url
     created = int(time.time())
+    usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     data: list[dict[str, Any]] = []
     for spec in ENDPOINTS:
         data.append(
@@ -1109,12 +1273,19 @@ def build_models_catalog(settings: Settings) -> dict[str, Any]:
                 "endpoint": f"{base}{spec.path}",
                 "method": spec.method,
                 "price_sats": spec.price_sats,
+                "price_usd": _usd(spec.price_sats, usd_rate),
                 "currency": "sat",
                 "input_schema": spec.input_schema,
                 "output_fields": list(spec.output_fields),
             }
         )
-    return {"object": "list", "data": data}
+    return {
+        "object": "list",
+        "data": data,
+        "btc_usd_rate": usd_rate,
+        "btc_usd_source": usd_source,
+        "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
+    }
 
 
 def _public_stats(settings: Settings, funnel: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1162,9 +1333,16 @@ def _public_stats(settings: Settings, funnel: dict[str, Any] | None = None) -> d
     }
 
 
-def build_root_index(settings: Settings, funnel: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_root_index(
+    settings: Settings,
+    funnel: dict[str, Any] | None = None,
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
+) -> dict[str, Any]:
     base = settings.public_base_url
     prepaid = _prepaid_summary(settings)
+    usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     return {
         "name": settings.app_name,
         "version": settings.api_version,
@@ -1172,11 +1350,15 @@ def build_root_index(settings: Settings, funnel: dict[str, Any] | None = None) -
         "base_url": base,
         "demo_mode": settings.demo_mode,
         "currency": "sat",
+        "btc_usd_rate": usd_rate,
+        "btc_usd_source": usd_source,
+        "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
         "paid_endpoints": [
             {
                 "method": spec.method,
                 "path": spec.path,
                 "price_sats": spec.price_sats,
+                "price_usd": _usd(spec.price_sats, usd_rate),
                 "summary": spec.summary,
             }
             for spec in ENDPOINTS
@@ -1219,6 +1401,7 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "one_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
         "mcpServers": manifest["mcpServers"],
         "tools": manifest["tools"],
+        "free_tools": manifest["free_tools"],
         "authentication": {
             "free_tier": manifest["payment"]["free_tier"],
             "l402": {
@@ -1256,8 +1439,12 @@ def build_economics(
     btc_eur_rate: float,
     rate_source: str = "fallback",
     funnel: dict[str, Any] | None = None,
+    *,
+    btc_usd_rate: float | None = None,
+    usd_rate_source: str = "fallback",
 ) -> dict[str, Any]:
     goal_eur = float(settings.revenue_goal_eur)
+    usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     if funnel:
         revenue = {
             "goal_basis": "realized_revenue",
@@ -1282,6 +1469,12 @@ def build_economics(
         "currency": "EUR",
         "btc_eur_rate": float(btc_eur_rate),
         "btc_eur_rate_source": rate_source,
+        "btc_usd_rate": usd_rate,
+        "btc_usd_source": usd_source,
+        "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
+        "prices_usd": {
+            spec.path: _usd(spec.price_sats, usd_rate) for spec in ENDPOINTS
+        },
         "effective_date": EFFECTIVE_DATE,
         "goal_eur": goal_eur,
         "goal_purpose": GOAL_PURPOSE,

@@ -60,7 +60,7 @@ from test_suite import (
     request_challenge,
 )
 
-OLD_SECRET = "a" * 64
+OLD_SECRET = "7d3f9a1c4e8b2f6051a9c3e7d2b8f4069c5e1a7d3b9f2c6048e1a5d7b3f9c2e6"
 
 
 # ---------------------------------------------------------------------------
@@ -619,11 +619,11 @@ def test_lnbits_api_key_alias_backup_fallback_and_circuit_api_response(tmp_path:
     settings = make_prod_settings(
         tmp_path / "alias",
         lnbits_invoice_key=SecretStr(""),
-        lnbits_api_key=SecretStr("lnbits-api-key-alias-for-tests"),
+        lnbits_api_key=SecretStr("8e2b6d40f1a9c7e35b4d9280a6c1f7e3"),
     )
     backend = create_lightning_backend(settings)
     assert isinstance(backend, LnbitsBackend)
-    assert settings.resolved_lnbits_key == "lnbits-api-key-alias-for-tests"
+    assert settings.resolved_lnbits_key == "8e2b6d40f1a9c7e35b4d9280a6c1f7e3"
 
     class FailingBackend:
         provider_name = "alby_nwc"

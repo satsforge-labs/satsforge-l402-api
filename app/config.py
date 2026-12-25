@@ -6,12 +6,12 @@ import ipaddress
 import re
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from . import __version__
+APP_VERSION = "1.1.8"
 
 # Fake values used ONLY while DEMO_MODE=true. Production startup rejects placeholder secrets.
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
@@ -19,8 +19,21 @@ DEFAULT_L402_SECRET_KEY = "demo-only-insecure-secret-change-me-00000000000000000
 _INSECURE_SECRET_MARKERS = ("change-me", "replace-with", "insecure", "demo", "placeholder")
 
 
+def _has_repeating_pattern(value: str) -> bool:
+    """Return True when one repeating pattern covers more than half of the value."""
+    length = len(value)
+    if length < 2:
+        return False
+    threshold = length / 2.0
+    for period in range(1, length // 2 + 1):
+        matches = sum(1 for index in range(period, length) if value[index] == value[index - period])
+        if matches > threshold:
+            return True
+    return False
+
+
 def _validate_secret_value(value: str, name: str, *, allow_placeholder: bool = False) -> str:
-    """Reject short, placeholder and demo signing keys."""
+    """Reject short, low-entropy, repeating, placeholder and demo signing keys."""
     if len(value) < 32:
         raise ValueError(f"{name} must be at least 32 characters long.")
     if not allow_placeholder:
@@ -30,7 +43,28 @@ def _validate_secret_value(value: str, name: str, *, allow_placeholder: bool = F
                 f"{name} contains a placeholder or demo value. "
                 "Set a random secret of at least 32 characters before disabling DEMO_MODE."
             )
+        if len(set(value)) < 10:
+            raise ValueError(
+                f"{name} uses too few unique characters. Set a random secret of at least 32 characters."
+            )
+        if _has_repeating_pattern(value):
+            raise ValueError(
+                f"{name} repeats a short pattern over more than half of its value. "
+                "Set a random secret before disabling DEMO_MODE."
+            )
     return value
+
+
+def _valid_nwc_relay(value: str) -> bool:
+    """Return True for a valid Nostr relay websocket URL."""
+    try:
+        parts = urlsplit(str(value).strip())
+        parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("ws", "wss") and bool(parts.hostname)
+
+
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_PAYLOAD_LIMIT_BYTES = 1_048_576
 
@@ -46,7 +80,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "L402 Web Tools API"
-    api_version: str = __version__
+    api_version: str = Field(default_factory=lambda: APP_VERSION)
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
 
     # Payment mode
@@ -70,6 +104,7 @@ class Settings(BaseSettings):
     # Revenue tracking, EUR milestone and SQLite state store
     revenue_goal_eur: float = Field(default=15.0, gt=0, le=1_000_000)
     fallback_btc_eur_rate: float = Field(default=75_000.0, gt=0, le=100_000_000)
+    fallback_btc_usd_rate: float = Field(default=80_000.0, gt=0, le=100_000_000)
     btc_eur_cache_seconds: int = Field(default=900, ge=60, le=86_400)
     btc_eur_ticker_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     state_db_path: Path = Path("data/api_state.db")
@@ -308,16 +343,37 @@ class Settings(BaseSettings):
                     raise ValueError("LNBITS_URL is not a valid URL.") from exc
                 if parts.scheme not in ("http", "https") or not parts.hostname:
                     raise ValueError("LNBITS_URL must start with http:// or https:// and include a host.")
-                if not self.resolved_lnbits_key:
+                lnbits_key = self.resolved_lnbits_key
+                if not lnbits_key:
                     raise ValueError(
                         "LNBITS_API_KEY or LNBITS_INVOICE_KEY is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false."
                     )
+                _validate_secret_value(
+                    lnbits_key,
+                    "LNBITS_INVOICE_KEY or LNBITS_API_KEY",
+                    allow_placeholder=False,
+                )
             elif self.lightning_provider == "alby_nwc":
                 nwc_url = self.alby_nwc_url.get_secret_value().strip()
                 if not nwc_url.startswith("nostr+walletconnect://"):
                     raise ValueError(
                         "ALBY_NWC_URL must be a nostr+walletconnect:// connection string "
                         "when LIGHTNING_PROVIDER=alby_nwc and DEMO_MODE=false."
+                    )
+                try:
+                    nwc_parts = urlsplit(nwc_url)
+                except ValueError as exc:
+                    raise ValueError("ALBY_NWC_URL is not a valid connection string.") from exc
+                query = parse_qs(nwc_parts.query, keep_blank_values=True)
+                relays = query.get("relay", [])
+                if not relays or not all(_valid_nwc_relay(relay) for relay in relays):
+                    raise ValueError(
+                        "ALBY_NWC_URL must include a valid relay= query parameter (ws:// or wss:// URL)."
+                    )
+                secrets = query.get("secret", [])
+                if len(secrets) != 1 or not _HEX64_RE.fullmatch(secrets[0].strip().lower()):
+                    raise ValueError(
+                        "ALBY_NWC_URL must include a 64-hex secret= query parameter."
                     )
                 self.alby_nwc_url = SecretStr(nwc_url)
 
