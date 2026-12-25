@@ -1,230 +1,222 @@
 # Changelog
 
-All notable changes to the L402 Web Tools API are documented in this file.
+Notable changes to the L402 Web Tools API are documented here.
 
 ## [1.1.8] - 2026-12-25
 
+### Release polish and audit round 3
+- Host and redirect hardening: trailing-slash redirects are disabled (`redirect_slashes=False`), and incoming `Host`
+  headers must match `PUBLIC_BASE_URL` (with `localhost`, `127.0.0.1` and `testserver` allowed only in test/demo mode).
+  Mismatched hosts get HTTP 400.
+- DuckDuckGo search fix: free-tier `/v1/web-search` now sends a browser-style form POST with browser `User-Agent`,
+  `Accept` and `Accept-Language` headers instead of a plain GET that returns a 202 anomaly page. Parsers accept the
+  current Lite and HTML result markup, and the Lite/HTML chain falls back cleanly.
+- Duplicate-target cooldown: the global 5-per-minute identical `(endpoint, target)` free-tier cap now returns HTTP 402
+  with `reason: duplicate_target_cooldown` instead of `free_tier_exhausted`.
+- Key hardening: live mode requires `L402_SECRET_KEY` to have at least 64 hex characters or 128 bits of Shannon entropy
+  and rejects repeated low-entropy patterns. Key ids now use `HMAC-SHA256(key, "l402-kid-v1")[:8]`; tokens and receipts
+  carrying the old raw SHA-256 key id still verify, and either id can be revoked.
+- Proxy trust: `100.64.0.0/10` Tailscale hops are skipped in `X-Forwarded-For` only when the immediate socket peer is an
+  explicitly trusted proxy that is not itself a tailnet peer, closing a tailnet `X-Forwarded-For` spoof.
+- API docs are disabled in live mode by default (`ENABLE_API_DOCS=false`): `/docs` and `/redoc` return 404 unless
+  `ENABLE_API_DOCS=true` or `DEMO_MODE=true`, so no jsDelivr scripts or `'unsafe-inline'` script CSP relaxations load
+  on the production domain.
+- Discovery routes: added RFC 9116 `GET /.well-known/security.txt` and `GET /security.txt` (listed in `/sitemap.xml`
+  and `/robots.txt`), `GET`/`HEAD /a2a` returning a compact A2A JSON-RPC 2.0 descriptor, and `GET /.mcp.json.` as an
+  alias of `GET /.well-known/mcp.json`.
+
 ### Hardening and reliability
-- HTML decoding vulnerability fix: external `charset` values are normalized and mapped only through an explicit allowlist of linear-time web encodings in `app/security.py`; `punycode`, `unicode-escape`, `idna`, UTF-7/16/32 and arbitrary Python codecs fall back to UTF-8 with replacement. Decoding runs in a bounded worker thread under a 2-second `asyncio.wait_for` timeout and HTML parsing runs off the event loop under a 2-second deadline, returning controlled HTTP 502 errors on timeout while `/healthz` stays responsive under 1.5 MB payloads. Accepted free-tier calls now commit their quota slot before the upstream fetch, so failed or malicious upstream responses consume free-tier quota and cannot be replayed indefinitely for free; paid single-use tokens and prepaid balances keep fair billing on HTTP 200. Parsing workers are prewarmed on app startup so the first request also meets the deadline, Linux workers use a 1.5-second per-task CPU timer below the 2-second wall deadline, and TLS certificate parsing in DNS/TLS audits also runs in a bounded two-worker thread pool with a 2-second deadline and rejects oversized IDNA labels before encoding.
-- Fail-closed live configuration: `_validate_secret_value()` now rejects secrets with fewer than 10 unique characters and values where one repeating pattern covers more than half of the string, in addition to the 32-character minimum and placeholder markers. `ALBY_NWC_URL` must carry a valid `ws://` or `wss://` `relay=` query parameter and a 64-hex `secret=` parameter when live mode uses `alby_nwc`. Added `FALLBACK_BTC_USD_RATE` (default 80000). `python -m app.revenue --check-prod-config` loads settings without printing secrets, validates live keys, renderer settings and the active Lightning backend, prints compact `{"ok":true,"mode":"live","lightning_provider":...}` and exits 1 on missing or placeholder configuration; CI runs the seccomp validation and a fail-closed/exit-0 check before pytest.
-- Renderer replay defense: `create_renderer_app()` records `service_started_at` and rejects signed requests with a timestamp before `service_started_at - 1`, closing replay across restarts inside the 30-second clock window. `_RENDER_HARD_GRACE_SECONDS` is 1.5 and pending popup-close tasks are cancelled and awaited in `_render_with_browser` cleanup and `close()`.
-- Slow-body and stream protection: `BodySizeLimitMiddleware` reads request chunks under a hard 10-second `asyncio.timeout` and returns HTTP 408 `request_timeout`; the renderer gateway idle timeout is 15 seconds; `SafeBrowserProxy._pump` wraps stream reads in a 10-second `asyncio.wait_for`; both Uvicorn commands use `--timeout-keep-alive 5 --limit-concurrency 128`. The `renderer-gateway` Compose service gets a 16 MB `/tmp` tmpfs and `nofile` ulimits.
-- Prompt-injection and IDN hardening: extraction neutralizes `### Instruction:`, `### System:` and assistant-style tool tags (`<antml:function_calls>`, `<invoke>`, `<tool_use>`, `<thinking>`), in addition to existing `<|endoftext|>` and `[SYSTEM]` delimiters, and treats `clip:rect(0`, `clip-path:inset(50%`, `left:-9999px` and `text-indent:-9999px` as hidden CSS. Hostname policy adds Armenian and Cherokee scripts, rejects mixed-script confusables, and blocks Mathematical Alphanumeric Symbols (`0x1D400-0x1D7FF`), Enclosed Alphanumerics (`0x2460-0x24FF`) and all Unicode combining marks before and after NFC normalization; NAT64, 6to4 and Teredo IPv6 targets stay blocked.
+- HTML decoding uses only an allowlist of linear-time web charsets in `app/security.py`; `punycode`, `unicode-escape`,
+  `idna`, UTF-7/16/32 and arbitrary Python codecs fall back to UTF-8 with replacement. Decoding runs in a bounded worker
+  thread under a 2-second timeout and HTML parsing runs off the event loop under a 2-second deadline, returning controlled
+  HTTP 502 errors on timeout while `/healthz` stays responsive under 1.5 MB payloads. Accepted free-tier calls commit
+  their quota slot before the upstream fetch, so failed or hostile upstream responses consume free-tier quota; paid
+  single-use tokens and prepaid balances keep fair billing on HTTP 2xx. Parsing workers are prewarmed on startup, Linux
+  workers use a 1.5-second per-task CPU timer, and TLS certificate parsing in DNS/TLS audits runs in a bounded two-worker
+  thread pool with a 2-second deadline and rejects oversized IDNA labels.
+- Fail-closed live configuration: `_validate_secret_value()` rejects secrets with fewer than 10 unique characters and
+  values where one repeating pattern covers half or more of the string, in addition to length, placeholder and entropy
+  checks. `ALBY_NWC_URL` must carry a valid `ws://` or `wss://` `relay=` query parameter and a 64-hex `secret=`
+  parameter when live mode uses `alby_nwc`. Added `FALLBACK_BTC_USD_RATE` (default 80000).
+  `python -m app.revenue --check-prod-config` loads settings without printing secrets, validates live keys, renderer
+  settings and the active Lightning backend, prints compact `{"ok":true,"mode":"live",...}` and exits 1 on missing or
+  placeholder configuration; CI runs seccomp validation and a fail-closed/exit-0 check before pytest.
+- Renderer replay defense: `create_renderer_app()` records `service_started_at` and rejects signed requests with a
+  timestamp before `service_started_at - 1`. `_RENDER_HARD_GRACE_SECONDS` is 1.5 and pending popup-close tasks are
+  cancelled and awaited in `_render_with_browser` cleanup and `close()`.
+- Slow-body and stream protection: `BodySizeLimitMiddleware` reads request chunks under a hard 10-second timeout and
+  returns HTTP 408 `request_timeout`; the renderer gateway idle timeout is 15 seconds; `SafeBrowserProxy._pump` wraps
+  stream reads in a 10-second timeout; both Uvicorn commands use `--timeout-keep-alive 5 --limit-concurrency 128`.
+- Prompt-injection and IDN hardening: extraction neutralizes `### Instruction:`, `### System:` and assistant-style tool
+  tags (`<antml:function_calls>`, `<invoke>`, `<tool_use>`, `<thinking>`), plus `<|endoftext|>` and `[SYSTEM]`
+  delimiters, and treats `clip:rect(0`, `clip-path:inset(50%`, `left:-9999px` and `text-indent:-9999px` as hidden CSS.
+  Hostname policy adds Armenian and Cherokee scripts, rejects mixed-script confusables, blocks Mathematical
+  Alphanumeric Symbols, Enclosed Alphanumerics and Unicode combining marks before and after NFC normalization; NAT64,
+  6to4 and Teredo IPv6 targets stay blocked.
 
 ### Free balance check and USD estimates
-- Added free O(1) `POST /v1/prepaid/balance` for active prepaid macaroons: validates the L402 header locally, reads `prepaid_macaroons`, rate-limits 30 checks/minute per (network, payment_id), returns balance, initial top-up, ISO-8601 expiry, `remaining_calls` in fixed tool order, `low_balance` (below 100 sats) and `quick_topup` with the 5,000-sat bundle first, and returns the uniform HTTP 401 for invalid, expired, unactivated or non-prepaid tokens. Live mode refuses demo-provider rows. Added MCP `check_balance` (optional `authorization` or `L402_MCP_AUTHORIZATION`), A2A `check_balance` method/tool call, and `free_tools` entries in the MCP manifest, server card and agent card without changing the five paid tools or 5/10/15/20/35 sat prices.
-- Added `SatsUsdConverter` and `sats_to_usd` in `app/eur.py` using Coinbase, Kraken and CoinGecko USD tickers with the 15-minute cache and safe fallback. Public responses on `/`, `/pricing`, `/api/pricing`, `/v1/topup`, `/v1/models`, `/.well-known/x402`, `/.well-known/l402.json` and `/economics` now include `price_usd`, `recommended_topup_usd`, `btc_usd_rate`, `btc_usd_source`, top-up tier `estimated_usd` and `prices_usd` (economics). `/pricing` serves a script-free HTML sheet for browser Accept headers and `/`, `/pricing` and `/topup` show compact USD hints such as `$4.00` next to the 5,000-sat bundle. The SQLite ledger and EUR 15.00 goal stay 100% in EUR.
+- Added free O(1) `POST /v1/prepaid/balance` for active prepaid macaroons: validates the L402 header locally, reads
+  `prepaid_macaroons`, rate-limits 30 checks/minute per (network, payment_id), returns balance, initial top-up, ISO-8601
+  expiry, `remaining_calls`, `low_balance` and `quick_topup`, and returns the uniform HTTP 401 for invalid tokens. Added
+  MCP `check_balance`, A2A `check_balance`, and `free_tools` entries in the MCP manifest, server card and agent card.
+- Added `SatsUsdConverter` and `sats_to_usd` in `app/eur.py` using Coinbase, Kraken and CoinGecko USD tickers with the
+  15-minute cache and safe fallback. Public responses on `/`, `/pricing`, `/api/pricing`, `/v1/topup`, `/v1/models`,
+  `/.well-known/x402`, `/.well-known/l402.json` and `/economics` now include display-only USD fields. The SQLite ledger
+  and EUR 15.00 goal stay 100% in EUR.
 
 ### Repository metadata and docs
-- Version 1.1.8 is synchronized from `APP_VERSION` in `app/config.py` across FastAPI OpenAPI, `/healthz`, `/llms.txt`, `/llms-full.txt`, all `/.well-known/*` manifests, `app/__init__.py`, `pyproject.toml`, `server.json`, `glama.json`, `smithery.yaml`, `examples/l402_client.py`, `mcp_server.py`, `app/alerts.py`, `.env.example`, `README.md`, `SECURITY.md`, `llms.txt` and the playground user agent. `pyproject.toml` adds `pymacaroons==0.13.0` and standard MIT/Python classifiers.
-- Added `AGENTS.md` with permanent single-source version, documentation-sync, code-hygiene and Git/security rules. Added `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/security_report.md`, `.github/dependabot.yml` (daily pip and weekly GitHub Actions updates, grouped minor/patch security and version updates, limit 5) and `.github/workflows/dependency-audit.yml` (push to main, pull requests and daily `0 3 * * *` pip-audit; local pip-audit reports zero known vulnerabilities). Updated `README.md`, `SECURITY.md` and `llms.txt` with client guidance for `X-Content-Trust: untrusted` and `POST /v1/verify-receipt`, documentation for `POST /v1/prepaid/balance` and USD fields, and the single-worker SQLite WAL production mode (`--workers 1`).
-- Discoverability: added `GET /llms-full.txt`, explicit AI crawler allow rules for GPTBot, ClaudeBot, PerplexityBot, Google-Extended, Googlebot and Bingbot in `robots.txt`, expanded `/sitemap.xml` with all public documentation and discovery URLs built from `PUBLIC_BASE_URL`, and enriched OpenAPI title, summary, description, tags and paid endpoint summaries/descriptions with L402, Lightning micropayment, web metadata extraction, clean Markdown scraping and autonomous-agent keywords. Added the Awesome MCP Servers recognition badge to the `README.md` top badge row.
+- Version 1.1.8 is synchronized from `APP_VERSION` in `app/config.py` across FastAPI OpenAPI, `/healthz`, `/llms.txt`,
+  `/llms-full.txt`, all `/.well-known/*` manifests, `app/__init__.py`, `pyproject.toml`, `server.json`, `glama.json`,
+  `smithery.yaml`, `examples/l402_client.py`, `mcp_server.py`, `app/alerts.py`, `.env.example`, `README.md`,
+  `SECURITY.md`, `llms.txt` and the playground user agent. The 5,000-sat bundle still covers 1,000 metadata calls,
+  500 clean-markdown calls or 142 JS-renders at the fixed 5/10/15/20/35 sat prices.
+- Added `AGENTS.md` with permanent version, documentation-sync, code-hygiene and Git rules. Added `CONTRIBUTING.md`,
+  `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/ISSUE_TEMPLATE/security_report.md`, `.github/dependabot.yml` and
+  `.github/workflows/dependency-audit.yml`. README documents `X-Content-Trust`, `POST /v1/verify-receipt`,
+  `POST /v1/prepaid/balance`, USD fields and the single-worker SQLite WAL production mode.
+- Discoverability: added `GET /llms-full.txt`, explicit crawler allow rules for GPTBot, ClaudeBot, PerplexityBot,
+  Google-Extended, Googlebot and Bingbot in `robots.txt`, expanded `/sitemap.xml`, enriched OpenAPI descriptions and
+  added the Awesome MCP Servers badge.
 
 ### External audit remediation and runtime integrity
-- Invoice flood control: open invoices are capped at 3 per exact client IP, 8 per client network (IPv4 /24, IPv6 /48) and 6 per network per hour, with coarse prefix caps of 12 open and 15 new invoices per hour per IPv4 /16 or IPv6 /32 (`MAX_OPEN_INVOICES_PER_IP`, `MAX_OPEN_INVOICES_PER_NETWORK`, `MAX_INVOICES_PER_IP_PER_HOUR`, `MAX_OPEN_INVOICES_PER_PREFIX`, `MAX_INVOICES_PER_PREFIX_PER_HOUR`) so four `/16` blocks can issue at most 60 new invoices per hour. The default global burst is 120 (`MAX_INVOICES_GLOBAL_BURST=120`, sustained 120/hour) with 20% held as a floor for paying networks and verified token holders, so four capped `/16` blocks leave headroom and cannot block new paying clients with HTTP 429.
-- Top-up status and archive retention: `GET /topup/status` resolves known payment hashes read-only in SQLite first and returns HTTP 404 for unknown hashes without writing any hash-keyed cache, lock or rate-limit row; it now rate-limits 30/min per exact IP (IPv4 /32, IPv6 /64) in addition to 15/min per (network, payment_hash). `archive.sqlite3` records older than 30 days are purged (with `VACUUM`) during startup and periodic leader maintenance so archive disk usage stays bounded.
-- Paid token expiry and fair billing: single-use macaroon validity is decoupled from the 300-second invoice expiry window with a minimum grace of at least 24 hours (`SINGLE_USE_TOKEN_GRACE_SECONDS=86400`), only successful 2xx responses settle charges, and transient 5xx failures release the token without burning it. Paid domain and daily search (`PAID_WEB_SEARCH_DAILY_CAP`) counters count only successful 2xx responses, and a separate per-IP error limit (`ERROR_RATE_LIMIT_REQUESTS=20` per 60 seconds) throttles repeated failing queries on `/v1/*` data endpoints and `/a2a`, while top-up routes and `/v1/prepaid/balance` stay exempt. `SINGLE_USE_TOKEN_GRACE_SECONDS` is exposed in 402 bodies as `token_expires_at` while `expires_at` keeps the invoice expiry.
-- Idempotent invoice reuse: concurrent same-IP and same-endpoint requests no longer collapse onto one unpaid invoice unless an explicit `Idempotency-Key` header (1-128 characters of letters, digits, `.`, `_`, `:` or `-`) is repeated; invalid keys return HTTP 400 before quota reservation. Request bodies and parameters are validated with HTTP 400/422 before any L402 invoice, reservation or free slot is created, including scripting user agents and unactivated prepaid tokens.
-- Untrusted content and MCP transport: `/v1/dns-ssl-audit` now sends `X-Content-Trust: untrusted`. `mcp_server.py` and `examples/l402_client.py` read that header and wrap matching responses in an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker, notice and `untrusted_content` boundary; the MCP client rejects plain `http://` base URLs except `http://localhost` and `http://127.0.0.1` for local development. All `uvx --from git+...` commands are pinned to `@v1.1.8`, and the broken Awesome MCP Servers badge in `README.md` now uses `https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg`.
-- Container isolation and QR validation: the renderer is attached only to the internal `internal_renderer` network with no direct internet route; all browser egress chains through the new controlled `renderer-egress` validating proxy on `renderer_egress` (`app/renderer_egress.py`, `SafeBrowserProxy` upstream proxy chaining and `RENDER_UPSTREAM_PROXY_HOST`/`RENDER_UPSTREAM_PROXY_PORT`). `GET /topup/qr.svg` is rate-limited 30/min per IP and renders only stored active server-issued invoices (HTTP 400 malformed, HTTP 404 unknown or inactive).
-- Runtime code-integrity guard: added stdlib-only `app/integrity.py` with `generate_manifest()` and `verify_integrity()` over deterministic SHA-256 hashes of every `app/**/*.py` file and `mcp_server.py`, an HMAC-SHA256 manifest signature using `INTEGRITY_SECRET` with fallback to `L402_SECRET_KEY`, fail-closed verification in live mode or with `INTEGRITY_ENFORCE=true` at `create_app()` startup (critical alert and `SystemExit(1)` on hash/signature mismatch, missing file or added unexpected `.py` file), `python -m app.integrity --sign` to write `integrity.manifest.json`, `.env.example` documentation, Docker API image copy, `.gitattributes` LF pinning for `*.py` so hashes match clean Linux and Windows checkouts, and `tests/test_integrity.py`.
+- Invoice flood control: open invoices are capped at 3 per exact client IP, 8 per client network (IPv4 /24, IPv6 /48)
+  and 6 per network per hour, with coarse prefix caps of 12 open and 15 new invoices per hour per IPv4 /16 or IPv6 /32.
+  The global burst defaults to 120 (`MAX_INVOICES_GLOBAL_BURST=120`, 120/hour sustained) with 20% held as a floor for
+  paying networks and verified token holders, so four capped `/16` blocks leave headroom for new callers.
+- Top-up status and archive retention: `GET /topup/status` resolves known hashes read-only and returns HTTP 404 for
+  unknown hashes without writing hash-keyed rows; it rate-limits 30/min per exact IP (IPv4 /32, IPv6 /64) and 15/min
+  per (network, payment_hash). `archive.sqlite3` records older than 30 days are purged with `VACUUM` during maintenance.
+- Paid token expiry and fair billing: single-use macaroon validity has a minimum 24 hours grace after invoice expiry
+  (`SINGLE_USE_TOKEN_GRACE_SECONDS=86400`), only successful 2xx responses settle charges, and transient 5xx failures
+  release the token. Paid domain and daily search counters count only successful 2xx responses, and a separate per-IP
+  error limit (`ERROR_RATE_LIMIT_REQUESTS=20` per 60 seconds) throttles repeated failing queries on `/v1/*` and `/a2a`,
+  with top-up routes and `/v1/prepaid/balance` exempt. `SINGLE_USE_TOKEN_GRACE_SECONDS` is exposed as `token_expires_at`.
+- Idempotent invoice reuse: concurrent same-IP and same-endpoint requests reuse an unpaid invoice only with an explicit
+  `Idempotency-Key` header (1-128 characters); invalid keys return HTTP 400 before quota reservation. Bodies and
+  parameters are validated with HTTP 400/422 before any invoice, reservation or free slot is created.
+- Untrusted content and MCP transport: `/v1/dns-ssl-audit` sends `X-Content-Trust: untrusted`; `mcp_server.py` and
+  `examples/l402_client.py` wrap such responses in an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker, notice and
+  `untrusted_content` boundary; the MCP client rejects plain `http://` base URLs except loopback during local
+  development. All `uvx --from git+...` commands are pinned to `@v1.1.8`, and the Awesome MCP Servers badge uses
+  `https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg`.
+- Container isolation and QR validation: the renderer is attached only to `internal_renderer` with no direct internet
+  route; all browser egress chains through the controlled `renderer-egress` validating proxy on `renderer_egress`
+  (`app/renderer_egress.py`, `SafeBrowserProxy` upstream chaining and `RENDER_UPSTREAM_PROXY_HOST`/`PORT`).
+  `GET /topup/qr.svg` is rate-limited 30/min per IP and renders only stored active server-issued invoices.
+- Runtime code-integrity guard: added stdlib-only `app/integrity.py` with deterministic SHA-256 hashes of every
+  `app/**/*.py` file and `mcp_server.py`, an HMAC-SHA256 signature on `integrity.manifest.json` using `INTEGRITY_SECRET`
+  with fallback to `L402_SECRET_KEY`, fail-closed verification at `create_app()` startup (critical alert and
+  `SystemExit(1)` on mismatch), `python -m app.integrity --sign`, Docker image copy, `.gitattributes` LF pinning for
+  `*.py`, and `tests/test_integrity.py`.
+- Version 1.1.8 is documented across `server.json`, `glama.json`, `smithery.yaml`, README, SECURITY.md and llms.txt.
 
 ## [1.1.7] - 2026-12-24
 
-### CI and reliability fixes
-- CI runs on a clean checkout without a production `.env`: pytest loads test-only settings before import, the multiprocessing state-store stress test passes isolated settings to spawned workers, and the Linux process-limit test mocks `resource.setrlimit` instead of lowering limits in the pytest process. The dependency audit and `pip check` steps stay unchanged.
-- `PinnedNetworkBackend` reuses the validated DNS answer list from `SafeFetcher` through a per-task context variable, so each request hop resolves DNS once. `connect_tcp` tries every validated address in order and falls back to the next address when the first connection fails; `request_json` uses the same pinned path.
-- `SafeBrowserProxy` runs `validate_target()` on CONNECT targets before DNS resolution, so the shared hostname and suffix blocklist (`.local`, `.internal`, `.onion`, metadata hostnames) applies to HTTPS tunnels as it does to plain HTTP. `.onion` is added to the shared blocked suffix list.
-- `IN_FLIGHT_TTL_SECONDS` is enforced at a minimum of 150 seconds in the payments mixin (600 by default), so token reservations, prepaid holds and activation locks outlive endpoint deadlines and the 60-second prepaid wait loop.
-- `AlbyNwcBackend` tracks active `make_invoice` and `lookup_invoice` calls and only shuts down the shared WebSocket client after a timeout when no other NWC call is in flight.
-- The prepaid hold wait loop sleeps `random.uniform(0.08, 0.22)` seconds instead of a fixed 20 ms, reducing SQLite read contention during parallel bursts.
-- Version 1.1.7 is synchronized across `app/__init__.py`, `pyproject.toml`, `server.json`, `glama.json`, `smithery.yaml`, `examples/l402_client.py`, `mcp_server.py`, `app/alerts.py`, `README.md`, `SECURITY.md`, `llms.txt` and the playground user agent.
+- CI runs on clean checkouts without a production `.env`; pytest loads test-only settings before import, the
+  multiprocessing stress test passes isolated settings, and the Linux process-limit test mocks `resource.setrlimit`.
+- `PinnedNetworkBackend` reuses the validated DNS answer list through a per-task context variable, so each hop resolves
+  DNS once; `connect_tcp` tries validated addresses in order and `request_json` uses the same pinned path.
+- `SafeBrowserProxy` validates CONNECT targets before DNS resolution, so the shared hostname and suffix blocklist
+  applies to HTTPS tunnels; `.onion` is added to the blocked suffix list.
+- `IN_FLIGHT_TTL_SECONDS` is enforced at a minimum of 150 seconds, so token reservations, prepaid holds and activation
+  locks outlive endpoint deadlines and the 60-second prepaid wait loop.
+- `AlbyNwcBackend` tracks active invoice calls and shuts down the shared WebSocket client only when no call is in
+  flight. The prepaid hold wait loop sleeps `random.uniform(0.08, 0.22)` seconds instead of 20 ms.
+- Version 1.1.7 is synchronized across manifests, examples, docs and the playground user agent.
 
 ## [1.1.6] - 2026-12-23
 
-### Payment safety
-- `DEMO_MODE` now defaults to `false` in `app/config.py` and `.env.example`. A process started without an explicit `DEMO_MODE=true` runs in live mode, where the example placeholder signing key is rejected.
-- Live mode refuses all tokens, prepaid macaroons and challenges with provider `demo` (HTTP 401 on paid and top-up calls, and open demo challenges are never reused). Demo and live macaroons use separate signing keys derived from the configured secret; live tokens keep the raw key so existing production tokens stay valid. Length and placeholder checks now apply to every key in `L402_PREVIOUS_SECRET_KEYS`.
-- Paid domain limits are scoped per `(token_id, target_domain)` with a separate global per-domain hourly cap (`PAID_DOMAIN_GLOBAL_HOURLY_LIMIT`, default 600). The global domain cap and daily paid web-search cap are checked before a single-use invoice is issued, so a client is not asked to pay for a request that would be refused immediately. Failed 502/504 upstream calls count against a per-token budget; free traffic keeps the network bucket.
-
-### Invoice and client reliability
-- Unpaid invoice creation has coarse prefix caps: 12 open and 30 new invoices per hour per IPv4 /16 or IPv6 /32 (`MAX_OPEN_INVOICES_PER_PREFIX`, `MAX_INVOICES_PER_PREFIX_PER_HOUR`). Paying networks and tokens skip those prefix caps and draw from the global invoice bucket, where 20% (`INVOICE_PAYING_RESERVE_PERCENT`) is reserved for networks or tokens with earlier settled payments.
-- Open 402 challenges are reused only for the exact client IP (IPv4 /32, IPv6 /64), endpoint and amount. Free-tier and invoice quotas stay grouped by IPv4 /24 and IPv6 /48. The `challenges` table records separate reuse, network and prefix columns; old rows migrate on startup.
-- MCP client keeps a paid single-use `L402 <macaroon>:<preimage>` token in memory per `(endpoint, canonical payload)` when the follow-up call fails with 429, 502, 503, 504 or a network error, and tries that token first on the next call instead of paying again. A wallet timeout or connection error after payment was sent keeps the reserved sats counted against `L402_MCP_MAX_SESSION_SATS`.
-- `StateStore.initialize()` performs schema detection, migrations and trigger creation in one `BEGIN IMMEDIATE` transaction, so concurrent first starts on an empty database serialize and cannot fail with an already-existing trigger.
-- A lightweight `Dockerfile.mcp` builds the MCP-only image for Glama and other directory inspection: it installs only the `mcp` and `httpx` client dependencies, copies `mcp_server.py`, the shared `app` input-policy modules and `pyproject.toml`, and runs `python mcp_server.py` with the production API URL as default. `glama.json` points to `Dockerfile.mcp`; the production `Dockerfile` and `docker-compose.yml` are unchanged.
-- The API and MCP client use one shared target and selector policy in `app/input_policy.py`, so the minimal MCP image rejects the same hostnames, punycode homographs and render selectors as the production API before any payment is attempted. Local prevalidation reports `query: string_too_short` for empty queries and `query: string_too_long` above 200 characters; the unused pydantic error branch was removed from `mcp_server.py`.
-- Top-up route paths and failure-cooldown exemptions live in `app/catalog.py`, so `TOPUP_PATH` has one source in routing, rate limiting and discovery. State store mixins use explicit imports, `rekey_ledger` lives in `IntegrityMixin`, and `README.md` and `llms.txt` state that verified token holders skip the invoice prefix caps.
-- The paid domain and search pre-invoice check reads rate-limit counters without taking the SQLite write lock.
-- Invalid-request and upstream-failure cooldowns are keyed to the exact client IP (IPv4 /32, IPv6 /64), with a much higher coarse /24 or /48 emergency brake for real floods. Upstream 502/504 failures only count after a valid free-tier quota or paid auth check, and `GET /topup`, `POST /v1/topup` and `GET /topup/status` are always excluded from failure cooldowns so paying clients can still top up.
-- `POST /v1/verify-receipt` reads the cached `integrity_state` and performs a direct indexed lookup on `receipt_id` plus its `ledger_events` row instead of a full ledger snapshot per call (O(1) in ledger size), recomputing that row's HMAC from its stored `prev_hash` so anchor-row tampering fails immediately, with a dedicated rate limit of 15 requests per minute per network and receipt id.
-- The global invoice token bucket holds 20% (`INVOICE_PAYING_RESERVE_PERCENT`) as a hard floor for paying networks and settled token holders. Unauthenticated 0-sat callers cannot consume that slice, only reusable open challenges bypass the bucket, every new invoice consumes one token, and only cryptographically verified tokens can identify a paying token holder in the invoice quota path.
-- Live-mode startup requires `RENDERER_INTERNAL_TOKEN` to be at least 32 characters and rejects placeholder or demo values with a clear `ValueError`.
-- GitHub Actions CI installs `pip-audit` and runs `pip-audit -r requirements.txt` and `pip check` before the test suite on pushes to `main` and pull requests.
-- Version 1.1.6 is synchronized across `server.json`, `glama.json`, `smithery.yaml`, README, SECURITY.md and llms.txt.
+- `DEMO_MODE` defaults to `false`. Live mode refuses all tokens, prepaid macaroons and challenges with provider `demo`;
+  demo and live macaroons use separate derived signing keys; placeholder and length checks cover previous keys too.
+- Paid domain limits are scoped per `(token_id, target_domain)` with a global per-domain cap
+  (`PAID_DOMAIN_GLOBAL_HOURLY_LIMIT`, default 600) and a daily paid web-search cap; failed 502/504 calls count against a
+  per-token budget while free traffic keeps the network bucket.
+- Unpaid invoice creation uses coarse prefix caps and a global bucket with a 20% paying reserve
+  (`INVOICE_PAYING_RESERVE_PERCENT`). Reusable challenges are keyed to exact client IP (IPv4 /32, IPv6 /64), endpoint
+  and amount; free-tier and invoice quotas stay grouped by IPv4 /24 and IPv6 /48.
+- Added lightweight `Dockerfile.mcp` for directory inspection and `glama.json` pointing to it. The API and MCP client
+  share target and selector policy in `app/input_policy.py`.
+- Invalid-request and upstream-failure cooldowns are keyed to exact client IP with a coarse `/24` or `/48` emergency
+  brake; `GET /topup`, `POST /v1/topup` and `GET /topup/status` stay excluded from failure cooldowns.
+- `POST /v1/verify-receipt` reads cached integrity state and performs an indexed lookup on `receipt_id` plus its ledger
+  row instead of a full snapshot, with a 15/minute per-network, per-receipt limit.
+- Live-mode startup requires `RENDERER_INTERNAL_TOKEN` of at least 32 characters and rejects placeholder values.
+  GitHub Actions CI runs `pip-audit -r requirements.txt` and `pip check` before pytest.
 
 ## [1.1.5] - 2026-12-22
 
-### Execution receipts
-- Added signed `X-L402-Receipt` headers on every successful paid HTTP 200 call: single-use L402, prepaid macaroon charges, top-up activation and paid A2A calls (never free-tier calls). The token format is `<base64url(payload)>.<base64url(hmac-sha256)>` with `v` (1), 16-hex `receipt_id`, `endpoint`, `target_sha256` of the normalized target/query, `response_sha256` of the exact response bytes, `sats_charged`, `ts` and 8-hex `kid`. Raw URLs, queries, IPs, macaroons and preimages never appear in a receipt.
-- Receipts use a dedicated HMAC key derived from `L402_SECRET_KEY`; previous keys in `L402_PREVIOUS_SECRET_KEYS` verify during rotation and revoked ids in `L402_REVOKED_KEY_IDS` are rejected. `receipt_id` and `response_sha256` are anchored in the new `receipts` table and the `ledger_events.receipt_id` column in the same `BEGIN IMMEDIATE` transaction as the charge; `python -m app.revenue --export-csv` adds a `receipt_id` column.
-- Added the free `POST /v1/verify-receipt` endpoint (`extra="forbid"`, body `{"receipt": "<token>"}` with optional `response_sha256`). It verifies the signature in constant time, checks key revocation, the optional response hash and the ledger anchor, and returns `valid`, `receipt_id`, `endpoint`, `sats_charged`, `ts` and `ledger_anchored`; tampered, revoked or unknown receipts get HTTP 400 with a uniform error body. Documented in `README.md`, `SECURITY.md`, `llms.txt`, `openapi.json` and `/.well-known/l402.json`.
-
-### Security and fairness
-- Removed the Chromium `<-loopback>` proxy bypass from browser arguments and context proxy settings, so every browser connection including loopback goes through `SafeBrowserProxy` with SSRF checks and IP pinning.
-- Browser popups (`window.open`) are blocked at context level and any popup page is closed as soon as it appears. HTML byte limits are aligned at 1,500,000 bytes for fetch, render and parsing (`FETCH_MAX_BYTES`, `RENDER_MAX_HTML_BYTES`, `MAX_PARSE_HTML_BYTES`), and timed-out extraction workers are killed immediately.
-- NAT64 IPv6 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) are rejected as SSRF targets. `BrowserRequestGuard` and `SafeBrowserProxy` share a per-session validated `(host, port)` IP cache, so the proxy connects to the pinned public IP without a second DNS lookup. Proxied responses strip `Alt-Svc`, and outbound request bytes are capped at 256 KiB per session (`RENDER_MAX_OUTBOUND_BYTES`) on plain HTTP and CONNECT tunnels.
-- Scraped Markdown, metadata and search titles/snippets are sanitized. Hidden style detection adds `opacity:0` and transparent text, `_clean_document` uses `is_hidden_element`, and delimiter neutralization runs after NFKC normalization, whitespace collapse and Markdown prefix stripping, covering bracket role tags plus `<context>`, `<instruction>`, `<prompt>` and `<observation>` tags and fullwidth role colons.
-- Selector validation rejects more than 6 combinator segments or 3 attribute brackets. DNS/TLS audits drop A/AAAA records that resolve to private, loopback, link-local or CGNAT/Tailscale ranges, and the shared fetch resolver closes after fetcher and renderer shutdown.
-- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an HTTP 429 cooldown (15 seconds up to 300 seconds, `Retry-After`). Free-tier web search uses DuckDuckGo only, and free-tier calls 4 and 5 carry the `X-L402-Topup-Hint` response header; response bodies stay free of billing footers.
-
-### Billing and accounting
-- Invoice slot reservation is atomic in SQLite (`reserve_invoice_slot`): pending rows older than 30 seconds are purged before quota checks, the slot is promoted to `open` in `save_challenge` and deleted when Lightning invoice creation fails. In-memory invoice counters are removed; the `challenges` table migrates to `status IN ('pending', 'open', 'consumed')`. Reusable challenges and invoice open/hour quotas are grouped by client network (IPv4 /24, IPv6 /48); legacy challenge rows are normalized on startup. `save_challenge` returns a boolean: a late call whose pending slot expired rechecks quota and inserts in the same transaction, or returns false and the middleware answers 429/503 instead of showing HTTP 402 with an unstored invoice. Invoice creation runs inside a 20-second total budget, including the NWC semaphore wait and fallback.
-- Prepaid requests are gated to two concurrent handlers per macaroon across API workers through SQLite `prepaid_holds`; callers wait for a released hold and get HTTP 503 `prepaid_concurrency_limited` if none frees within 60 seconds, and a single-use payment id rejects a concurrent duplicate with the uniform HTTP 401 before touching the SQLite write lock.
-- `payments` migrates to add `btc_eur_rate` and `amount_eur`, recorded on single-use settlement and prepaid activation. Reports and `python -m app.revenue` separate `prepaid_active_liability_sats` from `prepaid_expired_breakage_sats`; `GET /topup/status` checks known payment hashes in SQLite first (404 for unknown), shares a SQLite-backed cache and lookup lock across workers, rate-limits 15/min per (network, payment_hash) and has a lookup circuit breaker; waiters get HTTP 503 if the lookup leader is cancelled, and it no longer writes a per-poll metric row. An expired top-up token whose invoice was settled is still activated once through the normal settlement check.
-
-### Reliability and scaling
-- Added `python -m app.revenue --rekey-ledger` to re-sign every `ledger_events` row, the HMAC start marker and `ledger_revision` with the current primary `L402_SECRET_KEY` in one `BEGIN IMMEDIATE` transaction. `--verify`, `--integrity` and `--drill` now share the same primary/previous key resolution as `StateStore`, including the dataset MAC, triggers and `ledger_revision`.
-- HTML parsing uses a 300-second lifetime `RLIMIT_CPU` backstop per worker and a 3.5-second per-task `ITIMER_PROF` CPU timer below the 4-second wall deadline, cleared in `finally`. A long-lived worker no longer dies after 5 cumulative CPU seconds with `SIGXCPU` and `BrokenProcessPool`.
-- `/topup` and `/playground` poll `/topup/status` every 8 seconds with capped exponential backoff on 429/5xx and `Retry-After` and stop on paid, 404 or page change. `/topup/status` uses its own 15/min bucket per (network, payment_hash), while static GET pages and discovery manifests use a separate 600/min read bucket.
-- Punycode labels that decode to Cyrillic or Greek are rejected by both `validate_target()` and `validate_domain()`, closing `xn--pypal-4ve.com` and `xn--80ak6aa92e.com` homographs. Extracted text applies NFKC normalization, whitespace collapse and Markdown heading/quote/list stripping before delimiter neutralization, and role delimiters cover fullwidth colons. The seccomp profile includes `CLONE_NEWTIME` (`0x80`) in the exact namespace mask and validates the three allowed `setns` nstypes.
-- Invoices carry the actual provider label (`alby_nwc` or `lnbits`), stored in `challenges`, `tokens` and `payments`; LNbits fallback use is recorded in metrics so `--digest` shows per-provider invoice and fallback counts.
-- SQLite is split into `state.db` for billing, ledger and state tables and `ephemeral.db` for rate limits, free calls, metrics, fingerprint cooldowns, invalid requests, upstream failures and top-up status cache/locks, both in WAL mode with tuned cache and mmap settings. Rate-limit writes no longer contend with payment `BEGIN IMMEDIATE` transactions.
-- Horizontal scaling: invoice coalescing, top-up cache/locks and prepaid concurrency use SQLite state instead of in-process gates; a `meta` leader lease lets one worker run integrity, maintenance and backup loops. `renderer-gateway` resolves the `renderer` Docker service and rotates connections round-robin across replicas with failover, so `docker compose up --scale renderer=2` works with `RENDER_MAX_USES=25` and 2 parallel renders per replica.
-- `DnsSslAuditor.audit()` has a 12-second total timeout. `mcp_server.py` reuses one persistent `httpx.AsyncClient` per session (`trust_env=False`, explicit User-Agent) and translates 429/503 plus `Retry-After` into structured errors; `app/a2a.py` adds `retry_after` and `retryable: true` to 429/503 `error.data`. Hot backup retention defaults to 50 and recovery drill summaries are included in backup alerts.
-
-### Architecture, accounting and growth
-- Chromium moved into the separate secret-less `l402-renderer` container on the internal Docker network `internal_renderer`. The API calls `POST /internal/render` with a shared header token, HMAC-SHA256 replay headers (timestamp, nonce, body hash) and one shared pooled `httpx.AsyncClient` with DNS-based least-busy replica selection, failover, a circuit breaker and `render_busy` counts; the gateway resolves `renderer` replica addresses through Docker DNS and rotates connections round-robin with failover for `--scale renderer=2`; the sidecar rejects timestamps older than 30 seconds and replayed nonces and runs without a local Chromium runtime. The renderer has no `/app/data` or secrets and runs read-only with dropped capabilities, `no-new-privileges`, CPU/memory/no-file limits, an internal `/healthz` healthcheck and the seccomp allowlist; `python -m app.seccomp` validates the profile allowlist and process-control filters.
-- Linux extraction workers enforce a 256 MB address-space limit, a 300 s lifetime CPU backstop, a 3.5 s per-task `ITIMER_PROF` CPU timer below the 4 s deadline and a 0-byte file-size limit; `MemoryError`, CPU timeouts and worker crashes release the reservation without charging sats or free calls. Base images are pinned to the `python:3.14-slim@sha256:...` digest. The seccomp profile blocks terminal injection ioctls and unsafe process-control options; validation requires the exact namespace mask including `CLONE_NEWTIME` on clone/unshare and only CLONE_NEWUSER, CLONE_NEWPID and CLONE_NEWNET as setns nstypes.
-- Render URLs using plain `http://` without a port are upgraded to `https://` before SSRF validation; explicit non-standard ports stay rejected.
-- SQLite payments, top-ups and prepaid charges append to an HMAC-SHA256 hash-chained ledger (`prev_hash`, `row_hash`, key derived from `L402_SECRET_KEY`, legacy SHA-256 rows keep verifying) under `BEGIN IMMEDIATE`, with `btc_eur_rate` and EUR amount stored at receipt time. Verification reads one snapshot (`BEGIN DEFERRED`), `ledger_revision` is required and stores `max_id`, row hash, row count and an HMAC over the full ledger/payments/prepaid_charges dataset bound to the current key, so deletion, in-place edits and unlinked payment rows fail closed. Missing or changed integrity triggers fail closed without automatic repair on an existing database; any row in `integrity_events` fails verification until an operator runs `python -m app.revenue --reset-integrity-events --confirm`. Startup and a background worker run `verify_audit_chain()` every 60 seconds and `PRAGMA quick_check` every 10 minutes via `asyncio.to_thread`; `GET /healthz` is O(1) and DB-free and returns the cached integrity result and timestamp (HTTP 503 on failure). Local status is available through `python -m app.revenue --integrity` and in `--digest`. `--export-csv` exports timestamp, event type, endpoint, sats, rate, EUR amount and row hash. Reports, `--digest`, the badge, landing page and milestone use realized revenue (single-use plus consumed prepaid calls) as the EUR goal basis, while still separating collected cash and deferred revenue. Prepaid macaroons expire 12 months after the last activity, renewed on every successful charge; `/terms` and `/economics` state the rule.
-- Paid calls enforce `PAID_PER_DOMAIN_HOURLY_LIMIT` (default 60; grouped by registrable domain so subdomains share a bucket) and `PAID_WEB_SEARCH_DAILY_CAP` (default 500); a denial releases any reserved token or hold without charging. Invoice creation uses a global token bucket for new pending invoices (burst 60, sustained 120/hour by default) while reusable open challenges pass; reaching 80% emits an alert. Optional `ALERT_WEBHOOK_URL` sends a small JSON alert when a breaker opens, SQLite integrity/audit checks fail, an invoice bucket reaches 80%, a slow operation crosses its threshold or a backup fails, with a 5-minute per-event cooldown so failing health checks cannot flood the webhook. SECURITY.md documents a 15-minute Coinos NWC to LNbits and Tailscale recovery runbook.
-- SQLite is split into `state.db` (ledger, payments, prepaid charges, tokens, macaroons, challenges, meta, integrity events) and `ephemeral.db` (rate limits, free calls, metric events, fingerprint cooldowns, invalid requests, upstream failures, status cache and locks); both use fresh thread-confined connections per operation, retry with jitter on `SQLITE_BUSY`, `wal_autocheckpoint`, a 64 MB `journal_size_limit`, periodic `PRAGMA optimize` and `wal_checkpoint(PASSIVE)`, plus indexes for challenge, payment-kind, ledger-time and metric queries; old `metric_events` and expired `rate_limits` rows archive to `data/archive.sqlite3`. Hot backups have a SHA-256 manifest sidecar, retention defaults to 50, the `meta` leader lease lets one worker run integrity/maintenance/backup loops, and `python -m app.revenue --drill` restores the newest backup into a temp directory and verifies manifest, quick check, chain and row counts with its summary included in backup alerts. `funnel_report()` and `compute_accounting()` use SQL aggregates, and the public funnel cache is a 20-second TTL cache invalidated by a write counter. Scraped responses carry `X-Content-Trust: untrusted` as an HTTP header only; Markdown is capped at 500 KB, JSON-LD at 128 KB and 1,500 nodes, external links at 100 entries, and repeated free fingerprints enter a global 300-second cooldown across `/24` boundaries. Example agents share a standalone `CLIENT_VERSION` in `examples/l402_client.py` that matches `app.__version__`.
-- Added `pyproject.toml` with the `satsforge-mcp` console script for `uvx`. Added `GET`/`HEAD` `/badge/sustainability.svg` with live `Self-Sustenance | X% of EUR 15.00` progress and strict CSP. The 402 body states that no account, credit card or KYC is required and links `/topup` and `satsforge-mcp`.
-- `llms.txt`, the A2A Agent Card and `server.json` carry factual action triggers per tool. README adds the live sustainability badge, Glama and TensorBlock badges, a four-line comparison table, the one-line `uvx` start and Claude/Cursor prompts for the examples.
-- Proxy header trust is limited to `TRUSTED_PROXY_IPS` (default loopback `127.0.0.1/32,::1/128`) instead of all RFC1918 peers, so the renderer container cannot spoof `X-Forwarded-For`. A one-way `renderer-gateway` bridges `l402_net` to the `renderer` Docker service, rotating connections round-robin across replicas with failover; the API is not attached to `internal_renderer`, so the renderer stays on the internal network without a route to `api:8000` or `l402_net`. The top-up status cache lives in `ephemeral.db` with a 3,600-second paid TTL and 5-second negative TTL and is shared by all workers through a DB lookup lock. Rate-limit middleware returns HTTP 503 with `Retry-After: 5` when SQLite is temporarily unavailable.
-
-### Discovery and docs
-- `GET /` preserves its JSON index and serves a self-contained HTML landing page when `Accept` prefers HTML: fixed prices with EUR equivalents, 5,000-sat bundle CTA to `/topup`, live playground link, Level 1 progress bar, SaaS comparison, and MCP + curl snippets. The page uses no scripts, external assets or trackers.
-- Added `GET` and `HEAD` `/playground`: an interactive browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) with safe defaults `https://example.com` and `example.com`. One click sends the live request through the same atomic `BEGIN IMMEDIATE` free tier (5 light calls per 24 hours per network) with the browser User-Agent and an `X-Playground-Client: browser` header. On quota exhaustion or HTTP 402 the page shows the Lightning invoice, QR code, payment status and a clear 5,000-sat `/topup` link. Responses render through `textContent` only (no `innerHTML`), and matching `curl` and `uvx` MCP snippets are shown. The page uses one inline script covered by a SHA-256 CSP hash (`frame-ancestors 'none'; base-uri 'none'; form-action 'self'`), loads no external assets, and is listed in `/sitemap.xml`, the discovery links, `/`, `/topup`, `llms.txt` and README.
-- Version 1.1.5 is synchronized across `server.json`, `glama.json`, `smithery.yaml`, README, SECURITY.md and llms.txt.
-- The 5,000-sat prepaid bundle stays the recommended tier: 5,000 sats pays for 1,000 metadata calls (5 sats), 500 clean-markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or 142 JS-renders (35 sats). Prices stay 5/10/15/20/35 sats and top-up tiers stay 5000/500/100 sats.
-- Tests cover all items and the additional hardening: unit, concurrency, multiprocessing StateStore stress and schema/manifest parity checks in `tests/test_v115_features.py`, `tests/test_v115_hardening.py`, `tests/test_v115_expansion.py` and `tests/test_ledger_and_scale.py`, including the adversarial HTML corpus in `tests/fixtures/adversarial_html/`.
+- Added signed `X-L402-Receipt` headers on every successful paid HTTP 2xx call: single-use L402, prepaid charges,
+  top-up activation and paid A2A calls. The token is `<base64url(payload)>.<base64url(hmac-sha256)>` with `v` (1),
+  16-hex `receipt_id`, `endpoint`, `target_sha256`, `response_sha256`, `sats_charged`, `ts` and 8-hex `kid`. Raw URLs,
+  queries, IPs, macaroons and preimages never appear. Receipt keys use a dedicated HMAC key derived from
+  `L402_SECRET_KEY`; previous keys verify during rotation and revoked ids in `L402_REVOKED_KEY_IDS` are rejected.
+  `receipt_id` and `response_sha256` are anchored in `receipts` and `ledger_events.receipt_id` in the same
+  `BEGIN IMMEDIATE` transaction as the charge; `python -m app.revenue --export-csv` adds a `receipt_id` column.
+- Added free `POST /v1/verify-receipt` and the strict `VerifyReceiptRequest` model (`extra="forbid"`), documented in
+  README, `SECURITY.md`, `llms.txt`, OpenAPI and `/.well-known/l402.json`.
+- Removed the Chromium `<-loopback>` proxy bypass; every browser connection goes through `SafeBrowserProxy` with SSRF
+  checks and IP pinning. Popups are blocked at context level. HTML byte limits are aligned at 1,500,000 bytes, and
+  timed-out extraction workers are killed immediately.
+- NAT64 IPv6 prefixes are rejected as SSRF targets. `BrowserRequestGuard` and `SafeBrowserProxy` share a per-session
+  validated `(host, port)` IP cache. Proxied responses strip `Alt-Svc`; outbound bytes are capped at 256 KiB per session
+  (`RENDER_MAX_OUTBOUND_BYTES`) on plain HTTP and CONNECT tunnels.
+- Scraped Markdown, metadata and search titles/snippets are sanitized; hidden style detection adds `opacity:0` and
+  transparent text; delimiter neutralization runs after NFKC normalization, whitespace collapse and Markdown prefix
+  stripping, covering bracket role tags and `<context>`, `<instruction>`, `<prompt>` and `<observation>`.
+- Selector validation rejects more than 6 combinator segments or 3 attribute brackets. DNS/TLS audits drop A/AAAA
+  records resolving to private, loopback, link-local or CGNAT/Tailscale ranges. More than 5 upstream 502/504 responses
+  from one client network in 10 minutes trigger an HTTP 429 cooldown (15 seconds up to 300 seconds).
+- Invoice reservation is atomic in SQLite (`reserve_invoice_slot`); in-memory invoice counters are removed; challenge
+  rows migrate to `status IN ('pending', 'open', 'consumed')`; `save_challenge` returns a boolean. Invoice creation has
+  a 20-second total budget including NWC semaphore wait and fallback.
+- Prepaid requests are gated to two concurrent handlers per macaroon through SQLite `prepaid_holds`; callers get HTTP
+  503 `prepaid_concurrency_limited` if no hold frees within 60 seconds; single-use duplicates get HTTP 401.
+- `payments` migrates to add `btc_eur_rate` and `amount_eur`. Reports separate active prepaid liability from expired
+  breakage; `/topup/status` checks known hashes in SQLite first (404 for unknown), shares a cache and lookup lock across
+  workers, rate-limits 15/min per (network, payment_hash) and has a lookup circuit breaker.
+- Added `python -m app.revenue --rekey-ledger` to re-sign every ledger row, the HMAC start marker and `ledger_revision`
+  with the current primary `L402_SECRET_KEY` in one `BEGIN IMMEDIATE` transaction. HTML parsing uses a 300-second
+  lifetime `RLIMIT_CPU` backstop and a 3.5-second per-task CPU timer cleared in `finally`.
+- Added `/playground` (5,000-sat top-up link on HTTP 402) and `/topup` polling with backoff. The seccomp profile
+  includes `CLONE_NEWTIME` (`0x80`) in the namespace mask and validates the three allowed `setns` nstypes; the profile
+  uses `SCMP_ACT_ERRNO` by default. Invoices carry the actual provider label (`alby_nwc` or `lnbits`).
 
 ## [1.1.4] - 2026-12-22
 
-### Crawlers, conversion and operator tooling
-- Added `GET` and `HEAD` `/sitemap.xml` (`application/xml`, `Cache-Control: public, max-age=300`) with the public pages and discovery endpoints; `/robots.txt` now lists `Sitemap: <PUBLIC_BASE_URL>/sitemap.xml`.
-- Added `GET` and `HEAD` `/contact` with JSON/HTML negotiation, the project issues URL, `/legal` and `SECURITY.md` security links and discovery links.
-- HTTP 402 JSON bodies on `/v1/*` (including `/v1/topup` challenges) and `/a2a` / `/v1/message:send` include `quick_topup` with `method: POST`, `url: <PUBLIC_BASE_URL>/v1/topup`, `body: {"amount_sats": 5000}` and a short explanation that 5,000 sats covers up to 1,000 calls without a new Lightning invoice per call. Prices stay 5/10/15/20/35 sats.
-- `/topup` adds a 1-Minute Agent Quickstart for QR-scan buyers and MCP/A2A/Python agents, with a one-click copy button for the `Authorization: L402 <macaroon>:<preimage>` header. It keeps the SHA-256 script hash CSP and loads no external assets.
-- `python -m app.revenue --digest` prints a compact last-24-hours and total summary: free calls, 402 challenges, top-up invoices, activations, paid calls, revenue in sats and EUR, distance to the EUR 15.00 goal, revenue share per endpoint and active prepaid concentration. There is no public `/metrics` endpoint.
-- Added local `metric_events` rows for rolling 24-hour digest counts (7-day retention); totals remain in `daily_metrics`.
-- Version 1.1.4 uses `app.__version__` as the central version source. README adds the Glama listing link; SECURITY.md and llms.txt are updated.
-
-### Tests
-- The OpenAI-compatible models test checks `abs(created - now) <= 2` to avoid a one-second boundary flake.
-- Added tests for `/sitemap.xml`, `/contact`, `quick_topup` on 402 responses, the `/topup` quickstart and CSP, `python -m app.revenue --digest`, and an A2A prepaid macaroon + key-rotation regression.
+- Added crawler discovery routes: `HEAD /`, `GET /robots.txt`, `GET /.well-known/agent.json` and
+  `GET /.well-known/agent-card.json`, `GET /pricing` and `/api/pricing`, `GET /v1/models` and `/api/models`,
+  `GET /v1/topup`, and `GET /favicon.ico`. Added the public A2A agent card, `quick_topup` in every 402 body, the
+  `--digest` revenue view with local prepaid liability, and the `L402_MCP_MAX_SESSION_SATS` session spend cap.
 
 ## [1.1.3] - 2026-12-22
 
-### A2A JSON-RPC 2.0 bridge
-- Added `POST /a2a` and `POST /v1/message:send`: custom JSON-RPC 2.0 envelopes (`message/send`, `tasks/send`, `tools/call` or a direct tool name) with DataPart and TextPart inputs route to the same five services, free tier, Fair Billing, validators, fuzzing cooldown and L402 middleware as `/v1/*`. Prices stay 5/10/15/20/35 sats; `render_extract` is never free.
-- A2A HTTP 402 keeps `WWW-Authenticate: L402 macaroon="...", invoice="..."` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, the 5,000-sat `/topup` upsell and `payment_options`. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`. All rejected L402 credentials keep the uniform HTTP 401 body.
-- Agent card `/.well-known/agent.json` and alias `/.well-known/agent-card.json` now use `"url": "<PUBLIC_BASE_URL>/a2a"`, add `additionalInterfaces` and `endpoints` for `/a2a`, `/v1/message:send` and `/v1/topup`, and state all five skill tool names and prices, the 5 free light calls per 24 hours and the recommended 5,000-sat prepaid bundle in every skill description.
-- A2A payloads use strict `extra="forbid"`, reject null bytes, control characters, duplicate keys, non-finite JSON and nesting above 32 levels; invalid requests count toward the fuzzing backoff. Output gets the existing prompt-injection sanitizer. Request logs keep `/24`/`/48` network buckets and never log tool arguments, targets or credentials.
-- New regression suite `tests/test_a2a_bridge.py`: free tier and shared quota, single-use/prepaid/insufficient prepaid payment, token binding, uniform 401, Fair Billing, SSRF, prompt-injection stripping, schema lockdown, fuzzing backoff, payload limits, privacy-safe logs, parity across `/a2a` and `/v1/message:send`, standard optional A2A fields, `web_search` routing and lone-surrogate rejection without free usage or charge.
+- Added the custom A2A JSON-RPC 2.0 bridge (`POST /a2a`, alias `POST /v1/message:send`) with strict Pydantic envelopes.
+- Hardened against AI adversaries, margin erosion and production failures: bounded parsers, per-token failure budgets,
+  domain/search caps, invoice abuse limits and token-safe billing. `hmac.compare_digest` is used for all secret, hash
+  and signature comparisons on the payment path.
 
-### Margin, concurrency and infra
-- `/v1/render-extract` never uses the free tier. Rendering blocks image/media/font resource types, has a hard 6-second deadline, limits selectors to 5 keys x 3 (15 total), allows at most 2 parallel renders with a 2-second queue timeout (HTTP 503 + `Retry-After: 5`, 0 sats charged) and recycles the pooled browser every 25 renders. Selector schemas, discovery text and agents match 5x3.
-- Rate limiting moved from process memory to a shared SQLite WAL table. Free-tier IPv4 clients are grouped by `/24` (IPv6 `/48`); paid calls and burst limits stay per IPv4 `/32` (IPv6 `/48`). Five free light calls per 24 hours use `BEGIN IMMEDIATE` and are charged only on HTTP 200; calls four and five send `X-L402-Topup-Hint`.
-- L402 key rotation: optional `L402_PREVIOUS_SECRET_KEYS` (verify only) and `L402_REVOKED_KEY_IDS` (8-hex `kid` caveat). Primary verification is local (`SHA256(preimage) == payment_hash`); the wallet status poller is only used for `/v1/topup`. All rejected L402 credentials return the same HTTP 401 body.
-- Alby NWC circuit breaker: 3 consecutive `make_invoice` failures open a 60-second breaker returning HTTP 503 + `Retry-After: 30` for new invoices while prepaid macaroons keep working. Optional LNbits backup via `LNBITS_URL` + `LNBITS_API_KEY`/`LNBITS_INVOICE_KEY`.
-- SQLite `PRAGMA quick_check` runs at startup (fail-fast), on `/healthz`, and on hot-backups. Startup and a 6-hour loop create transactionally consistent backups in `data/backups/` with 14 backups kept at the time (raised to 50 in 1.1.5).
-- One structured request log line per call: `METHOD PATH -> STATUS (XXms) auth=... net=<IPv4 /24 or IPv6 /48> ua=... context=...`. Successful `GET /healthz` is skipped, raw client IPs are never logged, Uvicorn access logs stay off and the `urllib3` DependencyWarning is suppressed. `/privacy` matches this.
-- GitHub Actions: `pytest` runs on pushes to `main` (new `ci.yml`); `Publish to MCP Registry` triggers only on `v*` tags or manual dispatch. Dockerfile remains multi-stage with `--no-install-recommends` and cache cleanup.
+## [1.1.2] - 2026-12-22
 
-### Prompt-injection and autonomous-agent defenses
-- Extraction strips HTML comments, zero-width/bidi controls, hidden DOM nodes (`hidden`, `aria-hidden`, `display:none`, `visibility:hidden`, `font-size:0`), fake tool/system delimiters and NFC-normalizes all text.
-- URLs and domains are NFC-normalized before validation. Mixed-script/homograph IDNs, unzipped format characters, control characters and nested CSS `:has()`/`:not()` selectors are rejected; URLs above 2048 characters and redirect chains above 3 hops are refused.
-- Pydantic request models forbid unknown fields. Duplicate JSON keys return 400 `invalid_json`; null bytes and control characters are rejected. Compression ratios above 20:1 are rejected (anti-zip-bomb).
-- Free-tier fingerprint cap: identical `(endpoint, normalized target URL/query)` SHA-256 fingerprints are limited to 5 per minute globally. More than 10 schema errors (400/405/422) per network in 60 seconds trigger an escalating HTTP 429 cooldown (5 s up to 300 s).
-- Chromium blocks `blob:`, `filesystem:`, `javascript:`, `mailto:` and `tel:` navigations, `navigator.sendBeacon`, prefetch/dns-prefetch/preconnect links, WebSockets and SharedWorker; redirect chains are capped at 3 hops.
-- Local L402 verification uses dummy hash/HMAC work on error paths so error responses share one shape and comparable runtime. Unexpected exceptions return only `{"error": "internal_error", "request_id": "<12 hex>"}` and log internally with that id.
-
-### Browser, container and client hardening
-- HTML parsing runs in a bounded process pool (2 workers, 4.0 second deadline, 1.5 MB input). A timed-out parse replaces the pool; concurrent workers get one fresh retry. SafeFetcher has one total deadline over DNS, connect, redirects and body, with DNS lookups in a bounded ThreadPoolExecutor(4).
-- JSON-LD is capped at 32 levels and 256 KB per block; RecursionError and PydanticSerializationError return 422 instead of 500.
-- Invoice creation is limited to 3 open invoices per IP, 6 new invoices per IP per hour and 30 globally per hour; open invoices are reused, concurrent same-key requests share one invoice, and Alby NWC `make_invoice` uses a semaphore of 2. Invoice expiry defaults to 300 seconds.
-- Free-tier caps: 5 light calls per network per 24 hours, 250 free calls and 50 free web searches per 24 hours globally, 3 free calls per hour per target domain, and a skip for empty or scripting User-Agents.
-- Tailscale Funnel client IP extraction skips 100.64.0.0/10 hops only when the direct socket peer is loopback or a Docker/private bridge. HSTS is sent on HTTPS responses, including unhandled errors.
-- Chromium has a 256 MB JS heap cap, a fail-closed CDP DOM size guard, blocked SharedWorker/Worker/service worker and fair billing on every render or upstream failure. Seccomp uses exact NEWUSER/NEWPID/NEWNET flags for setns; Compose adds noexec,nosuid,nodev mounts, 64 MB /dev/shm and `DEMO_MODE=${DEMO_MODE:-false}`.
-- BOLT-11 decoding lives in `app/bolt11.py` with BIP-0173 Bech32 checksum and HRP validation (lnbc/lntb/lnbcrt). Brave Search is a fallback between Tavily and DuckDuckGo; auto order is Tavily, Brave, DuckDuckGo Lite, DuckDuckGo HTML.
-- MCP server accepts `L402_MCP_AUTHORIZATION` to spend an active prepaid balance and maps HTTP 401 to a payment error with recovery guidance.
-
-### Product, discovery and tests
-- 5,000-sat hero bundle listed first everywhere with value breakdown; fixed prices remain 5/10/15/20/35 sats.
-- Strict CSP: API/JSON responses use `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`; `/topup` uses a SHA-256 script hash without `unsafe-inline`; `/economics`, `/terms`, `/privacy` and `/legal` also render script-free HTML for `Accept: text/html`.
-- Local CLI conversion report (`python -m app.revenue`): 3-step funnel (free -> 402 -> first paid -> 5,000-sat top-up), revenue share per endpoint and anonymous prepaid concentration. Payment discovery adds `topup_hint` and keeps `5000` sats first for Satring.
-- Four reference agents in `examples/` share `l402_client.py`: domain security auditor, competitor changelog monitor, live research brief and JS page extractor (all HTTPS-only, no redirects, BOLT-11 parsed, spend-capped).
-- Regression suites in `tests/`: SSRF, fair billing, concurrent holds, renderer isolation and round-two security (rotation/revocation, backups, CSP, prompt stripping, zip-bomb, schema lockdown, swarm/backoff, uniform 401, circuit breaker, logging, CLI).
-- New routes: `GET /topup` with inline SVG QR code, `/topup/qr.svg`, `/topup/status`, `GET /.well-known/mcp/server-card.json`, `/mcp.json`, `/.mcp.json`, `/about`, `/economics`, `/terms`, `/privacy`, `/legal` and version 1.1.3. Rewrote `README.md`, `SECURITY.md`, `CHANGELOG.md` and `llms.txt`.
-
-## [1.1.2] - 2026-12-21
-
-### Deep security hardening
-- Constant-time comparisons (`hmac.compare_digest`) for preimage hashes, backend preimage checks and demo payment hash checks.
-- `SafeBrowserProxy` now permits HTTP `CONNECT` only to port 443; port 80 and all other ports get HTTP 403 before DNS resolution or any upstream socket is opened.
-- Disabled cross-request keep-alive pooling on the DNS-pinned SSRF fetcher (`max_keepalive_connections=0` plus `Connection: close`), so every request binds to a freshly validated public IP.
-- Replaced the seccomp blacklist with a strict default-deny `SCMP_ACT_ERRNO` (EPERM) allowlist for x86_64 and aarch64. Socket, namespace and clone flags are restricted to what Python, SQLite and Chromium need; high-risk syscalls for tracing, kernel modules, mounts and device access remain denied.
-- MCP client: cumulative session spend cap `L402_MCP_MAX_SESSION_SATS` (default 500, integer >= 0) with atomic reservation for concurrent calls.
-- MCP client: custom pure-Python BOLT-11 amount decoder verifies that every invoice has a positive amount, matches both the 402 `price_sats` and the endpoint catalog price, and obeys `L402_MCP_MAX_PRICE_SATS` and `L402_MCP_MAX_SESSION_SATS` before any wallet call.
-- Chromium launch flags block local DNS resolution, QUIC/HTTP3, DNS prefetch, non-proxied WebRTC UDP, background networking, component updates and pings.
-- Pre-serialization DOM size guard runs before `page.content()`: `page.evaluate` measures `outerHTML.length`, and a CDP isolated-world byte counter prevents page-JS `outerHTML` spoofing and UTF-16 undercounting. DOM bombs abort with HTTP 502 without consuming free-tier, prepaid or single-use billing.
-
-### Payment discovery
-
-- Added free HTTP 402 payment discovery endpoints `GET /.well-known/x402`, `GET /.well-known/x402.json` and `GET /.well-known/l402.json` (L402 over Bitcoin Lightning, 5-call/24h IP free tier, prepaid top-ups, live/cached BTC/EUR rate, all five endpoint prices in sats and euro, and links to the OpenAPI schema, Agent Card, MCP manifest, pricing and `llms.txt`), built from the shared pricing sheet with one canonical `discovery` link map exposed by `GET /`, those documents and HTTP 402 responses (including `l402_discovery`, `x402_discovery` and `pricing`), and referenced in `/llms.txt`, `/robots.txt` and the OpenAPI description.
+- Added HTTP 402 payment discovery single source: `GET /.well-known/x402`, `/.well-known/x402.json` and
+  `/.well-known/l402.json`, plus `/.well-known/ai-plugin.json` and `/.well-known/mcp.json`.
+- Hardened security across crypto, SSRF, seccomp, renderer and MCP wallet; fixed the seccomp runtime allowlist and
+  restricted socket domains. Added the `BOLT-11` invoice check in the MCP client and CONNECT target validation in the
+  browser proxy.
 
 ## [1.1.1] - 2026-12-21
 
-### Permanent public URL and discovery
-- Official live deployment on the permanent Tailscale Funnel URL `https://satsforge.tail55ceab.ts.net` (still configurable with `PUBLIC_BASE_URL`).
-- Added free crawler and AI-agent discovery endpoints: `HEAD /`, `GET /robots.txt`, `GET /.well-known/agent.json` and `GET /.well-known/agent-card.json` (A2A Agent Card), `GET /pricing` and `GET /api/pricing`, `GET /v1/models` and `GET /api/models`, `GET /v1/topup` (top-up tiers, EUR estimates and instructions), and `GET /favicon.ico` (lightning-bolt SVG icon).
-- Added `agent_card` to the `GET /` discovery object and mentioned the Agent Card in `/llms.txt`.
+- Shipped the permanent Tailscale Funnel URL from `PUBLIC_BASE_URL`, agent discovery, Chromium pooling, multi-provider
+  web search (`TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`, DuckDuckGo Lite and HTML) and trusted-proxy header hardening
+  (`TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXY_HOPS`, `TRUSTED_PROXY_IPS`). Added a pooled Chromium
+  renderer and upstream response framing validation.
 
-### Browser rendering
-- Replaced cold Chromium starts with a pooled warm Chromium browser.
-- Each render request gets a fresh, isolated `BrowserContext` (no shared cookies, storage, cache or permissions), always closed in `finally`.
-- The browser is recycled after `RENDER_MAX_USES` contexts (default 25) or immediately after a disconnect or crash, and closed during FastAPI lifespan shutdown.
-- Added `RENDER_MAX_CONCURRENCY` (default 2) and included semaphore queue wait in the render deadline so queued requests fail fast.
-- Narrowed the media abort rule: `resource_type == "media"` is always aborted, and only `fetch`/`xhr`/`other` requests with unambiguous streaming audio/video extensions are aborted; documents and scripts (including `.ts`) are never aborted by extension.
-- Added a cumulative per-render byte cap (`RENDER_MAX_SESSION_BYTES`, default 15 MB) with Fair Billing preserved.
+## [1.1.0] - 2026-12-20
 
-### Web search
-- Added multi-provider search: Brave Search API, then Tavily, then DuckDuckGo Lite, then DuckDuckGo HTML in `auto` mode (default `SEARCH_BACKEND=auto`).
-- Automatic fallback on HTTP 429/5xx, network timeouts and malformed responses.
-- Strengthened DuckDuckGo CAPTCHA and bot-challenge detection; blocked pages return a clean HTTP 502 error without charging.
-- Every search result URL from every provider is validated with the public http/https SSRF policy.
+- Added the free tier (5 calls per rolling 24 hours per client CIDR), prepaid macaroons via `POST /v1/topup` in 100,
+  500 and 5,000 sat tiers, Fair billing, SQLite WAL revenue tracking with EUR conversion and the EUR 15.00 milestone,
+  and the official MCP Registry manifest (`server.json`).
 
-### Security hardening
-- Closed trusted-proxy IP spoofing: added `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) and `TRUSTED_PROXY_HOPS` (default 1). Only the configured header is read, only from a loopback/private proxy peer, and `X-Forwarded-For` uses the rightmost proxy-appended hop.
-- Plain HTTP (port 80) proxy hardening: strips `Connection`/`Proxy-Connection` headers, rebuilds `Host` from the validated URL, forces `Connection: close`, and closes the upstream socket after the first response to prevent keep-alive pipelining and host-header smuggling.
-- Upstream response framing validation: responses with both `Transfer-Encoding` and `Content-Length`, conflicting `Content-Length` headers, or invalid values are rejected with HTTP 502; at most one canonical framing header is forwarded. Chunked relay uses one shared helper for requests and responses.
-- IPv6 `/64` subnet normalization for free-tier and rate-limit buckets (IPv4 stays `/32`).
-- Hard Alby/NWC timeouts (`NWC_TIMEOUT_SECONDS`, default 10 s); timeouts close the client and return HTTP 503 with `reason: lightning_backend_timeout` without leaking `ALBY_NWC_URL`.
-- Security headers on all responses (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`), `Cache-Control: no-store` on `/v1/*` and HTTP 402 responses, and `X-L402-Price-Sats` / `X-L402-Topup-Url` headers on HTTP 402.
-- Added SQLite `PRAGMA quick_check` on startup (fail fast on corruption) and `PRAGMA wal_checkpoint(PASSIVE)` on clean shutdown.
-- Docker Compose production topology: API published only on loopback `127.0.0.1:8000:8000`, no `cloudflared` service, documented v1.1.1 environment variables with safe defaults.
+## [1.0.0] - 2026-12-18
 
-## [1.1.0]
-
-- Added the Free Tier: 5 successful calls per rolling 24 hours per client IP.
-- Added Prepaid Macaroons via `POST /v1/topup` with 100, 500 and 5000 sat tiers and multi-use credit.
-- Added Fair Billing: tokens, prepaid holds and free-tier slots are reserved during a request and charged only on HTTP 200.
-- Added SQLite WAL revenue tracking with `BEGIN IMMEDIATE` transactions, EUR conversion and the EUR 15.00 Level 1 revenue milestone.
-- Added the Official MCP Registry server manifest (`server.json`) and MCP server tools.
-
-## [1.0.0]
-
-- Initial release: L402 pay-per-call web tools API (`/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/render-extract`, `/v1/web-search`, `/v1/dns-ssl-audit`), HTTP 402 Lightning challenges, discovery documents and the MCP stdio server.
+- Initial release: L402 pay-per-call web tools API (`/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/render-extract`,
+  `/v1/web-search`, `/v1/dns-ssl-audit`), HTTP 402 Lightning challenges, discovery documents and the MCP stdio server.

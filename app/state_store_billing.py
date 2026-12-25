@@ -703,6 +703,18 @@ class BillingMixin:
         saved = self._run("save the invoice challenge", op)
         return bool(saved)
 
+    def challenge_for_payment(self, payment_id: str) -> dict[str, Any] | None:
+        """Return the stored challenge record for a payment id, if any."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT payment_id, endpoint, amount_sats, kind, macaroon, invoice, payment_hash, "
+                "expires_at, invoice_expires_at, provider FROM challenges WHERE payment_id = ?",
+                (payment_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._run("read the payment challenge", op)
+
     def active_invoice_exists(self, invoice: str) -> bool:
         """Return True when invoice is a stored, open, unexpired server-issued invoice."""
         value = (invoice or "").strip()

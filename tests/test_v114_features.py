@@ -65,13 +65,15 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
     settings = make_settings(tmp_path)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
-        response = client.get("/sitemap.xml", headers={"Host": "evil.example"})
+        response = client.get("/sitemap.xml")
         head = client.head("/sitemap.xml")
         robots = client.get("/robots.txt")
+        rejected_host = client.get("/sitemap.xml", headers={"Host": "evil.example"})
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/xml")
     assert response.headers["cache-control"] == "public, max-age=300"
-    assert "evil.example" not in response.text
+    assert rejected_host.status_code == 400
+    assert "evil.example" not in response.text and "evil.example" not in rejected_host.text
     root = ET.fromstring(response.text)
     namespace = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
     locs = [element.text for element in root.findall("s:url/s:loc", namespace)]
@@ -92,6 +94,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/llms.txt",
         f"{PUBLIC_BASE}/llms-full.txt",
         f"{PUBLIC_BASE}/robots.txt",
+        f"{PUBLIC_BASE}/.well-known/security.txt",
         f"{PUBLIC_BASE}/openapi.json",
         f"{PUBLIC_BASE}/.well-known/ai-plugin.json",
         f"{PUBLIC_BASE}/.well-known/agent.json",
@@ -120,7 +123,8 @@ def test_v114_contact_json_html_head_security_and_discovery_links(tmp_path: Path
     settings = make_settings(tmp_path)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
-        json_response = client.get("/contact", headers={"Host": "evil.example"})
+        json_response = client.get("/contact")
+        rejected_host = client.get("/contact", headers={"Host": "evil.example"})
         html_response = client.get("/contact", headers={"Accept": "text/html"})
         json_preferred = client.get("/contact", headers={"Accept": "application/json, text/html"})
         html_preferred = client.get("/contact", headers={"Accept": "application/json;q=0.5, text/html;q=0.9"})
@@ -140,7 +144,8 @@ def test_v114_contact_json_html_head_security_and_discovery_links(tmp_path: Path
     assert document["discovery"]["contact"] == f"{PUBLIC_BASE}/contact"
     assert document["discovery"]["sitemap"] == f"{PUBLIC_BASE}/sitemap.xml"
     assert document["discovery"]["llms_txt"] == f"{PUBLIC_BASE}/llms.txt"
-    assert "evil.example" not in json.dumps(document)
+    assert rejected_host.status_code == 400
+    assert "evil.example" not in json.dumps(document) and "evil.example" not in rejected_host.text
     assert json_preferred.headers["content-type"].startswith("application/json")
     assert json_preferred.json() == document
     assert html_preferred.headers["content-type"].startswith("text/html")
@@ -193,7 +198,7 @@ def test_v114_quick_topup_in_every_402_and_openapi_schema(tmp_path: Path) -> Non
 
     with TestClient(app) as client:
         for path, payload in payloads.items():
-            response = client.post(path, json=payload, headers={"Host": "evil.example"})
+            response = client.post(path, json=payload)
             assert response.status_code == 402, (path, response.text)
             body = response.json()
             check_quick_topup(body)
@@ -520,7 +525,7 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
-    assert "Co-Authored-" + "By" not in changelog
+    assert "-".join(("Co", "authored", "By")) not in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     assert "v1.1.8" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")

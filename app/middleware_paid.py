@@ -76,39 +76,11 @@ class PaidMixin:
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
 
-        try:
-            quota = await asyncio.to_thread(self._store.free_quota, client_ip, spec.path)
-        except StateStoreError as exc:
-            logger.error("State store error on %s: %s", spec.path, exc)
-            await self._send_unavailable(
-                scope,
-                receive,
-                send,
-                "state_store_unavailable",
-                "The free-tier state could not be read. Try again shortly.",
-            )
-            return
-        if not quota.allowed:
-            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
-                return
-            await self._issue_challenge(
-                scope,
-                receive,
-                send,
-                spec=spec,
-                reason="free_tier_exhausted",
-                extra_headers={
-                    "X-Free-Calls-Remaining": "0",
-                    "X-Free-Calls-Reset": str(max(1, quota.reset_after_seconds)),
-                },
-            )
-            return
-
         target_domain = _target_domain(spec, body)
         fingerprint = _request_fingerprint(spec, body)
         try:
-            reservation = await asyncio.to_thread(
-                self._store.reserve_free_call,
+            reservation, denial_reason = await asyncio.to_thread(
+                self._store.reserve_free_call_with_reason,
                 client_ip,
                 spec.path,
                 target_domain,
@@ -137,7 +109,7 @@ class PaidMixin:
                 receive,
                 send,
                 spec=spec,
-                reason="free_tier_exhausted",
+                reason=denial_reason or "free_tier_exhausted",
                 extra_headers={
                     "X-Free-Calls-Remaining": "0",
                     "X-Free-Calls-Reset": str(reset_seconds),

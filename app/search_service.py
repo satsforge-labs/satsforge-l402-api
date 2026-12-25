@@ -38,6 +38,17 @@ SEARCH_BACKENDS: dict[str, str] = {
     "duckduckgo_lite": "https://lite.duckduckgo.com/lite/",
     "duckduckgo_html": "https://html.duckduckgo.com/html/",
 }
+# DuckDuckGo answers plain GET requests for non-browser clients with a 202 anomaly
+# page. Browser-style form POSTs with matching headers return normal result HTML.
+SEARCH_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+SEARCH_BROWSER_ACCEPT = (
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+)
+SEARCH_BROWSER_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
+SEARCH_BROWSER_FORM = {"kl": "us-en", "b": ""}
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DUCKDUCKGO_ORDER = ("duckduckgo_lite", "duckduckgo_html")
@@ -144,15 +155,15 @@ def parse_html_results(html: str, max_results: int) -> tuple[list[SearchHit], bo
     soup = make_soup(html)
     hits: list[SearchHit] = []
     seen: set[str] = set()
-    blocks = soup.select("div.result")
-    recognized = bool(blocks)
+    blocks = soup.select("div.result, div.web-result, article.result")
+    recognized = bool(blocks) or soup.select_one(".no-results") is not None
     for block in blocks:
         if len(hits) >= max_results:
             break
         classes = block.get("class") or []
         if any("result--ad" in str(token) for token in classes):
             continue
-        anchor = block.select_one("a.result__a")
+        anchor = block.select_one("a.result__a, h2.result__title a, a.result__url")
         if anchor is None:
             continue
         snippet_el = block.select_one(".result__snippet")
@@ -179,19 +190,26 @@ def parse_lite_results(html: str, max_results: int) -> tuple[list[SearchHit], bo
     soup = make_soup(html)
     hits: list[SearchHit] = []
     seen: set[str] = set()
-    anchors = soup.select("a.result-link")
-    recognized = bool(anchors)
+    anchors = soup.select("a.result-link, td.result-link a")
+    recognized = bool(anchors) or soup.select_one(".no-results") is not None
     for anchor in anchors:
         if len(hits) >= max_results:
             break
         snippet = ""
         row = anchor.find_parent("tr")
         if row is not None:
-            next_row = row.find_next_sibling("tr")
-            if next_row is not None:
-                cell = next_row.select_one("td.result-snippet") or next_row.find("td")
+            sibling = row.find_next_sibling("tr")
+            while sibling is not None and snippet == "":
+                cell = sibling.select_one("td.result-snippet") or sibling.find("td")
                 if cell is not None:
-                    snippet = cell.get_text(" ", strip=True)
+                    text = cell.get_text(" ", strip=True)
+                    if sibling.select_one("td.result-snippet") is not None:
+                        snippet = text
+                        break
+                    if text and sibling.select_one("a.result-link") is None:
+                        snippet = text
+                        break
+                sibling = sibling.find_next_sibling("tr")
         _append_hit(
             hits,
             seen,
@@ -380,13 +398,40 @@ class WebSearchService:
             raise _ProviderError("The Tavily search provider returned an unexpected response.")
         return hits, "tavily"
 
+    def _browser_headers(self, backend: str) -> dict[str, str]:
+        host = urlsplit(SEARCH_BACKENDS[backend]).netloc
+        return {
+            "User-Agent": SEARCH_BROWSER_USER_AGENT,
+            "Accept": SEARCH_BROWSER_ACCEPT,
+            "Accept-Language": SEARCH_BROWSER_ACCEPT_LANGUAGE,
+            "Origin": f"https://{host}",
+            "Referer": f"https://{host}/",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-User": "?1",
+            "Upgrade-Insecure-Requests": "1",
+        }
+
     async def _search_duckduckgo_once(
         self, backend: str, query: str, max_results: int
     ) -> tuple[list[SearchHit], str]:
-        search_url = f"{SEARCH_BACKENDS[backend]}?{urlencode({'q': query})}"
-        page = await self._fetcher.fetch(search_url, require_html=True)
+        search_url = SEARCH_BACKENDS[backend]
+        fetch_form = getattr(self._fetcher, "fetch_form", None)
+        if callable(fetch_form):
+            page = await fetch_form(
+                search_url,
+                {"q": query, **SEARCH_BROWSER_FORM},
+                headers=self._browser_headers(backend),
+                require_html=True,
+            )
+        else:
+            legacy_url = f"{search_url}?{urlencode({'q': query})}"
+            page = await self._fetcher.fetch(legacy_url, require_html=True)
         html = page.text if isinstance(page.text, str) else ""
         status_code = int(getattr(page, "status_code", 200))
+        if status_code == 202:
+            raise _ProviderError("The search provider returned a bot challenge.", challenge=True)
         if status_code != 200:
             raise _ProviderError("The search provider blocked the request.")
         try:

@@ -92,7 +92,7 @@ USER 10001:10001
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
+    CMD ["python", "-c", "import os, sys, urllib.parse, urllib.request; host = urllib.parse.urlsplit(os.environ.get('PUBLIC_BASE_URL') or 'https://satsforge.tail55ceab.ts.net').netloc; req = urllib.request.Request('http://127.0.0.1:8000/healthz', headers={'Host': host}); sys.exit(0 if urllib.request.urlopen(req, timeout=4).status == 200 else 1)"]
 
 # Shared SQLite state (WAL, BEGIN IMMEDIATE) keeps rate limits, tokens, prepaid
 # balances and the hash-chained ledger durable. One worker keeps billing and the

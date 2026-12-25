@@ -29,6 +29,7 @@ from .config import Settings
 from .errors import LightningError
 from .lightning import LightningBackend
 from .receipts import key_id as _key_id
+from .receipts import legacy_key_id as _legacy_key_id
 from .receipts import parse_key_id_list, parse_secret_list
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -365,13 +366,16 @@ class L402Service:
 
         kid = caveats.get("kid")
         computed_kid = _key_id(verified_secret)
-        # Always check the signing key id against the revocation list, including legacy
-        # macaroons that predate the optional kid caveat.
-        if computed_kid in self._revoked_kids:
+        legacy_kid = _legacy_key_id(verified_secret)
+        # Always check both key id forms against the revocation list, including legacy
+        # macaroons that predate the optional kid caveat or raw SHA-256 key ids.
+        if computed_kid in self._revoked_kids or legacy_kid in self._revoked_kids:
             self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="token_revoked")
         if kid is not None:
-            if not _KID_RE.fullmatch(kid) or not hmac.compare_digest(kid, computed_kid):
+            if not _KID_RE.fullmatch(kid) or not (
+                hmac.compare_digest(kid, computed_kid) or hmac.compare_digest(kid, legacy_kid)
+            ):
                 self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
 

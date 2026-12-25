@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from .a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH
+from .a2a import A2A_MESSAGE_SEND_PATH, A2A_METHODS, A2A_PATH
 from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
@@ -35,6 +36,8 @@ X402_DISCOVERY_PATH = "/.well-known/x402"
 X402_DISCOVERY_JSON_PATH = "/.well-known/x402.json"
 L402_DISCOVERY_PATH = "/.well-known/l402.json"
 ROBOTS_PATH = "/robots.txt"
+SECURITY_TXT_PATH = "/.well-known/security.txt"
+SECURITY_TXT_ROOT_PATH = "/security.txt"
 LLMS_FULL_PATH = "/llms-full.txt"
 CRAWLER_AGENTS: tuple[str, ...] = (
     "GPTBot",
@@ -51,12 +54,14 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/llms.txt",
     "/llms-full.txt",
     "/.well-known/*",
+    SECURITY_TXT_PATH,
 )
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
 SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
 MCP_CARD_PATH = "/mcp.json"
 MCP_DOT_PATH = "/.mcp.json"
+MCP_DOT_SUFFIX_PATH = "/.mcp.json."
 ABOUT_PATH = "/about"
 PLAYGROUND_PAGE_PATH = "/playground"
 ECONOMICS_PATH = "/economics"
@@ -85,6 +90,7 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/llms.txt",
     "/llms-full.txt",
     "/robots.txt",
+    SECURITY_TXT_PATH,
     "/openapi.json",
     "/.well-known/ai-plugin.json",
     "/.well-known/agent.json",
@@ -819,12 +825,53 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
     }
 
 
+def build_security_txt(settings: Settings) -> str:
+    """Build an RFC 9116 security.txt for vulnerability reports."""
+    base = settings.public_base_url
+    expires = (datetime.now(timezone.utc) + timedelta(days=180)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (
+        f"Contact: {CONTACT_URL}\n"
+        f"Expires: {expires}\n"
+        "Preferred-Languages: en, nl\n"
+        f"Canonical: {base}{SECURITY_TXT_PATH}\n"
+        f"Policy: {base}{LEGAL_PATH}\n"
+    )
+
+
+def build_a2a_descriptor(settings: Settings) -> dict[str, Any]:
+    """Build the concise JSON descriptor served for GET /a2a."""
+    base = settings.public_base_url
+    return {
+        "name": AGENT_CARD_NAME,
+        "description": "A2A JSON-RPC 2.0 bridge for the L402 Web Tools API.",
+        "version": settings.api_version,
+        "protocol": "A2A",
+        "transport": "JSON-RPC 2.0",
+        "endpoint": f"{base}{A2A_PATH}",
+        "alias": f"{base}{A2A_MESSAGE_SEND_PATH}",
+        "http_method": "POST",
+        "methods": list(A2A_METHODS),
+        "authorization": "L402 <macaroon>:<preimage>",
+        "agent_card": f"{base}{AGENT_CARD_PATH}",
+        "documentation": f"{base}/llms.txt",
+    }
+
+
+def _docs_enabled(settings: Settings) -> bool:
+    return bool(getattr(settings, "demo_mode", False) or getattr(settings, "enable_api_docs", False))
+
+
 def build_robots_txt(settings: Settings) -> str:
     base = settings.public_base_url
+    docs_enabled = _docs_enabled(settings)
     lines = ["User-agent: *", "Allow: /", ""]
     for agent in CRAWLER_AGENTS:
         lines.append(f"User-agent: {agent}")
-        lines.extend(f"Allow: {path}" for path in CRAWLER_ALLOW_PATHS)
+        lines.extend(
+            f"Allow: {path}"
+            for path in CRAWLER_ALLOW_PATHS
+            if docs_enabled or path != "/docs"
+        )
         lines.append("")
     lines.extend([f"Sitemap: {base}{SITEMAP_PATH}", ""])
     return "\n".join(lines)
@@ -833,11 +880,17 @@ def build_robots_txt(settings: Settings) -> str:
 def build_sitemap(settings: Settings) -> str:
     """Build a valid XML sitemap for public pages and discovery endpoints."""
     base = settings.public_base_url
+    docs_enabled = _docs_enabled(settings)
+    paths = (
+        SITEMAP_PATHS
+        if docs_enabled
+        else tuple(path for path in SITEMAP_PATHS if path not in ("/docs", "/redoc"))
+    )
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
     ]
-    for path in SITEMAP_PATHS:
+    for path in paths:
         lines.append(f"  <url><loc>{xml_escape(f'{base}{path}')}</loc></url>")
     lines.append("</urlset>")
     return "\n".join(lines) + "\n"

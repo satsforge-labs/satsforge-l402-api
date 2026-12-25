@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import certifi
 import httpcore
@@ -522,7 +522,14 @@ class SafeFetcher:
             network_backend=PinnedNetworkBackend(self._resolver),
         )
 
-    async def _fetch_once(self, target: UrlTarget) -> RawResponse:
+    async def _fetch_once(
+        self,
+        target: UrlTarget,
+        *,
+        method: str = "GET",
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> RawResponse:
         headers = {
             "User-Agent": self._user_agent,
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
@@ -530,6 +537,12 @@ class SafeFetcher:
             "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
             "Connection": "close",
         }
+        if extra_headers:
+            headers.update(extra_headers)
+        if body is not None:
+            headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+            headers["Content-Length"] = str(len(body))
+        headers["Connection"] = "close"
         extensions = {
             "timeout": {
                 "connect": self._connect_timeout,
@@ -540,7 +553,7 @@ class SafeFetcher:
         }
         try:
             async with self._pool.stream(
-                "GET", target.normalized, headers=headers, extensions=extensions
+                method, target.normalized, headers=headers, content=body, extensions=extensions
             ) as response:
                 status = int(response.status)
                 response_headers: dict[str, str] = {}
@@ -698,13 +711,58 @@ class SafeFetcher:
 
     async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
         """Fetch a page with one hard deadline covering DNS, connect, redirects and body."""
+        return await self._fetch_with_deadline(url, require_html=require_html)
+
+    async def fetch_form(
+        self,
+        url: str,
+        data: dict[str, str],
+        *,
+        headers: dict[str, str] | None = None,
+        require_html: bool = True,
+    ) -> FetchedPage:
+        """POST an HTML form with one hard deadline and the same SSRF/DNS pinning as fetch."""
+        body = urlencode(data).encode("utf-8")
+        if len(body) > 16_384:
+            raise FetchError("The form request exceeds the maximum size of 16384 bytes.")
+        return await self._fetch_with_deadline(
+            url,
+            require_html=require_html,
+            method="POST",
+            body=body,
+            extra_headers=headers,
+        )
+
+    async def _fetch_with_deadline(
+        self,
+        url: str,
+        *,
+        require_html: bool = True,
+        method: str = "GET",
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> FetchedPage:
         try:
             async with asyncio.timeout(self._timeout):
-                return await self._fetch_follow(url, require_html=require_html)
+                return await self._fetch_follow(
+                    url,
+                    require_html=require_html,
+                    method=method,
+                    body=body,
+                    extra_headers=extra_headers,
+                )
         except TimeoutError as exc:
             raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
 
-    async def _fetch_follow(self, url: str, *, require_html: bool = True) -> FetchedPage:
+    async def _fetch_follow(
+        self,
+        url: str,
+        *,
+        require_html: bool = True,
+        method: str = "GET",
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> FetchedPage:
         target = parse_and_validate_url(url)
         redirects = 0
         while True:
@@ -715,7 +773,12 @@ class SafeFetcher:
                 raise FetchError("Could not resolve the upstream hostname.") from exc
 
             with _pinned_resolution(target.host, target.port, resolved_ips):
-                raw = await self._fetch_once(target)
+                if method == "GET" and body is None and extra_headers is None:
+                    raw = await self._fetch_once(target)
+                else:
+                    raw = await self._fetch_once(
+                        target, method=method, body=body, extra_headers=extra_headers
+                    )
 
             if raw.status in REDIRECT_STATUSES:
                 if redirects >= self._max_redirects:
@@ -725,6 +788,10 @@ class SafeFetcher:
                     raise FetchError("The upstream server sent a redirect without a Location header.")
                 next_url = urljoin(target.normalized, location)
                 target = parse_and_validate_url(next_url)
+                if raw.status in (301, 302, 303) and method != "GET":
+                    method = "GET"
+                    body = None
+                    extra_headers = None
                 redirects += 1
                 continue
 

@@ -35,6 +35,7 @@ VERIFY_RECEIPT_PATH = "/v1/verify-receipt"
 MAX_RECEIPT_LENGTH = 2048
 _RECEIPT_KEY_DOMAIN = b"satsforge-l402-receipt-key-v1\x00"
 _SIGNATURE_DOMAIN = b"satsforge-l402-receipt-sig-v1\x00"
+_KID_DOMAIN = b"l402-kid-v1"
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _KID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -81,7 +82,12 @@ class VerifyReceiptResponse(BaseModel):
 
 
 def key_id(secret: str) -> str:
-    """Short public key id for a secret, identical to the macaroon kid caveat."""
+    """Short HMAC-SHA256 public key id, shared by receipts and macaroon kid caveats."""
+    return hmac.new(secret.encode("utf-8"), _KID_DOMAIN, hashlib.sha256).hexdigest()[:8]
+
+
+def legacy_key_id(secret: str) -> str:
+    """Previous raw SHA-256 key id, accepted only to verify tokens issued before rotation."""
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
 
 
@@ -199,6 +205,7 @@ class ReceiptService:
         )
         self._keys = tuple(derive_receipt_key(item) for item in self._secrets)
         self._kids = tuple(key_id(item) for item in self._secrets)
+        self._legacy_kids = tuple(legacy_key_id(item) for item in self._secrets)
         self._revoked_kids = parse_key_id_list(settings.l402_revoked_key_ids)
         self.primary_kid = self._kids[0]
         self._signing_key = self._keys[0]
@@ -226,13 +233,13 @@ class ReceiptService:
         if payload_bytes is None or signature_bytes is None or len(signature_bytes) != 32:
             self._burn(raw)
             return None
-        matched_kid: str | None = None
+        matched_index: int | None = None
         message = _SIGNATURE_DOMAIN + payload_text.encode("ascii")
-        for key, candidate_kid in zip(self._keys, self._kids):
+        for index, key in enumerate(self._keys):
             expected = hmac.new(key, message, hashlib.sha256).digest()
-            if hmac.compare_digest(signature_bytes, expected) and matched_kid is None:
-                matched_kid = candidate_kid
-        if matched_kid is None:
+            if hmac.compare_digest(signature_bytes, expected) and matched_index is None:
+                matched_index = index
+        if matched_index is None:
             return None
         try:
             payload = json.loads(payload_bytes.decode("utf-8"))
@@ -240,9 +247,12 @@ class ReceiptService:
             return None
         if not _valid_payload(payload):
             return None
-        if not hmac.compare_digest(str(payload["kid"]), matched_kid):
+        current_kid = self._kids[matched_index]
+        legacy_kid = self._legacy_kids[matched_index]
+        token_kid = str(payload["kid"])
+        if not (hmac.compare_digest(token_kid, current_kid) or hmac.compare_digest(token_kid, legacy_kid)):
             return None
-        if matched_kid in self._revoked_kids:
+        if token_kid in self._revoked_kids or current_kid in self._revoked_kids or legacy_kid in self._revoked_kids:
             return None
         return payload
 

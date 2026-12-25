@@ -2404,14 +2404,10 @@ def test_unknown_routes_methods_and_trailing_slash(tmp_path: Path) -> None:
         assert wrong_method.json()["error"] == "method_not_allowed"
         assert wrong_method.headers.get("allow") == "POST"
 
-        redirect = client.post("/v1/clean-markdown/", json={"url": "https://example.com/a"}, follow_redirects=False)
-        assert redirect.status_code in (301, 302, 307, 308)
-        assert redirect.headers["location"].endswith("/v1/clean-markdown")
-        assert redirect.status_code != 402
+        trailing = client.post("/v1/clean-markdown/", json={"url": "https://example.com/a"}, follow_redirects=False)
+        assert trailing.status_code == 404
+        assert "location" not in trailing.headers
         assert app.state.store.total_sats == 0
-
-        followed = client.post("/v1/clean-markdown/", json={"url": "https://example.com/a"})
-        assert followed.status_code == 402
 
 
 def test_unexpected_errors_return_generic_json_500_without_leaking_details(
@@ -3019,12 +3015,15 @@ def test_free_tier_five_calls_then_402_headers_and_persistence(tmp_path: Path) -
             assert response.headers["cache-control"] == "no-store"
         sixth = client.post("/v1/clean-markdown", json=payload)
         assert sixth.status_code == 402, sixth.text
-        assert sixth.json()["reason"] == "free_tier_exhausted"
+        assert sixth.json()["reason"] == "duplicate_target_cooldown"
         assert sixth.json()["price_sats"] == 10
         assert sixth.json()["demo_preimage"] == TEST_PREIMAGE
         assert sixth.headers["x-free-calls-remaining"] == "0"
         assert int(sixth.headers["x-free-calls-reset"]) >= 1
         assert sixth.headers["www-authenticate"].startswith("L402 macaroon=\"")
+        exhausted = client.post("/v1/clean-markdown", json={"url": "https://example.com/other"})
+        assert exhausted.status_code == 402
+        assert exhausted.json()["reason"] == "free_tier_exhausted"
         assert len(fetcher.calls) == 5
         assert app.state.store.total_sats == 0
         assert app.state.store.payment_count == 0
@@ -3034,7 +3033,7 @@ def test_free_tier_five_calls_then_402_headers_and_persistence(tmp_path: Path) -
     # A new worker process on the same database keeps the used quota.
     app2 = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app2) as client:
-        blocked = client.post("/v1/clean-markdown", json=payload)
+        blocked = client.post("/v1/clean-markdown", json={"url": "https://example.com/other"})
         assert blocked.status_code == 402
         assert blocked.json()["reason"] == "free_tier_exhausted"
 
@@ -3093,7 +3092,7 @@ def test_free_tier_spoofed_forwarded_for_headers_are_ignored(tmp_path: Path) -> 
             assert response.status_code == 200, response.text
         blocked = client.post(
             "/v1/clean-markdown",
-            json=payload,
+            json={"url": "https://example.com/other"},
             headers={"X-Forwarded-For": "203.0.113.99", "CF-Connecting-IP": "198.51.100.99"},
         )
         assert blocked.status_code == 402
@@ -5935,7 +5934,8 @@ def test_payment_discovery_routes_survive_free_tier_exhaustion_without_sqlite_mu
             paid = client.post("/v1/extract-metadata", json=payload)
             assert paid.status_code == 200, paid.text
             assert paid.headers["x-free-calls-remaining"] == str(4 - index)
-        exhausted = client.post("/v1/extract-metadata", json=payload)
+        other = {"url": "https://example.com/other"}
+        exhausted = client.post("/v1/extract-metadata", json=other)
         assert exhausted.status_code == 402
         assert exhausted.json()["reason"] == "free_tier_exhausted"
         rows_before = db_rows(tmp_path, "SELECT * FROM free_calls ORDER BY 1")
@@ -5947,7 +5947,7 @@ def test_payment_discovery_routes_survive_free_tier_exhaustion_without_sqlite_mu
             assert "x-free-calls-remaining" not in response.headers
             assert response.headers["x-content-type-options"] == "nosniff"
         assert db_rows(tmp_path, "SELECT * FROM free_calls ORDER BY 1") == rows_before
-        still_blocked = client.post("/v1/extract-metadata", json=payload)
+        still_blocked = client.post("/v1/extract-metadata", json=other)
         assert still_blocked.status_code == 402
         assert still_blocked.json()["reason"] == "free_tier_exhausted"
 

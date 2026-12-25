@@ -134,6 +134,17 @@ class TopupMixin:
             )
             return
         if lock_state == "in_flight":
+            # Reuse the token's stored challenge so concurrent activations do not mint
+            # fresh invoices or trip the per-IP open-invoice quota.
+            try:
+                record = await asyncio.to_thread(self._store.challenge_for_payment, payment_id)
+            except StateStoreError:
+                record = None
+            reuse = (
+                self._challenge_from_record(record, self._service.now())
+                if record is not None
+                else None
+            )
             await self._issue_challenge(
                 scope,
                 receive,
@@ -142,6 +153,7 @@ class TopupMixin:
                 reason="token_in_use",
                 amount_sats=amount_sats,
                 verified_token_id=payment_id or None,
+                reuse_challenge=reuse,
             )
             return
         if not settlement_checked:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from pathlib import Path
 from typing import Literal
@@ -20,20 +21,43 @@ _INSECURE_SECRET_MARKERS = ("change-me", "replace-with", "insecure", "demo", "pl
 
 
 def _has_repeating_pattern(value: str) -> bool:
-    """Return True when one repeating pattern covers more than half of the value."""
+    """Return True when one repeating pattern covers at least half of the value."""
     length = len(value)
     if length < 2:
         return False
     threshold = length / 2.0
     for period in range(1, length // 2 + 1):
         matches = sum(1 for index in range(period, length) if value[index] == value[index - period])
-        if matches > threshold:
+        if matches >= threshold:
             return True
     return False
 
 
-def _validate_secret_value(value: str, name: str, *, allow_placeholder: bool = False) -> str:
+def _shannon_entropy_bits(value: str) -> float:
+    """Return the total Shannon entropy of a string in bits."""
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for char in value:
+        counts[char] = counts.get(char, 0) + 1
+    length = float(len(value))
+    return -sum((count / length) * math.log2(count / length) for count in counts.values()) * length
+
+
+def _is_hex_string(value: str) -> bool:
+    return bool(value) and all(char in "0123456789abcdefABCDEF" for char in value)
+
+
+def _validate_secret_value(
+    value: str,
+    name: str,
+    *,
+    allow_placeholder: bool = False,
+    require_strong_entropy: bool | None = None,
+) -> str:
     """Reject short, low-entropy, repeating, placeholder and demo signing keys."""
+    if require_strong_entropy is None:
+        require_strong_entropy = name == "L402_SECRET_KEY"
     if len(value) < 32:
         raise ValueError(f"{name} must be at least 32 characters long.")
     if not allow_placeholder:
@@ -49,8 +73,14 @@ def _validate_secret_value(value: str, name: str, *, allow_placeholder: bool = F
             )
         if _has_repeating_pattern(value):
             raise ValueError(
-                f"{name} repeats a short pattern over more than half of its value. "
+                f"{name} repeats a short pattern over at least half of its value. "
                 "Set a random secret before disabling DEMO_MODE."
+            )
+        strong_hex = len(value) >= 64 and _is_hex_string(value)
+        if require_strong_entropy and not strong_hex and _shannon_entropy_bits(value) < 128.0:
+            raise ValueError(
+                f"{name} needs at least 64 hexadecimal characters or 128 bits of entropy. "
+                "Generate a random secret before disabling DEMO_MODE."
             )
     return value
 
@@ -85,6 +115,8 @@ class Settings(BaseSettings):
 
     # Payment mode
     demo_mode: bool = False
+    # Swagger UI and ReDoc load CDN assets; keep them off on the live domain by default.
+    enable_api_docs: bool = False
     demo_preimage: SecretStr = SecretStr(DEFAULT_DEMO_PREIMAGE)
     l402_secret_key: SecretStr = SecretStr(DEFAULT_L402_SECRET_KEY)
     # Optional comma-separated previous keys (verify-only) and revoked 8-char key ids.
@@ -350,6 +382,7 @@ class Settings(BaseSettings):
             secret,
             "L402_SECRET_KEY",
             allow_placeholder=self.demo_mode,
+            require_strong_entropy=not self.demo_mode,
         )
         self.l402_secret_key = SecretStr(secret)
 

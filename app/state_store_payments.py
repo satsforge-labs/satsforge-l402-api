@@ -737,14 +737,29 @@ class PaymentsMixin:
         fingerprint: str = "",
     ) -> FreeCallReservation | None:
         """Reserve one free call atomically, enforcing every anti-abuse limit."""
+        reservation, _reason = self.reserve_free_call_with_reason(
+            client_ip, endpoint, target_domain, fingerprint=fingerprint
+        )
+        return reservation
+
+    def reserve_free_call_with_reason(
+        self,
+        client_ip: str,
+        endpoint: str = "",
+        target_domain: str = "",
+        fingerprint: str = "",
+    ) -> tuple[FreeCallReservation | None, str]:
+        """Reserve a free call and return (reservation, denial_reason)."""
         bucket = normalize_network_ip(client_ip) or str(client_ip)
         domain = (target_domain or "").strip().lower().rstrip(".")
         if domain.startswith("www."):
             domain = domain[4:]
         limit = self._free_endpoint_limit(endpoint)
         fingerprint = (fingerprint or "").strip().lower()[:64]
+        exhausted = "free_tier_exhausted"
+        duplicate = "duplicate_target_cooldown"
 
-        def op(conn: sqlite3.Connection) -> FreeCallReservation | None:
+        def op(conn: sqlite3.Connection) -> tuple[FreeCallReservation | None, str]:
             now = self._now()
             with self._write_transaction(conn):
                 conn.execute(
@@ -753,32 +768,7 @@ class PaymentsMixin:
                     (now - float(self._free_window_seconds), now - IN_FLIGHT_TTL_SECONDS),
                 )
                 if limit <= 0:
-                    return None
-                count, _ = self._free_counts_in_tx(conn, bucket, now, endpoint)
-                if count >= limit:
-                    return None
-                if self._free_global_daily_limit <= 0:
-                    return None
-                if self._count_active_in_tx(conn, now, since=now - 86_400.0) >= self._free_global_daily_limit:
-                    return None
-                if endpoint == self.WEB_SEARCH_ENDPOINT:
-                    if (
-                        self._free_web_search_daily_limit <= 0
-                        or self._count_active_in_tx(
-                            conn, now, since=now - 86_400.0, endpoint=self.WEB_SEARCH_ENDPOINT
-                        )
-                        >= self._free_web_search_daily_limit
-                    ):
-                        return None
-                if domain and self._free_domain_hourly_limit > 0:
-                    lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
-                    row = conn.execute(
-                        "SELECT COUNT(*) AS n FROM free_calls WHERE target_domain = ? AND "
-                        "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
-                        (domain, now - 3600.0, lock_cutoff),
-                    ).fetchone()
-                    if int(row["n"]) >= self._free_domain_hourly_limit:
-                        return None
+                    return None, exhausted
                 if fingerprint:
                     lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
                     cooldown = conn.execute(
@@ -786,7 +776,7 @@ class PaymentsMixin:
                         (fingerprint,),
                     ).fetchone()
                     if cooldown is not None and float(cooldown["blocked_until"]) > now:
-                        return None
+                        return None, duplicate
                     fp_row = conn.execute(
                         "SELECT COUNT(*) AS n FROM free_calls WHERE fingerprint = ? AND "
                         "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
@@ -802,13 +792,38 @@ class PaymentsMixin:
                             "updated_at = excluded.updated_at",
                             (fingerprint, now + FREE_FINGERPRINT_COOLDOWN_SECONDS, int(fp_row["n"]) + 1, now),
                         )
-                        return None
+                        return None, duplicate
+                count, _ = self._free_counts_in_tx(conn, bucket, now, endpoint)
+                if count >= limit:
+                    return None, exhausted
+                if self._free_global_daily_limit <= 0:
+                    return None, exhausted
+                if self._count_active_in_tx(conn, now, since=now - 86_400.0) >= self._free_global_daily_limit:
+                    return None, exhausted
+                if endpoint == self.WEB_SEARCH_ENDPOINT:
+                    if (
+                        self._free_web_search_daily_limit <= 0
+                        or self._count_active_in_tx(
+                            conn, now, since=now - 86_400.0, endpoint=self.WEB_SEARCH_ENDPOINT
+                        )
+                        >= self._free_web_search_daily_limit
+                    ):
+                        return None, exhausted
+                if domain and self._free_domain_hourly_limit > 0:
+                    lock_cutoff = now - IN_FLIGHT_TTL_SECONDS
+                    row = conn.execute(
+                        "SELECT COUNT(*) AS n FROM free_calls WHERE target_domain = ? AND "
+                        "((status = 'used' AND used_at > ?) OR (status = 'reserved' AND created_at > ?))",
+                        (domain, now - 3600.0, lock_cutoff),
+                    ).fetchone()
+                    if int(row["n"]) >= self._free_domain_hourly_limit:
+                        return None, exhausted
                 cursor = conn.execute(
                     "INSERT INTO free_calls(client_ip, status, created_at, used_at, endpoint, target_domain, fingerprint) "
                     "VALUES(?, 'reserved', ?, NULL, ?, ?, ?)",
                     (bucket, now, endpoint or "", domain, fingerprint),
                 )
-                return FreeCallReservation(reservation_id=int(cursor.lastrowid))
+                return FreeCallReservation(reservation_id=int(cursor.lastrowid)), ""
 
         return self._run_ephemeral("reserve a free call", op)
 

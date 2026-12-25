@@ -11,6 +11,7 @@ import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import Response
@@ -335,7 +336,8 @@ def get_client_ip(
     client = scope.get("client")
     peer_host = str(client[0]) if client and client[0] else "unknown"
     peer_ip = normalize_client_ip(peer_host, ipv6_prefix=ipv6_prefix) or peer_host
-    if trust_proxy_headers and _is_trusted_proxy_peer(peer_host, trusted_proxy_ips):
+    peer_trusted = _is_trusted_proxy_peer(peer_host, trusted_proxy_ips)
+    if trust_proxy_headers and peer_trusted:
         headers = Headers(scope=scope)
         header_name = (trusted_proxy_header or "").strip().lower()
         if header_name not in _TRUSTED_PROXY_HEADERS:
@@ -349,10 +351,12 @@ def get_client_ip(
             hops = max(1, int(trusted_proxy_hops))
             index = len(parts) - hops
             # Tailscale Funnel (100.64.0.0/10) may appear as a proxy hop between the
-            # Docker bridge peer and the public client. Skip those hops only because
-            # the direct peer already passed the local/loopback/private check above.
+            # Docker bridge peer and the public client. Skip those hops only when the
+            # direct socket peer is an explicitly trusted proxy that is not itself a
+            # tailnet peer; a tailnet client can never use this skip to spoof XFF.
+            skip_tailscale = not _is_tailscale_hop(peer_host)
             skipped = 0
-            while index >= 0 and _is_tailscale_hop(parts[index]) and skipped < 4:
+            while skip_tailscale and index >= 0 and _is_tailscale_hop(parts[index]) and skipped < 4:
                 index -= 1
                 skipped += 1
             if index >= 0:
@@ -369,6 +373,53 @@ def get_client_ip(
             if str(raw_value).strip():
                 break
     return peer_ip
+
+
+def _host_header_name(value: str | None) -> str | None:
+    """Return the normalized hostname from a Host header, or None when malformed."""
+    raw = (value or "").strip().lower()
+    if not raw or any(char.isspace() for char in raw):
+        return None
+    try:
+        parts = urlsplit("//" + raw)
+        parts.port
+    except ValueError:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    hostname = (parts.hostname or "").rstrip(".")
+    return hostname or None
+
+
+class HostValidationMiddleware:
+    """Reject requests whose Host header does not match PUBLIC_BASE_URL."""
+
+    def __init__(self, app: Any, *, public_base_url: str, allow_test_hosts: bool = False) -> None:
+        self.app = app
+        base_host = (urlsplit(public_base_url).hostname or "").lower().rstrip(".")
+        self._allowed_hosts = {base_host} if base_host else set()
+        if allow_test_hosts:
+            self._allowed_hosts.update({"localhost", "127.0.0.1", "testserver", "::1"})
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        host_values = Headers(scope=scope).getlist("host")
+        hostname = _host_header_name(host_values[0]) if len(host_values) == 1 else None
+        if hostname is None or hostname not in self._allowed_hosts:
+            await _send_json(
+                scope,
+                receive,
+                send,
+                400,
+                {"error": "invalid_host", "message": "The Host header is not allowed for this service."},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        await self.app(scope, receive, send)
 
 
 def l402_failure_token_id(authorization: str | None) -> str | None:
@@ -422,11 +473,16 @@ STATIC_READ_PATHS = frozenset(
         "/favicon.ico",
         "/robots.txt",
         "/sitemap.xml",
+        "/security.txt",
+        "/.well-known/security.txt",
         "/llms.txt",
         "/mcp.json",
         "/.mcp.json",
+        "/.mcp.json.",
+        "/a2a",
         "/.well-known/agent.json",
         "/.well-known/agent-card.json",
+        "/.well-known/mcp.json",
         "/.well-known/mcp/server-card.json",
         "/.well-known/l402",
         "/.well-known/x402",
@@ -480,9 +536,10 @@ HSTS_HEADER = "max-age=63072000; includeSubDomains; preload"
 
 
 class SecurityHeadersMiddleware:
-    def __init__(self, app: Any, *, hsts: bool = False) -> None:
+    def __init__(self, app: Any, *, hsts: bool = False, docs_enabled: bool = False) -> None:
         self.app = app
         self._hsts = hsts
+        self._docs_enabled = bool(docs_enabled)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -508,7 +565,11 @@ class SecurityHeadersMiddleware:
                 if "content-security-policy" not in headers:
                     content_type = headers.get("content-type", "").lower()
                     if content_type.startswith("text/html"):
-                        docs_path = path in ("/docs", "/redoc", "/docs/oauth2-redirect")
+                        docs_path = self._docs_enabled and path in (
+                            "/docs",
+                            "/redoc",
+                            "/docs/oauth2-redirect",
+                        )
                         headers["Content-Security-Policy"] = DOCS_CSP if docs_path else HTML_CSP_BASE
                     else:
                         headers["Content-Security-Policy"] = API_CSP

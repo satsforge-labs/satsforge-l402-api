@@ -7,6 +7,7 @@ import hmac
 import inspect
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -59,16 +60,20 @@ from .discovery import (
     LLMS_FULL_PATH,
     MCP_CARD_PATH,
     MCP_DOT_PATH,
+    MCP_DOT_SUFFIX_PATH,
     MODELS_PATH,
     PLAYGROUND_PAGE_PATH,
     PRICING_PATH,
     PRIVACY_PATH,
     ROBOTS_PATH,
+    SECURITY_TXT_PATH,
+    SECURITY_TXT_ROOT_PATH,
     SERVER_CARD_PATH,
     SITEMAP_PATH,
     TERMS_PATH,
     X402_DISCOVERY_JSON_PATH,
     X402_DISCOVERY_PATH,
+    build_a2a_descriptor,
     build_about,
     build_agent_card,
     build_ai_plugin,
@@ -85,6 +90,7 @@ from .discovery import (
     build_privacy,
     build_robots_txt,
     build_root_index,
+    build_security_txt,
     build_sitemap,
     build_terms,
     build_topup_info,
@@ -108,6 +114,7 @@ from .http_guards import (
     HSTS_HEADER,
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
+    HostValidationMiddleware,
     RateLimitMiddleware,
     READ_RATE_LIMIT_REQUESTS,
     RequestLogMiddleware,
@@ -528,6 +535,7 @@ def create_app(
                     await asyncio.to_thread(close_store)
             await notifier.aclose()
 
+    docs_enabled = settings.demo_mode or settings.enable_api_docs
     app = FastAPI(
         title=f"{settings.app_name}: L402 M2M API for AI Agents",
         summary=(
@@ -537,8 +545,9 @@ def create_app(
         version=settings.api_version,
         description=openapi_description(settings),
         openapi_url="/openapi.json",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        redirect_slashes=False,
         lifespan=lifespan,
         openapi_tags=[
             {
@@ -829,8 +838,14 @@ def create_app(
         tags=["discovery"],
         summary="MCP server manifest for the L402 M2M API and autonomous agent tools (alias)",
     )
+    @app.get(
+        MCP_DOT_SUFFIX_PATH,
+        tags=["discovery"],
+        summary="MCP server manifest for the L402 M2M API and autonomous agent tools (alias)",
+    )
     @app.api_route(MCP_CARD_PATH, methods=["HEAD"], include_in_schema=False)
     @app.api_route(MCP_DOT_PATH, methods=["HEAD"], include_in_schema=False)
+    @app.api_route(MCP_DOT_SUFFIX_PATH, methods=["HEAD"], include_in_schema=False)
     @app.api_route("/.well-known/mcp.json", methods=["HEAD"], include_in_schema=False)
     async def mcp_server_manifest() -> dict[str, Any]:
         return build_mcp_manifest(settings)
@@ -1039,6 +1054,26 @@ def create_app(
     async def robots_txt() -> PlainTextResponse:
         return PlainTextResponse(build_robots_txt(settings), media_type="text/plain; charset=utf-8")
 
+    @app.get(
+        SECURITY_TXT_PATH,
+        tags=["discovery"],
+        summary="Security contact information (RFC 9116) for L402 Lightning micropayments and autonomous agent tools",
+    )
+    @app.get(
+        SECURITY_TXT_ROOT_PATH,
+        tags=["discovery"],
+        summary="Security contact information (RFC 9116) for L402 Lightning micropayments and autonomous agent tools (alias)",
+        include_in_schema=False,
+    )
+    @app.api_route(SECURITY_TXT_PATH, methods=["HEAD"], include_in_schema=False)
+    @app.api_route(SECURITY_TXT_ROOT_PATH, methods=["HEAD"], include_in_schema=False)
+    async def security_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            build_security_txt(settings),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
     def _sitemap_response(*, include_body: bool = True) -> Response:
         body = build_sitemap(settings).encode("utf-8")
         headers = {"Cache-Control": "public, max-age=300"}
@@ -1057,6 +1092,15 @@ def create_app(
     @app.api_route(SITEMAP_PATH, methods=["HEAD"], include_in_schema=False)
     async def sitemap_xml_head() -> Response:
         return _sitemap_response(include_body=False)
+
+    @app.get(
+        A2A_PATH,
+        tags=["discovery"],
+        summary="A2A JSON-RPC 2.0 bridge descriptor for L402 Lightning micropayments and autonomous agent tools",
+    )
+    @app.api_route(A2A_PATH, methods=["HEAD"], include_in_schema=False)
+    async def a2a_descriptor() -> dict[str, Any]:
+        return build_a2a_descriptor(settings)
 
     @app.get(AGENT_CARD_PATH, tags=["discovery"], summary="A2A Agent Card for L402 Lightning micropayments and autonomous agent tools")
     @app.get(
@@ -1488,8 +1532,8 @@ def create_app(
                     "example": "missing_authorization",
                     "description": (
                         "Why the request was challenged, e.g. missing_authorization, free_tier_exhausted, "
-                        "token_expired, token_already_used, token_in_use, prepaid_not_activated or "
-                        "prepaid_insufficient_balance."
+                        "duplicate_target_cooldown, token_expired, token_already_used, token_in_use, "
+                        "prepaid_not_activated or prepaid_insufficient_balance."
                     ),
                 },
                 "message": {"type": "string"},
@@ -1668,7 +1712,8 @@ def create_app(
     app.openapi = custom_openapi  # type: ignore[method-assign]
 
     # Starlette runs the last added middleware first:
-    # RequestLog -> SecurityHeaders -> RateLimit -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
+    # RequestLog -> SecurityHeaders -> HostValidation -> RateLimit -> BodySizeLimit -> L402
+    # -> ExceptionMiddleware -> router.
     app.add_middleware(
         L402Middleware,
         service=l402_service,
@@ -1690,8 +1735,14 @@ def create_app(
         error_window_seconds=settings.error_rate_limit_window_seconds,
     )
     app.add_middleware(
+        HostValidationMiddleware,
+        public_base_url=settings.public_base_url,
+        allow_test_hosts=settings.demo_mode or bool(os.environ.get("PYTEST_CURRENT_TEST")),
+    )
+    app.add_middleware(
         SecurityHeadersMiddleware,
         hsts=settings.public_base_url.lower().startswith("https://"),
+        docs_enabled=docs_enabled,
     )
     app.add_middleware(
         RequestLogMiddleware,

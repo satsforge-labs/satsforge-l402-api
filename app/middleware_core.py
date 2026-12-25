@@ -354,6 +354,7 @@ class CoreMixin:
         extra_headers: dict[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,
         verified_token_id: str | None = None,
+        reuse_challenge: PaymentChallenge | None = None,
     ) -> None:
         settings = self._service.settings
         raw_idem = Headers(scope=scope).get("idempotency-key")
@@ -387,8 +388,8 @@ class CoreMixin:
         is_prepaid = spec.kind == "prepaid"
         amount = int(amount_sats or 0) if is_prepaid else spec.price_sats
         kind = "prepaid" if is_prepaid else "single"
-        reused = False
-        challenge: PaymentChallenge | None = None
+        reused = reuse_challenge is not None
+        challenge: PaymentChallenge | None = reuse_challenge
         pending_id: str | None = None
         quota_limits = {
             "max_open": settings.max_open_invoices_per_ip,
