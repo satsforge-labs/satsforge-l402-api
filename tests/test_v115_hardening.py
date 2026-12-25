@@ -341,12 +341,13 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             max_open=3,
             max_per_ip_hour=6,
             max_global_hour=30,
+            idempotency_key="parallel-key",
         )
 
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(reserve, range(8)))
-        # Concurrent requests from the same exact IP coalesce onto one pending slot and wait.
+        # Concurrent requests sharing an explicit Idempotency-Key coalesce onto one pending slot and wait.
         pending_results = [result for result in results if result.pending_id]
         waiting_results = [result for result in results if result.wait_pending]
         assert len(pending_results) == 1
@@ -388,12 +389,14 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
                 "invoice_expires_at": 1_700_000_300,
             },
             pending_id=slot.pending_id,
+            idempotency_key="reuse-key",
         )
         reused = store.reusable_challenge(
             client_ip="198.51.100.10",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="reuse-key",
         )
         assert reused is not None and reused["payment_id"] == "pay-group"
         other_ip = store.reusable_challenge(
@@ -401,6 +404,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="reuse-key",
         )
         assert other_ip is None
         assert store.invoice_quota("198.51.100.200", max_open=3, max_per_ip_hour=6)[0] is True
@@ -453,12 +457,14 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
                 "invoice_expires_at": 1_700_000_300,
             },
             pending_id=first.pending_id,
+            idempotency_key="reuse-key-v6",
         )
         reused_v6 = v6_store.reusable_challenge(
             client_ip="2001:db8:1:2::1",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="reuse-key-v6",
         )
         assert reused_v6 is not None and reused_v6["payment_id"] == "pay-v6"
         other_v6 = v6_store.reusable_challenge(
@@ -466,6 +472,7 @@ def test_atomic_reserve_invoice_slot_across_workers_and_subnet_grouping(tmp_path
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="reuse-key-v6",
         )
         assert other_v6 is None
         for index, address in enumerate(("2001:db8:1:2::2", "2001:db8:1:2::3")):
@@ -642,9 +649,17 @@ def test_migration_normalizes_legacy_challenge_network_buckets(tmp_path: Path) -
         ):
             conn.execute(
                 "INSERT INTO challenges(payment_id, client_ip, endpoint, amount_sats, kind, macaroon, "
-                "invoice, payment_hash, expires_at, invoice_expires_at, created_at, status) "
-                "VALUES(?, ?, '/v1/clean-markdown', 10, 'single', 'm', 'lnbc1', ?, ?, ?, ?, 'open')",
-                (payment_id, client_ip, f"hash-{payment_id}", now + 300, now + 300, float(now)),
+                "invoice, payment_hash, expires_at, invoice_expires_at, created_at, status, idempotency_key) "
+                "VALUES(?, ?, '/v1/clean-markdown', 10, 'single', 'm', 'lnbc1', ?, ?, ?, ?, 'open', ?)",
+                (
+                    payment_id,
+                    client_ip,
+                    f"hash-{payment_id}",
+                    now + 300,
+                    now + 300,
+                    float(now),
+                    f"legacy-key-{payment_id}",
+                ),
             )
         conn.commit()
     finally:
@@ -668,11 +683,21 @@ def test_migration_normalizes_legacy_challenge_network_buckets(tmp_path: Path) -
             "legacy-v4": "203.0.113.0/24|203.0.0.0/16",
             "legacy-v6": "2001:db8:1::/48|2001:db8::/32",
         }
+        assert (
+            worker.reusable_challenge(
+                client_ip="203.0.113.9",
+                endpoint="/v1/clean-markdown",
+                amount_sats=10,
+                kind="single",
+            )
+            is None
+        )
         reused_v4 = worker.reusable_challenge(
             client_ip="203.0.113.9",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="legacy-key-legacy-v4",
         )
         assert reused_v4 is not None and reused_v4["payment_id"] == "legacy-v4"
         other_v4 = worker.reusable_challenge(
@@ -680,6 +705,7 @@ def test_migration_normalizes_legacy_challenge_network_buckets(tmp_path: Path) -
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="legacy-key-legacy-v4",
         )
         assert other_v4 is None
         reused_v6 = worker.reusable_challenge(
@@ -687,6 +713,7 @@ def test_migration_normalizes_legacy_challenge_network_buckets(tmp_path: Path) -
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="legacy-key-legacy-v6",
         )
         assert reused_v6 is not None and reused_v6["payment_id"] == "legacy-v6"
         assert worker.invoice_quota("203.0.113.99", max_open=3, max_per_ip_hour=6)[0] is True

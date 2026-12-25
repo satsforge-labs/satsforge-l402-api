@@ -1,11 +1,11 @@
 """Billing finalizer shared by the free tier, single-use tokens and prepaid credit.
 
 Paid modes reserve their unit (single-use token or prepaid hold) before the request
-runs. For HTTP 200 responses the finalizer buffers the response body, settles the
+runs. For HTTP 2xx responses the finalizer buffers the response body, settles the
 reservation with that exact body (so a receipt can commit to its SHA-256), adds the
 billing and receipt headers and then releases the buffered response:
 
-- HTTP 200: settle the reservation and add the mode's billing headers.
+- HTTP 2xx: settle the reservation and add the mode's billing headers.
 - Any other status: release the reservation and pass the response through untouched.
 - State-store failure while settling: suppress the original response and send a 503
   ``state_store_unavailable`` so a client is never charged without a recorded payment.
@@ -43,7 +43,7 @@ def build_billing_send_wrapper(
     send_state_error: Callable[[], Awaitable[None]],
     on_failed: Callable[[int], None] | None = None,
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
-    """Build a ``send`` wrapper that settles on HTTP 200 and releases on any other status.
+    """Build a ``send`` wrapper that settles on HTTP 2xx and releases on any other status.
 
     ``settle`` receives the exact response body bytes and returns the billing headers to
     add, or ``None`` when the reservation could not be settled (a StateStoreError is
@@ -65,7 +65,7 @@ def build_billing_send_wrapper(
         message_type = message.get("type")
         if message_type == "http.response.start":
             status_code = int(message.get("status", 500))
-            if status_code == 200:
+            if 200 <= status_code < 300:
                 pending_start = dict(message)
                 pending_start["headers"] = list(message.get("headers", []))
                 body_chunks = []

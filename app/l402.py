@@ -223,7 +223,8 @@ class L402Service:
         """Create a single-use L402 challenge for one paid endpoint."""
         now = int(self._now())
         memo = f"{self._settings.app_name}: {spec.name} ({spec.price_sats} sats)"
-        invoice_text, payment_hash, expires_at, provider = await self._create_invoice(spec.price_sats, memo)
+        invoice_text, payment_hash, invoice_expires_at, provider = await self._create_invoice(spec.price_sats, memo)
+        token_expires_at = invoice_expires_at + int(self._settings.single_use_token_grace_seconds)
         payment_id = uuid.uuid4().hex
         macaroon = self._create_macaroon(
             payment_id,
@@ -232,7 +233,7 @@ class L402Service:
                 "payment_hash": payment_hash,
                 "amount_sats": str(spec.price_sats),
                 "resource": spec.path,
-                "expires_at": str(expires_at),
+                "expires_at": str(token_expires_at),
                 "kid": self._primary_kid,
             },
         )
@@ -242,13 +243,17 @@ class L402Service:
             payment_hash=payment_hash,
             price_sats=spec.price_sats,
             resource=spec.path,
-            expires_at=expires_at,
-            expires_in_seconds=max(1, expires_at - now),
+            expires_at=token_expires_at,
+            expires_in_seconds=max(1, token_expires_at - now),
+            kind="single",
+            invoice_expires_at=invoice_expires_at,
+            invoice_expires_in_seconds=max(1, invoice_expires_at - now),
             provider=provider,
         )
 
     async def create_topup_challenge(self, amount_sats: int) -> PaymentChallenge:
         """Create a prepaid top-up challenge: one invoice bound to one multi-use macaroon."""
+
         if amount_sats not in TOPUP_AMOUNTS:
             raise ValueError("Unsupported top-up amount.")
         now = int(self._now())

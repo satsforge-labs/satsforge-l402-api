@@ -95,7 +95,7 @@ class CoreMixin:
         alert_callback: Callable[[str, str, dict[str, Any]], Any] | None = None,
         ledger_hmac_key: str | None = None,
         ledger_previous_hmac_keys: tuple[str, ...] | list[str] = (),
-        invoice_global_burst: int = 60,
+        invoice_global_burst: int = 120,
         invoice_global_refill_per_hour: float = 120.0,
         invoice_paying_reserve_fraction: float = 0.2,
         archive_path: Path | None = None,
@@ -641,6 +641,7 @@ class CoreMixin:
                                 ("provider", "TEXT NOT NULL DEFAULT ''"),
                                 ("network", "TEXT NOT NULL DEFAULT ''"),
                                 ("network_prefix", "TEXT NOT NULL DEFAULT ''"),
+                                ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
                             ):
                                 if column_name not in existing_challenge_columns:
                                     conn.execute(
@@ -769,6 +770,10 @@ class CoreMixin:
                         if "network_prefix" not in challenge_columns:
                             conn.execute(
                                 "ALTER TABLE challenges ADD COLUMN network_prefix TEXT NOT NULL DEFAULT ''"
+                            )
+                        if "idempotency_key" not in challenge_columns:
+                            conn.execute(
+                                "ALTER TABLE challenges ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''"
                             )
                         # Old rows stored a /24 or /48 bucket in client_ip. Backfill only
                         # rows that still miss quota columns; keep legacy bucket strings as
@@ -1038,6 +1043,88 @@ class CoreMixin:
                 return result
 
         return self._run_ephemeral("check paid usage limits", op)
+
+    def record_paid_usage(
+        self,
+        *,
+        token_id: str | None,
+        target_domain: str = "",
+        domain_limit: int = 0,
+        domain_global_limit: int = 0,
+        search_cap: int = 0,
+        is_search: bool = False,
+    ) -> None:
+        """Record one successful paid call against domain and daily search counters."""
+        domain = (target_domain or "").strip().lower().rstrip(".")
+        token_key = (token_id or "").strip()
+        counters: list[tuple[str, float]] = []
+        if domain and token_key and int(domain_limit) > 0:
+            counters.append((f"paid:domain:token:{token_key}:{domain}", 3600.0))
+        if domain and int(domain_global_limit) > 0:
+            counters.append((f"paid:domain:global:{domain}", 3600.0))
+        if is_search and int(search_cap) > 0:
+            counters.append(("paid:web_search", 86400.0))
+        if not counters:
+            return
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                for key, window in counters:
+                    conn.execute(
+                        "DELETE FROM rate_limits WHERE key = ? AND hit_at <= ?",
+                        (key, now - window),
+                    )
+                    conn.execute(
+                        "INSERT INTO rate_limits(key, hit_at) VALUES(?, ?)",
+                        (key, now),
+                    )
+
+        self._run_ephemeral("record paid usage limits", op)
+
+    def error_rate_cooldown(
+        self, client_ip: str, *, limit: int, window_seconds: float
+    ) -> int:
+        """Return Retry-After while a client is over its failing-query error budget."""
+        exact = self._cooldown_exact_key(client_ip)
+        key = f"error:{exact}"
+        window = max(1.0, float(window_seconds))
+
+        def op(conn: sqlite3.Connection) -> int:
+            now = self._now()
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM rate_limits WHERE key = ? AND hit_at > ?",
+                (key, now - window),
+            ).fetchone()
+            if int(row["n"]) < max(1, int(limit)):
+                return 0
+            oldest = conn.execute(
+                "SELECT MIN(hit_at) AS oldest FROM rate_limits WHERE key = ? AND hit_at > ?",
+                (key, now - window),
+            ).fetchone()
+            oldest_value = float(oldest["oldest"]) if oldest["oldest"] is not None else now
+            return max(1, int(math.ceil(oldest_value + window - now)))
+
+        return self._run_ephemeral("read the error rate limit", op)
+
+    def record_error_query(self, client_ip: str) -> None:
+        """Count one failing paid query for the exact client IP."""
+        exact = self._cooldown_exact_key(client_ip)
+        key = f"error:{exact}"
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM rate_limits WHERE key = ? AND hit_at <= ?",
+                    (key, now - 3600.0),
+                )
+                conn.execute(
+                    "INSERT INTO rate_limits(key, hit_at) VALUES(?, ?)",
+                    (key, now),
+                )
+
+        self._run_ephemeral("record a failing paid query", op)
 
     @staticmethod
     def _cooldown_exact_key(client_ip: str) -> str:

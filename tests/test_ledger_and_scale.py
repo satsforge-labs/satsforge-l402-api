@@ -492,7 +492,7 @@ def test_pragmas_indexes_archive_maintenance_and_threaded_store(tmp_path: Path) 
 # ---------------------------------------------------------------------------
 
 
-def _open_challenge(store: StateStore, ip: str, index: int, *, endpoint: str = "/v1/clean-markdown", now: float = 1_700_000_000.0) -> None:
+def _open_challenge(store: StateStore, ip: str, index: int, *, endpoint: str = "/v1/clean-markdown", now: float = 1_700_000_000.0, idempotency_key: str = "") -> None:
     store.save_challenge(
         {
             "payment_id": f"open-{index}",
@@ -505,6 +505,7 @@ def _open_challenge(store: StateStore, ip: str, index: int, *, endpoint: str = "
             "payment_hash": f"{index:064x}",
             "expires_at": int(now) + 300,
             "invoice_expires_at": int(now) + 300,
+            "idempotency_key": idempotency_key,
         }
     )
 
@@ -522,9 +523,9 @@ def test_invoice_token_bucket_burst_refill_alert_reuse_and_network_limit(tmp_pat
     )
     store.initialize()
 
-    # An existing open challenge for the same network/endpoint/amount is reused
-    # without consuming a token, even after the bucket is empty.
-    _open_challenge(store, "203.0.113.5", 900, now=clock[0])
+    # An existing open challenge is reused only with the same explicit Idempotency-Key
+    # and without consuming a token, even after the bucket is empty.
+    _open_challenge(store, "203.0.113.5", 900, now=clock[0], idempotency_key="ledger-reuse")
 
     for index in range(4):
         slot = store.reserve_invoice_slot(
@@ -551,7 +552,8 @@ def test_invoice_token_bucket_burst_refill_alert_reuse_and_network_limit(tmp_pat
     assert denied.allowed is False and 1 <= denied.retry_after <= 60
 
     reused = store.reserve_invoice_slot(
-        "203.0.113.5", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
+        "203.0.113.5", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6,
+        idempotency_key="ledger-reuse",
     )
     assert reused.allowed is True and reused.challenge is not None
 

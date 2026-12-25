@@ -102,6 +102,7 @@ SLOW_BACKUP_SECONDS = 5.0
 SLOW_LOCK_WAIT_SECONDS = 0.5
 METRIC_RETENTION_SECONDS = 7 * 86_400.0
 RATE_LIMIT_RETENTION_SECONDS = 86_400.0
+ARCHIVE_RETENTION_SECONDS = 30 * 86_400.0
 TOPUP_STATUS_CACHE_MAX_ENTRIES = 2048
 TOPUP_STATUS_LOCK_TTL_SECONDS = 15.0
 EPHEMERAL_CACHE_SIZE_KIB = -8000
@@ -147,12 +148,14 @@ _CHALLENGES_TABLE_SQL = """
         expires_at INTEGER NOT NULL,
         invoice_expires_at INTEGER NOT NULL,
         provider TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'consumed'))
     )
     """
 _CHALLENGES_INDEX_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_challenges_lookup ON challenges(client_ip, endpoint, amount_sats, status, invoice_expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_challenges_idempotency ON challenges(client_ip, endpoint, amount_sats, kind, idempotency_key, status)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_created ON challenges(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_ip_created ON challenges(client_ip, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_challenges_network ON challenges(network, created_at)",

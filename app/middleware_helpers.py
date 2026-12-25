@@ -1,7 +1,7 @@
 """L402 paywall middleware (free tier, single-use tokens, prepaid credit) and 402 challenge bodies.
 
 Rate limiting, security headers and body size limits live in ``app.http_guards``.
-Billing finalization (settle on HTTP 200, release otherwise) lives in ``app.billing``.
+Billing finalization (settle on HTTP 2xx, release otherwise) lives in ``app.billing``.
 """
 
 from __future__ import annotations
@@ -97,8 +97,18 @@ def build_payment_required_body(
         "payment_hash": challenge.payment_hash,
         "invoice": challenge.invoice,
         "macaroon": challenge.macaroon,
-        "expires_at": _iso_epoch(challenge.expires_at),
-        "expires_in_seconds": challenge.expires_in_seconds,
+        "expires_at": _iso_epoch(
+            challenge.expires_at
+            if challenge.kind == "prepaid"
+            else (challenge.invoice_expires_at or challenge.expires_at)
+        ),
+        "expires_in_seconds": (
+            challenge.expires_in_seconds
+            if challenge.kind == "prepaid"
+            else (challenge.invoice_expires_in_seconds or challenge.expires_in_seconds)
+        ),
+        "token_expires_at": _iso_epoch(challenge.expires_at),
+        "token_expires_in_seconds": challenge.expires_in_seconds,
         "demo_mode": settings.demo_mode,
         "discovery": discovery_links,
         "topup": {
@@ -200,8 +210,9 @@ def build_payment_required_body(
             f"1. Pay the BOLT-11 invoice in the 'invoice' field for {challenge.price_sats} sats and keep the preimage returned by your wallet.",
             f"2. Retry {spec.method} {base}{spec.path} with this header: Authorization: L402 {challenge.macaroon}:<preimage>",
             (
-                "3. Each L402 token is single-use and valid until expires_at. When a token is missing, "
-                "invalid, expired or already used, the API returns a new HTTP 402 challenge."
+                "3. Each L402 token is single-use and remains redeemable for at least 24 hours after "
+                "its invoice expires. When a token is missing, invalid, expired or already used, the "
+                "API returns a new HTTP 402 challenge."
             ),
         ]
     return body

@@ -693,7 +693,7 @@ def _wrap_route_response(
 
 
 class A2AEndpointBridge:
-    """Wrap the FastAPI response before the billing finalizer observes HTTP 200.
+    """Wrap the FastAPI response before the billing finalizer observes a 2xx status.
 
     The JSON-RPC envelope is fully built, sanitized and ASCII-encoded first. Only then
     is it sent to the billing wrapper, so a serialization failure is a non-200 error

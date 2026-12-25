@@ -119,7 +119,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "textContent",
         "JSON.stringify",
         "satsforge-mcp",
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api",
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp",
         "curl -sS -X POST",
         "SatsForge-Playground/1.1.8",
         '"X-Playground-Client": "browser"',

@@ -91,6 +91,8 @@ class Settings(BaseSettings):
     l402_previous_secret_keys: str = ""
     l402_revoked_key_ids: str = ""
     invoice_expiry_seconds: int = Field(default=300, ge=60, le=86400)
+    # A paid single-use token stays redeemable this long after its invoice expires.
+    single_use_token_grace_seconds: int = Field(default=86_400, ge=86_400, le=604_800)
 
     # Real Lightning backend (used only when demo_mode is false)
     lightning_provider: Literal["lnbits", "alby_nwc"] = "lnbits"
@@ -126,8 +128,9 @@ class Settings(BaseSettings):
     # hourly invoices per client network, a global token bucket for new pending invoices
     # (burst plus sustained hourly refill) and the NWC make_invoice concurrency limit.
     max_open_invoices_per_ip: int = Field(default=3, ge=1, le=100)
+    max_open_invoices_per_network: int = Field(default=8, ge=1, le=100)
     max_invoices_per_ip_per_hour: int = Field(default=6, ge=1, le=1000)
-    max_invoices_global_burst: int = Field(default=60, ge=1, le=10_000)
+    max_invoices_global_burst: int = Field(default=120, ge=1, le=10_000)
     max_invoices_global_per_hour: int = Field(default=120, ge=1, le=10_000)
     invoice_concurrency: int = Field(default=2, ge=1, le=20)
 
@@ -144,16 +147,23 @@ class Settings(BaseSettings):
     # the global bucket. A share of the global bucket stays reserved for networks or
     # tokens with settled payments.
     max_open_invoices_per_prefix: int = Field(default=12, ge=1, le=10_000)
-    max_invoices_per_prefix_per_hour: int = Field(default=30, ge=1, le=100_000)
+    max_invoices_per_prefix_per_hour: int = Field(default=15, ge=1, le=100_000)
     invoice_paying_reserve_percent: int = Field(default=20, ge=0, le=90)
 
     # Optional webhook alert for circuit-breaker and integrity failures (empty = disabled).
     alert_webhook_url: str = ""
 
+    # Runtime code-integrity guard. Live mode always verifies the signed manifest.
+    integrity_enforce: bool = False
+    integrity_secret: SecretStr = SecretStr("")
+
     # Limits
     rate_limit_requests: int = Field(default=60, ge=1, le=1_000_000)
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=86400)
     max_payload_bytes: int = Field(default=MAX_PAYLOAD_LIMIT_BYTES, ge=1024, le=MAX_PAYLOAD_LIMIT_BYTES)
+    # Separate per-IP limit for repeated failing paid queries.
+    error_rate_limit_requests: int = Field(default=20, ge=1, le=100_000)
+    error_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     trust_proxy_headers: bool = False
     # When TRUST_PROXY_HEADERS=true: read proxy headers only from peers inside these
     # comma-separated CIDR networks. Default is loopback only (Tailscale Funnel reaches
@@ -194,6 +204,9 @@ class Settings(BaseSettings):
     render_max_concurrency: int = Field(default=2, ge=1, le=2)
     # Recycled Chromium browser process after this many BrowserContexts (hard max 25).
     render_max_uses: int = Field(default=25, ge=1, le=25)
+    # Renderer browser proxies chain through this controlled egress proxy in Docker.
+    render_upstream_proxy_host: str = ""
+    render_upstream_proxy_port: int = Field(default=8888, ge=1, le=65535)
 
     # Web search backend (POST /v1/web-search). "auto" uses Tavily (when configured), then
     # Brave (when configured), then DuckDuckGo Lite and DuckDuckGo HTML. Free-tier calls
@@ -251,6 +264,16 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_renderer_token(cls, value: SecretStr) -> SecretStr:
         return SecretStr(value.get_secret_value().strip())
+
+    @field_validator("integrity_secret")
+    @classmethod
+    def _strip_integrity_secret(cls, value: SecretStr) -> SecretStr:
+        return SecretStr(value.get_secret_value().strip())
+
+    @field_validator("render_upstream_proxy_host")
+    @classmethod
+    def _strip_upstream_proxy_host(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("alert_webhook_url")
     @classmethod
@@ -383,6 +406,11 @@ class Settings(BaseSettings):
     def resolved_lnbits_key(self) -> str:
         """Return the LNbits key from LNBITS_INVOICE_KEY or LNBITS_API_KEY."""
         return self.lnbits_invoice_key.get_secret_value().strip() or self.lnbits_api_key.get_secret_value().strip()
+
+    @property
+    def resolved_integrity_secret(self) -> str:
+        """Return INTEGRITY_SECRET or fall back to L402_SECRET_KEY."""
+        return self.integrity_secret.get_secret_value().strip() or self.l402_secret_key.get_secret_value().strip()
 
     @property
     def resolved_user_agent(self) -> str:

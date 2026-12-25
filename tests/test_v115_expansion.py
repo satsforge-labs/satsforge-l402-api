@@ -314,14 +314,20 @@ def test_compose_and_dockerfile_isolate_the_renderer() -> None:
         "pids_limit: 128",
         "mem_limit: 512m",
         "RENDERER_INTERNAL_TOKEN: ${RENDERER_INTERNAL_TOKEN:-}",
+        "RENDER_UPSTREAM_PROXY_HOST: renderer-egress",
+        'RENDER_UPSTREAM_PROXY_PORT: "8888"',
         "- internal_renderer",
-        "- renderer_egress",
     ):
         assert needle in renderer_block, needle
+    assert "- renderer_egress" not in renderer_block
     assert "volumes:" not in renderer_block
     assert "/app/data" not in renderer_block and ".env" not in renderer_block
     assert "RENDERER_INTERNAL_TOKEN" not in _compose_service_block(compose, "renderer-gateway")
     assert "internal_renderer:\n    driver: bridge\n    internal: true" in compose
+    egress_block = _compose_service_block(compose, "renderer-egress")
+    assert "app.renderer_egress" in egress_block
+    assert "- internal_renderer" in egress_block and "- renderer_egress" in egress_block
+    assert "internal_renderer:\n    driver: bridge\n    internal: true\n  renderer_egress:\n    driver: bridge" in compose
 
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     from_lines = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
@@ -752,7 +758,7 @@ def test_terms_economics_and_discovery_state_12_month_expiry() -> None:
     llms = build_llms_txt(settings)
     assert "When to use which tool (action triggers)" in llms
     assert "12 months after the last activity" in llms
-    assert "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp" in llms
+    assert "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp" in llms
     card = build_agent_card(settings)
     assert card["action_triggers"] and len(card["action_triggers"]) == 5
     for skill in card["skills"]:
@@ -1121,7 +1127,7 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
     assert "mcp-index.tensorblock.co" in readme and "tensorblock.co/mcp/servers" in readme
     assert "| | SatsForge L402 | Traditional APIs |" in readme
     assert "EUR 0/month" in readme and "No API key" in readme and "pay per sat" in readme
-    assert "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp" in readme
+    assert "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp" in readme
     assert "Claude or Cursor" in readme
     for example in (
         "python_prepaid_agent.py",

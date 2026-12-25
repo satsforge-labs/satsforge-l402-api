@@ -931,6 +931,7 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
                     "payment_hash": f"{index + 11:064x}",
                     "expires_at": now + 300,
                     "invoice_expires_at": now + 300,
+                    "idempotency_key": f"invoice-key-{index}",
                 },
                 pending_id=slot.pending_id,
                 max_open=5,
@@ -938,24 +939,34 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
                 max_open_prefix=10,
                 max_prefix_per_hour=20,
             ) is True
-        # Two /32 addresses inside one /24 never share an invoice.
+        # Two /32 addresses inside one /24 never share an invoice, even with the same key.
         assert store.reusable_challenge(
             client_ip="203.0.113.10",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="invoice-key-0",
         )["payment_id"] == "invoice-0"
         assert store.reusable_challenge(
             client_ip="203.0.113.20",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="invoice-key-0",
+        ) is None
+        assert store.reusable_challenge(
+            client_ip="203.0.113.20",
+            endpoint="/v1/clean-markdown",
+            amount_sats=10,
+            kind="single",
+            idempotency_key="invoice-key-1",
         )["payment_id"] == "invoice-1"
         assert store.reusable_challenge(
             client_ip="203.0.113.30",
             endpoint="/v1/clean-markdown",
             amount_sats=10,
             kind="single",
+            idempotency_key="invoice-key-0",
         ) is None
         # The /24 quota still sees both open invoices.
         assert store.invoice_quota(
@@ -991,6 +1002,7 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
                     "payment_hash": f"{index + 21:064x}",
                     "expires_at": now + 300,
                     "invoice_expires_at": now + 300,
+                    "idempotency_key": f"invoice-v6-key-{index}",
                 },
                 pending_id=slot.pending_id,
                 max_open=5,
@@ -1003,12 +1015,14 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
             endpoint="/v1/extract-metadata",
             amount_sats=5,
             kind="single",
+            idempotency_key="invoice-v6-key-0",
         )["payment_id"] == "invoice-v6-0"
         assert store.reusable_challenge(
             client_ip="2001:db8:1:3::99",
             endpoint="/v1/extract-metadata",
             amount_sats=5,
             kind="single",
+            idempotency_key="invoice-v6-key-1",
         )["payment_id"] == "invoice-v6-1"
     finally:
         store.close()
@@ -1296,8 +1310,8 @@ def test_api_issues_separate_invoices_for_two_addresses_in_one_subnet(tmp_path: 
             headers={"X-Forwarded-For": "203.0.113.10", "User-Agent": "curl/8.0"},
         )
         assert repeat.status_code == 402
-        assert macaroon_payment_id(repeat.json()) == first_id
-        assert repeat.json()["macaroon"] == first.json()["macaroon"]
+        assert macaroon_payment_id(repeat.json()) != first_id
+        assert repeat.json()["macaroon"] != first.json()["macaroon"]
         conn = sqlite3.connect(str(tmp_path / "api_state.db"))
         try:
             rows = conn.execute(
@@ -1305,7 +1319,7 @@ def test_api_issues_separate_invoices_for_two_addresses_in_one_subnet(tmp_path: 
             ).fetchall()
         finally:
             conn.close()
-        assert sorted(row[0] for row in rows) == ["203.0.113.10", "203.0.113.20"]
+        assert sorted(row[0] for row in rows) == ["203.0.113.10", "203.0.113.10", "203.0.113.20"]
         assert {row[1] for row in rows} == {"203.0.113.0/24"}
 
 

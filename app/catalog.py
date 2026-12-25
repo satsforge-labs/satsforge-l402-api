@@ -25,7 +25,7 @@ class EndpointSpec:
 
 # Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
 # generated FastAPI schema and the catalog schema served to agents cannot drift apart.
-MCP_UVX_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp"
+MCP_UVX_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 RENDERER_RENDER_PATH = "/internal/render"
 
@@ -260,6 +260,18 @@ def is_topup_failure_cooldown_exempt(method: str, path: str) -> bool:
     if path in TOPUP_FAILURE_COOLDOWN_PATHS:
         return verb in ("GET", "HEAD")
     return False
+
+
+_ERROR_RATE_LIMIT_EXEMPT_PATHS = frozenset(
+    {TOPUP_PAGE_PATH, TOPUP_PATH, TOPUP_QR_PATH, TOPUP_STATUS_PATH, PREPAID_BALANCE_PATH}
+)
+
+
+def is_error_rate_limited(path: str) -> bool:
+    """Return True when repeated 5xx failures at this path consume the error budget."""
+    if path in _ERROR_RATE_LIMIT_EXEMPT_PATHS:
+        return False
+    return path.startswith("/v1/") or path == "/a2a"
 
 
 def format_topup_amounts() -> str:

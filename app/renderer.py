@@ -275,12 +275,16 @@ class PlaywrightRenderer:
         self._settings = settings
         self._resolver = resolver
         self._playwright_factory = playwright_factory
+        upstream_proxy_host = str(getattr(settings, "render_upstream_proxy_host", "") or "").strip()
+        upstream_proxy_port = int(getattr(settings, "render_upstream_proxy_port", 8888) or 8888)
         self._proxy_factory = proxy_factory or (
             lambda r: SafeBrowserProxy(
                 r,
                 connect_timeout=settings.fetch_connect_timeout_seconds,
                 max_session_bytes=settings.render_max_session_bytes,
                 max_outbound_bytes=settings.render_max_outbound_bytes,
+                upstream_proxy_host=upstream_proxy_host,
+                upstream_proxy_port=upstream_proxy_port,
             )
         )
         self._popup_tasks: set[asyncio.Task[Any]] = set()

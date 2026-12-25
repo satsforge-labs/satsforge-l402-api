@@ -1,7 +1,7 @@
 """L402 paywall middleware (free tier, single-use tokens, prepaid credit) and 402 challenge bodies.
 
 Rate limiting, security headers and body size limits live in ``app.http_guards``.
-Billing finalization (settle on HTTP 200, release otherwise) lives in ``app.billing``.
+Billing finalization (settle on HTTP 2xx, release otherwise) lives in ``app.billing``.
 The ``L402Middleware`` facade combines focused mixins for request routing,
 top-up/A2A handling and paid endpoint handling.
 """
@@ -32,7 +32,7 @@ class L402Middleware(CoreMixin, TopupMixin, PaidMixin):
       rolling window are free. Invalid input is rejected before reservation; once accepted, the slot is committed
       before the upstream fetch so failed or hostile upstream responses still consume quota.
     - Single-use token: reserved while the request runs and marked spent only when the
-      response is HTTP 200. A failed upstream fetch leaves the token unused.
+      response is HTTP 2xx. A failed upstream fetch leaves the token unused.
     - Prepaid macaroon: the endpoint price is held during the request and deducted only
-      when the response is HTTP 200. A failed upstream fetch leaves the balance untouched.
+      when the response is HTTP 2xx. A failed upstream fetch leaves the balance untouched.
     """

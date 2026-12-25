@@ -56,14 +56,22 @@ class PaidMixin:
         if body is None:
             return
         rejection = _prevalidation_error(spec, body)
+        if rejection is not None:
+            logger.info(
+                "Request rejected before challenge: endpoint=%s status=%d",
+                spec.path,
+                rejection[0],
+            )
+            await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
+            return
         # Scripting clients with an empty or default User-Agent skip the free tier.
         if _is_scripting_user_agent(headers.get("user-agent")):
-            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
         if settings.free_calls_per_window <= 0 or spec.path == "/v1/render-extract":
-            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
@@ -81,7 +89,7 @@ class PaidMixin:
             )
             return
         if not quota.allowed:
-            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(
                 scope,
@@ -94,15 +102,6 @@ class PaidMixin:
                     "X-Free-Calls-Reset": str(max(1, quota.reset_after_seconds)),
                 },
             )
-            return
-
-        if rejection is not None:
-            logger.info(
-                "Free request rejected before execution: endpoint=%s status=%d",
-                spec.path,
-                rejection[0],
-            )
-            await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
 
         target_domain = _target_domain(spec, body)
@@ -131,7 +130,7 @@ class PaidMixin:
                 reset_seconds = max(1, quota.reset_after_seconds)
             except StateStoreError:
                 reset_seconds = 1
-            if not await self._precheck_paid_cost_guards(scope, receive, send, spec, body):
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(
                 scope,
@@ -295,6 +294,7 @@ class PaidMixin:
         state = BillingState()
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
+            await self._record_paid_usage_safely(spec, body, token_id=payment_id)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
@@ -381,7 +381,11 @@ class PaidMixin:
             body = await _read_request_body(receive)
             if body is None:
                 return
-            if not await self._precheck_paid_cost_guards(
+            rejection = _prevalidation_error(spec, body)
+            if rejection is not None:
+                await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
+                return
+            if not await self._enforce_paid_cost_guards(
                 scope, receive, send, spec, body, token_id=payment_id or None
             ):
                 return
@@ -438,7 +442,7 @@ class PaidMixin:
             )
             return
         if not reservation.allowed:
-            if not await self._precheck_paid_cost_guards(
+            if not await self._enforce_paid_cost_guards(
                 scope, receive, send, spec, body, token_id=payment_id or None
             ):
                 return
@@ -464,6 +468,7 @@ class PaidMixin:
         state = BillingState()
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
+            await self._record_paid_usage_safely(spec, body, token_id=payment_id)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,

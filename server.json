@@ -11,7 +11,7 @@
   "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt",
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
-      "mcpCommand": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api satsforge-mcp",
+      "mcpCommand": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp",
       "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
       "actionTriggers": {
         "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",

@@ -32,7 +32,16 @@ class SlowFetcher(FakeFetcher):
 
 
 def test_fifteen_parallel_prepaid_requests_allow_exactly_three_calls(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path, free_calls_per_window=0, rate_limit_requests=1000)
+    settings = make_settings(
+        tmp_path,
+        free_calls_per_window=0,
+        rate_limit_requests=1000,
+        max_open_invoices_per_ip=20,
+        max_open_invoices_per_network=20,
+        max_open_invoices_per_prefix=20,
+        max_invoices_per_ip_per_hour=100,
+        max_invoices_per_prefix_per_hour=100,
+    )
     backend = FakeLightningBackend()
     app = make_app(
         settings,

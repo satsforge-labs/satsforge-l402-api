@@ -15,6 +15,7 @@ from .http_guards import (
     normalize_reuse_ip,
 )
 from .state_store_base import (
+    ARCHIVE_RETENTION_SECONDS,
     INVOICE_BUCKET_ALERT_EVENT,
     IN_FLIGHT_TTL_SECONDS,
     InvoiceSlotReservation,
@@ -41,12 +42,16 @@ class BillingMixin:
         now_epoch: int,
         *,
         exclude_demo: bool = False,
+        idempotency_key: str = "",
     ) -> dict[str, Any] | None:
+        key = str(idempotency_key or "").strip()
+        if not key:
+            return None
         sql = (
             "SELECT * FROM challenges WHERE client_ip = ? AND endpoint = ? AND amount_sats = ? "
-            "AND kind = ? AND status = 'open' AND invoice_expires_at > ? "
+            "AND kind = ? AND idempotency_key = ? AND status = 'open' AND invoice_expires_at > ? "
         )
-        params: list[Any] = [reuse_key, endpoint, int(amount_sats), kind, now_epoch]
+        params: list[Any] = [reuse_key, endpoint, int(amount_sats), kind, key, now_epoch]
         if exclude_demo:
             sql += "AND lower(provider) != 'demo' "
         sql += "ORDER BY created_at DESC LIMIT 1"
@@ -145,6 +150,8 @@ class BillingMixin:
         *,
         max_open: int,
         max_per_ip_hour: int,
+        client_key: str | None = None,
+        max_open_network: int | None = None,
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
@@ -160,14 +167,26 @@ class BillingMixin:
         now_epoch = int(now)
         hour_ago = now - 3600.0
         prefix = normalize_prefix_ip(bucket) or ""
-        open_row = conn.execute(
+        exact_key = (client_key or "").strip() or bucket
+        network_cap = max(1, int(max_open_network if max_open_network is not None else max_open))
+        exact_open = conn.execute(
+            "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
+            "WHERE client_ip = ? AND ((status = 'open' AND invoice_expires_at > ?) "
+            "OR status = 'pending')",
+            (exact_key, now_epoch),
+        ).fetchone()
+        if int(exact_open["n"]) + pending_open >= max(1, int(max_open)):
+            soonest = exact_open["soonest"]
+            retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
+            return False, min(retry, 300)
+        network_open = conn.execute(
             "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
             "WHERE network = ? AND ((status = 'open' AND invoice_expires_at > ?) "
             "OR status = 'pending')",
             (bucket, now_epoch),
         ).fetchone()
-        if int(open_row["n"]) + pending_open >= max_open:
-            soonest = open_row["soonest"]
+        if int(network_open["n"]) + pending_open >= network_cap:
+            soonest = network_open["soonest"]
             retry = max(1, int(soonest) - now_epoch) if soonest is not None else 300
             return False, min(retry, 300)
         ip_row = conn.execute(
@@ -257,8 +276,9 @@ class BillingMixin:
         amount_sats: int,
         kind: str,
         exclude_demo: bool = False,
+        idempotency_key: str = "",
     ) -> dict[str, Any] | None:
-        """Return an open challenge for the same exact client IP (/32 or /64), endpoint and amount."""
+        """Return an open challenge only when the same Idempotency-Key is repeated."""
         reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
         now_epoch = int(self._now())
 
@@ -271,6 +291,7 @@ class BillingMixin:
                 kind,
                 now_epoch,
                 exclude_demo=exclude_demo,
+                idempotency_key=idempotency_key,
             )
 
         return self._run("read a reusable invoice challenge", op)
@@ -281,11 +302,12 @@ class BillingMixin:
         *,
         max_open: int = 3,
         max_per_ip_hour: int = 6,
+        max_open_network: int | None = None,
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
         max_open_prefix: int = 12,
-        max_prefix_per_hour: int = 30,
+        max_prefix_per_hour: int = 15,
         paying_reserve_fraction: float | None = None,
         token_id: str | None = None,
         pending_open: int = 0,
@@ -294,13 +316,16 @@ class BillingMixin:
     ) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds) for creating a new invoice."""
         bucket = normalize_network_ip(client_ip) or str(client_ip)
+        exact_key = normalize_reuse_ip(client_ip) or str(client_ip)
 
         def op(conn: sqlite3.Connection) -> tuple[bool, int]:
             return self._invoice_quota_in_tx(
                 conn,
                 bucket,
                 self._now(),
+                client_key=exact_key,
                 max_open=max_open,
+                max_open_network=max_open_network,
                 max_per_ip_hour=max_per_ip_hour,
                 max_global_hour=max_global_hour,
                 global_burst=global_burst,
@@ -351,6 +376,36 @@ class BillingMixin:
         finally:
             archive.close()
 
+    def _purge_archive(self, now: float) -> None:
+        """Delete archived records older than 30 days and shrink the archive file."""
+        if not self._archive_path.exists():
+            return
+        cutoff = float(now) - ARCHIVE_RETENTION_SECONDS
+        archive = sqlite3.connect(str(self._archive_path), timeout=5.0)
+        try:
+            tables = {
+                str(row[0])
+                for row in archive.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            deleted = 0
+            if "archived_metric_events" in tables:
+                deleted += archive.execute(
+                    "DELETE FROM archived_metric_events WHERE created_at <= ? OR archived_at <= ?",
+                    (cutoff, cutoff),
+                ).rowcount
+            if "archived_rate_limits" in tables:
+                deleted += archive.execute(
+                    "DELETE FROM archived_rate_limits WHERE hit_at <= ? OR archived_at <= ?",
+                    (cutoff, cutoff),
+                ).rowcount
+            archive.commit()
+            if deleted:
+                archive.execute("VACUUM")
+        finally:
+            archive.close()
+
     def cleanup_transient_data(self) -> None:
         """Archive and delete expired metric/rate-limit rows and old transient rows."""
         self.initialize()
@@ -385,9 +440,20 @@ class BillingMixin:
 
         def state_op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
-                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
+                    (now - PENDING_INVOICE_TTL_SECONDS,),
+                )
+                conn.execute(
+                    "DELETE FROM challenges WHERE status != 'pending' AND expires_at <= ?",
+                    (int(now),),
+                )
 
         self._run("clean up expired state rows", state_op)
+        try:
+            self._purge_archive(now)
+        except sqlite3.Error as exc:
+            logger.warning("Could not purge old archive records: %s", exc)
 
     def reserve_invoice_slot(
         self,
@@ -398,27 +464,30 @@ class BillingMixin:
         *,
         max_open: int = 3,
         max_per_ip_hour: int = 6,
+        idempotency_key: str = "",
+        max_open_network: int | None = None,
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
         max_open_prefix: int = 12,
-        max_prefix_per_hour: int = 30,
+        max_prefix_per_hour: int = 15,
         paying_reserve_fraction: float | None = None,
         token_id: str | None = None,
         exclude_demo: bool = False,
     ) -> InvoiceSlotReservation:
-        """Atomically reuse an open challenge or reserve a token-bucket invoice slot.
+        """Atomically reuse an idempotent challenge or reserve an invoice slot.
 
-        Only reusable open challenges bypass the global bucket. Every genuinely new
-        invoice consumes one token. Per-network limits stay strict; coarse per-prefix
-        limits apply only to unpaid entries, while paying networks and verified token
-        holders skip them. The reserved share is a hard floor for everyone else, so
-        unauthenticated 0-sat callers can never spend it. All workers share the SQLite
-        WAL bucket state.
+        Only an open challenge with the same explicit Idempotency-Key is reused.
+        Every genuinely new invoice consumes one token. Per-IP, per-network and
+        per-prefix limits stay strict; paying networks and verified token holders
+        skip the prefix caps. The reserved share is a hard floor for everyone else,
+        so unauthenticated 0-sat callers can never spend it. All workers share the
+        SQLite WAL bucket state.
         """
         bucket = normalize_network_ip(client_ip) or str(client_ip)
         prefix = normalize_prefix_ip(bucket) or ""
         reuse_key = normalize_reuse_ip(client_ip) or str(client_ip)
+        idem_key = str(idempotency_key or "").strip()
         max_open = max(1, int(max_open))
         max_per_ip_hour = max(1, int(max_per_ip_hour))
 
@@ -438,23 +507,28 @@ class BillingMixin:
                     kind,
                     now_epoch,
                     exclude_demo=exclude_demo,
+                    idempotency_key=idem_key,
                 )
                 if reusable is not None:
                     return InvoiceSlotReservation(allowed=True, challenge=reusable)
-                pending_row = conn.execute(
-                    "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
-                    "AND endpoint = ? AND amount_sats = ? AND kind = ? ORDER BY created_at ASC LIMIT 1",
-                    (reuse_key, str(endpoint), int(amount_sats), str(kind)),
-                ).fetchone()
-                if pending_row is not None:
-                    # Another worker is creating this exact invoice. Wait for it to
-                    # become reusable instead of creating a duplicate invoice.
-                    return InvoiceSlotReservation(allowed=True, wait_pending=True)
+                if idem_key:
+                    pending_row = conn.execute(
+                        "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
+                        "AND idempotency_key = ? AND endpoint = ? AND amount_sats = ? AND kind = ? "
+                        "ORDER BY created_at ASC LIMIT 1",
+                        (reuse_key, idem_key, str(endpoint), int(amount_sats), str(kind)),
+                    ).fetchone()
+                    if pending_row is not None:
+                        # Another worker is creating this idempotent invoice. Wait for it
+                        # to become reusable instead of creating a duplicate invoice.
+                        return InvoiceSlotReservation(allowed=True, wait_pending=True)
                 allowed, retry_after = self._invoice_quota_in_tx(
                     conn,
                     bucket,
                     now,
+                    client_key=reuse_key,
                     max_open=max_open,
+                    max_open_network=max_open_network,
                     max_per_ip_hour=max_per_ip_hour,
                     max_global_hour=max_global_hour,
                     global_burst=global_burst,
@@ -472,8 +546,8 @@ class BillingMixin:
                 conn.execute(
                     "INSERT INTO challenges(payment_id, client_ip, network, network_prefix, endpoint, "
                     "amount_sats, kind, macaroon, invoice, payment_hash, expires_at, invoice_expires_at, "
-                    "provider, created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, 'pending')",
+                    "provider, idempotency_key, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, '', ?, ?, 'pending')",
                     (
                         pending_id,
                         reuse_key,
@@ -484,6 +558,7 @@ class BillingMixin:
                         kind,
                         placeholder_expiry,
                         placeholder_expiry,
+                        idem_key,
                         now,
                     ),
                 )
@@ -500,11 +575,13 @@ class BillingMixin:
         pending_id: str | None = None,
         max_open: int = 3,
         max_per_ip_hour: int = 6,
+        idempotency_key: str = "",
+        max_open_network: int | None = None,
         max_global_hour: int | None = None,
         global_burst: int | None = None,
         global_refill_per_hour: float | None = None,
         max_open_prefix: int = 12,
-        max_prefix_per_hour: int = 30,
+        max_prefix_per_hour: int = 15,
         paying_reserve_fraction: float | None = None,
         token_id: str | None = None,
     ) -> bool:
@@ -520,24 +597,29 @@ class BillingMixin:
         prefix = normalize_prefix_ip(bucket) or ""
         reuse_key = normalize_reuse_ip(raw_client_ip) or raw_client_ip
         provider = str(record.get("provider") or "").strip()
+        idem_key = str(idempotency_key or record.get("idempotency_key") or "").strip()
 
         def op(conn: sqlite3.Connection) -> bool:
             now = self._now()
             now_epoch = float(record.get("now_epoch", self._now()))
             with self._write_transaction(conn):
-                conn.execute("DELETE FROM challenges WHERE created_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "DELETE FROM challenges WHERE status != 'pending' AND expires_at <= ?",
+                    (int(now),),
+                )
                 conn.execute(
                     "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
                     (now - PENDING_INVOICE_TTL_SECONDS,),
                 )
                 target_id = pending_id
-                if target_id is None:
+                if target_id is None and idem_key:
                     row = conn.execute(
                         "SELECT payment_id FROM challenges WHERE status = 'pending' AND client_ip = ? "
-                        "AND endpoint = ? AND amount_sats = ? AND kind = ? "
+                        "AND idempotency_key = ? AND endpoint = ? AND amount_sats = ? AND kind = ? "
                         "ORDER BY created_at ASC LIMIT 1",
                         (
                             reuse_key,
+                            idem_key,
                             str(record["endpoint"]),
                             int(record["amount_sats"]),
                             str(record["kind"]),
@@ -550,8 +632,8 @@ class BillingMixin:
                         "UPDATE challenges SET payment_id = ?, client_ip = ?, network = ?, "
                         "network_prefix = ?, endpoint = ?, amount_sats = ?, "
                         "kind = ?, macaroon = ?, invoice = ?, payment_hash = ?, expires_at = ?, "
-                        "invoice_expires_at = ?, provider = ?, created_at = ?, status = 'open' "
-                        "WHERE payment_id = ? AND status = 'pending'",
+                        "invoice_expires_at = ?, provider = ?, idempotency_key = ?, created_at = ?, "
+                        "status = 'open' WHERE payment_id = ? AND status = 'pending'",
                         (
                             str(record["payment_id"]),
                             reuse_key,
@@ -566,6 +648,7 @@ class BillingMixin:
                             int(record["expires_at"]),
                             int(record["invoice_expires_at"]),
                             provider,
+                            idem_key,
                             now,
                             target_id,
                         ),
@@ -577,7 +660,9 @@ class BillingMixin:
                             conn,
                             bucket,
                             now,
+                            client_key=reuse_key,
                             max_open=max_open,
+                            max_open_network=max_open_network,
                             max_per_ip_hour=max_per_ip_hour,
                             max_global_hour=max_global_hour,
                             global_burst=global_burst,
@@ -593,8 +678,8 @@ class BillingMixin:
                 conn.execute(
                     "INSERT OR REPLACE INTO challenges(payment_id, client_ip, network, network_prefix, "
                     "endpoint, amount_sats, kind, macaroon, invoice, payment_hash, expires_at, "
-                    "invoice_expires_at, provider, created_at, status) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                    "invoice_expires_at, provider, idempotency_key, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
                     (
                         str(record["payment_id"]),
                         reuse_key,
@@ -609,6 +694,7 @@ class BillingMixin:
                         int(record["expires_at"]),
                         int(record["invoice_expires_at"]),
                         provider,
+                        idem_key,
                         now,
                     ),
                 )
@@ -616,6 +702,22 @@ class BillingMixin:
 
         saved = self._run("save the invoice challenge", op)
         return bool(saved)
+
+    def active_invoice_exists(self, invoice: str) -> bool:
+        """Return True when invoice is a stored, open, unexpired server-issued invoice."""
+        value = (invoice or "").strip()
+        if not value:
+            return False
+
+        def op(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM challenges WHERE invoice = ? AND status = 'open' "
+                "AND invoice_expires_at > ? LIMIT 1",
+                (value, int(self._now())),
+            ).fetchone()
+            return row is not None
+
+        return bool(self._run("look up an active invoice", op))
 
     def delete_challenge(self, payment_id: str) -> None:
         def op(conn: sqlite3.Connection) -> None:

@@ -198,6 +198,7 @@ def test_item4_atomic_invoice_slots_quota_promotion_and_migration(tmp_path: Path
         "payment_hash": "h",
         "expires_at": 1_700_000_300,
         "invoice_expires_at": 1_700_000_300,
+        "idempotency_key": "retry-key",
     }
     store.save_challenge(record, pending_id=first.pending_id)
     conn = sqlite3.connect(str(db_path))
@@ -213,9 +214,20 @@ def test_item4_atomic_invoice_slots_quota_promotion_and_migration(tmp_path: Path
     assert rows == [("pay-1", "open")]
     assert keys == [("203.0.113.9", "203.0.0.0/16")]
     reused = store.reserve_invoice_slot(
-        "203.0.113.9", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6, max_global_hour=30
+        "203.0.113.9",
+        "/v1/clean-markdown",
+        10,
+        "single",
+        max_open=3,
+        max_per_ip_hour=6,
+        max_global_hour=30,
+        idempotency_key="retry-key",
     )
     assert reused.allowed and reused.challenge and reused.challenge["payment_id"] == "pay-1"
+    distinct = store.reserve_invoice_slot(
+        "203.0.113.9", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6, max_global_hour=30
+    )
+    assert distinct.allowed and distinct.pending_id and distinct.challenge is None
     store.delete_challenge("pay-1")
 
     # Pending slot older than 30 s is purged before quota checks.

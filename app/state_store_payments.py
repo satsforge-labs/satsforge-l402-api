@@ -137,7 +137,7 @@ class PaymentsMixin:
         return self._run("read the token state", op)
 
     # ------------------------------------------------------------------
-    # Single-use tokens: reserve -> settle after HTTP 200, or release
+    # Single-use tokens: reserve -> settle after HTTP 2xx, or release
     # ------------------------------------------------------------------
 
     def reserve_token(

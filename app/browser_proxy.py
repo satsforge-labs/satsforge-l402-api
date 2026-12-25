@@ -140,9 +140,17 @@ class SafeBrowserProxy:
         max_session_bytes: int = DEFAULT_MAX_SESSION_BYTES,
         max_outbound_bytes: int = DEFAULT_MAX_OUTBOUND_BYTES,
         validated_ips: dict[tuple[str, int], str] | None = None,
+        bind_host: str = "127.0.0.1",
+        bind_port: int = 0,
+        upstream_proxy_host: str = "",
+        upstream_proxy_port: int = 8888,
     ) -> None:
         self._resolver = resolver
         self._connect_timeout = float(connect_timeout)
+        self._bind_host = (bind_host or "127.0.0.1").strip()
+        self._bind_port = max(0, int(bind_port))
+        self._upstream_proxy_host = (upstream_proxy_host or "").strip()
+        self._upstream_proxy_port = int(upstream_proxy_port)
         limit = int(max_session_bytes)
         if limit <= 0:
             raise ValueError("max_session_bytes must be positive.")
@@ -190,9 +198,16 @@ class SafeBrowserProxy:
         """Share the request guard's per-session (host, port) -> public IP pin cache."""
         self._validated_ips = validated_ips
 
+    @property
+    def uses_upstream_proxy(self) -> bool:
+        return bool(self._upstream_proxy_host)
+
     async def start(self) -> int:
         self._server = await asyncio.start_server(
-            self._handle_client, "127.0.0.1", 0, limit=_PROXY_HEADER_LIMIT
+            self._handle_client,
+            self._bind_host,
+            self._bind_port,
+            limit=_PROXY_HEADER_LIMIT,
         )
         sockets = self._server.sockets or []
         if not sockets:
@@ -257,6 +272,33 @@ class SafeBrowserProxy:
 
     async def _open_upstream(self, ip: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         return await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=self._connect_timeout)
+
+    async def _open_upstream_proxy(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        return await asyncio.wait_for(
+            asyncio.open_connection(self._upstream_proxy_host, self._upstream_proxy_port),
+            timeout=self._connect_timeout,
+        )
+
+    async def _open_connect_tunnel(
+        self, host: str, port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader, writer = await self._open_upstream_proxy()
+        target = f"{self._host_header_value(host)}:{port}"
+        head = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("latin-1")
+        try:
+            writer.write(head)
+            await writer.drain()
+            response_head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=_PROXY_IO_TIMEOUT
+            )
+            status_line = response_head.decode("latin-1").split("\r\n", 1)[0]
+            parts = status_line.split(" ", 2)
+            if len(parts) < 2 or not parts[0].upper().startswith("HTTP/") or not parts[1].isdigit() or int(parts[1]) != 200:
+                raise OSError("Upstream proxy rejected the tunnel.")
+            return reader, writer
+        except BaseException:
+            self._close_writer(writer)
+            raise
 
     async def _resolve_public(self, host: str, port: int) -> str | None:
         if port not in _PROXY_ALLOWED_PORTS:
@@ -386,6 +428,7 @@ class SafeBrowserProxy:
         path: str,
         host: str,
         header_lines: list[str],
+        absolute_target: str | None = None,
     ) -> tuple[bytes, str | None, int | None]:
         """Rebuild a safe upstream request head (Host from URL, Connection: close)."""
         connection_tokens: set[str] = set()
@@ -406,7 +449,8 @@ class SafeBrowserProxy:
             parsed_headers.append((normalized_name, line))
 
         strip_names = _HOP_BY_HOP_HEADERS | connection_tokens
-        forwarded: list[str] = [f"{method} {path} {version}", f"Host: {self._host_header_value(host)}"]
+        request_target = absolute_target or path
+        forwarded: list[str] = [f"{method} {request_target} {version}", f"Host: {self._host_header_value(host)}"]
         content_length: int | None = None
         content_length_seen = False
         chunked = False
@@ -665,6 +709,9 @@ class SafeBrowserProxy:
         path = split.path or "/"
         if split.query:
             path = f"{path}?{split.query}"
+        absolute_target = None
+        if self.uses_upstream_proxy:
+            absolute_target = f"http://{self._host_header_value(parsed.host)}{path}"
         try:
             request_head, transfer_encoding, content_length = self._build_upstream_request(
                 method=method,
@@ -672,6 +719,7 @@ class SafeBrowserProxy:
                 path=path,
                 host=parsed.host,
                 header_lines=lines[1:],
+                absolute_target=absolute_target,
             )
         except _PlainHttpError:
             await self._send_error(writer, 400, "Bad Request")
@@ -680,7 +728,10 @@ class SafeBrowserProxy:
             await self._send_error(writer, 502, "Bad Gateway")
             return
         try:
-            up_reader, up_writer = await self._open_upstream(ip, 80)
+            if self.uses_upstream_proxy:
+                up_reader, up_writer = await self._open_upstream_proxy()
+            else:
+                up_reader, up_writer = await self._open_upstream(ip, 80)
         except (OSError, asyncio.TimeoutError):
             await self._send_error(writer, 502, "Bad Gateway")
             return
@@ -759,7 +810,10 @@ class SafeBrowserProxy:
                 await self._send_error(writer, 403, "Forbidden")
                 return
             try:
-                up_reader, up_writer = await self._open_upstream(ip, port)
+                if self.uses_upstream_proxy:
+                    up_reader, up_writer = await self._open_connect_tunnel(host, port)
+                else:
+                    up_reader, up_writer = await self._open_upstream(ip, port)
             except (OSError, asyncio.TimeoutError):
                 await self._send_error(writer, 502, "Bad Gateway")
                 return

@@ -382,11 +382,15 @@ def test_topup_status_bucket_is_per_network_and_payment_hash() -> None:
     asyncio.run(service.check("bb" * 32, "198.51.100.1"))
     asyncio.run(service.check("aa" * 32, "203.0.113.1"))
     assert [key for key, _limit, _window in store.keys] == [
+        "topup_status:ip:198.51.100.1",
         f"topup_status:198.51.100.0/24:{'aa' * 32}",
+        "topup_status:ip:198.51.100.1",
         f"topup_status:198.51.100.0/24:{'bb' * 32}",
+        "topup_status:ip:203.0.113.1",
         f"topup_status:203.0.113.0/24:{'aa' * 32}",
     ]
-    assert all(limit == TOPUP_STATUS_RATE_LIMIT == 15 for _key, limit, _window in store.keys)
+    assert [limit for _key, limit, _window in store.keys] == [30, 15, 30, 15, 30, 15]
+    assert TOPUP_STATUS_RATE_LIMIT == 15
 
 
 def test_static_read_routes_use_separate_six_hundred_per_minute_bucket(tmp_path: Path) -> None:

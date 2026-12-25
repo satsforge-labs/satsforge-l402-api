@@ -9,11 +9,12 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .http_guards import normalize_network_ip
+from .http_guards import normalize_network_ip, normalize_reuse_ip
 
 logger = logging.getLogger(__name__)
 
 TOPUP_STATUS_RATE_LIMIT = 15
+TOPUP_STATUS_IP_RATE_LIMIT = 30
 TOPUP_STATUS_RATE_WINDOW_SECONDS = 60.0
 TOPUP_STATUS_NEGATIVE_TTL_SECONDS = 5.0
 TOPUP_STATUS_PAID_TTL_SECONDS = 3600.0
@@ -122,14 +123,12 @@ class TopupStatusService:
                 raise TopupStatusUnavailableError(5)
         raise TopupStatusUnavailableError(5)
 
-    async def check(self, payment_hash: str, client_ip: str | None) -> bool:
-        network = normalize_network_ip(client_ip or "") or "unknown"
-        normalized_hash = (payment_hash or "").strip().lower()
+    async def _consume_rate_limit(self, key: str, limit: int) -> None:
         try:
             rate_result = await asyncio.to_thread(
                 self._store.check_rate_limit,
-                f"topup_status:{network}:{normalized_hash}",
-                limit=TOPUP_STATUS_RATE_LIMIT,
+                key,
+                limit=limit,
                 window_seconds=TOPUP_STATUS_RATE_WINDOW_SECONDS,
             )
         except Exception as exc:  # noqa: BLE001 - store errors become a clean 503
@@ -138,6 +137,14 @@ class TopupStatusService:
         if not rate_result.allowed:
             raise TopupStatusRateLimitedError(int(rate_result.retry_after_seconds + 0.999))
 
+    async def check(self, payment_hash: str, client_ip: str | None) -> bool:
+        network = normalize_network_ip(client_ip or "") or "unknown"
+        exact_ip = normalize_reuse_ip(client_ip or "") or (client_ip or "unknown")
+        normalized_hash = (payment_hash or "").strip().lower()
+        await self._consume_rate_limit(
+            f"topup_status:ip:{exact_ip}", TOPUP_STATUS_IP_RATE_LIMIT
+        )
+
         try:
             known = await asyncio.to_thread(self._store.payment_hash_known, payment_hash)
         except Exception as exc:  # noqa: BLE001
@@ -145,7 +152,9 @@ class TopupStatusService:
             raise TopupStatusUnavailableError(5) from exc
         if not known:
             raise UnknownPaymentHashError()
-
+        await self._consume_rate_limit(
+            f"topup_status:{network}:{normalized_hash}", TOPUP_STATUS_RATE_LIMIT
+        )
         try:
             cached = await asyncio.to_thread(
                 self._store.read_topup_status_cache, normalized_hash

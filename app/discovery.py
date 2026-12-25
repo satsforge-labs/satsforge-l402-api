@@ -255,9 +255,9 @@ def openapi_description(settings: Settings) -> str:
         "return `X-L402-Topup-Hint` pointing at /v1/topup. Response bodies stay free of billing footers, and free "
         "web searches use DuckDuckGo only so paid provider "
         "credits stay reserved for paid calls. Input validation and SSRF "
-        "checks run on free calls too and rejected input uses no slot. Accepted free calls commit their slot "
+        "checks run on free calls too, malformed input returns HTTP 400/422 before any invoice or slot is created, and rejected input uses no slot. Accepted free calls commit their slot "
         "before the upstream fetch, so failing or malicious upstream responses still consume quota; paid "
-        "tokens and prepaid balances are charged only on HTTP 200. When "
+        "tokens and prepaid balances are charged only on HTTP 2xx and only successful 2xx responses count toward paid domain and daily search limits (with a separate per-IP error limit for repeated failing queries). When "
         "the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.\n\n"
         "## Prepaid credit\n"
         f"`POST {TOPUP_PATH}` with `{{\"amount_sats\": {HERO_TOPUP_SATS}}}` (recommended; allowed: "
@@ -266,30 +266,33 @@ def openapi_description(settings: Settings) -> str:
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
         "`X-L402-Balance-Remaining`. A prepaid macaroon expires 12 months after the last activity; "
-        "activation and every successful prepaid charge renew the expiry. At most two concurrent calls per prepaid macaroon run across workers through SQLite holds, and `GET /topup/status` shares a DB cache and lock with a 15/min bucket per (network, payment_hash). "
+        "activation and every successful prepaid charge renew the expiry. At most two concurrent calls per prepaid macaroon run across workers through SQLite holds, and `GET /topup/status` resolves known payment hashes read-only in SQLite first (404 for unknown without any hash-keyed write), shares a DB cache and lock, and rate-limits 30/min per exact IP plus 15/min per (network, payment_hash). `GET /topup/qr.svg` is rate-limited per IP and renders only stored active server-issued invoices (400 malformed, 404 unknown or inactive). "
         f"Free balance check: `POST {PREPAID_BALANCE_PATH}` with an active prepaid `Authorization` header returns the "
         "balance, sliding expiry, per-tool call counts, a low-balance flag and the recommended 5,000-sat top-up. "
         f"Buyer page with QR code: {base}{TOPUP_PAGE_PATH}. "
-        f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. A still-open invoice for the same "
-        "client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one; "
+        f"Invoices stay open for {settings.invoice_expiry_seconds} seconds. An open invoice is reused only when the same "
+        "exact client IP (IPv4 /32, IPv6 /64), endpoint, amount and explicit `Idempotency-Key` header are repeated; without `Idempotency-Key` parallel requests get distinct invoices. "
         "invoice slots are reserved atomically in SQLite before the Lightning call, pending slots older than "
         "30 seconds are purged and failed invoice creation removes its slot; invoice creation has a 20-second total budget and HTTP 402 is never returned unless the challenge was stored. Invoice creation is limited to "
-        f"{settings.max_open_invoices_per_ip} open invoices per client network, "
-        f"{settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and "
+        f"{settings.max_open_invoices_per_ip} open invoices per exact client IP, {settings.max_open_invoices_per_network} open per client network (IPv4 /24, IPv6 /48), "
+        f"{settings.max_invoices_per_ip_per_hour} new invoices per hour per client network, "
+        f"{settings.max_open_invoices_per_prefix} open and {settings.max_invoices_per_prefix_per_hour} new invoices per hour per /16 or /32 prefix, and "
         f"a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, "
-        f"{settings.max_invoices_global_per_hour}/hour sustained; HTTP 429 when exhausted).\n\n"
+        f"{settings.max_invoices_global_per_hour}/hour sustained; HTTP 429 when exhausted) with "
+        f"{settings.invoice_paying_reserve_percent}% held as a floor for paying networks and verified settled token holders, "
+        "so four capped /16 prefixes leave burst headroom for new callers.\n\n"
         "## L402 payment flow (single-use token)\n"
         "1. Send the request with JSON body and no `Authorization` header. The API replies with HTTP 402, "
         "the header `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"`, and a JSON body containing "
         "`macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at` and `instructions`.\n"
         "2. Pay the BOLT-11 invoice and keep the 32-byte preimage (64 hex characters) from your wallet.\n"
         "3. Retry the same request with the header `Authorization: L402 <macaroon>:<preimage>`.\n\n"
-        "Tokens are single-use and expire at `expires_at`. A missing token receives HTTP 402; every invalid, "
+        "Tokens are single-use and stay redeemable for at least 24 hours after the invoice expires (`SINGLE_USE_TOKEN_GRACE_SECONDS`, default 86400); only successful 2xx responses charge, so transient 5xx failures leave the token unused. A missing token receives HTTP 402; every invalid, "
         "expired, revoked, reused or wrong-endpoint token receives one uniform HTTP 401 response. A successful "
-        "paid request returns HTTP 200, the headers `X-L402-Paid-Sats` and `X-L402-Receipt`, and an "
+        "successful paid request returns HTTP 2xx, the headers `X-L402-Paid-Sats` and `X-L402-Receipt`, and an "
         "`X-L402-Topup-Hint` for prepaid credit.\n\n"
         "## Execution receipts\n"
-        "Every successful paid HTTP 200 call (single-use L402, prepaid macaroon, top-up activation and paid "
+        "Every successful paid HTTP 2xx call (single-use L402, prepaid macaroon, top-up activation and paid "
         "A2A calls; never free-tier calls) returns `X-L402-Receipt: <base64url(payload)>.<base64url(sig)>`, "
         "an HMAC-SHA256 signed payload with `v`, `receipt_id` (16 hex), `endpoint`, `target_sha256`, "
         "`response_sha256`, `sats_charged`, `ts` and `kid` (8-hex key id). Receipts carry hashes only, "
@@ -298,8 +301,8 @@ def openapi_description(settings: Settings) -> str:
         "Revoked key ids are rejected and previous keys verify during rotation.\n\n"
         "## Fair billing\n"
         "A single-use token is marked spent, or a prepaid balance is deducted, only after the request "
-        "succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token "
-        "or balance stays untouched. Input validation runs before any token is spent or balance is deducted. "
+        "succeeds with HTTP 2xx. If the target URL fails, times out or returns an upstream error, the token "
+        "or balance stays untouched. Input validation runs before any challenge, reservation or token is issued or spent. "
         "More than 5 upstream HTTP 502/504 responses from one client network within 10 minutes trigger an "
         "exponential HTTP 429 cooldown (15 seconds up to 300 seconds) so uncharged failures cannot be used "
         "to stress Chromium or search providers.\n\n"
@@ -353,11 +356,11 @@ def openapi_description(settings: Settings) -> str:
         "IP, including loopback without a Chromium proxy bypass; the request guard and proxy share the "
         "pinned IP cache without a second DNS lookup, Alt-Svc headers are stripped and outbound request "
         "bytes are capped at 256 KiB per session; redirect chains are capped at 3 hops and "
-        "the browser recycles after 25 renders and the gateway round-robins Docker DNS renderer replicas for --scale renderer=2. Selectors are limited to 5 keys and 3 selectors per key "
+        "the browser recycles after 25 renders and the gateway round-robins Docker DNS renderer replicas for --scale renderer=2. In Docker the renderer runs only on the internal `internal_renderer` network with no direct internet route and chains all browser egress through the controlled `renderer-egress` proxy (SafeBrowserProxy upstream chaining). Selectors are limited to 5 keys and 3 selectors per key "
         "(15 total), at most 6 combinator segments and 3 attribute brackets per selector; nested "
         ":has()/:not() pseudo-selectors are rejected. Extracted Markdown and metadata strip HTML comments, "
         "zero-width/bidi controls, hidden DOM nodes (including opacity:0 and transparent text) and fake "
-        "system/tool delimiters to block indirect prompt injection after NFKC normalization, whitespace collapse and Markdown prefix stripping.\n"
+        "system/tool delimiters to block indirect prompt injection after NFKC normalization, whitespace collapse and Markdown prefix stripping. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`; the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
         "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs. Free-tier searches skip Tavily and Brave "
@@ -430,7 +433,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
-                "- Input validation and SSRF checks run on free calls too; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 200.",
+                "- Input validation and SSRF checks run on free calls too before any invoice or slot is created; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 2xx; only 2xx responses count toward paid domain and daily search limits, and repeated failing queries hit a separate per-IP error limit.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
                 "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
                 "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are skipped only behind a trusted proxy peer.",
@@ -529,17 +532,17 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "6. Receipts also accompany prepaid calls, top-up activations and paid A2A calls (never free-tier calls). Verify one for free with `POST /v1/verify-receipt` and `{\"receipt\": \"<token>\"}` (optional `response_sha256`); the response is `{\"valid\": true, \"receipt_id\": ..., \"endpoint\": ..., \"sats_charged\": ..., \"ts\": ..., \"ledger_anchored\": true}`. Receipts are HMAC-SHA256 signed (`<base64url(payload)>.<base64url(sig)>`), carry hashes only and are anchored in the ledger transaction.",
             "",
             "Rules:",
-            f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and expire after {settings.invoice_expiry_seconds} seconds.",
+            f"- Tokens are macaroons bound to one endpoint and one price. They are single-use and stay redeemable for at least 24 hours after their {settings.invoice_expiry_seconds}-second invoice expires.",
             "- Free-tier and fuzzing/abuse limits group IPv4 clients by /24 and IPv6 clients by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts, a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`) and a 256 KiB outbound request cap (`RENDER_MAX_OUTBOUND_BYTES`). Every request goes through a validating proxy with a shared pinned IP cache and `Alt-Svc` stripped. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
-            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network and a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, {settings.max_invoices_global_per_hour}/hour sustained). A still-open invoice for the same network, endpoint and amount is reused; over-limit requests receive HTTP 429 with `Retry-After`.",
+            f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per exact client IP, {settings.max_open_invoices_per_network} open per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network, {settings.max_open_invoices_per_prefix} open and {settings.max_invoices_per_prefix_per_hour} new invoices per hour per /16 or /32 prefix, and a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, {settings.max_invoices_global_per_hour}/hour sustained) with {settings.invoice_paying_reserve_percent}% held as a floor for paying networks and verified settled token holders, so four capped /16 prefixes leave burst headroom for new callers. An open invoice is reused only when the same exact client IP, endpoint, amount and explicit Idempotency-Key header are repeated; over-limit requests receive HTTP 429 with `Retry-After`. Malformed input returns HTTP 400/422 before any invoice is created.",
             "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
             "",
             "## Fair billing",
             "",
-            "- A single-use token is marked spent only after the request succeeds with HTTP 200. If the target URL fails, times out or returns an upstream error, the token stays unused until `expires_at`.",
-            "- A prepaid balance is deducted only after the request succeeds with HTTP 200. A failed call leaves the balance untouched.",
+            "- A single-use token is marked spent only after the request succeeds with HTTP 2xx; it stays redeemable for at least 24 hours after its invoice expires. If the target URL fails, times out or returns an upstream error, the token stays unused.",
+            "- A prepaid balance is deducted only after the request succeeds with HTTP 2xx. A failed call leaves the balance untouched. Only 2xx responses count toward paid domain and daily search limits.",
             "- Free-tier slots are committed before the upstream fetch; accepted calls consume their slot even when the upstream fails or returns hostile HTML.",
             "- Input validation (JSON schema, URL syntax, blocked hosts and domains) runs before any token is spent or balance is deducted.",
             "",
@@ -572,7 +575,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "The repository ships `mcp_server.py` (MCP over stdio) with five tools for paid calls: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`, plus the free read-only tool `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
             mcp_payment_line,
-            "The MCP client keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
+            "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
             f"One-line MCP start: `{MCP_UVX_COMMAND}` (or `uvx satsforge-mcp` when published); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
@@ -580,7 +583,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "## Limits and security",
             "",
-            f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`). Static GET pages use a separate 600/min read bucket and `/topup/status` uses 15/min per (network, payment_hash); if the top-up status lookup leader is cancelled, waiting requests return HTTP 503 with `Retry-After`.",
+            f"- Rate limit: {settings.rate_limit_requests} requests per {settings.rate_limit_window_seconds} seconds per client IP (HTTP 429 with `Retry-After`). Static GET pages use a separate 600/min read bucket, `/topup/qr.svg` uses 30/min per IP, and `/topup/status` uses 30/min per exact IP plus 15/min per (network, payment_hash); if the top-up status lookup leader is cancelled, waiting requests return HTTP 503 with `Retry-After`. Repeated failing queries on `/v1/*` data endpoints and `/a2a` hit a separate per-IP error limit (`ERROR_RATE_LIMIT_REQUESTS`, default 20 per minute) with HTTP 429; top-up routes and `/v1/prepaid/balance` stay exempt.",
             "- Maximum request body: 1 MiB (HTTP 413 above the limit).",
             "- Outbound fetches accept only public http/https URLs on ports 80/443. Localhost, private, loopback, link-local and reserved addresses are rejected before the request and on every redirect. DNS answers are pinned to the validated IP. The whole fetch chain has one hard deadline. DNS/TLS audits use one shared 12-second DNS/TLS deadline.",
             "- HTML decoding uses an explicit linear-time charset allowlist in a bounded worker thread with a 2 second timeout; unknown charsets fall back to UTF-8. HTML parsing runs in a bounded process pool (two workers, 2 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
@@ -588,9 +591,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
             "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
-            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
+            "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). In Docker the renderer is attached only to the internal `internal_renderer` network with no direct internet route and chains browser egress through the controlled `renderer-egress` validating proxy. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`, and the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.",
             "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs. Free-tier searches use DuckDuckGo only. Titles and snippets are sanitized before truncation.",
-            "- Payments, ledger, tokens, prepaid balances and challenges are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Preimages and secrets are never stored or logged.",
+            "- Payments, ledger, tokens, prepaid balances and challenges are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Archived records in `archive.sqlite3` older than 30 days are purged (with `VACUUM`) during startup and periodic leader maintenance. Live mode (or `INTEGRITY_ENFORCE=true`) verifies the HMAC-SHA256 `integrity.manifest.json` over all `app/**/*.py` files and `mcp_server.py` at startup and exits with status 1 on any hash mismatch, missing file, added `.py` file or manifest signature mismatch; sign after every source edit with `python -m app.integrity --sign` (`INTEGRITY_SECRET` falls back to `L402_SECRET_KEY`), and `.gitattributes` pins `*.py` to LF so hashes match clean Linux and Windows checkouts. Preimages and secrets are never stored or logged.",
             "",
         ]
     )
@@ -684,7 +687,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
             f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats; {HERO_TOPUP_SATS} sats recommended: {format_topup_value()}) and reuse one macaroon; each "
             "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Paid tokens and prepaid "
-            "balances are charged only on HTTP 200; accepted free calls consume their free-tier slot before the "
+            "balances are charged only on HTTP 2xx, and only 2xx responses count toward paid domain and daily search limits; accepted free calls consume their free-tier slot before the "
             f"upstream fetch. Read {base}/llms.txt, {base}/llms-full.txt or {base}/openapi.json for full instructions. An MCP server is "
             f"described at {base}/.well-known/mcp.json."
         ),
@@ -1190,7 +1193,7 @@ def build_payment_discovery(
                 "free": True,
             },
             "description": (
-                "Every successful paid HTTP 200 call returns a signed receipt header. "
+                "Every successful paid HTTP 2xx call returns a signed receipt header. "
                 "Receipts carry hashes only (no raw URL, IP, macaroon or preimage) and are "
                 "anchored in the state.db ledger in the same transaction as the charge."
             ),
@@ -1684,15 +1687,14 @@ def build_legal(settings: Settings) -> dict[str, Any]:
             {
                 "heading": "Pay only for successful calls",
                 "text": (
-                    "A single-use L402 token is marked spent only after the request returns HTTP 200. If the "
-                    "target fails, times out or returns an upstream error, the token stays unused until it expires."
+                    "A single-use L402 token is marked spent only after the request returns HTTP 2xx; it stays redeemable for at least 24 hours after its invoice expires. If the target fails, times out or returns an upstream error, the token stays unused."
                 ),
             },
             {
                 "heading": "Prepaid balance",
                 "text": (
-                    "A prepaid balance is deducted only after a request returns HTTP 200. Failed calls leave "
-                    "the balance untouched. Each successful call deducts the fixed endpoint price and returns "
+                    "A prepaid balance is deducted only after a request returns HTTP 2xx. Failed calls leave "
+                    "the balance untouched. Only 2xx responses count toward paid domain and daily search limits. Each successful call deducts the fixed endpoint price and returns "
                     "X-L402-Balance-Remaining."
                 ),
             },
@@ -1706,8 +1708,7 @@ def build_legal(settings: Settings) -> dict[str, Any]:
             {
                 "heading": "Invoices and expiry",
                 "text": (
-                    f"Lightning invoices expire after {settings.invoice_expiry_seconds} seconds. A still-open "
-                    "invoice for the same client network (IPv4 /24, IPv6 /48), endpoint and amount is reused instead of creating a new one."
+                    f"Lightning invoices expire after {settings.invoice_expiry_seconds} seconds. A paid single-use token stays redeemable for at least 24 hours after its invoice expires. An open invoice is reused only when the same exact client IP, endpoint, amount and explicit Idempotency-Key header are repeated."
                 ),
             },
             {

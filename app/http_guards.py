@@ -19,6 +19,7 @@ from .catalog import (
     TOPUP_PAGE_PATH,
     TOPUP_QR_PATH,
     TOPUP_STATUS_PATH,
+    is_error_rate_limited,
     is_topup_failure_cooldown_exempt,
 )
 from .errors import StateStoreError
@@ -438,6 +439,7 @@ STATIC_READ_PATHS = frozenset(
         "/redoc",
     }
 )
+TOPUP_QR_RATE_LIMIT = 30
 READ_RATE_LIMIT_REQUESTS = 600
 
 
@@ -527,6 +529,8 @@ class RateLimitMiddleware:
         trusted_proxy_hops: int = 1,
         trusted_proxy_ips: str | None = None,
         read_limiter: Any | None = None,
+        error_limit: int = 20,
+        error_window_seconds: int = 60,
     ) -> None:
         self.app = app
         self._limiter = limiter
@@ -536,6 +540,8 @@ class RateLimitMiddleware:
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
         self._trusted_proxy_ips = trusted_proxy_ips
+        self._error_limit = max(1, int(error_limit))
+        self._error_window_seconds = max(1, int(error_window_seconds))
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -567,6 +573,7 @@ class RateLimitMiddleware:
                 ipv6_prefix=64,
             )
         topup_exempt = is_topup_failure_cooldown_exempt(method, path)
+        error_limited = is_error_rate_limited(path)
         headers_in = Headers(scope=scope)
         failure_token = l402_failure_token_id(headers_in.get("authorization"))
         try:
@@ -609,11 +616,39 @@ class RateLimitMiddleware:
                             headers={"Retry-After": str(retry_after)},
                         )
                         return
+            if self._store is not None and error_limited:
+                error_checker = getattr(self._store, "error_rate_cooldown", None)
+                if callable(error_checker):
+                    error_retry = await asyncio.to_thread(
+                        error_checker,
+                        cooldown_ip,
+                        limit=self._error_limit,
+                        window_seconds=self._error_window_seconds,
+                    )
+                    if error_retry > 0:
+                        await _send_json(
+                            scope,
+                            receive,
+                            send,
+                            429,
+                            {
+                                "error": "rate_limit_exceeded",
+                                "message": "Too many failed queries from this IP address. Retry later.",
+                                "retry_after_seconds": int(error_retry),
+                            },
+                            headers={"Retry-After": str(int(error_retry))},
+                        )
+                        return
             status_lookup = method == "GET" and path == TOPUP_STATUS_PATH
             if status_lookup:
-                # /topup/status has its own bucket per (network, payment_hash) in
-                # TopupStatusService (15/min), independent of the general API bucket.
+                # /topup/status has its own per-IP and per-hash buckets in TopupStatusService.
                 result = None
+            elif method in ("GET", "HEAD") and path == TOPUP_QR_PATH:
+                result = await self._limiter.check(
+                    f"topup_qr:{client_ip}",
+                    limit=TOPUP_QR_RATE_LIMIT,
+                    window_seconds=60,
+                )
             elif method in ("GET", "HEAD") and path in STATIC_READ_PATHS:
                 check_limiter = self._read_limiter or self._limiter
                 result = await check_limiter.check(client_ip)
@@ -686,6 +721,13 @@ class RateLimitMiddleware:
                     )
                 except Exception:
                     logger.warning("Could not record an upstream failure for the failure cooldown.")
+            if self._store is not None and error_limited and status >= 500:
+                try:
+                    recorder = getattr(self._store, "record_error_query", None)
+                    if callable(recorder):
+                        await asyncio.to_thread(recorder, cooldown_ip)
+                except Exception:
+                    logger.warning("Could not record a failing paid query.")
 
 
 class RequestLogMiddleware:

@@ -8,6 +8,9 @@
 #   l402_net to renderer:8000; the API is not attached to internal_renderer and sends
 #   POST /internal/render through the gateway with a shared header token. The renderer
 #   has no route to api:8000, no /app/data, no .env and no wallet or signing secrets.
+#   The renderer is attached only to internal_renderer (internal: true) and has no
+#   direct internet route; all browser egress goes through the renderer-egress
+#   validating proxy, which is the only renderer-side service on renderer_egress.
 # - The API container receives ONLY its own settings (explicit allowlist below).
 #   Host-side secrets and MCP wallet credentials are never injected into it.
 # - Tailscale Funnel routes https://satsforge.tail55ceab.ts.net to the loopback port
@@ -38,6 +41,7 @@ services:
       L402_PREVIOUS_SECRET_KEYS: ${L402_PREVIOUS_SECRET_KEYS:-}
       L402_REVOKED_KEY_IDS: ${L402_REVOKED_KEY_IDS:-}
       INVOICE_EXPIRY_SECONDS: ${INVOICE_EXPIRY_SECONDS:-300}
+      SINGLE_USE_TOKEN_GRACE_SECONDS: ${SINGLE_USE_TOKEN_GRACE_SECONDS:-86400}
       LIGHTNING_PROVIDER: ${LIGHTNING_PROVIDER:-lnbits}
       LNBITS_URL: ${LNBITS_URL:-}
       LNBITS_INVOICE_KEY: ${LNBITS_INVOICE_KEY:-}
@@ -58,9 +62,10 @@ services:
       FREE_DOMAIN_HOURLY_LIMIT: ${FREE_DOMAIN_HOURLY_LIMIT:-3}
       FREE_RENDER_DAILY_LIMIT: ${FREE_RENDER_DAILY_LIMIT:-0}
       MAX_OPEN_INVOICES_PER_IP: ${MAX_OPEN_INVOICES_PER_IP:-3}
+      MAX_OPEN_INVOICES_PER_NETWORK: ${MAX_OPEN_INVOICES_PER_NETWORK:-8}
       MAX_INVOICES_PER_IP_PER_HOUR: ${MAX_INVOICES_PER_IP_PER_HOUR:-6}
       MAX_OPEN_INVOICES_PER_PREFIX: ${MAX_OPEN_INVOICES_PER_PREFIX:-12}
-      MAX_INVOICES_PER_PREFIX_PER_HOUR: ${MAX_INVOICES_PER_PREFIX_PER_HOUR:-30}
+      MAX_INVOICES_PER_PREFIX_PER_HOUR: ${MAX_INVOICES_PER_PREFIX_PER_HOUR:-15}
       MAX_INVOICES_GLOBAL_BURST: ${MAX_INVOICES_GLOBAL_BURST:-60}
       MAX_INVOICES_GLOBAL_PER_HOUR: ${MAX_INVOICES_GLOBAL_PER_HOUR:-120}
       INVOICE_PAYING_RESERVE_PERCENT: ${INVOICE_PAYING_RESERVE_PERCENT:-20}
@@ -70,8 +75,12 @@ services:
       PAID_DOMAIN_GLOBAL_HOURLY_LIMIT: ${PAID_DOMAIN_GLOBAL_HOURLY_LIMIT:-600}
       PAID_WEB_SEARCH_DAILY_CAP: ${PAID_WEB_SEARCH_DAILY_CAP:-500}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      INTEGRITY_ENFORCE: ${INTEGRITY_ENFORCE:-true}
+      INTEGRITY_SECRET: ${INTEGRITY_SECRET:-}
       RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-60}
       RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+      ERROR_RATE_LIMIT_REQUESTS: ${ERROR_RATE_LIMIT_REQUESTS:-20}
+      ERROR_RATE_LIMIT_WINDOW_SECONDS: ${ERROR_RATE_LIMIT_WINDOW_SECONDS:-60}
       # The API is bound only to 127.0.0.1 behind Tailscale Funnel. Only the configured
       # header is read, and only when the socket peer matches TRUSTED_PROXY_IPS
       # (loopback by default), so the renderer container cannot spoof X-Forwarded-For.
@@ -193,6 +202,53 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  renderer-egress:
+    # Controlled validating proxy: the only renderer-side service with internet egress.
+    image: l402-web-tools-api:local
+    restart: unless-stopped
+    init: true
+    command: ["python", "-m", "app.renderer_egress"]
+    environment:
+      RENDERER_EGRESS_PORT: "8888"
+      RENDERER_EGRESS_CONNECT_TIMEOUT_SECONDS: ${FETCH_CONNECT_TIMEOUT_SECONDS:-5}
+      RENDERER_EGRESS_RESOLVER_TIMEOUT_SECONDS: ${FETCH_CONNECT_TIMEOUT_SECONDS:-5}
+    expose:
+      - "8888"
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp-chrome.json
+    networks:
+      - internal_renderer
+      - renderer_egress
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8888), 2).close()"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   renderer:
     build:
       context: .
@@ -214,6 +270,8 @@ services:
       RENDER_MAX_OUTBOUND_BYTES: ${RENDER_MAX_OUTBOUND_BYTES:-262144}
       RENDER_MAX_CONCURRENCY: ${RENDER_MAX_CONCURRENCY:-2}
       RENDER_MAX_USES: ${RENDER_MAX_USES:-25}
+      RENDER_UPSTREAM_PROXY_HOST: renderer-egress
+      RENDER_UPSTREAM_PROXY_PORT: "8888"
     expose:
       - "8000"
     mem_limit: 512m
@@ -246,10 +304,9 @@ services:
       start_period: 15s
     # No volumes: /app/data, .env and wallet credentials do not exist in this container.
     # The renderer shares only internal_renderer (internal, no gateway) with the one-way
-    # renderer-gateway and has no route to l402_net where the API's public port and state live.
+    # renderer-gateway and renderer-egress proxy, and has no route to l402_net or the internet.
     networks:
       - internal_renderer
-      - renderer_egress
     logging:
       driver: json-file
       options:

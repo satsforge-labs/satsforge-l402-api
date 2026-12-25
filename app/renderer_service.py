@@ -59,12 +59,19 @@ class RendererSettings(BaseSettings):
     render_max_outbound_bytes: int = Field(default=262_144, ge=1024, le=10_000_000)
     render_max_concurrency: int = Field(default=2, ge=1, le=2)
     render_max_uses: int = Field(default=25, ge=1, le=25)
+    render_upstream_proxy_host: str = ""
+    render_upstream_proxy_port: int = Field(default=8888, ge=1, le=65535)
     user_agent: str = ""
 
     @field_validator("renderer_internal_token")
     @classmethod
     def _strip_token(cls, value: SecretStr) -> SecretStr:
         return SecretStr(value.get_secret_value().strip())
+
+    @field_validator("render_upstream_proxy_host")
+    @classmethod
+    def _strip_upstream_proxy_host(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("user_agent")
     @classmethod

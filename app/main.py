@@ -102,6 +102,7 @@ from .extraction import (
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
 from .eur import SatsEurConverter, SatsUsdConverter
+from .integrity import verify_integrity
 from .http_guards import (
     API_CSP,
     HSTS_HEADER,
@@ -236,6 +237,10 @@ def create_app(
     """Application factory. Dependencies can be injected for tests."""
     _configure_logging()
     settings = settings or Settings()
+    verify_integrity(
+        secret=settings.resolved_integrity_secret,
+        enforce=settings.integrity_enforce or not settings.demo_mode,
+    )
     notifier = alert_notifier or AlertNotifier(settings.alert_webhook_url)
     store = StateStore(
         settings.state_db_path,
@@ -255,6 +260,7 @@ def create_app(
         ),
         invoice_global_burst=settings.max_invoices_global_burst,
         invoice_global_refill_per_hour=settings.max_invoices_global_per_hour,
+        invoice_paying_reserve_fraction=settings.invoice_paying_reserve_percent / 100.0,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -964,11 +970,15 @@ def create_app(
         return _playground_response(include_body=False)
 
     @app.get(TOPUP_QR_PATH, tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
-    async def topup_qr(invoice: str) -> Response:
+    async def topup_qr(invoice: str, request: Request) -> Response:
+        normalized = invoice.strip()
         try:
-            svg = invoice_qr_svg(invoice.strip())
+            svg = invoice_qr_svg(normalized)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid BOLT-11 invoice.") from exc
+        active = await asyncio.to_thread(request.app.state.store.active_invoice_exists, normalized)
+        if not active:
+            raise HTTPException(status_code=404, detail="Unknown or inactive invoice.")
         return Response(
             content=svg,
             media_type="image/svg+xml",
@@ -989,6 +999,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            ipv6_prefix=64,
         )
         service: TopupStatusService = request.app.state.topup_status
         response.headers["Cache-Control"] = "no-store"
@@ -999,7 +1010,7 @@ def create_app(
         except TopupStatusRateLimitedError as exc:
             raise HTTPException(
                 status_code=429,
-                detail="Too many status polls from this client network. Retry later.",
+                detail="Too many status polls from this client IP address. Retry later.",
                 headers={"Retry-After": str(exc.retry_after)},
             ) from exc
         except TopupStatusUnavailableError as exc:
@@ -1384,7 +1395,10 @@ def create_app(
         ),
         response_model=DnsSslReport,
     )
-    async def dns_ssl_audit_endpoint(payload: DomainRequest, request: Request) -> DnsSslReport:
+    async def dns_ssl_audit_endpoint(
+        payload: DomainRequest, request: Request, response: Response
+    ) -> DnsSslReport:
+        response.headers["X-Content-Trust"] = "untrusted"
         report = await request.app.state.auditor.audit(payload.domain)
         return DnsSslReport.model_validate(report)
 
@@ -1528,6 +1542,8 @@ def create_app(
                 "token_kind": {"type": "string", "enum": ["single", "prepaid"]},
                 "invoice_expires_at": {"type": "string", "format": "date-time"},
                 "invoice_expires_in_seconds": {"type": "integer"},
+                "token_expires_at": {"type": "string", "format": "date-time"},
+                "token_expires_in_seconds": {"type": "integer"},
                 "prepaid_balance_sats": {"type": "integer"},
                 "demo_preimage": {"type": "string", "description": "Only present when DEMO_MODE=true."},
                 "instructions": {"type": "array", "items": {"type": "string"}},
@@ -1570,7 +1586,7 @@ def create_app(
                 ok_headers = ok_response.setdefault("headers", {})
                 ok_headers[RECEIPT_HEADER] = {
                     "description": (
-                        "Signed execution receipt for this HTTP 200 call: "
+                        "Signed execution receipt for this successful 2xx call: "
                         "<base64url(payload)>.<base64url(hmac-sha256)>. Verify free at "
                         f"POST {VERIFY_RECEIPT_PATH}."
                     ),
@@ -1606,7 +1622,7 @@ def create_app(
             a2a_ok = a2a_responses.setdefault("200", {})
             if isinstance(a2a_ok, dict):
                 a2a_ok.setdefault("headers", {})[RECEIPT_HEADER] = {
-                    "description": "Signed execution receipt for this HTTP 200 paid A2A call.",
+                    "description": "Signed execution receipt for this successful 2xx paid A2A call.",
                     "schema": {"type": "string"},
                 }
 
@@ -1670,6 +1686,8 @@ def create_app(
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
         trusted_proxy_ips=settings.trusted_proxy_ips,
+        error_limit=settings.error_rate_limit_requests,
+        error_window_seconds=settings.error_rate_limit_window_seconds,
     )
     app.add_middleware(
         SecurityHeadersMiddleware,

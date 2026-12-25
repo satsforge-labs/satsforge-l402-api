@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pymacaroons import Macaroon
+from starlette.datastructures import Headers
 from .a2a import A2A_PATHS
 from .catalog import (
     ENDPOINTS_BY_PATH,
@@ -24,6 +26,9 @@ from .middleware_helpers import (
 from .receipts import ReceiptService, build_receipt
 
 
+_IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
 class CoreMixin:
     """HTTP 402 / L402 paywall with a free tier, single-use tokens and prepaid credit.
 
@@ -32,9 +37,9 @@ class CoreMixin:
       rolling window are free. Invalid input is rejected before reservation; once accepted, the slot is committed
       before the upstream fetch so failed or hostile upstream responses still consume quota.
     - Single-use token: reserved while the request runs and marked spent only when the
-      response is HTTP 200. A failed upstream fetch leaves the token unused.
+      response is HTTP 2xx. A failed upstream fetch leaves the token unused.
     - Prepaid macaroon: the endpoint price is held during the request and deducted only
-      when the response is HTTP 200. A failed upstream fetch leaves the balance untouched.
+      when the response is HTTP 2xx. A failed upstream fetch leaves the balance untouched.
     """
 
     def __init__(
@@ -187,25 +192,29 @@ class CoreMixin:
         *,
         token_id: str | None = None,
     ) -> bool:
-        """Apply per-token domain and global search caps after reservation and before the call."""
-        return await self._check_paid_cost_guards(
-            scope, receive, send, spec, body, token_id=token_id, consume=True
-        )
-
-    async def _precheck_paid_cost_guards(
-        self,
-        scope: dict[str, Any],
-        receive: Any,
-        send: Any,
-        spec: EndpointSpec,
-        body: bytes,
-        *,
-        token_id: str | None = None,
-    ) -> bool:
-        """Check paid domain and search caps before issuing a 402 invoice."""
+        """Check paid domain and search caps without consuming before an invoice or paid call."""
         return await self._check_paid_cost_guards(
             scope, receive, send, spec, body, token_id=token_id, consume=False
         )
+
+    async def _record_paid_usage_safely(
+        self, spec: EndpointSpec, body: bytes, *, token_id: str | None
+    ) -> None:
+        """Record successful 2xx usage against paid domain and daily search limits."""
+        settings = self._service.settings
+        domain = _registrable_domain(_target_domain(spec, body))
+        try:
+            await asyncio.to_thread(
+                self._store.record_paid_usage,
+                token_id=token_id,
+                target_domain=domain,
+                domain_limit=settings.paid_per_domain_hourly_limit,
+                domain_global_limit=settings.paid_domain_global_hourly_limit,
+                search_cap=settings.paid_web_search_daily_cap,
+                is_search=spec.path == "/v1/web-search",
+            )
+        except StateStoreError as exc:
+            logger.warning("Could not record paid usage for %s: %s", spec.path, exc)
 
     async def _reject_demo_token_in_live(
         self, scope: dict[str, Any], receive: Any, send: Any, payment_id: str
@@ -322,8 +331,8 @@ class CoreMixin:
             expires_at=expires_at,
             expires_in_seconds=max(1, expires_at - now_epoch),
             kind=kind,
-            invoice_expires_at=invoice_expires_at if kind == "prepaid" else None,
-            invoice_expires_in_seconds=max(1, invoice_expires_at - now_epoch) if kind == "prepaid" else None,
+            invoice_expires_at=invoice_expires_at,
+            invoice_expires_in_seconds=max(1, invoice_expires_at - now_epoch),
             provider=str(record.get("provider") or ""),
         )
 
@@ -347,6 +356,21 @@ class CoreMixin:
         verified_token_id: str | None = None,
     ) -> None:
         settings = self._service.settings
+        raw_idem = Headers(scope=scope).get("idempotency-key")
+        idempotency_key = (raw_idem or "").strip()
+        if raw_idem is not None and (not idempotency_key or not _IDEMPOTENCY_KEY_RE.fullmatch(idempotency_key)):
+            await _send_json(
+                scope,
+                receive,
+                send,
+                400,
+                {
+                    "error": "invalid_idempotency_key",
+                    "message": "Idempotency-Key must be 1-128 letters, digits, '.', '_', ':' or '-'.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+            return
         # Invoice reuse uses the exact client IP (IPv4 /32, IPv6 /64); the store keeps
         # the /24 and /48 network buckets for quota accounting.
         client_ip = get_client_ip(
@@ -368,6 +392,7 @@ class CoreMixin:
         pending_id: str | None = None
         quota_limits = {
             "max_open": settings.max_open_invoices_per_ip,
+            "max_open_network": settings.max_open_invoices_per_network,
             "max_per_ip_hour": settings.max_invoices_per_ip_per_hour,
             "max_global_hour": settings.max_invoices_global_per_hour,
             "global_burst": settings.max_invoices_global_burst,
@@ -376,6 +401,7 @@ class CoreMixin:
             "max_prefix_per_hour": settings.max_invoices_per_prefix_per_hour,
             "paying_reserve_fraction": settings.invoice_paying_reserve_percent / 100.0,
             "token_id": token_id,
+            "idempotency_key": idempotency_key,
         }
         loop = asyncio.get_running_loop()
         wait_deadline = loop.time() + 25.0
@@ -458,6 +484,7 @@ class CoreMixin:
                             "expires_at": challenge.expires_at,
                             "invoice_expires_at": challenge.invoice_expires_at or challenge.expires_at,
                             "provider": challenge.provider,
+                            "idempotency_key": idempotency_key,
                         },
                         pending_id=pending_id,
                         **quota_limits,
@@ -524,6 +551,10 @@ class CoreMixin:
         scope["l402_auth"] = "none"
         scope["l402_context"] = f"challenge:{reason}"
         body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
+        if idempotency_key:
+            headers_idempotent = {"Idempotency-Key": idempotency_key}
+        else:
+            headers_idempotent = {}
         logger.info(
             "HTTP 402 issued: endpoint=%s price_sats=%d reason=%s reused=%s",
             spec.path,
@@ -537,6 +568,7 @@ class CoreMixin:
             "X-L402-Price-Sats": str(challenge.price_sats),
             "X-L402-Topup-Url": f"{settings.public_base_url}{TOPUP_PATH}",
         }
+        headers.update(headers_idempotent)
         if extra_headers:
             headers.update(extra_headers)
         await _send_json(scope, receive, send, 402, body, headers=headers)

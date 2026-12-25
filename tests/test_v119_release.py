@@ -553,7 +553,7 @@ def test_dependency_automation_files_are_clean_and_configured() -> None:
 
 def test_readme_badge_and_v118_docs_are_synchronized() -> None:
     badge = (
-        "[![Listed in Awesome MCP Servers](https://sagargupta.online/awesome-mcp-servers/badge.svg)]"
+        "[![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)]"
         "(https://github.com/Sagargupta16/awesome-mcp-servers)"
     )
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
