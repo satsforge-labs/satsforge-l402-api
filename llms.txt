@@ -144,7 +144,7 @@ upstream responses still consume quota.
 
 ## Discovery (free)
 
-- https://satsforge.tail55ceab.ts.net/: JSON index, or a script-free HTML landing page for browsers (no external assets or trackers).
+- https://satsforge.tail55ceab.ts.net/: JSON index for agents, or a hardened dark-mode HTML developer portal for browsers (Schema.org JSON-LD under a SHA-256 hash CSP, zero executable JavaScript, no external assets or trackers).
 - https://satsforge.tail55ceab.ts.net/llms.txt: this file.
 - https://satsforge.tail55ceab.ts.net/llms-full.txt: complete API guide with request/response examples.
 - https://satsforge.tail55ceab.ts.net/openapi.json: OpenAPI 3.1 schema with L402 security and 402 responses.
@@ -163,10 +163,10 @@ upstream responses still consume quota.
 - https://satsforge.tail55ceab.ts.net/playground: live browser test page for `/v1/extract-metadata` (5 sats) and `/v1/dns-ssl-audit` (15 sats) using the free tier; shows the Lightning invoice and a 5,000-sat `/topup` link on HTTP 402 (strict SHA-256 CSP, no external assets).
 - https://satsforge.tail55ceab.ts.net/about and https://satsforge.tail55ceab.ts.net/economics: prices, cost model and public aggregate counters.
 - https://satsforge.tail55ceab.ts.net/terms, https://satsforge.tail55ceab.ts.net/privacy and https://satsforge.tail55ceab.ts.net/legal: terms, privacy statement, fair billing and refunds.
-- https://satsforge.tail55ceab.ts.net/contact: project contact, security reporting (`/legal`, SECURITY.md) and discovery links.
+- https://satsforge.tail55ceab.ts.net/contact: project contact, security reporting (`/legal`, SECURITY.md, satsforge-labs@proton.me) and discovery links.
 - https://satsforge.tail55ceab.ts.net/sitemap.xml: XML sitemap of public pages and discovery endpoints.
 - https://satsforge.tail55ceab.ts.net/badge/sustainability.svg: live SVG badge `Self-Sustenance | X% of EUR 15.00` (also HEAD).
-- https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy and sitemap reference. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues
+- https://satsforge.tail55ceab.ts.net/robots.txt: crawler policy and sitemap reference. Contact: https://github.com/satsforge-labs/satsforge-l402-api/issues or mailto:satsforge-labs@proton.me
 
 ## Production mode and SQLite WAL
 

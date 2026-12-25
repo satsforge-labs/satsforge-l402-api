@@ -19,7 +19,6 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from pymacaroons import Macaroon
 
-from app.config import Settings
 from app.errors import (
     ContentExtractionError,
     LightningCircuitOpenError,
@@ -37,7 +36,6 @@ from app.lightning import (
     PaymentStatus,
     create_lightning_backend,
 )
-from app.main import create_app
 from app.markdown_service import extract_clean_markdown
 from app.metadata_service import extract_metadata
 from app.renderer import extract_structured_data
@@ -51,12 +49,10 @@ from test_suite import (
     FakeFetcher,
     FakeLightningBackend,
     FakeRenderer,
-    SAMPLE_ARTICLE_HTML,
     auth_headers,
     make_app,
     make_prod_settings,
     make_settings,
-    offline_converter,
     request_challenge,
 )
 

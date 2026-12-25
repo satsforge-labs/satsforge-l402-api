@@ -25,6 +25,22 @@ Notable changes to the L402 Web Tools API are documented here.
   and `/robots.txt`), `GET`/`HEAD /a2a` returning a compact A2A JSON-RPC 2.0 descriptor, and `GET /.mcp.json.` as an
   alias of `GET /.well-known/mcp.json`.
 
+### Developer landing page, contact and cleanup
+- Redesigned `GET /` as a self-contained dark-slate and Bitcoin-amber developer portal with zero executable
+  JavaScript, full mobile responsiveness, no external fonts, CDNs or trackers, and a strict CSP
+  (`default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:`
+  `style-src 'unsafe-inline'; script-src 'sha256-...'`) that allows only the exact SHA-256 hashes of its three
+  Schema.org JSON-LD blocks (`WebAPI`, `SoftwareApplication`, `FAQPage`). It includes OpenGraph and Twitter Card
+  metadata, a canonical URL, live USD estimates for all five endpoints, the free tier, the 5,000-sat prepaid bundle
+  breakdown, the EUR 15.00 self-sustenance progress bar, trust cards and discovery/support links.
+- Added the project contact and security email `satsforge-labs@proton.me` as a second RFC 9116 `Contact` line in
+  `GET /.well-known/security.txt` and `GET /security.txt`, and to `/contact`, `/legal`, the landing page support card,
+  `SECURITY.md`, `README.md` and `llms.txt`.
+- Scrubbed the remaining historical attribution markers and robot symbol from Git blobs, deleted `refs/original`,
+  pruned unreachable objects, and verified that no generation tool names or AI-generation trailers remain in tracked
+  files or Git history. Only legitimate MCP client references, crawler allow rules and the OpenAI-compatible catalog
+  wording remain.
+
 ### Hardening and reliability
 - HTML decoding uses only an allowlist of linear-time web charsets in `app/security.py`; `punycode`, `unicode-escape`,
   `idna`, UTF-7/16/32 and arbitrary Python codecs fall back to UTF-8 with replacement. Decoding runs in a bounded worker

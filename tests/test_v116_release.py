@@ -1647,7 +1647,6 @@ def test_unauthenticated_invoice_bucket_never_touches_paying_reserve(tmp_path: P
         store.close()
 
 
-
 def test_paid_input_prevalidation_covers_topup_amounts_and_mcp_error_details() -> None:
     from types import SimpleNamespace
 

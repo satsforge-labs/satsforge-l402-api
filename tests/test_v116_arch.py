@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import json
 import shutil
 import sqlite3
 import sys
@@ -21,7 +20,6 @@ import mcp_server as mcp_server_module
 import app.renderer_gateway as gateway
 import app.seccomp as seccomp_module
 from app.a2a import build_generic_error
-from app.config import Settings
 from app.dns_ssl_service import DnsSslAuditor, validate_domain
 from app.drill import manifest_path, run_recovery_drill
 from app.errors import SSRFBlockedError, UpstreamTimeoutError

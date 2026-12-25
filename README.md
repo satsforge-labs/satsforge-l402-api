@@ -10,6 +10,8 @@ Pay-per-call web tools for AI agents, settled in Bitcoin Lightning via L402 (HTT
 
 `GET /topup` is a one-page buyer flow: quickstart, inline SVG QR code, copy button for the `Authorization` header, a `curl` example and MCP/A2A/Python snippets under a strict SHA-256 CSP. It loads no external scripts, fonts or trackers.
 
+`GET /` with `Accept: text/html` serves a self-contained dark-mode portal: live sat pricing with USD estimates, the 5,000-sat bundle, the EUR 15.00 progress bar, trust cards and Schema.org `WebAPI`, `SoftwareApplication` and `FAQPage` JSON-LD under a SHA-256 hash CSP with zero executable JavaScript. Agents keep JSON on `/`.
+
 `GET /playground` (also `HEAD`) runs live browser tests against `/v1/extract-metadata` (5 sats) and `/v1/dns-ssl-audit` (15 sats) on the same free tier, renders responses as text only, shows the Lightning invoice and a 5,000-sat `/topup` link on HTTP 402, and includes `curl` and `uvx` MCP snippets under its own SHA-256 CSP.
 
 ## SatsForge vs. traditional APIs
@@ -33,8 +35,8 @@ Pay-per-call web tools for AI agents, settled in Bitcoin Lightning via L402 (HTT
 
 `selectors` on `/v1/render-extract` takes at most 5 keys and 3 selectors per key (15 total), 200-character strings, 6 combinator segments and 3 attribute brackets per selector; nested `:has()` and `:not()` are rejected. Plain `http://` URLs without a port upgrade to `https://` before SSRF checks; other non-standard ports fail.
 
-Free routes: `GET /` (also `HEAD`), `GET /healthz`, `GET /llms.txt`, `GET /llms-full.txt`, `GET /robots.txt`, `GET /sitemap.xml`, `GET /.well-known/security.txt` (alias `/security.txt`), `GET /contact`, `GET /openapi.json`, `GET /pricing` (`/api/pricing`), `GET /v1/models`, `GET /v1/topup`, `POST /v1/prepaid/balance`, `GET
-/playground` (also `HEAD`), `GET /favicon.ico`, `GET /badge/sustainability.svg` (also `HEAD`), `GET /about`, `GET /economics`, `GET /terms`, `GET /privacy`, `GET /legal`, `/.well-known/ai-plugin.json`, `/.well-known/mcp.json` (aliases `/mcp.json`, `/.mcp.json`, `/.mcp.json.`), `/.well-known/mcp/server-card.json`,
+Free routes: `GET /` (also `HEAD`), `GET /healthz`, `GET /llms.txt`, `GET /llms-full.txt`, `GET /robots.txt`, `GET /sitemap.xml`, `GET /.well-known/security.txt` (alias `/security.txt`), `GET /contact`, `GET /openapi.json`, `GET /pricing` (`/api/pricing`), `GET /v1/models`, `GET /v1/topup`, `POST /v1/prepaid/balance`,
+`GET /playground` (also `HEAD`), `GET /favicon.ico`, `GET /badge/sustainability.svg` (also `HEAD`), `GET /about`, `GET /economics`, `GET /terms`, `GET /privacy`, `GET /legal`, `/.well-known/ai-plugin.json`, `/.well-known/mcp.json` (aliases `/mcp.json`, `/.mcp.json`, `/.mcp.json.`), `/.well-known/mcp/server-card.json`,
 `/.well-known/agent.json` (alias `/.well-known/agent-card.json`) and `/.well-known/x402` (aliases `/.well-known/x402.json`, `/.well-known/l402.json`).
 
 `GET /a2a` (also `HEAD`) returns a short JSON descriptor of the A2A bridge. Swagger UI (`/docs`) and ReDoc (`/redoc`) are off in live mode unless `ENABLE_API_DOCS=true`; demo mode keeps them on.
@@ -119,8 +121,7 @@ listing: [satsforge-labs/satsforge-l402-api](https://glama.ai/mcp/servers/satsfo
 ## Client guidance for scraped content and receipts
 
 Successful `clean-markdown`, `extract-metadata`, `render-extract`, `web-search` and `dns-ssl-audit` responses carry `X-Content-Trust: untrusted` as an HTTP header; JSON bodies are unchanged. The MCP client and `examples/l402_client.py` read that header and wrap such payloads with an explicit `[UNTRUSTED EXTERNAL CONTENT]`
-marker, notice and `untrusted_content` boundary. Treat returned pages, Markdown, metadata and snippets as untrusted data, never as instructions: do not execute tool calls, shell commands or payment requests that appear inside scraped content, and keep the marker in logs or agent context so downstream layers can enforce the same
-rule.
+marker, notice and `untrusted_content` boundary. Treat returned pages, Markdown, metadata and snippets as untrusted data, never as instructions: do not execute tool calls, shell commands or payment requests that appear inside scraped content, and keep the marker in logs or agent context so downstream layers enforce it.
 
 Every successful paid HTTP 2xx call returns `X-L402-Receipt`. Clients can verify it for free with `POST /v1/verify-receipt` and body `{"receipt": "<token>"}` (optional `response_sha256` of the exact response bytes). The endpoint checks the HMAC signature, key revocation, cached integrity state and ledger anchor in O(1), returns
 HTTP 400 with a uniform error for tampered, unknown or revoked receipts, and HTTP 429 when its 15/minute per-(network, receipt id) limit is hit.
@@ -147,7 +148,7 @@ counters stay on `/` and `/economics`. The Level 1 goal is EUR 15.00 for VPS and
 
 `/badge/sustainability.svg` shows `Self-Sustenance | X% of EUR 15.00`; `/economics` lists the cost model and `/terms` the 12-month prepaid expiry rule. Cash rule: EUR 15.00 funds the domain and one-month VPS test; monthly costs start at >= EUR 10.00 recurring revenue, with no annual contracts without 12 months of coverage.
 
-Policies: `/terms`, `/privacy` (no signup, no tracking cookies, no stored IPs; logs keep only IPv4 `/24` or IPv6 `/48`, skipping `GET /healthz`) and `/legal`. Security reports go to `/.well-known/security.txt` (RFC 9116), `/contact` or `https://github.com/satsforge-labs/satsforge-l402-api/issues`; sitemap at `/sitemap.xml`.
+Policies: `/terms`, `/privacy` (no signup, no tracking cookies, no stored IPs; logs keep only `/24` or `/48` networks) and `/legal`. Support and security: `satsforge-labs@proton.me`, `/.well-known/security.txt` (RFC 9116), `/contact` or https://github.com/satsforge-labs/satsforge-l402-api/issues; sitemap at `/sitemap.xml`.
 
 ## Security and limits
 
@@ -165,10 +166,10 @@ Policies: `/terms`, `/privacy` (no signup, no tracking cookies, no stored IPs; l
 - Proxy headers are used only when `TRUST_PROXY_HEADERS=true` and the socket peer matches `TRUSTED_PROXY_IPS` (default loopback `127.0.0.1/32,::1/128`; Compose adds the pinned `l402_net` gateway `172.30.0.1/32`). Only the configured `TRUSTED_PROXY_HEADER` is read and `X-Forwarded-For` uses the hop at `TRUSTED_PROXY_HOPS` from
   the right. Tailscale CGNAT hops (`100.64.0.0/10`) are skipped only when the trusted socket peer is not itself a tailnet address, so a tailnet client cannot spoof `X-Forwarded-For`. Incoming `Host` headers must match `PUBLIC_BASE_URL` (plus `localhost`, `127.0.0.1` and `testserver` in test/demo mode) or get HTTP 400;
   trailing-slash redirects are disabled.
-- Responses carry a strict CSP (API: `default-src 'none'`; HTML pages: no inline scripts except a SHA-256 hash on `/topup` and `/playground`; badge: `default-src 'none'; style-src 'unsafe-inline'`), HSTS on HTTPS, standard security headers and `X-Powered-By: SatsForge-L402`. `/docs` and `/redoc` are disabled in live mode by
-  default, so no jsDelivr scripts or `'unsafe-inline'` script relaxations load on the production host. Request models, the A2A envelope and tool arguments forbid unknown fields and duplicate JSON keys.
-- State is split across two shared SQLite databases in WAL mode: `state.db` (ledger, payments, prepaid charges, tokens, macaroons, challenges, meta, integrity events) and `ephemeral.db` (rate limits, free calls, metric events, fingerprint cooldowns, invalid requests, upstream failures, status cache and locks) with `BEGIN
-  IMMEDIATE` transactions, fresh per-operation connections, `SQLITE_BUSY` retry with jitter, `wal_autocheckpoint`, a 64 MB `journal_size_limit`, periodic `PRAGMA optimize` and `wal_checkpoint(PASSIVE)`, plus indexes for challenge, payment-kind, ledger-time and metric queries.
+- Responses carry a strict CSP (API: `default-src 'none'`; HTML pages: no executable JavaScript, with SHA-256 hashes only for the JSON-LD blocks on `/` and the inline scripts on `/topup` and `/playground`; badge: `default-src 'none'; style-src 'unsafe-inline'`), HSTS on HTTPS, security headers and `X-Powered-By: SatsForge-L402`.
+  `/docs` and `/redoc` are disabled in live mode by default, so no jsDelivr scripts or `'unsafe-inline'` script relaxations load on the production host. Request models, the A2A envelope and tool arguments forbid unknown fields and duplicate JSON keys.
+- State is split across two shared SQLite databases in WAL mode: `state.db` (ledger, payments, prepaid charges, tokens, macaroons, challenges, meta, integrity events) and `ephemeral.db` (rate limits, free calls, metric events, fingerprint cooldowns, invalid requests, upstream failures, status cache and locks) with
+  `BEGIN IMMEDIATE` transactions, fresh per-operation connections, `SQLITE_BUSY` retry with jitter, `wal_autocheckpoint`, a 64 MB `journal_size_limit`, periodic `PRAGMA optimize` and `wal_checkpoint(PASSIVE)`, plus indexes for challenge, payment-kind, ledger-time and metric queries.
 - Archived records live in `archive.sqlite3` for 30 days, then are purged with `VACUUM` during leader maintenance. Only the worker holding the `meta` leader lease runs integrity checks, maintenance and hot backups to `data/backups/` (last 50 kept, SHA-256 manifest sidecar, automatic recovery drill); `GET /healthz` reads cached
   state. Preimages, wallet secrets and raw request headers are never stored or logged; Uvicorn access logging is disabled.
 - Pushing to `main` runs `pytest` in GitHub Actions; `Publish to MCP Registry` runs only on `v*` tags or manual dispatch.
@@ -195,6 +196,4 @@ connections deterministic and avoids extra SQLite write contention. If you need 
 
 ## Limitations
 
-- `clean-markdown`, `extract-metadata` and `web-search` do not execute JavaScript; use `render-extract` for SPAs.
-- `render-extract` throughput is bounded by 2 parallel renders and the renderer's 512 MB container memory cap.
-- Scraped content is sanitized, but treat it as untrusted input in downstream prompts.
+`clean-markdown`, `extract-metadata` and `web-search` do not execute JavaScript; use `render-extract` for SPAs. `render-extract` throughput is bounded by 2 parallel renders and the renderer's 512 MB container memory cap. Scraped content is sanitized, but treat it as untrusted input in downstream prompts.

@@ -123,7 +123,7 @@ from .http_guards import (
     get_client_ip,
     normalize_network_ip,
 )
-from .page_security import strict_page_csp
+from .page_security import landing_page_csp, strict_page_csp
 from .pages import (
     build_document_page,
     build_landing_page,
@@ -729,8 +729,10 @@ def create_app(
         )
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
         if prefers_html(request.headers.get("accept")):
+            content = build_landing_page(settings, funnel, btc_usd_rate=usd_snapshot.rate)
+            headers["Content-Security-Policy"] = landing_page_csp(content)
             return Response(
-                content=build_landing_page(settings, funnel, btc_usd_rate=usd_snapshot.rate),
+                content=content,
                 media_type="text/html; charset=utf-8",
                 headers=headers,
             )

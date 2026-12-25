@@ -10,7 +10,6 @@ import asyncio
 import copy
 import gzip
 import importlib.util
-import io
 import sys
 import urllib.error
 import urllib.parse
@@ -51,7 +50,6 @@ from app.catalog import (
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
-    format_topup_value,
     topup_hero_bundle,
 )
 from app.config import Settings
@@ -76,7 +74,6 @@ from app.errors import (
     LightningTimeoutError,
     RenderError,
     RenderUnavailableError,
-    SearchError,
     SSRFBlockedError,
     StateStoreError,
     TooManyRedirectsError,
@@ -126,8 +123,6 @@ from app.security import (
     is_ip_blocked,
     parse_and_validate_url,
 )
-
-from bs4 import BeautifulSoup
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 PUBLIC_BASE = "https://api.example.test"
@@ -5515,7 +5510,6 @@ def test_readme_is_english_and_lists_all_features(tmp_path: Path) -> None:
         assert needle in readme, needle
     for dutch in ("Voorbeeld", "Abonnement", "Betaalverzoek", "Installatie", "Beveiliging", "Overzicht"):
         assert dutch not in readme, dutch
-
 
 
 def test_discovery_and_error_messages_are_english(tmp_path: Path) -> None:

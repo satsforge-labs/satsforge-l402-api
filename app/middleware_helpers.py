@@ -6,7 +6,6 @@ Billing finalization (settle on HTTP 2xx, release otherwise) lives in ``app.bill
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import ipaddress
 import json
@@ -16,62 +15,30 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
-from pymacaroons import Macaroon
-from starlette.datastructures import Headers
 
-from .a2a import (
-    A2A_PATHS,
-    A2AEndpointBridge,
-    A2ARequestError,
-    A2AResponseBridge,
-    parse_a2a_request,
-    send_jsonrpc_response,
-)
-from .billing import BillingState, build_billing_send_wrapper
 from .catalog import (
-    ENDPOINTS_BY_PATH,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
     TOPUP_AMOUNTS,
     TOPUP_PATH,
-    TOPUP_SPEC,
     EndpointSpec,
     build_quick_topup,
     topup_hero_bundle,
 )
 from .config import Settings
 from .discovery import _discovery_links
-from .errors import AppError, LightningError, StateStoreError
-from .eur import SatsEurConverter
-from .http_guards import (
-    SECURITY_HEADERS,
-    BodySizeLimitMiddleware,
-    RateLimitMiddleware,
-    SecurityHeadersMiddleware,
-    _send_json,
-    encode_json_response,
-    get_client_ip,
-    l402_failure_token_id,
-)
-from .receipts import (
-    RECEIPT_HEADER,
-    ReceiptService,
-    build_receipt,
-    normalized_request_target,
-    receipt_store_fields,
-)
-from .l402 import L402Service, ParsedToken, PaymentChallenge, build_www_authenticate
-from .lightning import FallbackLightningBackend
-from .models import TopupRequest
+from .errors import AppError
+from .l402 import PaymentChallenge
+from .receipts import normalized_request_target
 from .request_validation import (
     DuplicateJSONKeyError,
     prevalidate_paid_request,
     reject_duplicate_json_keys,
     validation_error_payload,
 )
-from .state_store import StateStore
 
 logger = logging.getLogger("app.api")
+
 
 def _iso_epoch(epoch_seconds: int) -> str:
     return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")

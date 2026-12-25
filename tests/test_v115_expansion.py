@@ -29,7 +29,6 @@ from app.alerts import AlertNotifier
 from app.badge import BADGE_CSP, build_sustainability_svg, sustainability_progress_pct
 from app.config import Settings
 from app.errors import (
-    AppError,
     ExtractionResourceError,
     RenderBusyError,
     RenderError,
@@ -59,7 +58,6 @@ from test_suite import (
     PUBLIC_BASE,
     FakeAuditor,
     FakeFetcher,
-    FakeLightningBackend,
     FakePlaywrightHarness,
     FakeRenderer,
     auth_headers,

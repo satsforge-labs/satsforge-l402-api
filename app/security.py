@@ -37,7 +37,6 @@ from .errors import (
     AppError,
     FetchError,
     HostResolutionError,
-    InvalidURLError,
     SSRFBlockedError,
     TooManyRedirectsError,
     UnsupportedContentTypeError,
@@ -47,15 +46,9 @@ from .errors import (
 
 from .offload import make_executor, run_bounded
 from .input_policy import (
-    ALLOWED_SCHEMES_PORTS,
-    BLOCKED_HOSTNAMES,
-    BLOCKED_SUFFIXES,
-    NAT64_LOCAL_USE_NETWORK,
-    NAT64_WELL_KNOWN_NETWORK,
     TargetURL as UrlTarget,
     _is_blocked_ip,
     _to_ascii_hostname,
-    is_blocked_ip,
     is_ip_blocked,
     validate_url_target,
 )

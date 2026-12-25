@@ -23,12 +23,16 @@ class EndpointSpec:
     kind: str = "single"  # "single" = one endpoint and one price; "prepaid" = top-up credit
 
 
-# Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
-# generated FastAPI schema and the catalog schema served to agents cannot drift apart.
+CONTACT_EMAIL = "satsforge-labs@proton.me"
+CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
+CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
+REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 RENDERER_RENDER_PATH = "/internal/render"
 
+# Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
+# generated FastAPI schema and the catalog schema served to agents cannot drift apart.
 MAX_SELECTOR_KEYS = 5
 MAX_SELECTORS_PER_KEY = 3
 RENDER_SELECTORS_SCHEMA: dict[str, Any] = {

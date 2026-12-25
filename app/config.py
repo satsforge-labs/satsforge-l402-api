@@ -453,8 +453,3 @@ class Settings(BaseSettings):
     def resolved_brave_api_key(self) -> str:
         """Return the configured Brave key from BRAVE_SEARCH_API_KEY or BRAVE_API_KEY."""
         return self.brave_search_api_key.get_secret_value().strip() or self.brave_api_key.get_secret_value().strip()
-
-
-def load_settings() -> Settings:
-    """Create settings from the current environment and .env file."""
-    return Settings()

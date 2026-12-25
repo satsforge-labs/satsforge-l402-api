@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 
 import app.cli as cli
 from app.catalog import ENDPOINTS, TOPUP_AMOUNTS, topup_value_breakdown
@@ -25,14 +25,13 @@ from app.markdown_service import _clean_document
 from app.models import CleanMarkdownResponse, DnsSslReport, RenderExtractRequest, _validate_css_selector
 from app.pages import build_landing_page
 from app.renderer import _BROWSER_LOCKDOWN_SCRIPT
-from app.search_service import MAX_SNIPPET_LENGTH, MAX_TITLE_LENGTH, SearchHit, _append_hit, parse_html_results
+from app.search_service import MAX_SNIPPET_LENGTH, MAX_TITLE_LENGTH, SearchHit, _append_hit
 from app.search_service import WebSearchService
 from app.security import is_ip_blocked
 from app.state_store import StateStore
 from test_suite import (
     DDG_LITE_HTML,
     PUBLIC_BASE,
-    TEST_PREIMAGE,
     FakeAuditor,
     FakeDnsClient,
     FakeFetcher,
@@ -613,9 +612,10 @@ def test_item11_root_json_html_landing_csp_and_agents_docs(tmp_path: Path) -> No
     assert html_response.headers["content-type"].startswith("text/html")
     csp = html_response.headers["content-security-policy"]
     assert csp.startswith("default-src 'none'")
-    assert "script-src 'self'" in csp and "connect-src 'self'" in csp
+    assert "script-src 'self'" not in csp and "connect-src 'self'" not in csp
     html_body = html_response.text
-    assert "<script" not in html_body.lower()
+    script_blocks = re.findall(r'<script type="application/ld\+json">(.*?)</script>', html_body, re.DOTALL)
+    assert script_blocks and html_body.lower().count("<script") == len(script_blocks)
     assert "onclick=" not in html_body.lower() and "onload=" not in html_body.lower()
     for needle in ("https://fonts.", "https://cdn.", "google-analytics", "googletagmanager", "facebook.net", "//cdn", "<img", "<iframe"):
         assert needle not in html_body

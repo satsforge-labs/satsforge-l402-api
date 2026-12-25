@@ -8,12 +8,10 @@ import copy
 import hashlib
 import json
 import multiprocessing
-import os
 import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -38,7 +36,6 @@ from app.drill import (
     manifest_path,
     run_recovery_drill,
     verify_backup_manifest,
-    write_backup_manifest,
 )
 from app.errors import LightningError, RenderBusyError, RenderUnavailableError, StateStoreError
 from app.http_guards import RateLimitResult
@@ -48,7 +45,6 @@ from app.ledger import (
     HMAC_MAC_META_KEY,
     HMAC_START_META_KEY,
     compute_legacy_row_hash,
-    compute_row_hash,
     derive_ledger_key,
     hmac_start_mac,
     sign_ledger_revision_legacy,
@@ -81,10 +77,8 @@ from app.state_store import (
 from app.topup_status import (
     TOPUP_STATUS_CIRCUIT_COOLDOWN_SECONDS,
     TOPUP_STATUS_NEGATIVE_TTL_SECONDS,
-    TopupStatusRateLimitedError,
     TopupStatusService,
     TopupStatusUnavailableError,
-    UnknownPaymentHashError,
 )
 from test_suite import (
     TEST_PREIMAGE,

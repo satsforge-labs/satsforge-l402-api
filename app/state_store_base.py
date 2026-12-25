@@ -25,50 +25,15 @@ payment hashes (public invoice data), amounts, endpoints and timestamps are stor
 
 from __future__ import annotations
 
-import hmac
-import json
 import logging
-import math
-import random
-import sqlite3
-import threading
-import time
-import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable, Iterator, TypeVar
+from typing import Any, TypeVar
 
-from .accounting import build_revenue_digest, compute_accounting, goal_progress
 from .catalog import ENDPOINTS, TOPUP_PATH
-from .drill import manifest_path, write_backup_manifest
-from .errors import StateStoreError
-from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, SATS_PER_BTC, sats_to_eur
-from .http_guards import RateLimitResult, normalize_network_ip, normalize_prefix_ip, normalize_reuse_ip
 from .ledger import (
-    GENESIS_HASH,
-    HMAC_MAC_META_KEY,
-    HMAC_START_META_KEY,
     INTEGRITY_TRIGGER_ACTIONS,
     INTEGRITY_TRIGGER_TABLES,
-    REVISION_META_KEY,
-    AuditResult,
-    compute_dataset_mac,
-    compute_row_hash,
-    create_integrity_triggers,
-    derive_ledger_key,
-    drop_integrity_triggers,
-    hmac_start_mac,
     integrity_trigger_sql,
-    ledger_revision_key_id,
-    linked_row_matches,
-    parse_revision_row,
-    resolve_ledger_material,
-    revision_valid_for_key,
-    sign_ledger_revision,
-    verify_chain_in_connection,
-    verify_database_snapshot,
 )
 
 logger = logging.getLogger("app.revenue")
@@ -386,8 +351,6 @@ _EPHEMERAL_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-# Legacy alias for tests/tools that inspect the state schema statements.
-_SCHEMA_STATEMENTS = _STATE_SCHEMA_STATEMENTS
 _EPHEMERAL_TABLE_NAMES = frozenset(
     {
         "free_calls",
@@ -401,7 +364,6 @@ _EPHEMERAL_TABLE_NAMES = frozenset(
         "topup_locks",
     }
 )
-
 
 
 # ---------------------------------------------------------------------------

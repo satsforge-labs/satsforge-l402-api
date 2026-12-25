@@ -10,11 +10,15 @@ from xml.sax.saxutils import escape as xml_escape
 
 from .a2a import A2A_MESSAGE_SEND_PATH, A2A_METHODS, A2A_PATH
 from .catalog import (
+    CONTACT_EMAIL,
+    CONTACT_MAILTO,
+    CONTACT_URL,
     ENDPOINTS,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
+    REPOSITORY_URL,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
     TOPUP_PAGE_PATH,
@@ -70,8 +74,6 @@ PRIVACY_PATH = "/privacy"
 LEGAL_PATH = "/legal"
 CONTACT_PATH = "/contact"
 SITEMAP_PATH = "/sitemap.xml"
-CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
-REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 SECURITY_MD_URL = f"{REPOSITORY_URL}/blob/main/SECURITY.md"
 GLAMA_URL = "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api"
 SITEMAP_PATHS: tuple[str, ...] = (
@@ -324,7 +326,7 @@ def openapi_description(settings: Settings) -> str:
         "## Discovery\n"
         f"- {base}/llms.txt: compact instructions for LLMs and agents.\n"
         f"- {base}/llms-full.txt: complete API guide with request/response examples.\n"
-        f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents.\n"
+        f"- {base}/robots.txt: crawler policy welcoming AI crawlers and agents (security contact: {CONTACT_EMAIL}).\n"
         f"- {base}/openapi.json: this OpenAPI 3.1 schema (operation extensions `x-price-sats`).\n"
         f"- {base}/.well-known/ai-plugin.json: AI plugin manifest.\n"
         f"- {base}/.well-known/mcp.json, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}: MCP server and tool manifest.\n"
@@ -406,8 +408,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
         f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
         f"- [{base}{PRIVACY_PATH}]({base}{PRIVACY_PATH}): privacy statement (zero-signup, no tracking cookies, no permanent IP storage).",
-        f"- [{base}{LEGAL_PATH}]({base}{LEGAL_PATH}): fair-billing and refund policy. Contact: {CONTACT_URL}",
-        f"- [{base}{CONTACT_PATH}]({base}{CONTACT_PATH}): project contact, security reporting and discovery links.",
+        f"- [{base}{LEGAL_PATH}]({base}{LEGAL_PATH}): fair-billing and refund policy. Contact: {CONTACT_URL} or {CONTACT_EMAIL}.",
+        f"- [{base}{CONTACT_PATH}]({base}{CONTACT_PATH}): project contact, security reporting and discovery links (email {CONTACT_EMAIL}).",
         f"- [{base}{SITEMAP_PATH}]({base}{SITEMAP_PATH}): XML sitemap of public pages and discovery endpoints.",
         f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
@@ -831,6 +833,7 @@ def build_security_txt(settings: Settings) -> str:
     expires = (datetime.now(timezone.utc) + timedelta(days=180)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return (
         f"Contact: {CONTACT_URL}\n"
+        f"Contact: {CONTACT_MAILTO}\n"
         f"Expires: {expires}\n"
         "Preferred-Languages: en, nl\n"
         f"Canonical: {base}{SECURITY_TXT_PATH}\n"
@@ -940,11 +943,15 @@ def build_contact(settings: Settings) -> dict[str, Any]:
         "version": settings.api_version,
         "base_url": base,
         "contact": CONTACT_URL,
+        "email": CONTACT_EMAIL,
         "issues": CONTACT_URL,
         "repository": REPOSITORY_URL,
         "security": f"{base}{LEGAL_PATH}",
         "security_policy": SECURITY_MD_URL,
         "security_reporting": {
+            "email": CONTACT_EMAIL,
+            "mailto": CONTACT_MAILTO,
+            "issues": CONTACT_URL,
             "legal": f"{base}{LEGAL_PATH}",
             "security_md": SECURITY_MD_URL,
             "note": (
@@ -1736,6 +1743,7 @@ def build_legal(settings: Settings) -> dict[str, Any]:
         "effective_date": EFFECTIVE_DATE,
         "base_url": base,
         "contact": CONTACT_URL,
+        "contact_email": CONTACT_EMAIL,
         "policy": [
             {
                 "heading": "Pay only for successful calls",
@@ -1769,7 +1777,7 @@ def build_legal(settings: Settings) -> dict[str, Any]:
                 "text": (
                     "Lightning payments are final. If a paid call fails after your token or balance was charged, "
                     "or you were charged twice for the same request, open an issue with the payment hash and "
-                    f"request details at {CONTACT_URL}. Valid claims are refunded in sats via Lightning or "
+                    f"request details at {CONTACT_URL} or email {CONTACT_EMAIL}. Valid claims are refunded in sats via Lightning or "
                     "credited to the prepaid balance."
                 ),
             },

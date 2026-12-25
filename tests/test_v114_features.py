@@ -27,7 +27,6 @@ from app.state_store import StateStore
 from mcp_server import L402Client
 from test_suite import (
     PUBLIC_BASE,
-    TEST_PREIMAGE,
     TEST_SECRET,
     FakeAuditor,
     FakeFetcher,
@@ -35,7 +34,6 @@ from test_suite import (
     FakeRenderer,
     auth_headers,
     make_app,
-    make_free_settings,
     make_settings,
     request_challenge,
 )

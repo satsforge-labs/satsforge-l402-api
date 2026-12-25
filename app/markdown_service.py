@@ -154,7 +154,6 @@ _BOILERPLATE_PREFIXES = (
     "widget-",
     "hidden-",
 )
-_SAFE_LINK_SCHEMES = ("http://", "https://", "mailto:", "tel:", "ftp://")
 _LINK_URL_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _BARE_URL_RE = re.compile(r"https?://\S+")
 _WORD_RE = re.compile(r"\b[\w'-]+\b", re.UNICODE)

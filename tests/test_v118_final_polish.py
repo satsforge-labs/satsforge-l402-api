@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,9 +18,10 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from app.catalog import ENDPOINTS_BY_PATH
+from app.catalog import ENDPOINTS, ENDPOINTS_BY_PATH, MCP_UVX_COMMAND
 from app.config import _validate_secret_value
-from app.discovery import CONTACT_URL, build_llms_txt
+from app.discovery import CONTACT_EMAIL, CONTACT_URL, build_llms_txt
+from app.pages import build_landing_page
 from app.http_guards import get_client_ip
 from app.l402 import L402Service, derive_macaroon_key
 from app.middleware_helpers import _request_fingerprint
@@ -346,8 +349,10 @@ def test_security_txt_a2a_descriptor_and_mcp_dot_alias(tmp_path: Path) -> None:
             response = client.get(path)
             assert response.status_code == 200
             assert response.headers["content-type"] == "text/plain; charset=utf-8"
-            lines = dict(line.split(": ", 1) for line in response.text.strip().splitlines())
-            assert lines["Contact"] == CONTACT_URL
+            raw_lines = response.text.strip().splitlines()
+            contacts = [line.split(": ", 1)[1] for line in raw_lines if line.startswith("Contact: ")]
+            assert contacts == [CONTACT_URL, f"mailto:{CONTACT_EMAIL}"]
+            lines = dict(line.split(": ", 1) for line in raw_lines if not line.startswith("Contact: "))
             assert lines["Policy"] == f"{PUBLIC_BASE}/legal"
             assert lines["Preferred-Languages"] == "en, nl"
             assert lines["Canonical"] == f"{PUBLIC_BASE}/.well-known/security.txt"
@@ -396,3 +401,180 @@ def test_docs_have_no_ai_footprint_and_discovery_lists_security_txt() -> None:
     assert 160 <= len(readme.splitlines()) <= 200
     settings = make_settings(Path("data/test-final-polish"))
     assert "/a2a" in build_llms_txt(settings)
+
+
+def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, revenue_goal_eur=15.0)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        response = client.get("/", headers={"Accept": "text/html"})
+        head = client.head("/", headers={"Accept": "text/html"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert head.status_code == 200 and head.content == b""
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "camera=()" in response.headers["permissions-policy"]
+    assert response.headers["strict-transport-security"].startswith("max-age=")
+
+    body = response.text
+    csp = response.headers["content-security-policy"]
+    assert csp.startswith(
+        "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+        "img-src 'self' data:; style-src 'unsafe-inline'; script-src "
+    )
+    script_src = csp.split("script-src ", 1)[1]
+    assert "'self'" not in script_src and "'unsafe-inline'" not in script_src
+
+    scripts = re.findall(r"<script([^>]*)>(.*?)</script>", body, re.DOTALL | re.IGNORECASE)
+    assert len(scripts) == 3
+    for attrs, payload in scripts:
+        assert attrs.strip().lower() == 'type="application/ld+json"'
+        assert "</" not in payload
+    assert body.lower().count("<script") == len(scripts)
+    assert body.lower().count("</script>") == len(scripts)
+    assert re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE) is None
+    assert "javascript:" not in body.lower()
+    assert "<iframe" not in body.lower() and "<embed" not in body.lower() and "<object" not in body.lower()
+    assert "<img" not in body.lower() and "<form" not in body.lower()
+    link_tags = re.findall(r"<link\b[^>]*>", body, re.IGNORECASE)
+    assert link_tags == [f'<link rel="canonical" href="{PUBLIC_BASE}/">']
+    assert "<base" not in body.lower()
+    assert "src=" not in body.lower()
+    assert "url(http" not in body.lower() and "@import" not in body.lower() and "<style>" in body.lower()
+    for href in re.findall(r'href="([^"]+)"', body):
+        assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}")), href
+
+    payloads = [payload for _attrs, payload in scripts]
+    parsed = [json.loads(payload) for payload in payloads]
+    assert [doc["@type"] for doc in parsed] == ["WebAPI", "SoftwareApplication", "FAQPage"]
+    web_api, application, faq = parsed
+    assert all(doc["@context"] == "https://schema.org" for doc in parsed)
+    for doc in (web_api, application):
+        assert doc["priceRange"] == "5-35 sat"
+        assert doc["offers"]["lowPrice"] == "5" and doc["offers"]["highPrice"] == "35"
+        assert doc["contactPoint"]["email"] == CONTACT_EMAIL
+        assert "zero-KYC" in doc["description"]
+    assert "prepaid bundles from 100 to 5,000 sats" in application["description"]
+    assert CONTACT_EMAIL in json.dumps(parsed)
+    questions = faq["mainEntity"]
+    assert len(questions) >= 4
+    assert all(
+        question["@type"] == "Question" and question["acceptedAnswer"]["@type"] == "Answer"
+        for question in questions
+    )
+    faq_text = json.dumps(faq).lower()
+    for needle in ("l402", "free tier", "mcp", "prepaid"):
+        assert needle in faq_text
+    expected_hashes = [
+        "'sha256-" + base64.b64encode(hashlib.sha256(payload.encode("utf-8")).digest()).decode("ascii") + "'"
+        for payload in payloads
+    ]
+    assert script_src.strip() == " ".join(expected_hashes)
+
+    assert f'<link rel="canonical" href="{PUBLIC_BASE}/">' in body
+    for meta in (
+        '<meta property="og:title"',
+        '<meta property="og:description"',
+        '<meta property="og:url"',
+        '<meta property="og:type" content="website">',
+        '<meta name="twitter:card"',
+        '<meta name="twitter:title"',
+        '<meta name="twitter:description"',
+    ):
+        assert meta in body
+    assert f'<meta property="og:url" content="{PUBLIC_BASE}/">' in body
+    assert "LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC" in body
+    assert f'href="{PUBLIC_BASE}/topup">Get 5,000 Sats Credit</a>' in body
+    assert f'href="{PUBLIC_BASE}/playground">Try Live Playground</a>' in body
+    assert MCP_UVX_COMMAND in body
+    for spec in ENDPOINTS:
+        assert spec.path in body and f"{spec.price_sats} sats" in body
+    assert "$0.0040" in body and "$0.0080" in body and "$4.00" in body
+    free_hours = round(settings.free_tier_window_seconds / 3600)
+    assert f"{settings.free_calls_per_window} free light calls / {free_hours}h" in body
+    assert "5,000-sat" in body and "1,000 metadata" in body and "142 JS-renders" in body
+    assert 'role="progressbar"' in body and "EUR 15.00" in body and "0.0% complete" in body
+    for card in (
+        "Sandboxed Chromium",
+        "SSRF DNS Pinning",
+        "HMAC Hash-Chained Ledger",
+        "Runtime Integrity Guard",
+    ):
+        assert card in body
+    assert "Startup in live mode or with <code>INTEGRITY_ENFORCE=true</code>" in body
+    for path in (
+        "/llms.txt",
+        "/openapi.json",
+        "/.well-known/agent-card.json",
+        "/.well-known/security.txt",
+        "/economics",
+        "/legal",
+    ):
+        assert f'href="{PUBLIC_BASE}{path}"' in body
+    assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
+    assert "color-scheme: dark" in body and "--amber: #f7931a" in body
+    assert "background:" in body and "grid-template-columns" in body
+
+
+def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:
+    hostile_base = "https://api.example.test</script><script>alert(1)</script>"
+    settings = SimpleNamespace(
+        app_name="Test </title><script>alert(2)</script>",
+        public_base_url=hostile_base,
+        fallback_btc_eur_rate=75_000.0,
+        fallback_btc_usd_rate=80_000.0,
+        revenue_goal_eur=15.0,
+        free_calls_per_window=5,
+        free_tier_window_seconds=86_400,
+    )
+    page = build_landing_page(settings, None)
+    assert "</script><script>alert(1)" not in page
+    assert "<script>alert(2)" not in page
+    assert "&lt;/script&gt;" in page
+    assert "<script>" not in page
+    scripts = re.findall(r"<script([^>]*)>(.*?)</script>", page, re.DOTALL | re.IGNORECASE)
+    assert len(scripts) == 3
+    for attrs, payload in scripts:
+        assert attrs.strip().lower() == 'type="application/ld+json"'
+        assert json.loads(payload)["@context"] == "https://schema.org"
+
+
+def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
+    with TestClient(app) as client:
+        contact_json = client.get("/contact")
+        contact_html = client.get("/contact", headers={"Accept": "text/html"})
+        legal_json = client.get("/legal")
+        legal_html = client.get("/legal", headers={"Accept": "text/html"})
+        security_txt = client.get("/.well-known/security.txt")
+        root_security_txt = client.get("/security.txt")
+    assert contact_json.status_code == 200
+    document = contact_json.json()
+    assert document["email"] == CONTACT_EMAIL
+    assert document["security_reporting"]["email"] == CONTACT_EMAIL
+    assert document["security_reporting"]["mailto"] == f"mailto:{CONTACT_EMAIL}"
+    assert document["contact"] == CONTACT_URL and document["issues"] == CONTACT_URL
+    assert contact_html.status_code == 200 and CONTACT_EMAIL in contact_html.text
+    assert f'href="mailto:{CONTACT_EMAIL}"' in contact_html.text
+    assert "<script" not in contact_html.text.lower()
+    assert legal_json.status_code == 200 and legal_json.json()["contact_email"] == CONTACT_EMAIL
+    assert CONTACT_EMAIL in legal_json.text
+    assert legal_html.status_code == 200 and CONTACT_EMAIL in legal_html.text
+    assert "<script" not in legal_html.text.lower()
+    for response in (security_txt, root_security_txt):
+        assert response.status_code == 200
+        assert f"Contact: mailto:{CONTACT_EMAIL}" in response.text
+        assert f"Contact: {CONTACT_URL}" in response.text
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    llms = (ROOT / "llms.txt").read_text(encoding="utf-8")
+    for text in (readme, security, llms):
+        assert CONTACT_EMAIL in text
+    assert "landing" in changelog.lower() and CONTACT_EMAIL in changelog
+    assert 160 <= len(readme.splitlines()) < 200
+    assert "SECURITY.md" not in readme
+    assert 45 <= len(security.splitlines()) <= 75

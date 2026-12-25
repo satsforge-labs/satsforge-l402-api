@@ -499,7 +499,6 @@ TOPUP_QR_RATE_LIMIT = 30
 READ_RATE_LIMIT_REQUESTS = 600
 
 
-
 class SqliteRateLimiter:
     """Shared sliding-window limiter backed by the SQLite WAL state store.
 
