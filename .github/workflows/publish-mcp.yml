@@ -20,7 +20,7 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.41
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Check if this version is already published
         id: check
