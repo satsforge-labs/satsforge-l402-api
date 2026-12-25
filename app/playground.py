@@ -6,6 +6,8 @@ import html
 import json
 
 from .catalog import (
+    CONTACT_EMAIL,
+    CONTACT_MAILTO,
     ENDPOINTS_BY_PATH,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
@@ -13,6 +15,7 @@ from .catalog import (
 )
 from .config import Settings
 from .page_security import script_sha256
+from .page_theme import BASE_THEME_CSS
 
 _PLAYGROUND_ENDPOINTS = (
     ("/v1/extract-metadata", "Public URL", "https://example.com"),
@@ -58,6 +61,8 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
   var MCP_COMMAND = __MCP_COMMAND__;
   var PLAYGROUND_UA = __PLAYGROUND_UA__;
   var HERO_SATS = __HERO_SATS__;
+  var METADATA_CALLS = __METADATA_CALLS__;
+  var AUDIT_CALLS = __AUDIT_CALLS__;
   var FREE_CALLS = __FREE_CALLS__;
   var ENDPOINTS = __ENDPOINTS__;
   var activeEndpoint = "/v1/extract-metadata";
@@ -194,7 +199,7 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
     var reason = data && typeof data.reason === "string" ? data.reason : "";
     var message = data && typeof data.message === "string" ? data.message : "";
     if (reason === "free_tier_exhausted") {
-      paymentReasonEl.textContent = "The free light calls for your network are used up. This single call needs a Lightning payment, or buy prepaid credit for repeat calls.";
+      paymentReasonEl.textContent = "The free light calls for your network are used up. Pay this single call below, or get the recommended 5,000-sat prepaid bundle for repeat calls.";
     } else {
       paymentReasonEl.textContent = message || "This call needs a Lightning payment.";
     }
@@ -225,7 +230,7 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
       invoiceEl.textContent = "";
     }
     var priceText = data && typeof data.price_sats === "number" ? "Single call: " + data.price_sats + " sats. " : "";
-    metaEl.textContent = (priceText + "Prepaid credit covers repeat calls with one balance.").trim();
+    metaEl.textContent = (priceText + "Recommended: the " + HERO_SATS.toLocaleString("en-US") + "-sat prepaid bundle unlocks up to " + METADATA_CALLS.toLocaleString("en-US") + " metadata calls or " + AUDIT_CALLS.toLocaleString("en-US") + " DNS/TLS audits with one balance.").trim();
     paymentBox.hidden = false;
     var paymentHash = data && typeof data.payment_hash === "string" ? data.payment_hash : "";
     if (paymentHash && /^[0-9a-f]{64}$/.test(paymentHash)) {
@@ -323,7 +328,7 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
       if (res.status === 402) {
         var paymentData = data && typeof data === "object" ? data : {};
         showPayment(paymentData);
-        setStatus("HTTP 402: payment required. Buy the " + HERO_SATS.toLocaleString("en-US") + "-sat bundle at /topup for repeat calls.", "err");
+        setStatus("HTTP 402: payment required. Recommended: the " + HERO_SATS.toLocaleString("en-US") + "-sat prepaid bundle at /topup covers repeat calls.", "err");
         return;
       }
       if (res.ok) {
@@ -365,6 +370,57 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
 """
 
 
+_PLAYGROUND_CSS = BASE_THEME_CSS + """
+  main { width: min(1040px, 100%); margin: 0 auto; padding: 0 22px 56px; }
+  .hero { display: flex; flex-direction: column; gap: 16px; padding: 44px 0 8px; }
+  h1 { margin: 0; max-width: 22ch; font-size: clamp(2rem, 4.8vw, 3.25rem); line-height: 1.07; letter-spacing: -0.035em; }
+  .lead { margin: 0; max-width: 72ch; color: var(--muted); font-size: clamp(1rem, 1.5vw, 1.12rem); }
+  .hero-sub { margin: 0; max-width: 78ch; color: var(--muted-strong); font-size: 0.92rem; }
+  .card { padding: 20px; margin-top: 18px; }
+  .card h2:first-child { margin-top: 0; }
+  h2 { font-size: clamp(1.2rem, 2.2vw, 1.55rem); line-height: 1.18; }
+  h3 { margin: 18px 0 6px; font-size: 1rem; }
+  .section-head { gap: 10px; margin-bottom: 12px; }
+  .value-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
+  .endpoints { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 12px; }
+  button { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.025); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--amber); }
+  button.endpoint-btn.active { background: var(--amber-soft); color: #ffd9a8; border-color: var(--amber); font-weight: 700; }
+  button.primary { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 9px; background: var(--amber); color: #171006; text-decoration: none; font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.2); }
+  .btn-link:hover { text-decoration: none; }
+  .value-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0 16px; }
+  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.5); }
+  .value-card strong { display: block; margin: 2px 0 3px; color: #fff; font-size: 1.08rem; letter-spacing: -0.015em; }
+  .value-card .muted { display: block; }
+  label { display: block; font-weight: 650; margin-top: 8px; color: var(--muted-strong); }
+  input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 6px; border: 1px solid var(--border-strong); border-radius: 9px; background: #05090d; color: var(--text); }
+  input:focus { outline: 2px solid var(--amber); outline-offset: 1px; }
+  #pg-result { min-height: 110px; color: #dbe7f3; }
+  #pg-qr { display: block; width: 220px; max-width: 100%; height: auto; margin: 10px 0; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+  .muted { font-size: 0.9rem; }
+  .small { font-size: 0.84rem; }
+  .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
+  .ok { color: #9ee6a8; }
+  .err { color: #ff9c9c; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+  .payment-card { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.09), rgba(12, 19, 27, 0.94)); }
+  .bundle-offer { margin: 14px 0; padding: 16px; border: 1px solid var(--amber-line); border-radius: 12px; background: rgba(5, 9, 13, 0.55); }
+  .bundle-offer h3 { margin: 0 0 6px; font-size: 1.08rem; }
+  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.42); }
+  .invoice-box h3 { margin: 0 0 4px; font-size: 0.95rem; color: var(--muted-strong); }
+  .support-card { border-color: var(--border); }
+  .support-links { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  footer { margin-top: 36px; padding-top: 18px; font-size: 0.85rem; }
+  @media (max-width: 640px) {
+    main { padding: 0 16px 40px; }
+    .hero { padding: 30px 0 6px; }
+    .bundle-offer .btn-link, .buttons button { width: 100%; }
+  }
+"""
+
+
 def build_playground_page(settings: Settings) -> str:
     """Render the interactive browser playground under a strict SHA-256 CSP."""
     base = html.escape(settings.public_base_url, quote=True)
@@ -393,6 +449,26 @@ def build_playground_page(settings: Settings) -> str:
             "The free trial is disabled on this deployment. A call that needs payment shows "
             f"the Lightning invoice and a link to the {HERO_TOPUP_SATS:,}-sat prepaid bundle."
         )
+    contact_email = html.escape(CONTACT_EMAIL, quote=True)
+    contact_mailto = html.escape(CONTACT_MAILTO, quote=True)
+    mcp_command = html.escape(MCP_UVX_COMMAND, quote=True)
+    api_version = html.escape(str(settings.api_version), quote=True)
+    metadata_calls = calls[metadata.mcp_tool]
+    audit_calls = calls[audit.mcp_tool]
+    if free_calls > 0:
+        hero_intro = (
+            f"{free_calls} free light calls every {free_hours}h (no signup), then "
+            "5–35 sats per successful call (~$0.004–$0.03), with zero accounts, zero API keys, "
+            "zero credit cards and zero monthly subscriptions."
+        )
+    else:
+        hero_intro = (
+            "Paid calls cost 5 or 15 sats per successful call (~$0.004–$0.03), with zero accounts, "
+            "zero API keys, zero credit cards and zero monthly subscriptions."
+        )
+    safe_free_copy = html.escape(free_copy, quote=True)
+    safe_initial_status = html.escape(initial_status, quote=True)
+    safe_hero_intro = html.escape(hero_intro, quote=True)
     script = (
         _PLAYGROUND_SCRIPT_TEMPLATE.replace("__API_BASE__", _js_literal(settings.public_base_url))
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
@@ -401,6 +477,8 @@ def build_playground_page(settings: Settings) -> str:
             _js_literal(f"Mozilla/5.0 (compatible; SatsForge-Playground/{settings.api_version})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
+        .replace("__METADATA_CALLS__", str(metadata_calls))
+        .replace("__AUDIT_CALLS__", str(audit_calls))
         .replace("__FREE_CALLS__", str(free_calls))
         .replace("__ENDPOINTS__", _js_literal(_endpoint_config()))
     )
@@ -409,51 +487,51 @@ def build_playground_page(settings: Settings) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Live API playground - L402 Web Tools</title>
-<style>
-  :root {{ color-scheme: light; }}
-  [hidden] {{ display: none !important; }}
-  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
-  main {{ max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }}
-  h1 {{ font-size: 1.6rem; margin: 0 0 8px; }}
-  h2 {{ font-size: 1.15rem; margin: 26px 0 8px; }}
-  h3 {{ font-size: 1rem; margin: 16px 0 6px; }}
-  p {{ margin: 8px 0; }}
-  a {{ color: #0b57d0; }}
-  .topnav {{ font-size: 0.9rem; margin-bottom: 14px; }}
-  .card {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; margin-top: 16px; }}
-  .endpoints {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 14px; }}
-  button {{ font: inherit; padding: 10px 14px; border-radius: 6px; border: 1px solid #8a8a84; background: #fff; cursor: pointer; }}
-  button:hover {{ border-color: #111; }}
-  button.endpoint-btn.active {{ background: #111; color: #fff; border-color: #111; font-weight: 600; }}
-  button.primary {{ background: #111; color: #fff; border-color: #111; font-weight: 600; }}
-  button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
-  .btn-link {{ display: inline-block; padding: 10px 16px; border-radius: 6px; background: #111; color: #fff; text-decoration: none; font-weight: 600; }}
-  label {{ display: block; font-weight: 600; margin-top: 8px; }}
-  input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border: 1px solid #8a8a84; border-radius: 6px; }}
-  code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-  pre {{ background: #f0f0ec; border: 1px solid #d9d9d4; border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; }}
-  #pg-result {{ min-height: 90px; }}
-  #pg-qr {{ display: block; width: 220px; max-width: 100%; height: auto; margin: 10px 0; background: #fff; border: 1px solid #d9d9d4; border-radius: 6px; }}
-  .muted {{ color: #55554f; font-size: 0.9rem; }}
-  .status {{ margin: 10px 0; font-weight: 600; min-height: 1.5em; }}
-  .ok {{ color: #0a6b2d; }}
-  .err {{ color: #a01818; }}
-  .buttons {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }}
-  footer {{ margin-top: 32px; font-size: 0.85rem; color: #55554f; }}
-</style>
+<title>Live API playground - SatsForge L402 Web Tools</title>
+<style>{_PLAYGROUND_CSS}</style>
 </head>
 <body>
 <main>
-  <nav class="topnav"><a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/llms.txt">llms.txt</a></nav>
-  <h1>Live API playground</h1>
-  <p>Run a real request from your browser against the live API. Pick an endpoint, enter a public URL or domain, and press Run. No account, no API key and no cookie.</p>
-  <p class="muted">{html.escape(free_copy, quote=True)}</p>
+  <nav class="topbar" aria-label="Primary">
+    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
+    <div class="nav-links">
+      <a href="{base}/">Home</a>
+      <a href="{base}/topup">Top up</a>
+      <a href="{base}/llms.txt">llms.txt</a>
+      <a href="{base}/pricing">Pricing</a>
+      <a href="{base}/contact">Contact</a>
+    </div>
+  </nav>
+  <header class="hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • BROWSER PLAYGROUND • NO ACCOUNT OR API KEY</span>
+    <h1>Test live web tools <span class="accent">in your browser.</span></h1>
+    <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
+    <p class="hero-sub">{safe_hero_intro}</p>
+    <p class="muted small">{safe_free_copy}</p>
+  </header>
   <section class="card">
-    <h2 style="margin-top:0">1. Pick an endpoint</h2>
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Step 1</p>
+        <h2>Pick an endpoint</h2>
+      </div>
+      <span class="value-chip">5–35 sats per successful call</span>
+    </div>
     <div class="endpoints" id="endpoints">
       <button type="button" class="endpoint-btn active" data-endpoint="/v1/extract-metadata" aria-pressed="true">{html.escape(metadata.name, quote=True)} &middot; {metadata.price_sats} sats ({trial_label})</button>
       <button type="button" class="endpoint-btn" data-endpoint="/v1/dns-ssl-audit" aria-pressed="false">{html.escape(audit.name, quote=True)} &middot; {audit.price_sats} sats ({trial_label})</button>
+    </div>
+    <div class="value-grid" aria-label="Per-call value">
+      <div class="value-card">
+        <span class="eyebrow">{html.escape(metadata.name, quote=True)}</span>
+        <strong>{metadata.price_sats} sats <span class="muted">/ call</span></strong>
+        <span class="muted small">Up to {metadata_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
+      </div>
+      <div class="value-card">
+        <span class="eyebrow">{html.escape(audit.name, quote=True)}</span>
+        <strong>{audit.price_sats} sats <span class="muted">/ call</span></strong>
+        <span class="muted small">Up to {audit_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
+      </div>
     </div>
     <label for="pg-input" id="pg-input-label">Public URL</label>
     <input id="pg-input" type="text" value="https://example.com" placeholder="https://example.com" autocomplete="off" spellcheck="false" maxlength="2048">
@@ -461,16 +539,22 @@ def build_playground_page(settings: Settings) -> str:
       <button type="button" class="primary" id="run-test">Run live test</button>
     </div>
     <p class="muted">Requests send your browser's standard User-Agent, marked with <code>X-Playground-Client: browser</code>, so the free-trial check matches any other browser call.</p>
-    <div class="status" id="pg-status" aria-live="polite">{html.escape(initial_status, quote=True)}</div>
+    <div class="status" id="pg-status" aria-live="polite">{safe_initial_status}</div>
     <p class="muted" id="pg-meta"></p>
     <pre id="pg-result">No request sent yet.</pre>
   </section>
-  <section class="card" id="payment-box" hidden>
-    <h2 style="margin-top:0">Payment required (HTTP 402)</h2>
+  <section class="card payment-card" id="payment-box" hidden>
+    <p class="eyebrow">HTTP 402</p>
+    <h2>Payment required</h2>
     <p id="pg-payment-reason"></p>
-    <p class="muted">Repeat calls are cheaper on prepaid credit. The {HERO_TOPUP_SATS:,}-sat bundle covers up to {calls['extract_metadata']:,} metadata calls ({metadata.price_sats} sats) or {calls['dns_ssl_audit']:,} DNS/TLS audits ({audit.price_sats} sats).</p>
-    <p><a class="btn-link" id="pg-topup-link" href="{base}/topup">Buy the {HERO_TOPUP_SATS:,}-sat prepaid bundle</a></p>
-    <div id="pg-invoice-wrap" hidden>
+    <div class="bundle-offer">
+      <span class="recommended-tag">Recommended</span>
+      <h3>5,000-sat Prepaid Bundle</h3>
+      <p class="muted small">One balance for repeat calls: up to {metadata_calls:,} metadata calls ({metadata.price_sats} sats) or {audit_calls:,} DNS/TLS audits ({audit.price_sats} sats). Valid 12 months after the last activity. No account, no subscription.</p>
+      <p><a class="btn-link" id="pg-topup-link" href="{base}/topup">Buy the {HERO_TOPUP_SATS:,}-sat prepaid bundle</a></p>
+    </div>
+    <div class="invoice-box" id="pg-invoice-wrap" hidden>
+      <h3>Or pay for this single call</h3>
       <p class="muted">Single-call Lightning invoice:</p>
       <pre id="pg-invoice"></pre>
       <img id="pg-qr" alt="Lightning invoice QR code" width="220" height="220" hidden>
@@ -478,16 +562,29 @@ def build_playground_page(settings: Settings) -> str:
     </div>
   </section>
   <section class="card">
-    <h2 style="margin-top:0">2. Copy-paste snippets</h2>
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Step 2</p>
+        <h2>Copy-paste snippets</h2>
+      </div>
+    </div>
     <p class="muted" id="pg-snippet-note"></p>
     <h3>curl</h3>
     <p class="muted">Default scripting User-Agents skip the free tier, so this command sends a playground User-Agent. Add <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> from <a href="{base}/topup">/topup</a> for paid calls.</p>
     <pre id="pg-curl"></pre>
     <h3>MCP configuration (uvx)</h3>
+    <p class="muted">Pinned server command: <code>{mcp_command}</code>. Set <code>L402_API_BASE_URL</code> and <code>L402_MCP_AUTHORIZATION</code> for paid calls, or <code>L402_MCP_NWC_URL</code> for automatic Lightning payments.</p>
     <pre id="pg-mcp"></pre>
   </section>
-  <p class="muted">Navigation: <a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/playground">Playground</a> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/pricing">pricing</a> &middot; <a href="{base}/contact">contact</a></p>
-  <footer>No external scripts, fonts or trackers are loaded on this page. API output is rendered as text only.</footer>
+  <section class="card support-card">
+    <h2>Support &amp; fair billing</h2>
+    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid for 12 months after the last activity.</p>
+    <p class="muted support-links"><span>Support and security reports: <a href="{contact_mailto}">{contact_email}</a></span><span><a href="{base}/contact">Contact page</a></span><span><a href="{base}/legal">Fair billing policy</a></span></p>
+  </section>
+  <footer>
+    <span>SatsForge Labs &middot; L402 Web Tools API &middot; v{api_version}</span>
+    <span>Support: <a href="{contact_mailto}">{contact_email}</a> &middot; No external scripts, fonts or trackers are loaded on this page. API output is rendered as text only.</span>
+  </footer>
 </main>
 <script>{script}</script>
 </body>

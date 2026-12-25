@@ -37,8 +37,9 @@
     "app/models.py": "aff6d20c33116e094d80c2aeb8fa93219806fab2a3012e29583cc6fa34ad044a",
     "app/offload.py": "28d2f126dce4a1352414693ed0b37080dbf0ec25183d9acd5609b54ce16456fd",
     "app/page_security.py": "ccc305b187daf1238b18957a3a961794fae4db0436530b68c5fe083a71905934",
-    "app/pages.py": "81f4816d078e01e320104a242755ae9f6ec325ea01520cb05d30e5312ed1fc27",
-    "app/playground.py": "503c6568e9713a3dbbbc71d3e1d4d7aa53e0b2c45786996fe041ff70b11a14e0",
+    "app/page_theme.py": "0e050ef8d07080473b637407fd414be4d4c5ee62e11fe118cf9be303304eb434",
+    "app/pages.py": "1e7d64d24b5c5f52b00aa3b8e0d0c5e770ea0f9703bcdabaa9df9151ff9272bc",
+    "app/playground.py": "75b218fa5bdebe95dae9e692e1ff10ae3c3565cc059329da269d6f7b7cdc31d6",
     "app/prepaid_balance.py": "377b5032830b3cc702abefd9980ee0b0a58f59b4c53ca935d0f341eaedbf0724",
     "app/qr.py": "4f5b7fb8f0ec7c194fa75adcaab0ee07c3431b520528489972ecde22acd145a5",
     "app/receipts.py": "558eba0a2180a74314b63a005232455c4c4c2c53f8824bfafb9e6a051f22b9ad",
@@ -64,6 +65,6 @@
     "app/topup_status.py": "4aa552ccc7940cebc489192329972acd9abc7d42cfc13d0b6c3f37b2d9ecd437",
     "mcp_server.py": "55c68ea32b327634701f307cff63e1abce3fcd7bba2304dda569b244017fab01"
   },
-  "signature": "b83fafeb2db85517a1a4214ac34244dd604abc64daeeede0b1412f07d05e96e5",
+  "signature": "92cde2142b9df1969b0d0443d4c57ed8c3bbb00763f936c1798ae7d019b5451a",
   "version": 1
 }

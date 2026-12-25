@@ -20,6 +20,7 @@ from .catalog import (
 from .config import Settings
 from .eur import sats_to_usd
 from .page_security import script_sha256
+from .page_theme import BASE_THEME_CSS
 
 
 def _format_usd(value: float) -> str:
@@ -483,48 +484,9 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
 """
 
 
-_LANDING_CSS = """
-  :root {
-    color-scheme: dark;
-    --bg: #080c11;
-    --bg-soft: #0c131b;
-    --surface: #111a24;
-    --surface-raised: #162230;
-    --border: #223244;
-    --border-strong: #31465d;
-    --text: #e8eef5;
-    --muted: #9db0c4;
-    --amber: #f7931a;
-    --amber-soft: rgba(247, 147, 26, 0.14);
-    --green: #3fb950;
-    --radius: 14px;
-    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body {
-    margin: 0;
-    background:
-      radial-gradient(circle at 12% -8%, rgba(247, 147, 26, 0.16), transparent 36%),
-      radial-gradient(circle at 88% 4%, rgba(63, 185, 80, 0.08), transparent 30%),
-      var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    line-height: 1.6;
-    -webkit-font-smoothing: antialiased;
-  }
-  a { color: var(--amber); text-decoration: none; }
-  a:hover, a:focus-visible { text-decoration: underline; }
+_LANDING_CSS = BASE_THEME_CSS + """
   main { width: min(1120px, 100%); margin: 0 auto; padding: 0 22px 56px; }
   .hero { display: flex; flex-direction: column; gap: 22px; padding: 64px 0 40px; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 9px; width: fit-content;
-    padding: 7px 13px; border: 1px solid rgba(247, 147, 26, 0.42); border-radius: 999px;
-    background: var(--amber-soft); color: #ffd39d; font-family: var(--mono);
-    font-size: 0.76rem; font-weight: 700; letter-spacing: 0.06em;
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 4px rgba(63, 185, 80, 0.16); }
   h1 {
     margin: 0; max-width: 17ch; font-size: clamp(2.15rem, 5.4vw, 3.8rem);
     line-height: 1.06; letter-spacing: -0.035em;
@@ -551,25 +513,8 @@ _LANDING_CSS = """
   }
   .cmd pre { margin: 0; padding: 0; border: 0; background: transparent; min-width: 0; }
   section { margin-top: 48px; }
-  h2 { margin: 0 0 10px; font-size: clamp(1.45rem, 2.7vw, 2.05rem); line-height: 1.15; letter-spacing: -0.02em; }
-  h3 { margin: 0 0 8px; font-size: 1.02rem; line-height: 1.3; }
-  p { margin: 8px 0; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
-  .card {
-    background: linear-gradient(180deg, var(--surface), var(--bg-soft));
-    border: 1px solid var(--border); border-radius: var(--radius); padding: 18px;
-  }
-  .eyebrow { margin: 0 0 6px; color: var(--amber); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; }
   .metric { margin: 0 0 6px; font-size: 1.45rem; font-weight: 750; letter-spacing: -0.02em; }
-  .muted { color: var(--muted); }
-  .small { font-size: 0.88rem; }
-  code, pre { font-family: var(--mono); }
-  code { color: #ffd39d; }
-  pre {
-    margin: 10px 0 0; padding: 12px 14px; overflow-x: auto;
-    background: #05090d; border: 1px solid var(--border); border-radius: 10px;
-    font-size: 0.8rem; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
-  }
   .table-wrap { margin-top: 16px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
   table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 0.92rem; }
   th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
@@ -590,14 +535,44 @@ _LANDING_CSS = """
     border-radius: 999px; font-family: var(--mono); font-size: 0.78rem;
   }
   .links a:hover { border-color: var(--amber); text-decoration: none; }
-  footer {
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 18px;
-    margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border);
-    color: var(--muted); font-size: 0.86rem;
+  .hero-grid { display: grid; grid-template-columns: minmax(0, 1.28fr) minmax(280px, 0.72fr); gap: 28px; align-items: start; }
+  .hero-copy { display: flex; flex-direction: column; gap: 18px; }
+  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #ffe1bf; font-size: 0.92rem; }
+  .hook p { margin: 0; }
+  .hook strong { color: #fff; }
+  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber); color: #1a1004; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+  .hero-panel { padding: 20px; background: linear-gradient(160deg, rgba(22, 34, 48, 0.95), rgba(8, 12, 17, 0.96)); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28); }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .panel-title { margin: 0 0 14px; font-size: 1.15rem; font-weight: 750; line-height: 1.3; letter-spacing: -0.015em; }
+  .status-chip { display: inline-flex; align-items: center; gap: 7px; color: #9ee6a8; font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.08em; }
+  .hero-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .hero-stat { padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.55); }
+  .hero-stat strong { display: block; color: #fff; font-size: 1.05rem; letter-spacing: -0.015em; }
+  .hero-stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.77rem; line-height: 1.35; }
+  .checklist { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 9px; font-size: 0.87rem; color: var(--muted-strong); }
+  .checklist li { display: flex; gap: 9px; align-items: flex-start; }
+  .checklist li::before { content: "✓"; flex: none; color: var(--amber); font-weight: 800; }
+  .panel-link { display: inline-block; margin-top: 16px; font-size: 0.88rem; font-weight: 700; }
+  .trust-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .trust-chip { padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 0.74rem; font-family: var(--mono); }
+  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.10), rgba(12, 19, 27, 0.92)); }
+  .compare-wrap { margin-top: 18px; }
+  .compare-table { min-width: 820px; }
+  .compare-table th:nth-child(2) { color: var(--amber); background: rgba(247, 147, 26, 0.08); }
+  .compare-table tbody th {
+    width: 16%; color: var(--muted); background: transparent; font-family: var(--mono);
+    font-size: 0.74rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  }
+  .compare-table tbody tr:last-child th { border-bottom: 0; }
+  .compare-table td:nth-child(2) { background: rgba(247, 147, 26, 0.055); color: #fff7ec; }
+  .compare-table td:nth-child(3) { color: var(--muted); }
+  .compare-table .yes { color: #9ee6a8; font-weight: 700; }
+  @media (max-width: 780px) {
+    .hero-grid { grid-template-columns: 1fr; }
   }
   @media (max-width: 640px) {
     main { padding: 0 16px 40px; }
-    .hero { padding: 40px 0 26px; gap: 18px; }
+    .hero { padding: 34px 0 26px; gap: 18px; }
     .cmd { align-items: flex-start; flex-direction: column; }
     .btn { width: 100%; }
     ul.clean li { flex-direction: column; gap: 3px; }
@@ -653,8 +628,10 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "description": (
             "Pay-per-call web tools for AI agents and developers: live web search, JavaScript rendering, "
             "clean Markdown, page metadata extraction and DNS/TLS audits. Pricing is 5-35 sat per successful "
-            "call over HTTP 402 and Bitcoin Lightning, with zero-KYC access (no account, no API key, no "
-            f"credit card) and {free_calls} free light calls per {free_hours} hours per client network."
+            "call over HTTP 402 and Bitcoin Lightning, with zero-KYC access (zero accounts, zero API keys, "
+            "zero credit cards, zero monthly subscriptions), 30-second setup, fair billing where failed "
+            f"paid calls cost 0 sats, and {free_calls} free light calls every {free_hours} hours (no signup) "
+            "per client network."
         ),
         "documentation": f"{base}/llms.txt",
         "termsOfService": f"{base}/terms",
@@ -685,9 +662,10 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "operatingSystem": "Any (HTTP API; MCP stdio client)",
         "url": f"{base}/",
         "description": (
-            "Pay-per-call developer portal and API for web search, sandboxed Chromium rendering, clean "
+            "Pay-per-call developer portal and API for live web search, sandboxed Chromium rendering, clean "
             "Markdown, metadata extraction and DNS/TLS audits. Fixed pricing is 5-35 sat per successful "
-            "paid call, with zero-KYC access, a free tier and prepaid bundles from "
+            "paid call, with zero-KYC access (zero accounts, zero API keys, zero credit cards, zero monthly "
+            "subscriptions), a free tier and prepaid bundles from "
             f"{min(TOPUP_AMOUNTS):,} to {max(TOPUP_AMOUNTS):,} sats."
         ),
         "softwareHelp": f"{base}/llms.txt",
@@ -757,6 +735,21 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
             },
             {
                 "@type": "Question",
+                "name": "Why choose SatsForge instead of a traditional subscription API?",
+                "acceptedAnswer": {
+                    "@type": "Answer",
+                    "text": (
+                        "Setup takes about 30 seconds with uvx or a plain HTTP 402 request: no account, no "
+                        "email verification, no KYC, no API key and no credit card. Calls cost 5-35 sats "
+                        "each and only successful HTTP 200 calls settle, so failed calls cost 0 sats. "
+                        "Prepaid credit avoids monthly subscriptions: the 5,000-sat bundle covers up to "
+                        "1,000 calls and stays valid for 12 months after the last activity. Agents get "
+                        "L402 Lightning, A2A JSON-RPC, MCP stdio and a signed X-L402-Receipt proof."
+                    ),
+                },
+            },
+            {
+                "@type": "Question",
                 "name": "Who do I contact for support or security reports?",
                 "acceptedAnswer": {
                     "@type": "Answer",
@@ -815,6 +808,7 @@ def build_landing_page(
             "</li>"
         )
     bundle_html = "\n".join(bundle_rows)
+    max_calls = max(calls.values())
     hero_summary = html.escape(format_topup_value(HERO_TOPUP_SATS), quote=True)
     hero_usd = html.escape(_format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate)), quote=True)
     amount_links = html.escape(", ".join(f"{amount:,} sats" for amount in TOPUP_AMOUNTS), quote=True)
@@ -834,13 +828,14 @@ def build_landing_page(
     )
 
     page_title = html.escape(
-        f"{settings.app_name}: L402 Pay-Per-Call Web Search, Rendering & Extraction API",
+        f"{settings.app_name}: Live Web Tools for AI Agents in 30 Seconds",
         quote=True,
     )
     page_description = html.escape(
-        "Pay-per-call web tools for AI agents and developers: live web search, JavaScript rendering, "
-        "clean Markdown, metadata extraction and DNS/TLS audits for 5-35 sats per call over Bitcoin "
-        f"Lightning. {free_calls} free light calls per {free_hours} hours, no account or KYC, instant MCP setup.",
+        "Give AI agents live web search, clean Markdown, metadata extraction, sandboxed Chromium JS "
+        "rendering and DNS/TLS security audits in 30 seconds. Zero accounts, zero API keys, zero credit "
+        f"cards, zero monthly subscriptions. {free_calls} free light calls every {free_hours}h (no signup), "
+        "then 5-35 sats per successful call (~$0.004-$0.03); failed calls cost 0 sats. Instant MCP setup.",
         quote=True,
     )
     canonical = html.escape(f"{settings.public_base_url}/", quote=True)
@@ -883,34 +878,83 @@ def build_landing_page(
 </head>
 <body>
 <main>
-  <header class="hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC</span>
-    <h1>Pay-per-call web tools for AI agents.</h1>
-    <p class="lead">Search the live web, render JavaScript pages in sandboxed Chromium, extract metadata and clean Markdown, and audit DNS/TLS. Fixed prices from 5 to 35 sats per successful call over L402 and Bitcoin Lightning, with a free tier and zero-KYC access.</p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
-      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
+  <nav class="topbar" aria-label="Primary">
+    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
+    <div class="nav-links">
+      <a href="{base}/#pricing">Pricing</a>
+      <a href="{base}/#compare">Compare</a>
+      <a href="{base}/#quickstart">Quickstart</a>
+      <a href="{base}/#security">Security</a>
+      <a class="nav-cta" href="{base}/playground">Playground</a>
     </div>
-    <div class="cmd">
-      <span class="cmd-label">MCP</span>
-      <pre><code>{mcp_command}</code></pre>
+  </nav>
+  <header class="hero">
+    <div class="hero-grid">
+      <div class="hero-copy">
+        <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC</span>
+        <h1>Give your AI agents <span class="accent">live web tools</span> in 30 seconds.</h1>
+        <p class="lead">Live web search, clean Markdown, metadata extraction, sandboxed Chromium JS rendering, and DNS/TLS security audits — with <strong>zero accounts, zero API keys, zero credit cards, and zero monthly subscriptions</strong>.</p>
+        <div class="hook">
+          <span class="hook-badge">Start free</span>
+          <p><strong>{free_calls} free light calls every {free_hours}h (no signup)</strong>, then <strong>5–35 sats</strong> per successful call (<strong>~$0.004–$0.03</strong>). Failed paid calls cost <strong>0 sats</strong>.</p>
+        </div>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+          <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
+        </div>
+        <div class="cmd">
+          <span class="cmd-label">MCP</span>
+          <pre><code>{mcp_command}</code></pre>
+        </div>
+        <p class="muted small">One <code>uvx</code> command for MCP stdio, or one HTTP 402 request in any language. Works with Claude, Cursor, Codex and autonomous agents.</p>
+      </div>
+      <aside class="hero-panel card" aria-label="SatsForge at a glance">
+        <div class="panel-head">
+          <span class="eyebrow">Agent-native API</span>
+          <span class="status-chip"><span class="dot" aria-hidden="true"></span>LIVE</span>
+        </div>
+        <p class="panel-title">Five live web tools. No signup. No subscription.</p>
+        <div class="hero-stat-grid">
+          <div class="hero-stat"><strong>30s</strong><span>Setup with uvx or HTTP 402</span></div>
+          <div class="hero-stat"><strong>0 sats</strong><span>Charged when a paid call fails</span></div>
+          <div class="hero-stat"><strong>5–35 sats</strong><span>Per successful call</span></div>
+          <div class="hero-stat"><strong>12 mo</strong><span>Prepaid credit validity</span></div>
+        </div>
+        <ul class="checklist">
+          <li>Crypto proof on every paid call with X-L402-Receipt</li>
+          <li>A2A JSON-RPC, MCP stdio and L402 Lightning</li>
+          <li>No cookies, no external scripts, no trackers</li>
+        </ul>
+        <a class="panel-link" href="{base}/playground">Try a live request in your browser →</a>
+      </aside>
     </div>
   </header>
 
   <section id="pricing">
-    <h2>Pricing and endpoints</h2>
-    <p class="muted">Fixed prices in sats. Live USD estimates use 1 BTC = ${usd_rate:,.2f}; the revenue goal uses 1 BTC = EUR {rate:,.2f}.</p>
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Transparent pricing</p>
+        <h2>Pricing and endpoints</h2>
+      </div>
+      <p class="muted">Fixed prices in sats. Live USD estimates use 1 BTC = ${usd_rate:,.2f}; the revenue goal uses 1 BTC = EUR {rate:,.2f}.</p>
+    </div>
     <div class="grid">
       <article class="card">
         <p class="eyebrow">Free tier</p>
         <p class="metric">{free_calls} free light calls / {free_hours}h</p>
-        <p class="muted small">Per client network. Includes metadata, clean Markdown, DNS/TLS audit and web search. JavaScript rendering is always paid.</p>
+        <p class="muted small">Start with {free_calls} free light calls every {free_hours}h (no signup), per client network. Includes metadata, clean Markdown, DNS/TLS audit and web search. JavaScript rendering is always paid.</p>
       </article>
-      <article class="card">
-        <p class="eyebrow">Recommended prepaid bundle</p>
+      <article class="card card-highlight">
+        <span class="recommended-tag">Recommended</span>
+        <p class="eyebrow">Prepaid bundle</p>
         <p class="metric">5,000 sats <span class="muted small">approx. {hero_usd}</span></p>
         <p class="muted small">{hero_summary}</p>
-        <p class="muted small">Other top-up amounts: {amount_links}.</p>
+        <p class="muted small">One payment unlocks up to {max_calls:,} calls. Valid 12 months after the last activity. Other top-up amounts: {amount_links}.</p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">Fair billing</p>
+        <p class="metric">0 sats on failed calls</p>
+        <p class="muted small">Only HTTP 200 settles. Timeouts, blocks and upstream errors are never charged. Every successful paid call returns a signed X-L402-Receipt.</p>
       </article>
     </div>
     <div class="table-wrap">
@@ -932,19 +976,76 @@ def build_landing_page(
         <p class="muted small">One multi-use macaroon. Successful calls deduct the fixed price; failed calls are not charged. Credit expires 12 months after the last activity.</p>
       </article>
       <article class="card">
-        <h3>Comparison with hosted SaaS tools</h3>
+        <h3>Agent-native protocols</h3>
         <ul class="clean">
-          <li><span>Account and API key</span><span class="muted">None; pay per call with L402</span></li>
-          <li><span>Failed paid calls</span><span class="muted">0 sats charged</span></li>
-          <li><span>Monthly minimum</span><span class="muted">EUR 0; prepaid from 100 sats</span></li>
-          <li><span>Tracking</span><span class="muted">No cookies, no external scripts</span></li>
+          <li><span>Payments</span><span class="muted">L402 Lightning + prepaid macaroons</span></li>
+          <li><span>Agent transports</span><span class="muted">MCP stdio, A2A JSON-RPC, HTTP 402</span></li>
+          <li><span>Proof of success</span><span class="muted">Signed X-L402-Receipt per paid call</span></li>
+          <li><span>Account surface</span><span class="muted">No signup, no API key, no credit card</span></li>
         </ul>
       </article>
     </div>
   </section>
 
+  <section id="compare">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Comparison with hosted SaaS tools</p>
+        <h2>Why SatsForge Beats Traditional Web APIs</h2>
+      </div>
+      <p class="muted">Keep your budget and your autonomy. Pay for successful outcomes, not seats or unused credits.</p>
+    </div>
+    <div class="table-wrap compare-wrap">
+      <table class="compare-table">
+        <thead>
+          <tr><th scope="col">Feature</th><th scope="col">SatsForge L402</th><th scope="col">Traditional Scraping/Search APIs</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Setup Time</th>
+            <td><span class="yes">30 seconds</span> (<code>uvx</code> or HTTP 402)</td>
+            <td>Account signup, email verification, KYC &amp; API key management</td>
+          </tr>
+          <tr>
+            <th scope="row">Pricing Model</th>
+            <td><span class="yes">Pay per successful call</span> (5–35 sats, €0/month minimum)</td>
+            <td>$29–$99+/month recurring subscriptions &amp; wasted unused credits</td>
+          </tr>
+          <tr>
+            <th scope="row">Failed Calls</th>
+            <td><span class="yes">0 sats charged</span> (Fair Billing — only HTTP 200 settles)</td>
+            <td>Billed even on timeouts/blocks</td>
+          </tr>
+          <tr>
+            <th scope="row">Agent Native</th>
+            <td>Built for autonomous agents (L402 Lightning, A2A JSON-RPC, MCP stdio, cryptographic <code>X-L402-Receipt</code> proof)</td>
+            <td>Human dashboard &amp; credit card required</td>
+          </tr>
+          <tr>
+            <th scope="row">Prepaid Scale</th>
+            <td><span class="yes">5,000-sat bundle (~$4)</span> = up to {max_calls:,} calls, valid 12 months</td>
+            <td>Monthly expiry lock-in</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="trust-row">
+      <span class="trust-chip">No account</span>
+      <span class="trust-chip">No API key</span>
+      <span class="trust-chip">No credit card</span>
+      <span class="trust-chip">EUR 0/month minimum</span>
+      <span class="trust-chip">Only HTTP 200 settles</span>
+    </div>
+  </section>
+
   <section id="quickstart">
-    <h2>Quickstart</h2>
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">30-second setup</p>
+        <h2>Quickstart</h2>
+      </div>
+      <p class="muted">Start with a free call, or attach prepaid credit and run every tool from MCP, A2A or plain HTTP.</p>
+    </div>
     <div class="grid">
       <article class="card">
         <h3>MCP server</h3>
@@ -1006,7 +1107,7 @@ def build_landing_page(
   </section>
 
   <footer>
-    <span>SatsForge Labs &middot; L402 Web Tools API</span>
+    <span>SatsForge Labs &middot; L402 Web Tools API &middot; <a href="{contact_mailto}">{contact_email}</a></span>
     <span>No external scripts, fonts, images or trackers.</span>
   </footer>
 </main>
