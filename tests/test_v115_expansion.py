@@ -1156,9 +1156,12 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
     assert "## [1.1.6] - 2026-12-23" in changelog
     assert "## [1.1.5] - 2026-12-22" in changelog
     assert "AGENTS.md" in changelog
-    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    for needle in ("APP_VERSION", "CHANGELOG.md", "README.md", "Paggayoue", "pytest"):
-        assert needle in agents, needle
+    # AGENTS.md is a local-only guidance file and is not present in clean CI checkouts.
+    agents_path = ROOT / "AGENTS.md"
+    if agents_path.is_file():
+        agents = agents_path.read_text(encoding="utf-8")
+        for needle in ("APP_VERSION", "CHANGELOG.md", "README.md", "Paggayoue", "pytest"):
+            assert needle in agents, needle
 
     server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
     meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
