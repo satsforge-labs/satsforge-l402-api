@@ -36,50 +36,805 @@ def topup_script_sha256(settings: Settings) -> str:
     return script_sha256(build_topup_page(settings))
 
 
-def build_document_page(settings: Settings, title: str, document: dict | str) -> str:
-    """Render a strict-CSP, script-free HTML page for discovery documents."""
-    if isinstance(document, str):
-        body = document
-    else:
-        body = json.dumps(document, indent=2, ensure_ascii=False)
-    safe_title = html.escape(title, quote=True)
-    safe_body = html.escape(body, quote=False)
-    base = html.escape(settings.public_base_url, quote=True)
-    contact_email = html.escape(CONTACT_EMAIL, quote=True)
-    contact_mailto = html.escape(CONTACT_MAILTO, quote=True)
+_SITE_NAV = (
+    ("home", "/", "Home"),
+    ("topup", "/topup", "Top up"),
+    ("playground", "/playground", "Playground"),
+    ("economics", "/economics", "Economics"),
+    ("llms", "/llms.txt", "llms.txt"),
+    ("contact", "/contact", "Contact"),
+)
+_NAV_ACTIVE_BY_PATH = {
+    "/": "home",
+    "/topup": "topup",
+    "/playground": "playground",
+    "/economics": "economics",
+    "/llms.txt": "llms",
+    "/contact": "contact",
+}
+_DOC_PAGE_META = {
+    "/about": (
+        "About SatsForge",
+        "Pay-per-call web tools for AI agents with zero accounts, zero API keys, zero credit cards and zero monthly subscriptions.",
+    ),
+    "/economics": (
+        "Economics & transparency",
+        "Fixed sat prices, fair billing and a public path to cover the VPS and domain.",
+    ),
+    "/terms": ("Legal", "Clear rules for paid API calls, prepaid credit and acceptable use."),
+    "/privacy": (
+        "Privacy by design",
+        "No signup, no tracking cookies, no ads and no permanent IP storage.",
+    ),
+    "/legal": ("Fair billing", "Only HTTP 200 settles. Failed paid calls cost 0 sats."),
+    "/contact": ("Support & security", "Get support, open an issue or report a security concern."),
+}
+_DOC_TITLE_TO_PATH = {
+    "About": "/about",
+    "Economics": "/economics",
+    "Terms of service": "/terms",
+    "Privacy statement": "/privacy",
+    "Fair billing and refund policy": "/legal",
+    "Contact": "/contact",
+}
+
+_PAGE_SHELL_CSS = BASE_THEME_CSS + """
+  main { width: min(1080px, 100%); margin: 0 auto; padding: 0 22px 56px; }
+  a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible {
+    outline: 2px solid var(--amber); outline-offset: 2px;
+  }
+  .topbar { padding-bottom: 4px; }
+  section { margin-top: 34px; }
+  .hero { display: flex; flex-direction: column; gap: 16px; padding: 48px 0 8px; }
+  h1 { margin: 0; max-width: 22ch; font-size: clamp(2rem, 4.8vw, 3.25rem); line-height: 1.07; letter-spacing: -0.035em; }
+  .lead { margin: 0; max-width: 76ch; color: var(--muted); font-size: clamp(1rem, 1.5vw, 1.15rem); }
+  .hero-sub { margin: 0; max-width: 78ch; color: var(--muted-strong); font-size: 0.92rem; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; padding: 10px 16px; border-radius: 10px;
+    font-weight: 750; border: 1px solid transparent; transition: transform 0.15s ease, border-color 0.15s ease;
+  }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); }
+  .btn-primary { background: var(--amber); color: #171006; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  .btn-ghost { border-color: var(--border-strong); color: var(--text); background: rgba(255, 255, 255, 0.025); }
+  .btn-ghost:hover { border-color: var(--amber); }
+  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #ffe1bf; font-size: 0.92rem; }
+  .hook p { margin: 0; }
+  .hook strong { color: #fff; }
+  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber); color: #1a1004; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
+  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.10), rgba(12, 19, 27, 0.92)); }
+  .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 14px; }
+  .stat { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.5); }
+  .stat strong { display: block; color: #fff; font-size: 1.12rem; letter-spacing: -0.015em; }
+  .stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.78rem; line-height: 1.35; }
+  .trust-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .trust-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
+  .table-wrap { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.9rem; }
+  th, td { padding: 11px 13px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: rgba(255, 255, 255, 0.025); color: var(--muted); font-family: var(--mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
+  td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  ul.clean { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 9px; }
+  ul.clean li { display: flex; justify-content: space-between; gap: 14px; padding-bottom: 9px; border-bottom: 1px dashed var(--border); font-size: 0.9rem; }
+  ul.clean li:last-child { padding-bottom: 0; border-bottom: 0; }
+  dl.kv { display: grid; gap: 8px; margin: 12px 0 0; }
+  .kv-row { display: grid; grid-template-columns: minmax(120px, 0.8fr) minmax(0, 1.2fr); gap: 12px; padding-bottom: 8px; border-bottom: 1px dashed var(--border); }
+  .kv-row:last-child { border-bottom: 0; padding-bottom: 0; }
+  dt { color: var(--muted); font-size: 0.82rem; }
+  dd { margin: 0; overflow-wrap: anywhere; font-size: 0.88rem; }
+  .link-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; list-style: none; margin: 12px 0 0; padding: 0; }
+  .link-grid li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.42); overflow-wrap: anywhere; font-size: 0.8rem; }
+  .link-grid span { display: block; margin-bottom: 2px; font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }
+  details.raw-card { margin-top: 28px; }
+  details.raw-card summary { cursor: pointer; color: var(--muted-strong); font-weight: 650; }
+  details.raw-card pre { max-height: 420px; overflow: auto; }
+  .steps { margin: 8px 0 12px; padding-left: 20px; }
+  .steps li { margin: 5px 0; }
+  footer { margin-top: 40px; padding-top: 18px; font-size: 0.85rem; }
+  footer a { overflow-wrap: anywhere; }
+  @media (max-width: 640px) {
+    main { padding: 0 16px 40px; }
+    .hero { padding: 30px 0 6px; gap: 14px; }
+    .btn { width: 100%; }
+    .kv-row { grid-template-columns: 1fr; gap: 2px; }
+    footer { flex-direction: column; }
+  }
+"""
+
+_TOPUP_CSS = """
+  main { width: min(1040px, 100%); }
+  .hero { padding-bottom: 14px; }
+  .bundle-card {
+    margin-top: 18px; padding: 22px;
+    border-color: var(--amber-line);
+    background: linear-gradient(150deg, rgba(247, 147, 26, 0.13), rgba(12, 19, 27, 0.96) 58%);
+    box-shadow: 0 22px 58px rgba(0, 0, 0, 0.24);
+  }
+  .bundle-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; }
+  .bundle-price { text-align: right; }
+  .bundle-price strong { display: block; color: var(--amber); font-size: clamp(1.5rem, 3vw, 2.1rem); letter-spacing: -0.03em; line-height: 1.05; }
+  .bundle-formula { margin: 12px 0 4px; color: #fff7ec; font-size: 0.95rem; font-weight: 700; }
+  .bundle-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 9px; margin: 14px 0 2px; }
+  .bundle-stat { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.52); }
+  .bundle-stat strong { display: block; color: #fff; font-size: 1.08rem; letter-spacing: -0.015em; }
+  .bundle-stat span { display: block; color: var(--muted); font-size: 0.78rem; }
+  .checkout-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr); gap: 16px; align-items: start; margin-top: 16px; }
+  .checkout-grid > .card, .checkout-grid > section { margin-top: 0; }
+  .checkout-card, .quickstart-card { padding: 20px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+  button { font: inherit; padding: 11px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.03); color: var(--text); cursor: pointer; font-weight: 650; }
+  button:hover:not(:disabled) { border-color: var(--amber); }
+  button.primary { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  #amounts button { min-height: 46px; }
+  #amounts button.primary { flex: 1 1 220px; }
+  .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
+  .ok { color: #9ee6a8; }
+  .err { color: #ff9c9c; }
+  #invoice-box, #result, .activate-box, .copy-box, .support-card { margin-top: 14px; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: rgba(5, 9, 13, 0.44); }
+  #invoice-box { border-color: var(--amber-line); }
+  #copy-auth { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  .invoice { margin: 8px 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: #05090d; color: #dbe7f3; font-family: var(--mono); font-size: 0.78rem; overflow-wrap: anywhere; word-break: break-all; }
+  #qr { display: flex; justify-content: center; margin: 12px 0; min-height: 0; }
+  #qr svg { width: 260px; height: auto; max-width: 100%; padding: 8px; border-radius: 10px; background: #fff; }
+  label { display: block; margin-top: 10px; font-weight: 650; color: var(--muted-strong); }
+  input { font: inherit; width: 100%; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 9px; background: #05090d; color: var(--text); }
+  #result { border-color: rgba(63, 185, 80, 0.35); }
+  .quickstart-card { position: sticky; top: 16px; }
+  .quick-grid { display: grid; gap: 10px; margin-top: 12px; }
+  .snippet-box { padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.42); }
+  .snippet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .snippet-box pre { margin-top: 8px; }
+  .copy-box { border-color: var(--amber-line); background: var(--amber-soft); }
+  .copy-box h3 { margin: 0 0 4px; font-size: 0.95rem; overflow-wrap: anywhere; }
+  .support-card { margin-top: 20px; }
+  .resources { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 14px; font-size: 0.84rem; }
+  @media (max-width: 900px) {
+    .checkout-grid { grid-template-columns: 1fr; }
+    .quickstart-card { position: static; }
+  }
+  @media (max-width: 640px) {
+    .bundle-price { text-align: left; }
+    .buttons button, #amounts button { width: 100%; }
+  }
+"""
+
+
+def _esc(value: object) -> str:
+    """Escape any dynamic value for safe HTML text or quoted attribute use."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _safe_link(value: object, label: str | None = None) -> str:
+    raw = "" if value is None else str(value).strip()
+    text = _esc(raw if label is None else label)
+    if raw.lower().startswith(("https://", "http://", "mailto:")):
+        return f'<a href="{_esc(raw)}">{text}</a>'
+    return text
+
+
+def _site_topbar(settings: Settings, *, active: str = "") -> str:
+    base = _esc(settings.public_base_url)
+    links = []
+    for key, path, label in _SITE_NAV:
+        href = f"{base}/" if path == "/" else f"{base}{path}"
+        current = ' class="active" aria-current="page"' if key == active else ""
+        links.append(f'<a{current} href="{href}">{_esc(label)}</a>')
+    return f'''<nav class="topbar" aria-label="Primary">
+    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
+    <div class="nav-links">
+      {" ".join(links)}
+    </div>
+  </nav>'''
+
+
+def _site_footer(settings: Settings) -> str:
+    base = _esc(settings.public_base_url)
+    email = _esc(CONTACT_EMAIL)
+    mailto = _esc(CONTACT_MAILTO)
+    version = _esc(getattr(settings, "api_version", "1.1.8"))
+    return f'''<footer>
+    <span>SatsForge Labs &middot; L402 Web Tools API &middot; v{version} &middot; <a href="{mailto}">{email}</a></span>
+    <span><a href="{base}/contact">Contact</a> &middot; <a href="{base}/legal">Fair billing</a> &middot; No external scripts, fonts or trackers.</span>
+  </footer>'''
+
+
+def _page_shell(
+    settings: Settings,
+    *,
+    title: str,
+    body: str,
+    active: str = "",
+    page_css: str = "",
+    scripts: str = "",
+) -> str:
+    """Wrap page content in the shared dark-slate and Bitcoin-amber site shell."""
+    safe_title = _esc(title)
+    topbar = _site_topbar(settings, active=active)
+    footer = _site_footer(settings)
+    script_block = f"\n<script>{scripts}</script>" if scripts else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{safe_title} - {html.escape(settings.app_name, quote=True)}</title>
-<style>
-  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
-  main {{ max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }}
-  h1 {{ font-size: 1.5rem; margin: 0 0 12px; }}
-  pre {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; }}
-  a {{ color: #0b57d0; }}
-</style>
+<title>{safe_title}</title>
+<style>{_PAGE_SHELL_CSS}{page_css}</style>
 </head>
 <body>
 <main>
-<h1>{safe_title}</h1>
-<pre>{safe_body}</pre>
-<p><a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a> &middot; Contact: <a href="{contact_mailto}">{contact_email}</a></p>
-</main>
+  {topbar}
+  {body}
+  {footer}
+</main>{script_block}
 </body>
 </html>
 """
 
 
+def _humanize_key(key: object) -> str:
+    words = str(key).replace("_", " ").strip()
+    if not words:
+        return ""
+    return words[:1].upper() + words[1:]
+
+
+def _render_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if value is None:
+        return '<span class="muted">None</span>'
+    if isinstance(value, dict):
+        rows = "".join(
+            f'<div class="kv-row"><dt>{_esc(key)}</dt><dd>{_render_value(item)}</dd></div>'
+            for key, item in value.items()
+        )
+        return f'<dl class="kv">{rows}</dl>'
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return '<span class="muted">None</span>'
+        items = "".join(f"<li><span>{_render_value(item)}</span></li>" for item in value)
+        return f'<ul class="clean">{items}</ul>'
+    if isinstance(value, str):
+        return _safe_link(value)
+    if isinstance(value, int):
+        return _esc(f"{value:,}")
+    return _esc(value)
+
+
+def _stats_html(items: list[tuple[str, str, str]], *, label: str = "") -> str:
+    if not items:
+        return ""
+    cards = []
+    for item_label, value, note in items:
+        note_html = f"<span>{_esc(note)}</span>" if note else ""
+        cards.append(
+            f'<div class="stat"><span>{_esc(item_label)}</span>'
+            f"<strong>{_esc(value)}</strong>{note_html}</div>"
+        )
+    aria = f' aria-label="{_esc(label)}"' if label else ""
+    return f'<div class="stat-grid"{aria}>' + "".join(cards) + "</div>"
+
+
+def _table_html(headers: list[tuple[str, bool]], rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    head_cells = []
+    for label, numeric in headers:
+        cls = ' class="num"' if numeric else ""
+        head_cells.append(f'<th scope="col"{cls}>{_esc(label)}</th>')
+    body_rows = []
+    for row in rows:
+        cells = []
+        for index, cell in enumerate(row):
+            numeric = headers[index][1] if index < len(headers) else False
+            cls = ' class="num"' if numeric else ""
+            cells.append(f"<td{cls}>{cell}</td>")
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        f'<div class="table-wrap"><table><thead><tr>{"".join(head_cells)}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody></table></div>'
+    )
+
+
+def _section_cards_html(heading: str, eyebrow: str, items: object) -> str:
+    if not isinstance(items, list):
+        return ""
+    cards = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_title = item.get("heading") or item.get("title") or ""
+        item_text = item.get("text") or item.get("description") or ""
+        if not item_title and not item_text:
+            continue
+        cards.append(
+            f'<article class="card"><h3>{_esc(item_title)}</h3>'
+            f'<p class="muted">{_esc(item_text)}</p></article>'
+        )
+    if not cards:
+        return ""
+    return (
+        '<section><div class="section-head"><div>'
+        f'<p class="eyebrow">{_esc(eyebrow)}</p><h2>{_esc(heading)}</h2>'
+        '</div></div><div class="grid">' + "".join(cards) + "</div></section>"
+    )
+
+
+def _contact_cards_html(document: dict) -> str:
+    email_raw = str(document.get("email") or CONTACT_EMAIL)
+    security_block = document.get("security_reporting")
+    if not isinstance(security_block, dict):
+        security_block = {}
+    mailto_raw = str(security_block.get("mailto") or "")
+    if not mailto_raw.lower().startswith("mailto:"):
+        mailto_raw = f"mailto:{email_raw}"
+    security_md = str(document.get("security_policy") or security_block.get("security_md") or "")
+    issues_raw = str(document.get("issues") or CONTACT_URL)
+    note = str(
+        security_block.get("note")
+        or "Report vulnerabilities without secrets, wallet connection strings, preimages or unpatched exploit details in public issues."
+    )
+    security_link = _safe_link(security_md, "SECURITY.md") if security_md else _safe_link(CONTACT_URL)
+    return f'''<div class="grid">
+      <article class="card card-highlight">
+        <p class="eyebrow">Support &amp; refunds</p>
+        <h2>Email us</h2>
+        <p><a class="btn btn-primary" href="{_esc(mailto_raw)}">{_esc(email_raw)}</a></p>
+        <p class="muted small">Questions, refunds and security reports. No account needed.</p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">Public issues</p>
+        <h2>GitHub Issues</h2>
+        <p>{_safe_link(issues_raw)}</p>
+        <p class="muted small">Report bugs and billing issues. Never post secrets, preimages or wallet connection strings.</p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">Security</p>
+        <h2>Security policy</h2>
+        <p>{security_link}</p>
+        <p class="muted small">{_esc(note)}</p>
+      </article>
+    </div>'''
+
+
+def _support_card_html(settings: Settings) -> str:
+    base = _esc(settings.public_base_url)
+    email = _esc(CONTACT_EMAIL)
+    mailto = _esc(CONTACT_MAILTO)
+    issues = _esc(CONTACT_URL)
+    return f'''<section class="card" id="support">
+    <div class="section-head">
+      <div><p class="eyebrow">Support &amp; fair billing</p><h2>Failed calls cost 0 sats.</h2></div>
+    </div>
+    <p class="muted">Only HTTP 200 settles. Credit is valid 12 months after the last activity. No account, API key, credit card or KYC is required.</p>
+    <p class="muted">Email <a href="{mailto}">{email}</a> &middot; <a href="{issues}">GitHub Issues</a> &middot; <a href="{base}/contact">Contact page</a> &middot; <a href="{base}/legal">Fair billing policy</a></p>
+  </section>'''
+
+
+def _discovery_html(document: dict) -> str:
+    discovery = document.get("discovery")
+    if not isinstance(discovery, dict) or not discovery:
+        return ""
+    items = []
+    for key, value in discovery.items():
+        if not isinstance(value, str) or not value:
+            continue
+        items.append(
+            f'<li><span>{_esc(str(key).replace("_", " "))}</span>{_safe_link(value)}</li>'
+        )
+    if not items:
+        return ""
+    return (
+        '<section id="discovery"><div class="section-head"><div>'
+        '<p class="eyebrow">API discovery</p><h2>Machine-readable endpoints</h2>'
+        '</div></div><ul class="link-grid">' + "".join(items) + "</ul></section>"
+    )
+
+
+def _prices_table_html(prices: object, *, usd: bool = False) -> str:
+    if not isinstance(prices, dict) or not prices:
+        return ""
+    specs = {spec.path: spec for spec in ENDPOINTS}
+    rows = []
+    for path_key, raw_value in prices.items():
+        path_text = str(path_key)
+        spec = specs.get(path_text)
+        name = spec.name if spec else path_text
+        sats = f"{spec.price_sats} sats" if spec else "-"
+        if usd:
+            try:
+                value_text = _format_usd(float(raw_value))
+            except (TypeError, ValueError):
+                value_text = str(raw_value)
+            rows.append(
+                [_esc(name), f"<code>{_esc(path_text)}</code>", _esc(sats), _esc(value_text)]
+            )
+        else:
+            try:
+                value_text = f"{int(raw_value):,}"
+            except (TypeError, ValueError):
+                value_text = str(raw_value)
+            rows.append(
+                [_esc(name), f"<code>{_esc(path_text)}</code>", _esc(value_text)]
+            )
+    if usd:
+        return _table_html(
+            [("Tool", False), ("Endpoint", False), ("Price", False), ("USD estimate", True)], rows
+        )
+    return _table_html([("Tool", False), ("Endpoint", False), ("Price", True)], rows)
+
+
+def _public_stats_html(stats: object) -> str:
+    if not isinstance(stats, dict) or not stats:
+        return ""
+    labels = {
+        "goal_eur": ("Revenue goal", lambda v: f"EUR {float(v):.2f}"),
+        "realized_revenue_eur": ("Realized revenue", lambda v: f"EUR {float(v):.2f}"),
+        "distance_to_goal_eur": ("Distance to goal", lambda v: f"EUR {float(v):.2f}"),
+        "total_eur": ("Collected cash", lambda v: f"EUR {float(v):.2f}"),
+        "total_sats": ("Total sats", lambda v: f"{int(v):,} sats"),
+        "realized_revenue_sats": ("Realized sats", lambda v: f"{int(v):,} sats"),
+        "free_calls_total": ("Free calls", lambda v: f"{int(v):,}"),
+        "challenges_402_total": ("HTTP 402 challenges", lambda v: f"{int(v):,}"),
+        "topup_invoices_created_total": ("Top-up invoices", lambda v: f"{int(v):,}"),
+        "topup_activations_total": ("Top-up activations", lambda v: f"{int(v):,}"),
+        "paid_calls_total": ("Paid calls", lambda v: f"{int(v):,}"),
+    }
+    items: list[tuple[str, str, str]] = []
+    for key, (item_label, formatter) in labels.items():
+        if key not in stats or isinstance(stats[key], bool):
+            continue
+        value = stats[key]
+        if not isinstance(value, (int, float)):
+            continue
+        try:
+            value_text = formatter(value)
+        except (TypeError, ValueError):
+            value_text = str(value)
+        note = ""
+        if key == "goal_eur":
+            note = str(stats.get("goal_purpose") or "")
+        elif key == "realized_revenue_eur":
+            note = str(stats.get("goal_basis") or "realized_revenue")
+        items.append((item_label, value_text, note))
+    for key, value in stats.items():
+        if key in labels or key in ("goal_purpose", "goal_basis"):
+            continue
+        if isinstance(value, bool):
+            items.append((_humanize_key(key), "Yes" if value else "No", ""))
+        elif isinstance(value, (int, float)):
+            text = f"{value:,}" if isinstance(value, int) else str(value)
+            items.append((_humanize_key(key), text, ""))
+        elif isinstance(value, str):
+            items.append((_humanize_key(key), value, ""))
+    return _stats_html(items, label="Public statistics")
+
+
+def _range_text(value: object, unit: str) -> str:
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            return f"EUR {float(value[0]):.2f}-{float(value[1]):.2f} / {unit}"
+        except (TypeError, ValueError):
+            return _esc(value)
+    return _esc(value)
+
+
+def _cost_model_html(cost_model: object) -> str:
+    if not isinstance(cost_model, dict) or not cost_model:
+        return ""
+    rows = []
+    hosting = cost_model.get("current_hosting")
+    if isinstance(hosting, dict):
+        monthly = hosting.get("monthly_eur")
+        try:
+            hosting_value = f"EUR {float(monthly):.2f} / month"
+        except (TypeError, ValueError):
+            hosting_value = "See record"
+        rows.append(
+            [_esc("Current hosting"), _esc(hosting_value), _esc(hosting.get("description") or "")]
+        )
+    domain = cost_model.get("domain")
+    if isinstance(domain, dict):
+        rows.append(
+            [_esc("Domain"), _esc(_range_text(domain.get("annual_eur_range"), "year")), _esc("Annual domain renewal")]
+        )
+    vps = cost_model.get("vps")
+    if isinstance(vps, dict):
+        rows.append(
+            [_esc("VPS"), _esc(_range_text(vps.get("monthly_eur_range"), "month")), _esc("Monthly VPS range")]
+        )
+    for key, value in cost_model.items():
+        if key in ("current_hosting", "domain", "vps"):
+            continue
+        rows.append([_esc(_humanize_key(key)), _render_value(value), ""])
+    return _table_html([("Cost item", False), ("Estimate", False), ("Notes", False)], rows)
+
+
+def _kv_section_html(title: str, eyebrow: str, mapping: object) -> str:
+    if not isinstance(mapping, dict) or not mapping:
+        return ""
+    rows = "".join(
+        f'<div class="kv-row"><dt>{_esc(_humanize_key(key))}</dt><dd>{_render_value(value)}</dd></div>'
+        for key, value in mapping.items()
+    )
+    return (
+        '<section><div class="section-head"><div>'
+        f'<p class="eyebrow">{_esc(eyebrow)}</p><h2>{_esc(title)}</h2>'
+        f'</div></div><div class="card"><dl class="kv">{rows}</dl></div></section>'
+    )
+
+
+def _about_sections_html(document: dict) -> str:
+    blocks: list[str] = []
+    free_tier = document.get("free_tier") if isinstance(document.get("free_tier"), dict) else {}
+    bundle = document.get("prepaid_topup") if isinstance(document.get("prepaid_topup"), dict) else {}
+    calls = bundle.get("calls") if isinstance(bundle.get("calls"), dict) else {}
+    try:
+        free_calls = int(free_tier.get("calls_per_window", 0))
+    except (TypeError, ValueError):
+        free_calls = 0
+    try:
+        window_seconds = int(free_tier.get("window_seconds", 86_400))
+    except (TypeError, ValueError):
+        window_seconds = 86_400
+    hours = max(1, round(window_seconds / 3600))
+    try:
+        bundle_sats = int(bundle.get("amount_sats", HERO_TOPUP_SATS))
+    except (TypeError, ValueError):
+        bundle_sats = HERO_TOPUP_SATS
+    items = [
+        (
+            "Free tier",
+            f"{free_calls} free light calls / {hours}h",
+            str(free_tier.get("scope") or "per client network"),
+        ),
+        (
+            "Recommended bundle",
+            f"{bundle_sats:,} sats",
+            "Valid 12 months after the last activity",
+        ),
+        ("Paid calls", "5-35 sats", "Only HTTP 200 settles; failed calls cost 0 sats"),
+        ("Account surface", "No account or API key", "Zero KYC, no credit card, no subscription"),
+    ]
+    blocks.append(_stats_html(items, label="About the API"))
+    bundle_rows = [
+        ("extract_metadata", "metadata calls"),
+        ("clean_markdown", "clean-markdown"),
+        ("dns_ssl_audit", "DNS audits"),
+        ("web_search", "searches"),
+        ("render_extract", "JS renders"),
+    ]
+    if calls:
+        call_items = []
+        for key, label in bundle_rows:
+            try:
+                count = int(calls.get(key, 0))
+            except (TypeError, ValueError):
+                count = 0
+            call_items.append(f"<li><span>{_esc(label)}</span><span><strong>{count:,}</strong></span></li>")
+        summary = document.get("prepaid_topup_summary") or bundle.get("summary") or ""
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Prepaid value</p>'
+            '<h2>What 5,000 sats unlock</h2></div></div>'
+            '<div class="card card-highlight">'
+            f'<p class="muted">{_esc(summary)}</p>'
+            f'<ul class="clean">{"".join(call_items)}</ul>'
+            '<p class="muted small">One multi-use macaroon. Successful calls deduct the fixed price; failed calls are not charged.</p>'
+            '</div></section>'
+        )
+    prices_html = _prices_table_html(document.get("prices_sats"))
+    if prices_html:
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Fixed pricing</p>'
+            f'<h2>Prices in sats</h2></div><p class="muted">{_esc(document.get("prices_note") or "" )}</p></div>'
+            f'{prices_html}</section>'
+        )
+    stats_html = _public_stats_html(document.get("public_stats"))
+    if stats_html:
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Public counters</p>'
+            f'<h2>Aggregate statistics</h2></div></div>{stats_html}</section>'
+        )
+    return "".join(blocks)
+
+
+def _economics_sections_html(document: dict) -> str:
+    blocks: list[str] = []
+    revenue = document.get("revenue") if isinstance(document.get("revenue"), dict) else {}
+    accounting = document.get("accounting") if isinstance(document.get("accounting"), dict) else {}
+    stats = document.get("public_stats") if isinstance(document.get("public_stats"), dict) else {}
+
+    def money(value: object, default: float = 0.0) -> str:
+        try:
+            return f"EUR {float(value):.2f}"
+        except (TypeError, ValueError):
+            return f"EUR {default:.2f}"
+
+    goal_eur = document.get("goal_eur", 0.0)
+    realized = revenue.get("realized_revenue_eur", stats.get("realized_revenue_eur", 0.0))
+    distance = revenue.get("distance_to_goal_eur", stats.get("distance_to_goal_eur", goal_eur))
+    goal_reached = bool(revenue.get("goal_reached", stats.get("goal_reached", False)))
+    growth: list[tuple[str, str, str]] = [
+        ("Revenue goal", money(goal_eur), str(document.get("goal_purpose") or "")),
+        ("Realized revenue", money(realized), "Goal basis: realized revenue"),
+        ("Distance to goal", money(distance), "Goal reached" if goal_reached else "Still building"),
+        ("Collected cash", money(accounting.get("collected_cash_eur")), "Includes prepaid top-ups"),
+        ("Deferred revenue", money(accounting.get("deferred_revenue_eur")), "Unspent prepaid liability"),
+        ("Monthly cost", money(document.get("current_monthly_cost_eur")), "Current hosting"),
+    ]
+    try:
+        growth.append(
+            ("BTC / EUR", f"{float(document.get('btc_eur_rate') or 0):,.2f}", str(document.get("btc_eur_rate_source") or ""))
+        )
+        growth.append(
+            ("BTC / USD", f"{float(document.get('btc_usd_rate') or 0):,.2f}", str(document.get("btc_usd_source") or ""))
+        )
+    except (TypeError, ValueError):
+        pass
+    recommended = document.get("recommended_topup_usd")
+    if recommended is not None:
+        try:
+            growth.append(("5,000-sat bundle", _format_usd(float(recommended)), "USD estimate"))
+        except (TypeError, ValueError):
+            pass
+    blocks.append(_stats_html(growth, label="Economics overview"))
+
+    prices_html = _prices_table_html(document.get("prices_usd"), usd=True)
+    if prices_html:
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Fixed prices</p>'
+            f'<h2>USD estimates per endpoint</h2></div></div>{prices_html}</section>'
+        )
+    cost_html = _cost_model_html(document.get("cost_model"))
+    if cost_html:
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Cost model</p>'
+            f'<h2>Infrastructure costs</h2></div></div>{cost_html}</section>'
+        )
+    cash_rule = document.get("cash_rule")
+    if isinstance(cash_rule, dict):
+        rule_cards = []
+        for key, heading in (
+            ("go_rule", "Go rule"),
+            ("recurring_cost_rule", "Recurring cost rule"),
+            ("annual_contract_rule", "Annual contract rule"),
+            ("no_go_rule", "No-go rule"),
+        ):
+            text = cash_rule.get(key)
+            if text:
+                rule_cards.append({"heading": heading, "text": str(text)})
+        rule_html = _section_cards_html("Cash rules", "Discipline", rule_cards)
+        if rule_html:
+            blocks.append(rule_html)
+    accounting_html = _kv_section_html("Accounting", "Cash vs realized", accounting)
+    if accounting_html:
+        blocks.append(accounting_html)
+    revenue_html = _kv_section_html("Revenue", "Public revenue", revenue)
+    if revenue_html:
+        blocks.append(revenue_html)
+    stats_html = _public_stats_html(document.get("public_stats"))
+    if stats_html:
+        blocks.append(
+            '<section><div class="section-head"><div><p class="eyebrow">Public counters</p>'
+            f'<h2>Aggregate statistics</h2></div></div>{stats_html}</section>'
+        )
+    expiry_html = _kv_section_html("Prepaid expiry", "Credit policy", document.get("prepaid_expiry"))
+    if expiry_html:
+        blocks.append(expiry_html)
+    return "".join(blocks)
+
+
+def build_document_page(
+    settings: Settings, title: str, document: dict | str, *, path: str = ""
+) -> str:
+    """Render a strict-CSP, script-free public page for discovery documents."""
+    resolved_path = path or _DOC_TITLE_TO_PATH.get(title, "")
+    base = _esc(settings.public_base_url)
+    eyebrow, default_lede = _DOC_PAGE_META.get(
+        resolved_path,
+        ("SatsForge L402", "Clear, machine-readable information about the SatsForge L402 Web Tools API."),
+    )
+    if isinstance(document, str):
+        lede = default_lede
+        version = _esc(settings.api_version)
+        chips_html = "".join(
+            f'<span class="trust-chip">{chip}</span>'
+            for chip in (
+                f"v{version}",
+                "Static HTML",
+                "Zero JavaScript",
+                "Zero KYC",
+                "Failed calls cost 0 sats",
+            )
+        )
+        raw_record = f'<details class="card raw-card" open><summary>Document</summary><pre>{_esc(document)}</pre></details>'
+        sections_html = raw_record
+    else:
+        summary = document.get("summary") or document.get("description")
+        lede = str(summary) if summary else default_lede
+        version = _esc(document.get("version") or settings.api_version)
+        chips = [
+            f"v{version}",
+            "Static HTML",
+            "Zero JavaScript",
+            "Zero KYC",
+            "Failed calls cost 0 sats",
+        ]
+        effective = document.get("effective_date")
+        if effective:
+            chips.append(f"Effective {_esc(effective)}")
+        chips_html = "".join(f'<span class="trust-chip">{chip}</span>' for chip in chips)
+        sections: list[str] = []
+        if resolved_path == "/contact" or "security_reporting" in document:
+            sections.append(
+                '<section><div class="section-head"><div><p class="eyebrow">Direct channels</p>'
+                f'<h2>Support &amp; security</h2></div></div>{_contact_cards_html(document)}</section>'
+            )
+        if resolved_path == "/about" or ("prices_sats" in document and "free_tier" in document):
+            sections.append(_about_sections_html(document))
+        if resolved_path == "/economics" or "cost_model" in document:
+            sections.append(_economics_sections_html(document))
+        for key, heading, section_eyebrow in (
+            ("terms", "Service terms", "Terms"),
+            ("practices", "Privacy practices", "Privacy"),
+            ("policy", "Policy details", "Fair billing"),
+        ):
+            policy_html = _section_cards_html(heading, section_eyebrow, document.get(key))
+            if policy_html:
+                sections.append(policy_html)
+        if resolved_path != "/contact":
+            sections.append(_support_card_html(settings))
+        discovery_html = _discovery_html(document)
+        if discovery_html:
+            sections.append(discovery_html)
+        raw_json = _esc(json.dumps(document, indent=2, ensure_ascii=False, default=str))
+        sections.append(
+            '<details class="card raw-card"><summary>Complete machine-readable record (JSON)</summary>'
+            f"<pre>{raw_json}</pre></details>"
+        )
+        sections_html = "".join(sections)
+    safe_title = _esc(title)
+    body = f'''<header class="hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>{_esc(eyebrow.upper())} &bull; NO ACCOUNT OR KYC</span>
+    <h1>{safe_title}</h1>
+    <p class="lead">{_esc(lede)}</p>
+    <div class="trust-row">{chips_html}</div>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
+    </div>
+  </header>
+  {sections_html}'''
+    return _page_shell(
+        settings,
+        title=f"{title} - {settings.app_name}",
+        active=_NAV_ACTIVE_BY_PATH.get(resolved_path, ""),
+        body=body,
+    )
+
+
 def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -> str:
-    base = html.escape(settings.public_base_url, quote=True)
+    base = _esc(settings.public_base_url)
     amounts_json = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
     demo = "true" if settings.demo_mode else "false"
     hero = HERO_TOPUP_SATS
     usd_rate = float(settings.fallback_btc_usd_rate if btc_usd_rate is None else btc_usd_rate)
-    hero_summary = html.escape(format_topup_value(), quote=True)
+    hero_summary = _esc("Recommended bundle: " + format_topup_value())
     hero_usd = _format_usd(sats_to_usd(hero, usd_rate))
+    mcp_command = _esc(MCP_UVX_COMMAND)
+    contact_email = _esc(CONTACT_EMAIL)
+    contact_mailto = _esc(CONTACT_MAILTO)
+    contact_url = _esc(CONTACT_URL)
+    quick_curl = _esc(
+        f"curl -sS -X POST {settings.public_base_url}/v1/clean-markdown \\\n"
+        "  -H \"Authorization: L402 <macaroon>:<preimage>\" \\\n"
+        "  -H \"Content-Type: application/json\" \\\n"
+        "  -d '{\"url\":\"https://example.com\"}'"
+    )
     buttons = []
     for amount in TOPUP_AMOUNTS:
         label = f"{amount:,} sats"
@@ -91,98 +846,148 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
             f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
         )
     buttons_html = "\n        ".join(buttons)
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Top up prepaid credit - L402 Web Tools</title>
-<style>
-  :root {{ color-scheme: light; }}
-  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
-  main {{ max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }}
-  h1 {{ font-size: 1.6rem; margin: 0 0 8px; }}
-  h2 {{ font-size: 1.1rem; margin: 28px 0 8px; }}
-  p {{ margin: 8px 0; }}
-  a {{ color: #0b57d0; }}
-  .card {{ background: #fff; border: 1px solid #d9d9d4; border-radius: 8px; padding: 16px; margin-top: 16px; }}
-  .buttons {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }}
-  button {{ font: inherit; padding: 10px 16px; border-radius: 6px; border: 1px solid #8a8a84; background: #fff; cursor: pointer; }}
-  button.primary {{ background: #111; color: #fff; border-color: #111; font-weight: 600; }}
-  button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
-  #qr {{ display: flex; justify-content: center; margin: 12px 0; min-height: 0; }}
-  #qr svg {{ width: 260px; height: 260px; max-width: 100%; height: auto; }}
-  code, pre {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-  pre {{ background: #f0f0ec; border: 1px solid #d9d9d4; border-radius: 6px; padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; font-size: 0.85rem; }}
-  .invoice {{ font-size: 0.8rem; word-break: break-all; background: #f0f0ec; padding: 8px; border-radius: 6px; }}
-  label {{ display: block; font-weight: 600; margin-top: 10px; }}
-  input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border: 1px solid #8a8a84; border-radius: 6px; }}
-  .muted {{ color: #55554f; font-size: 0.9rem; }}
-  .status {{ margin: 10px 0; font-weight: 600; min-height: 1.5em; }}
-  .ok {{ color: #0a6b2d; }}
-  .err {{ color: #a01818; }}
-  .steps {{ margin: 8px 0 12px; padding-left: 20px; }}
-  .steps li {{ margin: 4px 0; }}
-  .quick-grid {{ display: grid; gap: 8px; margin-top: 12px; }}
-  .quick-grid strong {{ display: block; margin-top: 6px; }}
-  .quick-grid pre {{ margin: 4px 0 0; }}
-  footer {{ margin-top: 32px; font-size: 0.85rem; color: #55554f; }}
-</style>
-</head>
-<body>
-<main>
-  <h1>Top up prepaid credit</h1>
-  <p>Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie.</p>
-  <p class="muted">Recommended bundle: {hero_summary} Approx. {hero_usd} at 1 BTC = ${usd_rate:,.2f}.</p>
-  <section class="card" id="quickstart">
-    <h2>1-Minute Agent Quickstart</h2>
-    <ol class="steps">
-      <li><strong>Human buyer:</strong> choose 5,000 sats below and scan the Lightning invoice QR code with any wallet.</li>
-      <li>Paste the 64-character preimage from the wallet to activate the prepaid balance.</li>
-      <li><strong>MCP, A2A or Python agent:</strong> copy the <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> header with one click and send it with each paid request.</li>
-    </ol>
-    <div class="quick-grid">
-      <div><strong>MCP</strong><pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
-      <div><strong>A2A</strong><pre id="quick-a2a">POST {base}/a2a
-Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
-      <div><strong>Python</strong><pre id="quick-python">headers = {{"Authorization": "L402 &lt;macaroon&gt;:&lt;preimage&gt;"}}</pre></div>
+    calls = topup_value_breakdown(HERO_TOPUP_SATS)
+    bundle_stats = (
+        (calls.get("extract_metadata", 0), "metadata calls"),
+        (calls.get("clean_markdown", 0), "clean-markdown"),
+        (calls.get("dns_ssl_audit", 0), "DNS audits"),
+        (calls.get("web_search", 0), "searches"),
+        (calls.get("render_extract", 0), "JS renders"),
+    )
+    bundle_stats_html = "".join(
+        f'<div class="bundle-stat"><strong>{count:,}</strong><span>{_esc(label)}</span></div>'
+        for count, label in bundle_stats
+    )
+    body = f'''  <header class="hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>LIGHTNING CHECKOUT &bull; ZERO KYC &bull; NO ACCOUNT OR EMAIL</span>
+    <h1>Top up <span class="accent">prepaid credit</span> in sats.</h1>
+    <p class="lead">Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie. One payment covers repeat agent calls with no subscription.</p>
+    <div class="hook">
+      <span class="hook-badge">Best value</span>
+      <p><strong>5,000-sat Recommended Bundle</strong> &mdash; one payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
     </div>
-    <div class="buttons">
-      <button type="button" id="copy-auth" disabled>Copy Authorization header</button>
-    </div>
-    <p class="muted" id="copy-status">Activate a balance to enable one-click copy of the full header.</p>
-  </section>
-  <div class="card">
-    <div class="buttons" id="amounts">
-        {buttons_html}
-    </div>
-    <div class="status" id="status" aria-live="polite"></div>
-    <div id="invoice-box" hidden>
-      <p class="muted">Invoice (expires in {settings.invoice_expiry_seconds} seconds):</p>
-      <div class="invoice" id="invoice-text"></div>
-      <div id="qr"></div>
-      <p class="muted" id="payment-status">Waiting for payment...</p>
-      <label for="preimage">Preimage from your wallet (64 hex characters)</label>
-      <input id="preimage" type="text" autocomplete="off" spellcheck="false" placeholder="paste preimage after paying">
-      <div class="buttons">
-        <button type="button" class="primary" id="activate" disabled>Activate balance</button>
+  </header>
+  <section class="card bundle-card" id="recommended-bundle" aria-labelledby="bundle-title">
+    <div class="bundle-head">
+      <div>
+        <span class="recommended-tag">Recommended</span>
+        <p class="eyebrow">One balance for every tool</p>
+        <h2 id="bundle-title">5,000-sat Recommended Bundle</h2>
+      </div>
+      <div class="bundle-price">
+        <strong>{hero:,} sats</strong>
+        <span class="muted small">Approx. {hero_usd} at 1 BTC = ${usd_rate:,.2f}</span>
       </div>
     </div>
-    <div id="result" hidden>
-      <p class="ok" id="balance-line"></p>
-      <h2>Authorization header</h2>
-      <pre id="auth-header"></pre>
-      <h2>curl example</h2>
-      <pre id="curl-example"></pre>
-      <h2>MCP configuration</h2>
-      <pre id="mcp-config"></pre>
-      <p class="muted">Keep the preimage private. It is the bearer secret for this balance.</p>
+    <p class="bundle-formula">1,000 metadata calls / 500 clean-markdown / 333 DNS audits / 250 searches / 142 JS renders</p>
+    <p class="muted">{hero_summary}</p>
+    <div class="bundle-stats" aria-label="5,000-sat bundle value breakdown">
+      {bundle_stats_html}
     </div>
+    <div class="trust-row">
+      <span class="trust-chip">Valid 12 months after the last activity</span>
+      <span class="trust-chip">Zero KYC</span>
+      <span class="trust-chip">No account or email</span>
+      <span class="trust-chip">Failed calls cost 0 sats</span>
+      <span class="trust-chip">Only HTTP 200 settles</span>
+    </div>
+  </section>
+  <div class="checkout-grid">
+    <section class="card checkout-card" aria-labelledby="amounts-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Step 1 &bull; Amount</p>
+          <h2 id="amounts-title">Choose your top-up</h2>
+        </div>
+        <span class="trust-chip">5,000 / 500 / 100 sats</span>
+      </div>
+      <div class="buttons" id="amounts" role="group" aria-label="Top-up amount">
+        {buttons_html}
+      </div>
+      <div class="status" id="status" aria-live="polite"></div>
+      <div id="invoice-box" hidden>
+        <p class="eyebrow">Lightning invoice</p>
+        <h3>Scan the QR code or copy the invoice</h3>
+        <p class="muted">Invoice (expires in {settings.invoice_expiry_seconds} seconds):</p>
+        <div class="invoice" id="invoice-text"></div>
+        <div id="qr"></div>
+        <p class="muted" id="payment-status" aria-live="polite">Waiting for payment...</p>
+        <div class="activate-box">
+          <p class="eyebrow">Activate prepaid balance</p>
+          <label for="preimage">Preimage from your wallet (64 hex characters)</label>
+          <input id="preimage" type="text" autocomplete="off" spellcheck="false" placeholder="paste preimage after paying">
+          <div class="buttons">
+            <button type="button" class="primary" id="activate" disabled>Activate balance</button>
+          </div>
+          <p class="muted small">The preimage stays in this page only. It is never stored in browser storage or cookies.</p>
+        </div>
+      </div>
+      <div id="result" hidden>
+        <p class="ok" id="balance-line"></p>
+        <h3>Authorization header</h3>
+        <p class="muted small">One-click copy for MCP, A2A, Python or curl. Keep the preimage private; it is the bearer secret for this balance.</p>
+        <pre id="auth-header"></pre>
+        <h3>curl example</h3>
+        <pre id="curl-example"></pre>
+        <h3>MCP configuration</h3>
+        <pre id="mcp-config"></pre>
+      </div>
+    </section>
+    <section class="card quickstart-card" id="quickstart">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Step 2 &bull; Agent quickstart</p>
+          <h2>1-Minute Agent Quickstart</h2>
+        </div>
+      </div>
+      <ol class="steps">
+        <li><strong>Human buyer:</strong> choose 5,000 sats in Step 1 and scan the Lightning invoice QR code with any wallet.</li>
+        <li>Paste the 64-character preimage from the wallet to activate the prepaid balance.</li>
+        <li><strong>MCP, A2A or Python agent:</strong> copy the <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> header with one click and send it with each paid request.</li>
+      </ol>
+      <div class="quick-grid">
+        <div class="snippet-box">
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.1.8</span></div>
+          <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
+          <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
+        </div>
+        <div class="snippet-box">
+          <div class="snippet-head"><strong>A2A</strong><span class="trust-chip">JSON-RPC 2.0</span></div>
+          <pre id="quick-a2a">POST {base}/a2a
+Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
+        </div>
+        <div class="snippet-box">
+          <div class="snippet-head"><strong>Python</strong><span class="trust-chip">requests / httpx</span></div>
+          <pre id="quick-python">headers = {{"Authorization": "L402 &lt;macaroon&gt;:&lt;preimage&gt;"}}</pre>
+        </div>
+        <div class="snippet-box">
+          <div class="snippet-head"><strong>curl</strong><span class="trust-chip">HTTP 402 / L402</span></div>
+          <pre id="quick-curl">{quick_curl}</pre>
+        </div>
+      </div>
+      <div class="copy-box">
+        <p class="eyebrow">One-click copy</p>
+        <h3>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</h3>
+        <div class="buttons">
+          <button type="button" id="copy-auth" disabled>Copy Authorization header</button>
+        </div>
+        <p class="muted" id="copy-status">Activate a balance to enable one-click copy of the full header.</p>
+      </div>
+    </section>
   </div>
-  <p class="muted">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) &middot; <a href="{base}/playground">live playground</a> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/pricing">pricing</a> &middot; <a href="{base}/economics">economics</a> &middot; <a href="{base}/terms">terms</a> &middot; <a href="{base}/privacy">privacy</a> &middot; <a href="{base}/legal">fair billing</a></p>
-  <footer>Questions or refunds: <a href="{CONTACT_MAILTO}">{CONTACT_EMAIL}</a> or <a href="{CONTACT_URL}">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</footer>
-</main>
-<script>
+  <section class="card support-card">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">Support &amp; fair billing</p>
+        <h2>Questions or refunds?</h2>
+      </div>
+    </div>
+    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid for 12 months after the last activity.</p>
+    <p class="muted">Questions or refunds: <a href="{contact_mailto}">{contact_email}</a> or <a href="{contact_url}">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</p>
+    <p class="resources"><a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) <a href="{base}/pricing">pricing</a> <a href="{base}/terms">terms</a> <a href="{base}/privacy">privacy</a> <a href="{base}/legal">fair billing</a> <a href="{base}/llms.txt">llms.txt</a></p>
+  </section>
+  <p class="muted small">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free). Same-sats prepaid credit works with MCP, A2A, Python and plain HTTP 402 clients.</p>'''
+    script = f"""
 (function () {{
   "use strict";
   var API_BASE = "{base}";
@@ -237,6 +1042,18 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
     document.getElementById("quick-mcp").textContent = "L402_MCP_AUTHORIZATION=" + header;
     document.getElementById("quick-a2a").textContent = "POST " + API_BASE + "/a2a\\nAuthorization: " + header;
     document.getElementById("quick-python").textContent = 'headers = {{"Authorization": "' + header + '"}}';
+    var quickCurl = document.getElementById("quick-curl");
+    if (quickCurl) {{
+      var bs = String.fromCharCode(92);
+      var dq = String.fromCharCode(34);
+      var sq = String.fromCharCode(39);
+      quickCurl.textContent = [
+        "curl -sS -X POST " + API_BASE + "/v1/clean-markdown " + bs,
+        "  -H " + dq + "Authorization: " + header + dq + " " + bs,
+        "  -H " + dq + "Content-Type: application/json" + dq + " " + bs,
+        "  -d " + sq + '{{"url":"https://example.com"}}' + sq
+      ].join(String.fromCharCode(10));
+    }}
   }}
 
   function resetResult() {{
@@ -436,7 +1253,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
       document.getElementById("auth-header").textContent = "Authorization: " + authValue;
       setQuickstart(authValue);
       copyAuthBtn.disabled = false;
-      copyStatusEl.textContent = "Copy the header, then use it with MCP, A2A or Python.";
+      copyStatusEl.textContent = "Copy the header, then use it with MCP, A2A, Python or curl.";
       copyStatusEl.className = "muted";
       var bs = String.fromCharCode(92);
       var dq = String.fromCharCode(34);
@@ -478,10 +1295,15 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre></div>
     chooseAmount(parseInt(target.getAttribute("data-amount"), 10));
   }});
 }})();
-</script>
-</body>
-</html>
 """
+    return _page_shell(
+        settings,
+        title="Top up prepaid credit - L402 Web Tools",
+        active="topup",
+        body=body,
+        page_css=_TOPUP_CSS,
+        scripts=script,
+    )
 
 
 _LANDING_CSS = BASE_THEME_CSS + """
@@ -878,16 +1700,7 @@ def build_landing_page(
 </head>
 <body>
 <main>
-  <nav class="topbar" aria-label="Primary">
-    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
-    <div class="nav-links">
-      <a href="{base}/#pricing">Pricing</a>
-      <a href="{base}/#compare">Compare</a>
-      <a href="{base}/#quickstart">Quickstart</a>
-      <a href="{base}/#security">Security</a>
-      <a class="nav-cta" href="{base}/playground">Playground</a>
-    </div>
-  </nav>
+  {_site_topbar(settings, active="home")}
   <header class="hero">
     <div class="hero-grid">
       <div class="hero-copy">
@@ -1106,10 +1919,7 @@ def build_landing_page(
     </div>
   </section>
 
-  <footer>
-    <span>SatsForge Labs &middot; L402 Web Tools API &middot; <a href="{contact_mailto}">{contact_email}</a></span>
-    <span>No external scripts, fonts, images or trackers.</span>
-  </footer>
+  {_site_footer(settings)}
 </main>
 </body>
 </html>
@@ -1118,80 +1928,72 @@ def build_landing_page(
 
 def build_pricing_page(settings: Settings, document: dict) -> str:
     """Render a strict-CSP, script-free HTML pricing sheet with sats, EUR and USD."""
-    base = html.escape(settings.public_base_url, quote=True)
+    base = _esc(settings.public_base_url)
     eur_rate = float(document.get("btc_eur_rate") or settings.fallback_btc_eur_rate)
     usd_rate = float(document.get("btc_usd_rate") or settings.fallback_btc_usd_rate)
     recommended_usd = _format_usd(
         float(document.get("recommended_topup_usd") or sats_to_usd(HERO_TOPUP_SATS, usd_rate))
     )
-    endpoint_rows: list[str] = []
+    endpoint_rows: list[list[str]] = []
     for entry in document.get("endpoints") or ():
         eur = float(entry.get("estimated_eur") or 0.0)
         usd = float(entry.get("price_usd") or 0.0)
         endpoint_rows.append(
-            "<tr>"
-            f"<td>{html.escape(str(entry.get('name', '')), quote=True)}</td>"
-            f"<td><code>{html.escape(str(entry.get('method', 'POST')), quote=True)} "
-            f"{html.escape(str(entry.get('path', '')), quote=True)}</code></td>"
-            f"<td class=\"num\">{int(entry.get('price_sats', 0))} sats</td>"
-            f"<td class=\"num\">EUR {eur:.4f}</td>"
-            f"<td class=\"num\">{html.escape(_format_usd(usd), quote=True)}</td>"
-            "</tr>"
+            [
+                _esc(entry.get("name", "")),
+                f'<code>{_esc(entry.get("method", "POST"))} {_esc(entry.get("path", ""))}</code>',
+                _esc(f"{int(entry.get('price_sats', 0)):,} sats"),
+                _esc(f"EUR {eur:.4f}"),
+                _esc(_format_usd(usd)),
+            ]
         )
-    tier_rows: list[str] = []
+    endpoints_html = _table_html(
+        [
+            ("Tool", False),
+            ("Endpoint", False),
+            ("Price", True),
+            ("EUR equivalent", True),
+            ("USD equivalent", True),
+        ],
+        endpoint_rows,
+    )
+    tier_rows: list[list[str]] = []
     tiers = (document.get("prepaid_topup") or {}).get("tiers") or ()
     for tier in tiers:
         tier_rows.append(
-            "<tr>"
-            f"<td class=\"num\">{int(tier.get('amount_sats', 0)):,} sats</td>"
-            f"<td class=\"num\">EUR {float(tier.get('estimated_eur') or 0.0):.4f}</td>"
-            f"<td class=\"num\">{html.escape(_format_usd(float(tier.get('estimated_usd') or 0.0)), quote=True)}</td>"
-            "</tr>"
+            [
+                _esc(f"{int(tier.get('amount_sats', 0)):,} sats"),
+                _esc(f"EUR {float(tier.get('estimated_eur') or 0.0):.4f}"),
+                _esc(_format_usd(float(tier.get('estimated_usd') or 0.0))),
+            ]
         )
-    endpoints_html = "\n        ".join(endpoint_rows)
-    tiers_html = "\n        ".join(tier_rows)
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pricing - {html.escape(settings.app_name, quote=True)}</title>
-<style>
-  body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f6f6f4; color: #1b1b1b; line-height: 1.5; }}
-  main {{ max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }}
-  h1 {{ font-size: 1.5rem; margin: 0 0 8px; }}
-  h2 {{ font-size: 1.1rem; margin: 26px 0 8px; }}
-  a {{ color: #0b57d0; }}
-  table {{ width: 100%; border-collapse: collapse; margin-top: 10px; background: #fff; font-size: 0.92rem; }}
-  th, td {{ border: 1px solid #d9d9d4; padding: 8px; text-align: left; vertical-align: top; }}
-  th {{ background: #ecece7; font-weight: 600; }}
-  td.num {{ text-align: right; white-space: nowrap; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-  .muted {{ color: #55554f; font-size: 0.9rem; }}
-</style>
-</head>
-<body>
-<main>
-<h1>Pricing</h1>
-<p class="muted">Fixed satoshi prices with display-only EUR and USD estimates at 1 BTC = EUR {eur_rate:,.2f} and 1 BTC = ${usd_rate:,.2f}.</p>
-<h2>Paid endpoints</h2>
-<table>
-  <thead><tr><th>Tool</th><th>Endpoint</th><th>Price</th><th>EUR equivalent</th><th>USD equivalent</th></tr></thead>
-  <tbody>
-        {endpoints_html}
-  </tbody>
-</table>
-<h2>Prepaid top-up bundles</h2>
-<p class="muted">Recommended bundle: 5,000 sats ({recommended_usd}).</p>
-<table>
-  <thead><tr><th>Amount</th><th>EUR estimate</th><th>USD estimate</th></tr></thead>
-  <tbody>
-        {tiers_html}
-  </tbody>
-</table>
-<p class="muted">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only.</p>
-<p><a href="{base}/">Service index</a> &middot; <a href="{base}/topup">Top up</a> &middot; <a href="{base}/api/pricing">JSON pricing</a></p>
-</main>
-</body>
-</html>
-"""
+    tiers_html = _table_html(
+        [("Amount", True), ("EUR estimate", True), ("USD estimate", True)], tier_rows
+    )
+    bundle_summary = _esc(format_topup_value(HERO_TOPUP_SATS))
+    body = f'''<header class="hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>TRANSPARENT PRICING &bull; FIXED SATS &bull; NO SUBSCRIPTION</span>
+    <h1>Pricing that only settles on <span class="accent">success</span>.</h1>
+    <p class="lead">Fixed satoshi prices with display-only EUR and USD estimates at 1 BTC = EUR {eur_rate:,.2f} and 1 BTC = ${usd_rate:,.2f}.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
+    </div>
+  </header>
+  <section class="card card-highlight">
+    <span class="recommended-tag">Recommended</span>
+    <p class="eyebrow">Prepaid bundle</p>
+    <h2>5,000 sats ({_esc(recommended_usd)})</h2>
+    <p class="muted">{bundle_summary}</p>
+    <p class="muted small">Valid 12 months after the last activity. Failed paid calls cost 0 sats. No account, no API key, no credit card, no KYC.</p>
+  </section>
+  <section>
+    <div class="section-head"><div><p class="eyebrow">Per call</p><h2>Paid endpoints</h2></div></div>
+    {endpoints_html}
+  </section>
+  <section>
+    <div class="section-head"><div><p class="eyebrow">Prepaid credit</p><h2>Top-up bundles</h2></div></div>
+    {tiers_html}
+  </section>
+  <p class="muted small">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only. <a href="{base}/api/pricing">JSON pricing</a> &middot; <a href="{base}/economics">economics</a>.</p>'''
+    return _page_shell(settings, title=f"Pricing - {settings.app_name}", body=body)

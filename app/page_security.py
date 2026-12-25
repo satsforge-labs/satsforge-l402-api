@@ -39,3 +39,20 @@ def strict_page_csp(script_hash: str, *, form_action: str = "none") -> str:
         f"script-src '{script_hash}'; connect-src 'self'; frame-ancestors 'none'; "
         f"base-uri 'none'; form-action '{form_action}'"
     )
+
+
+def topup_page_csp(script_hash: str) -> str:
+    """Build the exact strict checkpoint CSP for the single-script /topup page."""
+    return (
+        "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+        "connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; "
+        f"script-src '{script_hash}'"
+    )
+
+
+def document_page_csp() -> str:
+    """Build the strict script-free CSP shared by info, legal and pricing HTML pages."""
+    return (
+        "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+        "img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'"
+    )

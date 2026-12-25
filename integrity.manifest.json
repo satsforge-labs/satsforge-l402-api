@@ -26,7 +26,7 @@
     "app/l402.py": "c5ac16c603534cc07f24123e54033c95aceaf8c1f23eebf76be89a5397b33e3a",
     "app/ledger.py": "1f805687e6e2eccfc7c0a44299794c3a0548b04153fb95af3696bb68c5389aea",
     "app/lightning.py": "a1e094f46b7174e2877d87d7962819b3d23059428c4e6120e1947936a9b7375c",
-    "app/main.py": "dfbf6179ea0ca247b827d872eb8f2f6ae612abc765c1a9f9098d44784350eb41",
+    "app/main.py": "6d8289da8420e73858e820b7225695630f2e05a47245de1b313ae749e4c785d4",
     "app/markdown_service.py": "d810b58ef3cfff9de4e34ee629c7438efe181edbd90d7135351fff29f634015c",
     "app/metadata_service.py": "0b0d39cdc2095e240d750b3f18f42ed626c69cda6ec4ed54da51132cef622345",
     "app/middleware.py": "4b2393720dd5fae58ba99b19a926e18a6693ad398ff4497c2240d6bca7a7a8a0",
@@ -36,10 +36,10 @@
     "app/middleware_topup.py": "482d7b2f3f47b3edef105210ebee16fb86771a8da53a068c6d06de3ef01b6a7e",
     "app/models.py": "aff6d20c33116e094d80c2aeb8fa93219806fab2a3012e29583cc6fa34ad044a",
     "app/offload.py": "28d2f126dce4a1352414693ed0b37080dbf0ec25183d9acd5609b54ce16456fd",
-    "app/page_security.py": "ccc305b187daf1238b18957a3a961794fae4db0436530b68c5fe083a71905934",
-    "app/page_theme.py": "0e050ef8d07080473b637407fd414be4d4c5ee62e11fe118cf9be303304eb434",
-    "app/pages.py": "1e7d64d24b5c5f52b00aa3b8e0d0c5e770ea0f9703bcdabaa9df9151ff9272bc",
-    "app/playground.py": "75b218fa5bdebe95dae9e692e1ff10ae3c3565cc059329da269d6f7b7cdc31d6",
+    "app/page_security.py": "07b1e2eb8a4b2123ce94eeb5431916ac23d640394696cd1eb8e30f0c87c945c2",
+    "app/page_theme.py": "1dfe6928bd9e0a4993df33bad7dc693928b1aae7ffc7899da1c63266d36ce887",
+    "app/pages.py": "4985f8c67d4efa3a33df67053a27c3e97b5cb1de0e5abf859c3a7768c62a3b89",
+    "app/playground.py": "aa6f2a6ff1b8f017cd6bc1f226ab1529b07dc5f019247b4937197b31e912f13b",
     "app/prepaid_balance.py": "377b5032830b3cc702abefd9980ee0b0a58f59b4c53ca935d0f341eaedbf0724",
     "app/qr.py": "4f5b7fb8f0ec7c194fa75adcaab0ee07c3431b520528489972ecde22acd145a5",
     "app/receipts.py": "558eba0a2180a74314b63a005232455c4c4c2c53f8824bfafb9e6a051f22b9ad",
@@ -65,6 +65,6 @@
     "app/topup_status.py": "4aa552ccc7940cebc489192329972acd9abc7d42cfc13d0b6c3f37b2d9ecd437",
     "mcp_server.py": "55c68ea32b327634701f307cff63e1abce3fcd7bba2304dda569b244017fab01"
   },
-  "signature": "92cde2142b9df1969b0d0443d4c57ed8c3bbb00763f936c1798ae7d019b5451a",
+  "signature": "172ad079590d08c1bf819dfeffcf13c84a682dc7ba63c575901c606da9ffde39",
   "version": 1
 }

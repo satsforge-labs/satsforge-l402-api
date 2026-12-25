@@ -16,6 +16,7 @@ from .catalog import (
 from .config import Settings
 from .page_security import script_sha256
 from .page_theme import BASE_THEME_CSS
+from .pages import _site_footer, _site_topbar
 
 _PLAYGROUND_ENDPOINTS = (
     ("/v1/extract-metadata", "Public URL", "https://example.com"),
@@ -492,16 +493,7 @@ def build_playground_page(settings: Settings) -> str:
 </head>
 <body>
 <main>
-  <nav class="topbar" aria-label="Primary">
-    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
-    <div class="nav-links">
-      <a href="{base}/">Home</a>
-      <a href="{base}/topup">Top up</a>
-      <a href="{base}/llms.txt">llms.txt</a>
-      <a href="{base}/pricing">Pricing</a>
-      <a href="{base}/contact">Contact</a>
-    </div>
-  </nav>
+  {_site_topbar(settings, active="playground")}
   <header class="hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • BROWSER PLAYGROUND • NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
@@ -581,10 +573,7 @@ def build_playground_page(settings: Settings) -> str:
     <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid for 12 months after the last activity.</p>
     <p class="muted support-links"><span>Support and security reports: <a href="{contact_mailto}">{contact_email}</a></span><span><a href="{base}/contact">Contact page</a></span><span><a href="{base}/legal">Fair billing policy</a></span></p>
   </section>
-  <footer>
-    <span>SatsForge Labs &middot; L402 Web Tools API &middot; v{api_version}</span>
-    <span>Support: <a href="{contact_mailto}">{contact_email}</a> &middot; No external scripts, fonts or trackers are loaded on this page. API output is rendered as text only.</span>
-  </footer>
+  {_site_footer(settings)}
 </main>
 <script>{script}</script>
 </body>

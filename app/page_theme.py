@@ -46,6 +46,7 @@ BASE_THEME_CSS = """
   .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: 0.88rem; }
   .nav-links a { color: var(--muted); }
   .nav-links a:hover { color: var(--amber); text-decoration: none; }
+  .nav-links a[aria-current="page"], .nav-links a.active { color: var(--amber); font-weight: 700; }
   .nav-cta { padding: 7px 12px; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text) !important; }
   .nav-cta:hover { border-color: var(--amber); }
   .pill {

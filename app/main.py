@@ -123,7 +123,12 @@ from .http_guards import (
     get_client_ip,
     normalize_network_ip,
 )
-from .page_security import landing_page_csp, strict_page_csp
+from .page_security import (
+    document_page_csp,
+    landing_page_csp,
+    strict_page_csp,
+    topup_page_csp,
+)
 from .pages import (
     build_document_page,
     build_landing_page,
@@ -863,19 +868,18 @@ def create_app(
         summary="About the L402 M2M API, prices and public counters for autonomous agent tools",
     )
     @app.api_route(ABOUT_PATH, methods=["HEAD"], include_in_schema=False)
-    async def about() -> dict[str, Any]:
-        return build_about(settings, await _cached_funnel())
+    async def about(request: Request) -> Any:
+        document = build_about(settings, await _cached_funnel())
+        return _document_response(request, "About", document, path=ABOUT_PATH)
 
-    def _document_response(request: Request, title: str, document: dict[str, Any]) -> Response:
+    def _document_response(
+        request: Request, title: str, document: dict[str, Any], *, path: str = ""
+    ) -> Response:
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
         if prefers_html(request.headers.get("accept")):
-            headers["Content-Security-Policy"] = (
-                "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                "script-src 'none'; connect-src 'self'; frame-ancestors 'none'; "
-                "base-uri 'none'; form-action 'none'"
-            )
+            headers["Content-Security-Policy"] = document_page_csp()
             return Response(
-                content=build_document_page(settings, title, document),
+                content=build_document_page(settings, title, document, path=path),
                 media_type="text/html; charset=utf-8",
                 headers=headers,
             )
@@ -899,9 +903,7 @@ def create_app(
             btc_usd_rate=usd_snapshot.rate,
             usd_rate_source=usd_snapshot.source,
         )
-        if request.method == "HEAD":
-            return _document_response(request, "Economics", document)
-        return _document_response(request, "Economics", document)
+        return _document_response(request, "Economics", document, path=ECONOMICS_PATH)
 
     @app.get(
         TERMS_PATH,
@@ -910,7 +912,7 @@ def create_app(
     )
     @app.api_route(TERMS_PATH, methods=["HEAD"], include_in_schema=False)
     async def terms(request: Request) -> Any:
-        return _document_response(request, "Terms of service", build_terms(settings))
+        return _document_response(request, "Terms of service", build_terms(settings), path=TERMS_PATH)
 
     @app.get(
         PRIVACY_PATH,
@@ -919,7 +921,7 @@ def create_app(
     )
     @app.api_route(PRIVACY_PATH, methods=["HEAD"], include_in_schema=False)
     async def privacy(request: Request) -> Any:
-        return _document_response(request, "Privacy statement", build_privacy(settings))
+        return _document_response(request, "Privacy statement", build_privacy(settings), path=PRIVACY_PATH)
 
     @app.get(
         LEGAL_PATH,
@@ -928,7 +930,7 @@ def create_app(
     )
     @app.api_route(LEGAL_PATH, methods=["HEAD"], include_in_schema=False)
     async def legal(request: Request) -> Any:
-        return _document_response(request, "Fair billing and refund policy", build_legal(settings))
+        return _document_response(request, "Fair billing and refund policy", build_legal(settings), path=LEGAL_PATH)
 
     @app.get(
         CONTACT_PATH,
@@ -937,7 +939,7 @@ def create_app(
     )
     @app.api_route(CONTACT_PATH, methods=["HEAD"], include_in_schema=False)
     async def contact(request: Request) -> Any:
-        return _document_response(request, "Contact", build_contact(settings))
+        return _document_response(request, "Contact", build_contact(settings), path=CONTACT_PATH)
 
     @app.get(
         TOPUP_PAGE_PATH,
@@ -946,7 +948,7 @@ def create_app(
     )
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def topup_page() -> Response:
-        csp = strict_page_csp(topup_script_sha256(settings))
+        csp = topup_page_csp(topup_script_sha256(settings))
         usd_snapshot = await usd_converter.refresh()
         return Response(
             content=build_topup_page(settings, btc_usd_rate=usd_snapshot.rate),
@@ -1133,7 +1135,11 @@ def create_app(
     async def pricing(request: Request) -> Any:
         document = await _pricing_document()
         if prefers_html(request.headers.get("accept")):
-            headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+            headers = {
+                "Vary": "Accept",
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": document_page_csp(),
+            }
             return Response(
                 content=build_pricing_page(settings, document),
                 media_type="text/html; charset=utf-8",
