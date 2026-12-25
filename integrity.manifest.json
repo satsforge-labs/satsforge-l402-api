@@ -38,7 +38,7 @@
     "app/offload.py": "28d2f126dce4a1352414693ed0b37080dbf0ec25183d9acd5609b54ce16456fd",
     "app/page_security.py": "07b1e2eb8a4b2123ce94eeb5431916ac23d640394696cd1eb8e30f0c87c945c2",
     "app/page_theme.py": "1dfe6928bd9e0a4993df33bad7dc693928b1aae7ffc7899da1c63266d36ce887",
-    "app/pages.py": "4985f8c67d4efa3a33df67053a27c3e97b5cb1de0e5abf859c3a7768c62a3b89",
+    "app/pages.py": "6d05375ca3494c981e4da4d83091681f7295413230e5f36afbee48e8a254eb18",
     "app/playground.py": "aa6f2a6ff1b8f017cd6bc1f226ab1529b07dc5f019247b4937197b31e912f13b",
     "app/prepaid_balance.py": "377b5032830b3cc702abefd9980ee0b0a58f59b4c53ca935d0f341eaedbf0724",
     "app/qr.py": "4f5b7fb8f0ec7c194fa75adcaab0ee07c3431b520528489972ecde22acd145a5",
@@ -65,6 +65,6 @@
     "app/topup_status.py": "4aa552ccc7940cebc489192329972acd9abc7d42cfc13d0b6c3f37b2d9ecd437",
     "mcp_server.py": "55c68ea32b327634701f307cff63e1abce3fcd7bba2304dda569b244017fab01"
   },
-  "signature": "172ad079590d08c1bf819dfeffcf13c84a682dc7ba63c575901c606da9ffde39",
+  "signature": "50ae1c670b2e2267d5f65dfd49eb06b8909edb49efc44bea8f0df5e7901cd24d",
   "version": 1
 }

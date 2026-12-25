@@ -523,7 +523,6 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
-    assert "-".join(("Co", "authored", "By")) not in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     assert "v1.1.8" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")

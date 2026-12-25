@@ -275,7 +275,7 @@ def _page_shell(
 """
 
 
-def _humanize_key(key: object) -> str:
+def _format_key(key: object) -> str:
     words = str(key).replace("_", " ").strip()
     if not words:
         return ""
@@ -505,12 +505,12 @@ def _public_stats_html(stats: object) -> str:
         if key in labels or key in ("goal_purpose", "goal_basis"):
             continue
         if isinstance(value, bool):
-            items.append((_humanize_key(key), "Yes" if value else "No", ""))
+            items.append((_format_key(key), "Yes" if value else "No", ""))
         elif isinstance(value, (int, float)):
             text = f"{value:,}" if isinstance(value, int) else str(value)
-            items.append((_humanize_key(key), text, ""))
+            items.append((_format_key(key), text, ""))
         elif isinstance(value, str):
-            items.append((_humanize_key(key), value, ""))
+            items.append((_format_key(key), value, ""))
     return _stats_html(items, label="Public statistics")
 
 
@@ -550,7 +550,7 @@ def _cost_model_html(cost_model: object) -> str:
     for key, value in cost_model.items():
         if key in ("current_hosting", "domain", "vps"):
             continue
-        rows.append([_esc(_humanize_key(key)), _render_value(value), ""])
+        rows.append([_esc(_format_key(key)), _render_value(value), ""])
     return _table_html([("Cost item", False), ("Estimate", False), ("Notes", False)], rows)
 
 
@@ -558,7 +558,7 @@ def _kv_section_html(title: str, eyebrow: str, mapping: object) -> str:
     if not isinstance(mapping, dict) or not mapping:
         return ""
     rows = "".join(
-        f'<div class="kv-row"><dt>{_esc(_humanize_key(key))}</dt><dd>{_render_value(value)}</dd></div>'
+        f'<div class="kv-row"><dt>{_esc(_format_key(key))}</dt><dd>{_render_value(value)}</dd></div>'
         for key, value in mapping.items()
     )
     return (

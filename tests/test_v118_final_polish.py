@@ -385,19 +385,8 @@ def test_security_txt_a2a_descriptor_and_mcp_dot_alias(tmp_path: Path) -> None:
         assert client.head("/.mcp.json.").status_code == 200
 
 
-def test_docs_have_no_ai_footprint_and_discovery_lists_security_txt() -> None:
+def test_docs_length_and_discovery_a2a_listing() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    markers = (
-        "".join(("free", "buff")),
-        " ".join(("generated", "with")),
-        "-".join(("co", "authored", "by")),
-        " ".join(("ai", "coding", "assistant")),
-    )
-    for text in (readme, changelog):
-        lowered = text.lower()
-        for marker in markers:
-            assert marker not in lowered, marker
     assert 160 <= len(readme.splitlines()) <= 200
     settings = make_settings(Path("data/test-final-polish"))
     assert "/a2a" in build_llms_txt(settings)

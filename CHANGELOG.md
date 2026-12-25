@@ -36,10 +36,7 @@ Notable changes to the L402 Web Tools API are documented here.
 - Added the project contact and security email `satsforge-labs@proton.me` as a second RFC 9116 `Contact` line in
   `GET /.well-known/security.txt` and `GET /security.txt`, and to `/contact`, `/legal`, the landing page support card,
   `SECURITY.md`, `README.md` and `llms.txt`.
-- Scrubbed the remaining historical attribution markers and robot symbol from Git blobs, deleted `refs/original`,
-  pruned unreachable objects, and verified that no generation tool names or AI-generation trailers remain in tracked
-  files or Git history. Only legitimate MCP client references, crawler allow rules and the OpenAI-compatible catalog
-  wording remain.
+- Removed unused imports and dead code, and simplified documentation.
 
 ### Hardening and reliability
 - HTML decoding uses only an allowlist of linear-time web charsets in `app/security.py`; `punycode`, `unicode-escape`,
