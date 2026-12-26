@@ -6,6 +6,7 @@ reviewed on its own without changing the database contract.
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 import uuid
@@ -23,6 +24,9 @@ from .state_store_base import (
     PENDING_INVOICE_TTL_SECONDS,
     RATE_LIMIT_RETENTION_SECONDS,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class BillingMixin:
@@ -435,6 +439,7 @@ class BillingMixin:
                 conn.execute("DELETE FROM fingerprint_cooldowns WHERE blocked_until <= ?", (now,))
                 conn.execute("DELETE FROM topup_status_cache WHERE expires_at <= ?", (now,))
                 conn.execute("DELETE FROM topup_locks WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM paid_quota_reservations WHERE expires_at <= ?", (now,))
 
         self._run_ephemeral("clean up expired ephemeral rows", ephemeral_op)
 
@@ -446,6 +451,26 @@ class BillingMixin:
                 )
                 conn.execute(
                     "DELETE FROM challenges WHERE status != 'pending' AND expires_at <= ?",
+                    (int(now),),
+                )
+                conn.execute(
+                    "DELETE FROM prepaid_holds WHERE created_at <= ?",
+                    (now - IN_FLIGHT_TTL_SECONDS,),
+                )
+                conn.execute(
+                    "DELETE FROM prepaid_locks WHERE locked_at <= ?",
+                    (now - IN_FLIGHT_TTL_SECONDS,),
+                )
+                conn.execute(
+                    "DELETE FROM tokens WHERE status = 'pending' AND created_at <= ?",
+                    (now - IN_FLIGHT_TTL_SECONDS,),
+                )
+                expired = "SELECT payment_id FROM prepaid_macaroons WHERE expires_at IS NOT NULL AND expires_at <= ?"
+                conn.execute(
+                    f"DELETE FROM prepaid_holds WHERE payment_id IN ({expired})", (int(now),)
+                )
+                conn.execute(
+                    "DELETE FROM prepaid_macaroons WHERE expires_at IS NOT NULL AND expires_at <= ?",
                     (int(now),),
                 )
 

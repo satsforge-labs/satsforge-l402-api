@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
+from typing import Any
 from starlette.datastructures import Headers
 from .billing import BillingState, build_billing_send_wrapper
-from .catalog import TOPUP_PATH
+from .bounded_json import MAX_JSON_BYTES, loads_bounded
+from .catalog import AGENT_REPUTATION_PATH, FIX_LOOKUP_PATH, TOPUP_PATH
+from .marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH
 from .errors import StateStoreError
-from .http_guards import get_client_ip
+from .http_guards import get_client_ip, normalize_network_ip
 from .middleware_helpers import (
     _is_scripting_user_agent,
     _prevalidation_error,
@@ -25,8 +29,45 @@ from .receipts import (
 )
 
 
+def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
+    """Return the Fair Billing waiver reason for a JSON response, if any."""
+    if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH):
+        return None
+    try:
+        data = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if spec.path == FIX_LOOKUP_PATH and data.get("billing_waived") is True:
+        return "fix_voucher" if data.get("voucher_applied") is True else "no_fix_match"
+    if spec.path == AGENT_REPUTATION_PATH and data.get("self_query") is True:
+        return "own_reputation"
+    return None
+
+
 class PaidMixin:
     """Free-tier, single-use token and prepaid paid-call handlers."""
+
+    async def _record_marketplace_settlement_safely(self, spec: Any) -> None:
+        """Credit the maker only after the L402 or prepaid payment settled."""
+        prefix = MARKETPLACE_CALL_PREFIX + "/"
+        if not spec.path.startswith(prefix):
+            return
+        slug = spec.path[len(prefix):]
+        try:
+            recorded = await asyncio.to_thread(
+                self._store.marketplace_record_call, slug, int(spec.price_sats)
+            )
+        except Exception:
+            logger.exception(
+                "Failed to record a settled marketplace call: endpoint=%s", spec.path
+            )
+            return
+        if not isinstance(recorded, dict) or not recorded.get("ok"):
+            logger.error(
+                "Settled marketplace call could not be credited to the maker: slug=%s", slug
+            )
 
     # ------------------------------------------------------------------
     # Paid endpoints
@@ -64,6 +105,12 @@ class PaidMixin:
             )
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
+        # Marketplace registrations and calls are always paid: no free-tier bypass.
+        if spec.path == MARKETPLACE_REGISTER_PATH or spec.path.startswith(MARKETPLACE_CALL_PREFIX + "/"):
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+                return
+            await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
+            return
         # Scripting clients with an empty or default User-Agent skip the free tier.
         if _is_scripting_user_agent(headers.get("user-agent")):
             if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
@@ -78,6 +125,28 @@ class PaidMixin:
 
         target_domain = _target_domain(spec, body)
         fingerprint = _request_fingerprint(spec, body)
+        honeypot_network = normalize_network_ip(client_ip) or client_ip
+        try:
+            honeypot_remaining = await asyncio.to_thread(
+                self._store.honeypot_block_remaining, honeypot_network
+            )
+        except StateStoreError:
+            honeypot_remaining = 0
+        if honeypot_remaining > 0:
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+                return
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=spec,
+                reason="honeypot_blocked",
+                extra_headers={
+                    "X-Free-Calls-Remaining": "0",
+                    "X-Honeypot-Block-Remaining": str(honeypot_remaining),
+                },
+            )
+            return
         try:
             reservation, denial_reason = await asyncio.to_thread(
                 self._store.reserve_free_call_with_reason,
@@ -185,6 +254,21 @@ class PaidMixin:
             return
         await self._handle_single_use_paid(scope, receive, send, spec, token)
 
+    async def _record_agent_payment_safely(self, body: bytes) -> None:
+        try:
+            payload = loads_bounded(body, max_bytes=MAX_JSON_BYTES)
+        except ValueError:
+            return
+        if not isinstance(payload, dict):
+            return
+        pubkey = payload.get("pubkey")
+        if not isinstance(pubkey, str) or len(pubkey) != 64:
+            return
+        try:
+            await asyncio.to_thread(self._store.record_agent_payment, pubkey)
+        except StateStoreError as exc:
+            logger.warning("Could not record the agent payment: %s", exc)
+
     async def _handle_single_use_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
     ) -> None:
@@ -254,11 +338,13 @@ class PaidMixin:
             return
         # Guard after a successful token reservation so replayed credentials cannot burn
         # a domain's hourly quota; a 429 releases the reservation without charging.
-        if not await self._enforce_paid_cost_guards(
+        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
             scope, receive, send, spec, body, token_id=payment_id
-        ):
+        )
+        if not quota_ok:
             await self._release_token_safely(payment_id)
             return
+        assert quota_reservation_id is not None
 
         # Primary verification is fully local and cryptographic: parse_authorization()
         # already checked SHA256(preimage) == payment_hash. No backend lookup is needed here.
@@ -266,7 +352,21 @@ class PaidMixin:
         state = BillingState()
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
-            await self._record_paid_usage_safely(spec, body, token_id=payment_id)
+            waiver = _billing_waiver(spec, response_body)
+            if waiver is not None:
+                # Fair Billing: leave the single-use token unredeemed for this free result.
+                await self._release_paid_quota_safely(quota_reservation_id)
+                await asyncio.to_thread(self._store.release_token, payment_id)
+                return {
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Billing-Waiver": waiver,
+                }
+            try:
+                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
+            except StateStoreError as exc:
+                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+                return None
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
@@ -285,9 +385,14 @@ class PaidMixin:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 settled = None
             if settled is None:
+                await self._rollback_paid_quota_safely(quota_reservation_id)
                 return None
+            await self._record_marketplace_settlement_safely(spec)
+            if spec.path == AGENT_REPUTATION_PATH:
+                await self._record_agent_payment_safely(body)
             headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
+                "X-L402-Charged-Sats": str(spec.price_sats),
                 "X-L402-Topup-Hint": f"{settings.public_base_url}{TOPUP_PATH}",
                 RECEIPT_HEADER: receipt_token,
             }
@@ -311,12 +416,16 @@ class PaidMixin:
                 "The payment was verified but could not be recorded. Try again shortly.",
             )
 
+        async def release_reservations() -> None:
+            await self._release_paid_quota_safely(quota_reservation_id)
+            await self._release_token_safely(payment_id)
+
         send_wrapper = build_billing_send_wrapper(
             scope=scope,
             send=send,
             state=state,
             settle=settle,
-            release=lambda: self._release_token_safely(payment_id),
+            release=release_reservations,
             send_state_error=send_state_error,
             on_failed=lambda status: logger.info(
                 "Paid request failed with HTTP %d; token left unused: endpoint=%s", status, spec.path
@@ -326,7 +435,7 @@ class PaidMixin:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
-                await self._release_token_safely(payment_id)
+                await release_reservations()
 
     async def _handle_prepaid_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
@@ -431,16 +540,34 @@ class PaidMixin:
             return
 
         hold_id = reservation.hold_id or ""
-        if not await self._enforce_paid_cost_guards(
+        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
             scope, receive, send, spec, body, token_id=payment_id
-        ):
+        )
+        if not quota_ok:
             await self._release_prepaid_hold_safely(hold_id)
             return
+        assert quota_reservation_id is not None
         target_text = normalized_request_target(spec, body)
         state = BillingState()
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
-            await self._record_paid_usage_safely(spec, body, token_id=payment_id)
+            waiver = _billing_waiver(spec, response_body)
+            if waiver is not None:
+                # Fair Billing: release the hold without deducting prepaid credit.
+                await self._release_paid_quota_safely(quota_reservation_id)
+                await asyncio.to_thread(self._store.release_prepaid_hold, hold_id)
+                balance = await asyncio.to_thread(self._store.prepaid_balance, payment_id) or 0
+                return {
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Balance-Remaining": str(balance),
+                    "X-L402-Billing-Waiver": waiver,
+                }
+            try:
+                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
+            except StateStoreError as exc:
+                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+                return None
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
@@ -459,7 +586,11 @@ class PaidMixin:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 charge = None
             if charge is None:
+                await self._rollback_paid_quota_safely(quota_reservation_id)
                 return None
+            await self._record_marketplace_settlement_safely(spec)
+            if spec.path == AGENT_REPUTATION_PATH:
+                await self._record_agent_payment_safely(body)
             logger.info(
                 "Prepaid L402 charge accepted: endpoint=%s amount_sats=%d balance_sats=%d",
                 spec.path,
@@ -468,6 +599,7 @@ class PaidMixin:
             )
             headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
+                "X-L402-Charged-Sats": str(spec.price_sats),
                 "X-L402-Balance-Remaining": str(charge.balance_sats),
                 RECEIPT_HEADER: receipt_token,
             }
@@ -486,12 +618,16 @@ class PaidMixin:
                 "The prepaid charge could not be recorded. Try again shortly.",
             )
 
+        async def release_reservations() -> None:
+            await self._release_paid_quota_safely(quota_reservation_id)
+            await self._release_prepaid_hold_safely(hold_id)
+
         send_wrapper = build_billing_send_wrapper(
             scope=scope,
             send=send,
             state=state,
             settle=settle,
-            release=lambda: self._release_prepaid_hold_safely(hold_id),
+            release=release_reservations,
             send_state_error=send_state_error,
             on_failed=lambda status: logger.info(
                 "Prepaid request failed with HTTP %d; balance left untouched: endpoint=%s", status, spec.path
@@ -501,4 +637,4 @@ class PaidMixin:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
             if not state.finalized:
-                await self._release_prepaid_hold_safely(hold_id)
+                await release_reservations()

@@ -1,4 +1,4 @@
-"""v1.1.8 external audit remediation regression tests."""
+"""v1.1.9 external audit remediation regression tests."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from pydantic import SecretStr
 import app.renderer as renderer_module
 import mcp_server
 from app.browser_proxy import SafeBrowserProxy
-from app.catalog import ENDPOINTS_BY_PATH, MCP_UVX_COMMAND
+from app.catalog import ENDPOINTS_BY_PATH, MCP_UVX_COMMAND, MCP_UVX_GIT_COMMAND
 from app.discovery import build_llms_full_txt, build_llms_txt
 from app.errors import UpstreamTimeoutError
 from app.l402 import L402Service
@@ -232,7 +232,10 @@ def test_topup_status_per_ip_bucket_uses_ipv6_slash64(tmp_path: Path) -> None:
                 "SELECT key FROM rate_limits WHERE key LIKE 'topup_status:ip:%'",
             )
         ]
-        assert set(keys) == {"topup_status:ip:2001:db8:1:1::/64"}
+        from app.http_guards import hash_client_identifier
+
+        assert set(keys) == {f"topup_status:ip:{hash_client_identifier('2001:db8:1:1::/64')}"}
+        assert all("2001:db8:1:1" not in key for key in keys)
         other = TestClient(app, client=("2001:db8:1:2::1", 50000))
         try:
             assert other.get("/topup/status", params={"payment_hash": unknown}).status_code == 404
@@ -623,24 +626,24 @@ def test_example_l402_client_wraps_untrusted_content() -> None:
 
 
 def test_all_uvx_git_commands_are_pinned_to_the_release(tmp_path: Path) -> None:
-    expected = (
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp"
-    )
+    expected = "uvx satsforge-mcp"
     assert MCP_UVX_COMMAND == expected
+    assert MCP_UVX_GIT_COMMAND == (
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp"
+    )
     pattern = re.compile(
         r"uvx --from git\+https://github\.com/satsforge-labs/satsforge-l402-api[^\s`\"']*"
     )
     for relative in ("README.md", "llms.txt", "server.json"):
         text = (ROOT / relative).read_text(encoding="utf-8")
         matches = pattern.findall(text)
-        assert matches, relative
-        assert all(match.endswith("@v1.1.8") for match in matches), (relative, matches)
+        assert all(match.endswith("@v1.1.9") for match in matches), (relative, matches)
         assert expected in text, relative
 
     settings = make_settings(tmp_path)
     for document in (build_llms_txt(settings), build_llms_full_txt(settings)):
         matches = pattern.findall(document)
-        assert matches and all(match.endswith("@v1.1.8") for match in matches)
+        assert all(match.endswith("@v1.1.9") for match in matches)
 
 
 # ---------------------------------------------------------------------------

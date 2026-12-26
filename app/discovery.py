@@ -14,6 +14,7 @@ from .catalog import (
     CONTACT_MAILTO,
     CONTACT_URL,
     ENDPOINTS,
+    FREE_ROUTE_SPECS,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
     PREPAID_BALANCE_PATH,
@@ -32,6 +33,7 @@ from .catalog import (
 )
 from .config import Settings
 from .eur import sats_to_eur, sats_to_usd
+from .marketplace import marketplace_overview
 from .receipts import VERIFY_RECEIPT_PATH
 
 AGENT_CARD_PATH = "/.well-known/agent.json"
@@ -44,22 +46,44 @@ SECURITY_TXT_PATH = "/.well-known/security.txt"
 SECURITY_TXT_ROOT_PATH = "/security.txt"
 LLMS_FULL_PATH = "/llms-full.txt"
 CRAWLER_AGENTS: tuple[str, ...] = (
-    "GPTBot",
-    "ClaudeBot",
-    "PerplexityBot",
-    "Google-Extended",
     "Googlebot",
     "Bingbot",
+    "OAI-SearchBot",
+    "ChatGPT-User",
+    "ClaudeBot",
+    "PerplexityBot",
+    "GPTBot",
+    "Google-Extended",
 )
 CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/",
+    "/app",
+    "/playground",
+    "/topup",
+    "/pricing",
+    "/about",
+    "/economics",
+    "/terms",
+    "/privacy",
+    "/legal",
+    "/contact",
+    "/tools/",
+    "/tools/js-web-scraper",
+    "/tools/dns-ssl-checker",
+    "/tools/pdf-to-markdown",
+    "/tools/anonymous-screenshot",
+    "/tools/disposable-webhook",
+    "/tools/agent-memory-escrow",
     "/docs",
     "/openapi.json",
     "/llms.txt",
     "/llms-full.txt",
+    "/sitemap.xml",
     "/.well-known/*",
     SECURITY_TXT_PATH,
 )
+CRAWLER_DISALLOW_PATHS: tuple[str, ...] = ("/hook/", "/v1/", "/topup/status")
+SITEMAP_LASTMOD = "2026-12-26T00:00:00Z"
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
 SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
@@ -78,17 +102,24 @@ SECURITY_MD_URL = f"{REPOSITORY_URL}/blob/main/SECURITY.md"
 GLAMA_URL = "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api"
 SITEMAP_PATHS: tuple[str, ...] = (
     "/",
-    "/docs",
-    "/redoc",
-    "/topup",
+    "/app",
     "/playground",
+    "/topup",
     "/pricing",
-    "/economics",
     "/about",
-    "/contact",
+    "/economics",
     "/terms",
     "/privacy",
     "/legal",
+    "/contact",
+    "/tools/js-web-scraper",
+    "/tools/dns-ssl-checker",
+    "/tools/pdf-to-markdown",
+    "/tools/anonymous-screenshot",
+    "/tools/disposable-webhook",
+    "/tools/agent-memory-escrow",
+    "/docs",
+    "/redoc",
     "/llms.txt",
     "/llms-full.txt",
     "/robots.txt",
@@ -123,6 +154,7 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "pricing": f"{base}{PRICING_PATH}",
         "l402_discovery": f"{base}{L402_DISCOVERY_PATH}",
         "x402_discovery": f"{base}{X402_DISCOVERY_PATH}",
+        "app": f"{base}/app",
         "topup_page": f"{base}{TOPUP_PAGE_PATH}",
         "playground_page": f"{base}{PLAYGROUND_PAGE_PATH}",
         "about": f"{base}{ABOUT_PATH}",
@@ -164,7 +196,7 @@ def _usd(sats: int, rate: float) -> float:
 
 def _free_tools(settings: Settings) -> list[dict[str, Any]]:
     base = settings.public_base_url
-    return [
+    tools: list[dict[str, Any]] = [
         {
             "name": PREPAID_BALANCE_SPEC.mcp_tool,
             "title": PREPAID_BALANCE_SPEC.name,
@@ -177,6 +209,23 @@ def _free_tools(settings: Settings) -> list[dict[str, Any]]:
             "output_fields": list(PREPAID_BALANCE_SPEC.output_fields),
         }
     ]
+    for spec in FREE_ROUTE_SPECS:
+        tools.append(
+            {
+                "name": spec.mcp_tool,
+                "title": spec.name,
+                "description": spec.description,
+                "price_sats": 0,
+                "prepaid_authorization_required": spec.path.startswith("/v1/escrow/"),
+                "endpoint": f"{base}{spec.path}",
+                "method": "POST",
+                "a2a_method": spec.mcp_tool,
+                "input_schema": spec.input_schema,
+                "input_example": spec.input_example,
+                "output_fields": list(spec.output_fields),
+            }
+        )
+    return tools
 
 
 def _free_tier_summary(settings: Settings) -> dict[str, Any]:
@@ -212,11 +261,24 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
 
 
 _ACTION_TRIGGERS: dict[str, str] = {
-    "extract_metadata": "Use when you only need a page's title, OpenGraph tags, JSON-LD, canonical URL, language or links (5 sats).",
-    "clean_markdown": "Use when you need the readable article text as clean Markdown and the page does not require JavaScript (10 sats).",
-    "dns_ssl_audit": "Use when you need DNS records, SPF, DMARC or TLS certificate facts for a public domain (15 sats).",
-    "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
     "render_extract": "Use when a page renders content with JavaScript (React, Next.js, SPA) or you need structured values from CSS selectors (35 sats; always paid).",
+    "dns_ssl_audit": "Use when you need a Security Report: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 score for a public domain (15 sats).",
+    "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 proof from a public PDF up to 5 MB and 30 pages (10 sats).",
+    "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",
+    "screenshot_pdf": "Use when you need a full-page PNG screenshot or PDF from an isolated Chromium sandbox (50 sats).",
+    "webhook_box": "Use when you need a disposable webhook inbox for one hour with up to 25 captured requests (20 sats).",
+    "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
+    "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
+    "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
+    "fix_lookup": "Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
+    "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
+    "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
+    "fix_contribute": "Use when an agent wants to submit a new fix for moderation and earn a one-time fix_voucher (free).",
+    "vault_get": "Use when an agent wants to read its own encrypted vault note with a signed request (free).",
+    "vault_delete": "Use when an agent wants to delete its own encrypted vault note with a signed request (free).",
+    "escrow_create": "Use when an agent wants to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
+    "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in escrow (free route; prepaid Authorization required).",
+    "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases or refunds sats (free route).",
 }
 
 
@@ -231,25 +293,35 @@ def openapi_description(settings: Settings) -> str:
     window = _window_label(settings.free_tier_window_seconds)
     return (
         f"{SERVICE_TAGLINE}\n\n"
+        "Start with the strongest tools: `POST /v1/site-report` (50 sats) for an all-in-1 Site Audit, "
+        "`POST /v1/screenshot-pdf` (50 sats) for a sandboxed PNG/PDF, `POST /v1/dns-ssl-audit` (15 sats) "
+        "for a Security Report with score and findings, `POST /v1/pdf-to-markdown` (10 sats) for PDF to "
+        "Markdown, `POST /v1/render-extract` (35 sats) for JavaScript pages and `POST /v1/webhook-box` "
+        "(20 sats) for a temporary webhook inbox. Also available: clean Markdown, metadata, live web "
+        "search, Agent Fix Registry, Agent Reputation, Zero-Knowledge Vault, Fix Contribute, Vault Get/Delete "
+        "and Agent Escrow routes.\n\n"
         "Autonomous AI-agent tools over an L402 M2M API: Lightning micropayments, web metadata extraction, "
-        "clean Markdown scraping, live web search, JavaScript rendering and DNS/TLS audits.\n\n"
-        "## Paid endpoints\n"
+        "clean Markdown scraping, live web search, JavaScript rendering, PDF extraction, all-in-1 site "
+        "reports, sandboxed screenshots/PDFs, disposable webhook inboxes and DNS/TLS audits.\n\n"
+        "## Paid endpoints (weapons first)\n"
         f"{_price_list()}\n\n"
         "## A2A JSON-RPC 2.0 bridge\n"
         f"`POST {A2A_PATH}` (alias `POST {A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with method "
         "`message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart payloads use "
         "`{\"tool\":\"clean_markdown\",\"url\":\"...\"}`; TextPart text is the same JSON object as a string. "
-        "Requests call the same five tools, services, free tier, fair billing, validation and L402 middleware as "
-        "`/v1/*`; prices stay 5/10/15/20/35 sats. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
+        "Requests call the same services, free tier, fair billing, validation and L402 middleware as "
+        "`/v1/*`; fixed prices are 5, 10, 15, 20, 35 and 50 sats. Free routes (fix-contribute, vault get/delete, "
+        "escrow) are also exposed as A2A tools. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
         "`invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup` and `payment_options`; retry "
         "the same request with `Authorization: L402 <macaroon>:<preimage>`.\n\n"
         "## Recommended AI-agent workflow\n"
         "1. `POST /v1/web-search` (20 sats): find live sources for a query.\n"
-        "2. `POST /v1/render-extract` (35 sats): render JavaScript pages (React, Next.js, SPA) in sandboxed "
+        "2. `POST /v1/dns-ssl-audit` (15 sats) or `POST /v1/site-report` (50 sats): get a Security Report or a full Site Audit.\n"
+        "3. `POST /v1/pdf-to-markdown` (10 sats) or `POST /v1/screenshot-pdf` (50 sats): turn a PDF into Markdown or make a sandboxed PNG/PDF.\n"
+        "4. `POST /v1/render-extract` (35 sats): render JavaScript pages (React, Next.js, SPA) in sandboxed "
         "headless Chromium, optionally with a `selectors` map for structured JSON.\n"
-        "3. `POST /v1/extract-metadata` (5 sats) or `POST /v1/clean-markdown` (10 sats): pull metadata or "
-        "clean Markdown from static pages.\n"
-        "4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.\n\n"
+        "5. `POST /v1/extract-metadata` (5 sats) or `POST /v1/clean-markdown` (10 sats): pull metadata or "
+        "clean Markdown from static pages. Use `POST /v1/webhook-box` (20 sats) for a disposable webhook inbox.\n\n"
         "## Free tier\n"
         f"Each client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling "
         f"{window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Global "
@@ -333,7 +405,8 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}{SERVER_CARD_PATH}: MCP server card.\n"
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
         f"- {base}/: JSON service index, or a self-contained HTML landing page when Accept prefers HTML (no external assets or trackers).\n"
-        f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code (no external scripts or trackers).\n"
+        f"- {base}/app: 1-click web app with 8 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace), WebLN and local prepaid key storage.\n"
+        f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code, WebLN and 100/500 sats quick-start buttons (no external scripts or trackers).\n"
         f"- {base}{PLAYGROUND_PAGE_PATH}: live browser test page for metadata and DNS/TLS calls (free tier, strict CSP, no external assets).\n"
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
         f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
@@ -392,6 +465,17 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"Base URL: {base}",
         f"Version: {settings.api_version}",
         "",
+        "## Start here: strongest tools (weapons first)",
+        "",
+        "1. `POST /v1/site-report` (50 sats): all-in-1 Site Audit - DNS/TLS, metadata, clean Markdown, security headers and links.",
+        "2. `POST /v1/screenshot-pdf` (50 sats): sandboxed full-page PNG screenshot or PDF with SHA-256 and preview.",
+        "3. `POST /v1/dns-ssl-audit` (15 sats): Security Report with a 0-100 score, findings, SPF, DMARC and TLS facts.",
+        "4. `POST /v1/pdf-to-markdown` (10 sats): public PDF (max 5 MB, 30 pages) to clean Markdown with SHA-256 proof.",
+        "5. `POST /v1/render-extract` (35 sats): sandboxed Chromium JavaScript rendering with optional CSS selectors.",
+        "6. `POST /v1/webhook-box` (20 sats): disposable webhook inbox for 1 hour, max 25 requests, live inspector.",
+        "7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).",
+        "8. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
+        "",
         "## Discovery (free, no payment)",
         f"- [{base}/llms.txt]({base}/llms.txt): compact instructions for LLMs and agents.",
         f"- [{base}/llms-full.txt]({base}/llms-full.txt): complete API guide with request/response examples.",
@@ -402,12 +486,13 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{SERVER_CARD_PATH}]({base}{SERVER_CARD_PATH}): MCP server card with one-command start, tools, prices and auth.",
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
         f"- [{base}{A2A_PATH}]({base}{A2A_PATH}): A2A JSON-RPC 2.0 bridge (also at [{base}{A2A_MESSAGE_SEND_PATH}]({base}{A2A_MESSAGE_SEND_PATH})).",
-        f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code and ready-to-copy L402 header.",
+        f"- [{base}/app]({base}/app): 1-click web app with 8 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace), free sample report, WebLN and local key storage.",
+        f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code, WebLN and 100/500 sats quick-start buttons (5,000 sats hero bundle), plus a ready-to-copy L402 header.",
         f"- [{base}{PLAYGROUND_PAGE_PATH}]({base}{PLAYGROUND_PAGE_PATH}): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.",
         f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
         f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
         f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
-        f"- [{base}{PRIVACY_PATH}]({base}{PRIVACY_PATH}): privacy statement (zero-signup, no tracking cookies, no permanent IP storage).",
+        f"- [{base}{PRIVACY_PATH}]({base}{PRIVACY_PATH}): privacy statement (zero-signup, no tracking cookies, network buckets and hashed client keys, exact invoice and token retention).",
         f"- [{base}{LEGAL_PATH}]({base}{LEGAL_PATH}): fair-billing and refund policy. Contact: {CONTACT_URL} or {CONTACT_EMAIL}.",
         f"- [{base}{CONTACT_PATH}]({base}{CONTACT_PATH}): project contact, security reporting and discovery links (email {CONTACT_EMAIL}).",
         f"- [{base}{SITEMAP_PATH}]({base}{SITEMAP_PATH}): XML sitemap of public pages and discovery endpoints.",
@@ -443,7 +528,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
                 "- Input validation and SSRF checks run on free calls too before any invoice or slot is created; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 2xx; only 2xx responses count toward paid domain and daily search limits, and repeated failing queries hit a separate per-IP error limit.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
-                "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
+                "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48). Honeypot paths (`/.env`, `/.git/config`, `/wp-login.php`, `/xmlrpc.php`) return 404 and block that /24 or /48 network from the free tier for 24 hours; paid calls still work.",
                 "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are skipped only behind a trusted proxy peer.",
                 "",
             ]
@@ -485,7 +570,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             f"- `POST {base}{A2A_PATH}` (alias `POST {base}{A2A_MESSAGE_SEND_PATH}`) accepts JSON-RPC 2.0 envelopes with `jsonrpc: \"2.0\"`, an `id`, a `method` and `params`.",
             "- Methods: `message/send`, `tasks/send`, `tools/call`, or a direct tool name (`extract_metadata`, `clean_markdown`, `dns_ssl_audit`, `web_search`, `render_extract`).",
                         "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
-            "- The bridge runs the same five services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Response bodies stay free of billing footers.",
+            "- The bridge runs the same paid services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35/50 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Response bodies stay free of billing footers.",
             "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
             "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too. HTTP 429/503 JSON-RPC errors include `error.data.retry_after` and `error.data.retryable`.",
             "",
@@ -495,6 +580,15 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "2. `POST /v1/render-extract` (35 sats): render JavaScript pages (React, Next.js, SPA) in headless Chromium and extract clean Markdown, metadata and optional structured JSON via `selectors`.",
             "3. `POST /v1/extract-metadata` (5 sats) or `POST /v1/clean-markdown` (10 sats): pull metadata or clean Markdown from static pages.",
             "4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.",
+            "",
+            "## Community Marketplace (third-party L402 tools, 10% platform fee)",
+            "",
+            "- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit).",
+            "- `GET /v1/marketplace/tools` lists active third-party tools for free. Call one with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); standard L402 or prepaid flow applies.",
+            "- Split: SatsForge keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.",
+            "- Makers inspect earnings or request a payout with `POST /v1/marketplace/earnings` using the one-time `maker_token` or the registered `payout_macaroon_key` (Lightning address or Nostr pubkey payout target).",
+            "- Safety: target URLs are validated with the SSRF-safe resolver (public HTTPS only, no private IPs, no redirects) and scanned for forbidden or misleading patterns; max 100 active tools. Proxying forwards only a JSON object, times out at 10 seconds, caps responses at 256 KB, and always returns `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.",
+            f"- Community Marketplace UI: {base}/app#marketplace. About: {base}/about. Economics: {base}/economics.",
             "",
             "## Prepaid credit (multi-use macaroon)",
             "",
@@ -545,7 +639,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side. Extracted Markdown and metadata strip HTML comments, zero-width/bidi controls, hidden DOM nodes and fake tool/system delimiters.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts, a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`) and a 256 KiB outbound request cap (`RENDER_MAX_OUTBOUND_BYTES`). Every request goes through a validating proxy with a shared pinned IP cache and `Alt-Svc` stripped. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector.",
             f"- Invoice creation is limited to {settings.max_open_invoices_per_ip} open invoices per exact client IP, {settings.max_open_invoices_per_network} open per client network (IPv4 /24, IPv6 /48), {settings.max_invoices_per_ip_per_hour} new invoices per hour per client network, {settings.max_open_invoices_per_prefix} open and {settings.max_invoices_per_prefix_per_hour} new invoices per hour per /16 or /32 prefix, and a global token bucket for new pending invoices ({settings.max_invoices_global_burst} burst, {settings.max_invoices_global_per_hour}/hour sustained) with {settings.invoice_paying_reserve_percent}% held as a floor for paying networks and verified settled token holders, so four capped /16 prefixes leave burst headroom for new callers. An open invoice is reused only when the same exact client IP, endpoint, amount and explicit Idempotency-Key header are repeated; over-limit requests receive HTTP 429 with `Retry-After`. Malformed input returns HTTP 400/422 before any invoice is created.",
-            "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ".",
+            "- Prices are in satoshis (sats): " + ", ".join(f"{spec.path} = {spec.price_sats} sats" for spec in endpoints) + ". Prepaid top-ups: 100 and 500 sats for a quick start, 5,000 sats hero bundle.",
             "",
             "## Fair billing",
             "",
@@ -581,11 +675,11 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         [
             "## MCP server (for AI agents)",
             "",
-            "The repository ships `mcp_server.py` (MCP over stdio) with five tools for paid calls: `clean_markdown`, `extract_metadata`, `render_extract`, `web_search` and `dns_ssl_audit`, plus the free read-only tool `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
+            "The repository ships `mcp_server.py` (MCP over stdio) with paid tools `site_report` (50), `screenshot_pdf` (50), `dns_ssl_audit` (15), `pdf_to_markdown` (10), `render_extract` (35), `webhook_box` (20), `clean_markdown` (10), `extract_metadata` (5), `web_search` (20), `fix_lookup` (10), `agent_reputation` (10) and `vault_put` (5), plus free tools `webhook_inspect`, `fix_contribute`, `vault_get`, `vault_delete`, `escrow_create`, `escrow_submit`, `escrow_verify` and the free read-only `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or `uvx satsforge-mcp` when published); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`.",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
             f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
@@ -597,11 +691,11 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- HTML decoding uses an explicit linear-time charset allowlist in a bounded worker thread with a 2 second timeout; unknown charsets fall back to UTF-8. HTML parsing runs in a bounded process pool (two workers, 2 second deadline) and rejects input above 1.5 MB. Fetch and render downloads abort at 1,500,000 bytes.",
             "- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an exponential HTTP 429 cooldown (15 seconds up to 300 seconds).",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
-            "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48).",
-            "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata` and `POST /v1/web-search` do not execute JavaScript; pages are fetched as HTML and parsed server-side.",
+            "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48). Honeypot paths (`/.env`, `/.git/config`, `/wp-login.php`, `/xmlrpc.php`) return 404 and block that /24 or /48 network from the free tier for 24 hours; paid calls still work.",
+            "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata`, `POST /v1/web-search`, `POST /v1/pdf-to-markdown` and `POST /v1/site-report` do not execute JavaScript; pages are fetched as HTML and parsed server-side. `POST /v1/render-extract` and `POST /v1/screenshot-pdf` use the isolated Chromium renderer.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). In Docker the renderer is attached only to the internal `internal_renderer` network with no direct internet route and chains browser egress through the controlled `renderer-egress` validating proxy. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`, and the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.",
             "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs. Free-tier searches use DuckDuckGo only. Titles and snippets are sanitized before truncation.",
-            "- Payments, ledger, tokens, prepaid balances and challenges are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Archived records in `archive.sqlite3` older than 30 days are purged (with `VACUUM`) during startup and periodic leader maintenance. Live mode (or `INTEGRITY_ENFORCE=true`) verifies the HMAC-SHA256 `integrity.manifest.json` over all `app/**/*.py` files and `mcp_server.py` at startup and exits with status 1 on any hash mismatch, missing file, added `.py` file or manifest signature mismatch; sign after every source edit with `python -m app.integrity --sign` (`INTEGRITY_SECRET` falls back to `L402_SECRET_KEY`), and `.gitattributes` pins `*.py` to LF so hashes match clean Linux and Windows checkouts. Preimages and secrets are never stored or logged.",
+            "- Payments, ledger, tokens, prepaid balances, webhook boxes, fixes, reputation, escrow and vault notes are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Archived records in `archive.sqlite3` older than 30 days are purged (with `VACUUM`) during startup and periodic leader maintenance. Live mode (or `INTEGRITY_ENFORCE=true`) verifies the HMAC-SHA256 `integrity.manifest.json` over all `app/**/*.py` files and `mcp_server.py` at startup and exits with status 1 on any hash mismatch, missing file, added `.py` file or manifest signature mismatch; sign after every source edit with `python -m app.integrity --sign` (`INTEGRITY_SECRET` falls back to `L402_SECRET_KEY`), and `.gitattributes` pins `*.py` to LF so hashes match clean Linux and Windows checkouts. Preimages and secrets are never stored or logged.",
             "",
         ]
     )
@@ -675,25 +769,30 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
         "name_for_human": "L402 Web Tools",
         "name_for_model": "l402_web_tools",
         "description_for_human": (
-            "Live web search, JavaScript rendering with structured extraction, clean Markdown, structured metadata "
-            "and DNS/TLS security audits for AI agents. "
+            "Strongest tools first: Site Audit (50 sats), sandboxed Screenshot/PDF (50 sats), Security Report "
+            "DNS/TLS audit (15 sats), PDF to Markdown (10 sats), Chromium render-extract (35 sats) and a "
+            "disposable Webhook Box (20 sats), plus clean Markdown, metadata, web search, Agent Fix Registry, "
+            "Agent Reputation and Zero-Knowledge Vault for AI agents and students. "
             f"{settings.free_calls_per_window} free light calls per network every {window} (render is always paid), "
-            "then pay per call with Bitcoin Lightning via L402 or prepaid credit. "
-            f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats ({format_topup_value()})."
+            "then pay per call with Bitcoin Lightning via L402 or prepaid credit (100 and 500 sats quick start; "
+            f"5,000 sats hero bundle: {format_topup_value()}). Zero account, zero API key, zero credit card."
         ),
         "description_for_model": (
-            "Five pay-per-call web tools for AI agents: POST /v1/web-search (20 sats) returns ranked live web search "
-            "results (title, url, snippet, rank); POST /v1/render-extract (35 sats) renders a JavaScript page in "
-            "sandboxed headless Chromium and returns clean Markdown, rendered metadata and optional structured JSON "
-            "from a 'selectors' map; POST /v1/clean-markdown (10 sats) returns clean LLM-ready Markdown, title and "
-            "word count; POST /v1/extract-metadata (5 sats) returns OpenGraph tags, JSON-LD, canonical URL, language "
-            "and external links; POST /v1/dns-ssl-audit (15 sats) returns DNS (A, AAAA, MX, TXT, SPF, DMARC) and TLS "
-            f"certificate findings as JSON. Each client network (IPv4 /24, IPv6 /48) gets "
+            "Pay-per-call web tools for autonomous agent tools, strongest first: POST /v1/site-report (50 sats) "
+            "returns DNS/TLS, metadata, clean Markdown, security headers and links in one call; POST /v1/screenshot-pdf "
+            "(50 sats) returns a sandboxed PNG or PDF with SHA-256 and base64; POST /v1/dns-ssl-audit (15 sats) returns "
+            "DNS (A, AAAA, MX, TXT, SPF, DMARC), TLS facts, findings and a 0-100 score; POST /v1/pdf-to-markdown "
+            "(10 sats) converts a public PDF to Markdown; POST /v1/render-extract (35 sats) renders JavaScript in "
+            "sandboxed Chromium; POST /v1/webhook-box (20 sats) creates a disposable webhook inbox; POST /v1/clean-markdown "
+            "(10 sats), POST /v1/extract-metadata (5 sats) and POST /v1/web-search (20 sats) cover static pages and search; "
+            "POST /v1/fix-lookup (10 sats, free when no match), POST /v1/agent-reputation (10 sats, free self-query), "
+            "POST /v1/vault/put (5 sats) and free routes /v1/fix-contribute, /v1/vault/get, /v1/vault/delete and "
+            "/v1/escrow/* complete the agent ecosystem. Each client network (IPv4 /24, IPv6 /48) gets "
             f"{settings.free_calls_per_window} free light calls per rolling {window}; render-extract is always paid. "
             "Free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
-            f"Agents can also buy prepaid credit at POST /v1/topup ({format_topup_amounts()} sats; {HERO_TOPUP_SATS} sats recommended: {format_topup_value()}) and reuse one macaroon; each "
+            f"Agents can also buy prepaid credit at POST /v1/topup (100 and 500 sats quick start; {HERO_TOPUP_SATS} sats hero bundle: {format_topup_value()}) and reuse one macaroon; each "
             "successful call deducts the endpoint price and returns X-L402-Balance-Remaining. Paid tokens and prepaid "
             "balances are charged only on HTTP 2xx, and only 2xx responses count toward paid domain and daily search limits; accepted free calls consume their free-tier slot before the "
             f"upstream fetch. Read {base}/llms.txt, {base}/llms-full.txt or {base}/openapi.json for full instructions. An MCP server is "
@@ -728,7 +827,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
 
 
 def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
-    """Build the MCP manifest with five paid tools and free read-only tools."""
+    """Build the MCP manifest with all paid tools and free read-only tools."""
     base = settings.public_base_url
     links = _discovery_links(settings)
     window = _window_label(settings.free_tier_window_seconds)
@@ -780,22 +879,37 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
         "server": {
             "name": "l402-web-tools",
             "transport": "stdio",
-            "command": "python",
-            "args": ["mcp_server.py"],
+            "command": "uvx",
+            "args": ["satsforge-mcp"],
+            "primary_command": MCP_UVX_COMMAND,
+            "fallback_command": "python mcp_server.py",
             "cwd": ".",
             "env": {
                 "L402_API_BASE_URL": base,
                 "L402_MCP_NWC_URL": "",
                 "L402_MCP_MAX_PRICE_SATS": "100",
                 "L402_MCP_MAX_SESSION_SATS": "500",
+                "L402_PREPAID_TOKEN": "",
+                "L402_MACAROON": "",
+                "L402_MCP_AUTHORIZATION": "",
             },
             "required_env": ["L402_API_BASE_URL"],
-            "optional_env": ["L402_MCP_NWC_URL", "L402_MCP_MAX_PRICE_SATS", "L402_MCP_MAX_SESSION_SATS"],
+            "optional_env": [
+                "L402_MCP_NWC_URL",
+                "L402_MCP_MAX_PRICE_SATS",
+                "L402_MCP_MAX_SESSION_SATS",
+                "L402_PREPAID_TOKEN",
+                "L402_MACAROON",
+                "L402_MCP_AUTHORIZATION",
+                "L402_MCP_NETWORK",
+                "L402_MCP_STATE_FILE",
+                "L402_MCP_RESET_BLOCK",
+            ],
         },
         "mcpServers": {
             "l402-web-tools": {
-                "command": "python",
-                "args": ["mcp_server.py"],
+                "command": "uvx",
+                "args": ["satsforge-mcp"],
                 "env": {"L402_API_BASE_URL": base},
             }
         },
@@ -864,10 +978,40 @@ def _docs_enabled(settings: Settings) -> bool:
     return bool(getattr(settings, "demo_mode", False) or getattr(settings, "enable_api_docs", False))
 
 
+def _sitemap_meta(path: str) -> tuple[str, str, str]:
+    """Return (lastmod UTC ISO-8601, changefreq, priority) for one sitemap path."""
+    from .seo import SEO_ROUTES
+
+    meta = SEO_ROUTES.get(path)
+    if meta is not None:
+        return SITEMAP_LASTMOD, meta.changefreq, meta.priority
+    special = {
+        "/docs": ("monthly", "0.3"),
+        "/redoc": ("monthly", "0.3"),
+        "/robots.txt": ("weekly", "0.3"),
+        "/llms.txt": ("weekly", "0.8"),
+        "/llms-full.txt": ("weekly", "0.7"),
+        "/openapi.json": ("weekly", "0.6"),
+        "/.well-known/security.txt": ("monthly", "0.4"),
+        "/.well-known/ai-plugin.json": ("monthly", "0.4"),
+        "/.well-known/agent.json": ("monthly", "0.5"),
+        "/.well-known/agent-card.json": ("monthly", "0.5"),
+        "/.well-known/mcp.json": ("monthly", "0.6"),
+        "/.well-known/mcp/server-card.json": ("monthly", "0.5"),
+        "/.well-known/x402": ("monthly", "0.5"),
+        "/.well-known/x402.json": ("monthly", "0.5"),
+        "/.well-known/l402.json": ("monthly", "0.6"),
+    }
+    changefreq, priority = special.get(path, ("monthly", "0.4"))
+    return SITEMAP_LASTMOD, changefreq, priority
+
+
 def build_robots_txt(settings: Settings) -> str:
     base = settings.public_base_url
     docs_enabled = _docs_enabled(settings)
-    lines = ["User-agent: *", "Allow: /", ""]
+    lines = ["User-agent: *", "Allow: /"]
+    lines.extend(f"Disallow: {path}" for path in CRAWLER_DISALLOW_PATHS)
+    lines.append("")
     for agent in CRAWLER_AGENTS:
         lines.append(f"User-agent: {agent}")
         lines.extend(
@@ -875,13 +1019,14 @@ def build_robots_txt(settings: Settings) -> str:
             for path in CRAWLER_ALLOW_PATHS
             if docs_enabled or path != "/docs"
         )
+        lines.extend(f"Disallow: {path}" for path in CRAWLER_DISALLOW_PATHS)
         lines.append("")
     lines.extend([f"Sitemap: {base}{SITEMAP_PATH}", ""])
     return "\n".join(lines)
 
 
 def build_sitemap(settings: Settings) -> str:
-    """Build a valid XML sitemap for public pages and discovery endpoints."""
+    """Build a valid XML sitemap with lastmod, changefreq and priority."""
     base = settings.public_base_url
     docs_enabled = _docs_enabled(settings)
     paths = (
@@ -894,7 +1039,15 @@ def build_sitemap(settings: Settings) -> str:
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
     ]
     for path in paths:
-        lines.append(f"  <url><loc>{xml_escape(f'{base}{path}')}</loc></url>")
+        lastmod, changefreq, priority = _sitemap_meta(path)
+        lines.append(
+            "  <url>"
+            f"<loc>{xml_escape(f'{base}{path}')}</loc>"
+            f"<lastmod>{lastmod}</lastmod>"
+            f"<changefreq>{changefreq}</changefreq>"
+            f"<priority>{priority}</priority>"
+            "</url>"
+        )
     lines.append("</urlset>")
     return "\n".join(lines) + "\n"
 
@@ -1087,9 +1240,11 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
             "credit_card_required": False,
             "kyc_required": False,
             "topup_page": f"{base}{TOPUP_PAGE_PATH}",
+            "quick_start_topups_sats": [100, 500],
             "recommended_bundle_sats": HERO_TOPUP_SATS,
             "topup_bundle_value": format_topup_value(),
             "mcp_command": MCP_UVX_COMMAND,
+            "app_page": f"{base}/app",
         },
         "badge": f"{base}/badge/sustainability.svg",
         "skills": skills,
@@ -1190,12 +1345,37 @@ def build_payment_discovery(
         {**entry, "description": descriptions[entry["path"]]}
         for entry in pricing["endpoints"]
     ]
+    strongest = [
+        {
+            "id": spec.id,
+            "name": spec.name,
+            "path": spec.path,
+            "price_sats": spec.price_sats,
+            "summary": spec.summary,
+        }
+        for spec in ENDPOINTS[:6]
+    ]
+    free_routes = [
+        {
+            "id": spec.id,
+            "name": spec.name,
+            "path": spec.path,
+            "method": spec.method,
+            "price_sats": 0,
+            "summary": spec.summary,
+            "prepaid_authorization_required": spec.path.startswith("/v1/escrow/"),
+        }
+        for spec in FREE_ROUTE_SPECS
+    ]
     return {
         "schema_version": "1.0",
         "name": settings.app_name,
         "version": settings.api_version,
         "description": SERVICE_TAGLINE,
         "base_url": settings.public_base_url,
+        "strongest_tools": strongest,
+        "free_routes": free_routes,
+        "app_page": f"{settings.public_base_url}/app",
         "currency": pricing["currency"],
         "btc_eur_rate": pricing["btc_eur_rate"],
         "btc_eur_rate_source": pricing["btc_eur_rate_source"],
@@ -1261,7 +1441,8 @@ def build_payment_discovery(
         "topup_hint": {
             "endpoint": f"{settings.public_base_url}{TOPUP_PATH}",
             "page": f"{settings.public_base_url}{TOPUP_PAGE_PATH}",
-            "message": "A successful single-use 200 OK L402 call is one-off. Top up 5,000 sats of prepaid credit at /topup for repeated calls.",
+            "quick_start_sats": [100, 500],
+            "message": "A successful single-use 200 OK L402 call is one-off. Top up prepaid credit at /topup: 100 or 500 sats for a quick start, or 5,000 sats as the hero bundle.",
         },
         "endpoints": endpoints,
         "discovery": _discovery_links(settings),
@@ -1319,7 +1500,7 @@ def build_models_catalog(
     btc_usd_rate: float | None = None,
     usd_rate_source: str = "fallback",
 ) -> dict[str, Any]:
-    """Build an OpenAI-compatible /v1/models catalog for the five web tools."""
+    """Build an OpenAI-compatible /v1/models catalog for all paid tools."""
     base = settings.public_base_url
     created = int(time.time())
     usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
@@ -1416,6 +1597,7 @@ def build_root_index(
         "btc_usd_rate": usd_rate,
         "btc_usd_source": usd_source,
         "recommended_topup_usd": _usd(HERO_TOPUP_SATS, usd_rate),
+        "weapons": [spec.id for spec in ENDPOINTS[:6]],
         "paid_endpoints": [
             {
                 "method": spec.method,
@@ -1426,13 +1608,24 @@ def build_root_index(
             }
             for spec in ENDPOINTS
         ],
+        "free_routes": [
+            {
+                "method": spec.method,
+                "path": spec.path,
+                "summary": spec.summary,
+                "price_sats": 0,
+            }
+            for spec in FREE_ROUTE_SPECS
+        ],
         "free_tier": _free_tier_summary(settings),
         "prepaid_topup": {
             "endpoint": prepaid["topup_endpoint"],
             "method": TOPUP_SPEC.method,
             "amounts_sats": prepaid["amounts_sats"],
+            "quick_start_sats": [100, 500],
             "recommended_sats": prepaid["recommended_sats"],
             "hero_bundle": prepaid["hero_bundle"],
+            "app_page": f"{base}/app",
             "topup_page": f"{base}{TOPUP_PAGE_PATH}",
             "summary": TOPUP_SPEC.summary,
             "balance_header": prepaid["balance_header"],
@@ -1461,7 +1654,11 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "repository": REPOSITORY_URL,
         "license": "MIT",
         "transport": "stdio",
-        "one_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
+        "one_command": MCP_UVX_COMMAND,
+        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
+        "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
+        "pypi_package": "satsforge-mcp",
+        "install": "uvx satsforge-mcp",
         "mcpServers": manifest["mcpServers"],
         "tools": manifest["tools"],
         "free_tools": manifest["free_tools"],
@@ -1506,6 +1703,7 @@ def build_economics(
     btc_usd_rate: float | None = None,
     usd_rate_source: str = "fallback",
 ) -> dict[str, Any]:
+    base = settings.public_base_url
     goal_eur = float(settings.revenue_goal_eur)
     usd_rate, usd_source = _resolve_usd_rate(settings, btc_usd_rate, usd_rate_source)
     if funnel:
@@ -1557,6 +1755,18 @@ def build_economics(
             ),
         },
         "revenue": revenue,
+        "marketplace": {
+            **marketplace_overview(),
+            "fee_model": (
+                "Each successful marketplace call keeps 10% (minimum 5 sats) as SatsForge realized "
+                "revenue toward the Level 1 goal; 90% is a maker liability credited in SQLite."
+            ),
+            "realized_revenue_note": (
+                "Accounting subtracts the maker share (marketplace_calls.maker_sats) from realized "
+                "revenue so only platform fees count toward Level 1."
+            ),
+            "documentation": f"{base}/app#marketplace",
+        },
         "accounting": {
             "collected_cash_sats": (funnel or {}).get("collected_cash_sats", 0),
             "collected_cash_eur": (funnel or {}).get("collected_cash_eur", 0.0),
@@ -1564,7 +1774,8 @@ def build_economics(
             "deferred_revenue_eur": (funnel or {}).get("deferred_revenue_eur", 0.0),
             "realized_revenue_sats": (funnel or {}).get("realized_revenue_sats", 0),
             "realized_revenue_eur": (funnel or {}).get("realized_revenue_eur", 0.0),
-            "note": "Collected cash includes prepaid top-ups; deferred revenue is the unspent prepaid liability; realized revenue counts single-use calls plus consumed prepaid calls.",
+            "marketplace_maker_liability_sats": (funnel or {}).get("marketplace_maker_liability_sats", 0),
+            "note": "Collected cash includes prepaid top-ups; deferred revenue is the unspent prepaid liability; realized revenue counts single-use calls plus consumed prepaid calls minus the maker share of Community Marketplace calls.",
         },
         "prepaid_expiry": {
             "policy": "12 months after the last activity",
@@ -1591,11 +1802,34 @@ def build_about(settings: Settings, funnel: dict[str, Any] | None = None) -> dic
         "free_tier": _free_tier_summary(settings),
         "prepaid_topup": topup_hero_bundle(),
         "prepaid_topup_summary": format_topup_value(),
-        "prices_note": "Prices stay fixed at 5, 10, 15, 20 and 35 sats.",
+        "quick_start_topups_sats": [100, 500],
+        "prices_note": "Prices stay fixed at 5, 10, 15, 20, 35 and 50 sats.",
+        "strongest_tools": [
+            {"name": spec.name, "path": spec.path, "price_sats": spec.price_sats, "summary": spec.summary}
+            for spec in ENDPOINTS[:6]
+        ],
+        "free_routes": [
+            {"name": spec.name, "path": spec.path, "summary": spec.summary}
+            for spec in FREE_ROUTE_SPECS
+        ],
+        "app_page": f"{base}/app",
+        "security_posture": {
+            "zero_payload_logging": True,
+            "public_web_only": True,
+            "post_quantum": {
+                "status": "hybrid-ready",
+                "signatures": ["HMAC-SHA256", "ML-DSA-65 hybrid-ready attestation structure"],
+            },
+        },
         "economics": {
             "endpoint": f"{base}{ECONOMICS_PATH}",
             "goal_eur": float(settings.revenue_goal_eur),
             "goal_purpose": GOAL_PURPOSE,
+        },
+        "marketplace": {
+            **marketplace_overview(),
+            "documentation": f"{base}/app#marketplace",
+            "llms": f"{base}/llms.txt",
         },
         "public_stats": _public_stats(settings, funnel),
         "legal": {
@@ -1682,52 +1916,114 @@ def build_terms(settings: Settings) -> dict[str, Any]:
 
 def build_privacy(settings: Settings) -> dict[str, Any]:
     base = settings.public_base_url
+    invoice_ttl = int(settings.invoice_expiry_seconds)
+    grace_seconds = int(settings.single_use_token_grace_seconds)
+    prepaid_seconds = int(settings.prepaid_macaroon_expiry_seconds)
+    grace_hours = grace_seconds // 3600
+    prepaid_days = prepaid_seconds // 86400
     return {
         "title": "Privacy Statement",
         "version": settings.api_version,
         "effective_date": EFFECTIVE_DATE,
         "base_url": base,
         "contact": CONTACT_URL,
-        "summary": "Zero-signup API with no tracking cookies, no ads and no permanent IP storage.",
+        "summary": (
+            "Zero-signup API with no tracking cookies, no ads, no raw IP addresses in logs, and only "
+            "network buckets or hashed keys after settlement."
+        ),
+        "stored_fields": {
+            "network_buckets": [
+                "challenges.network (IPv4 /24 or IPv6 /48)",
+                "challenges.network_prefix (IPv4 /16 or IPv6 /32)",
+                "free_calls.client_ip (IPv4 /24 or IPv6 /48 bucket, not a raw address)",
+                "paid_networks.network (IPv4 /24 or IPv6 /48 bucket)",
+                "invalid_requests.network_bucket and upstream_failures.network_bucket",
+                "honeypot_blocks.network (IPv4 /24 or IPv6 /48 bucket)",
+            ],
+            "hashed_keys": [
+                "rate_limits.key burst, read and /topup/status buckets (SHA-256 hashed client key)",
+                "invalid_requests.network and upstream_failures.network exact client cooldown keys (SHA-256 hash of IPv4 /32 or IPv6 /64)",
+            ],
+            "challenge_reuse_key": (
+                "challenges.client_ip stores the IPv4 address or IPv6 /64 reuse key only while an invoice is open "
+                "or unconsumed; settling a single-use token or activating a prepaid token clears client_ip in "
+                "that row immediately. The coarse network and network_prefix buckets stay until cleanup deletes "
+                "the row at expires_at."
+            ),
+            "retention_seconds": {
+                "pending_invoice_slot": 30,
+                "invoice_expiry_seconds": invoice_ttl,
+                "single_use_token_grace_seconds": grace_seconds,
+                "single_use_token_total_seconds": invoice_ttl + grace_seconds,
+                "prepaid_macaroon_expiry_seconds": prepaid_seconds,
+                "free_tier_window_seconds": int(settings.free_tier_window_seconds),
+                "in_flight_hold_seconds": 600,
+                "metric_events_seconds": 7 * 86400,
+                "rate_limit_rows_seconds": 86400,
+                "archive_seconds": 30 * 86400,
+                "invalid_and_upstream_cooldown_rows_seconds": 3600,
+            },
+        },
         "practices": [
             {
                 "heading": "No accounts or cookies",
                 "text": "There is no sign-up, no login, no tracking cookie and no advertising or analytics script.",
             },
             {
-                "heading": "IP addresses",
+                "heading": "IP addresses and network identifiers",
                 "text": (
-                    "Client IP addresses are processed transiently for per-IP burst rate limiting. Invoice quotas, "
-                    "free-tier and schema-fuzzing limits store only network buckets: IPv4 /24 and IPv6 /48. "
-                    "Free-tier rows keep that network bucket for the 24-hour free-tier window and invoice challenge "
-                    "rows for 1 hour; a periodic cleanup task deletes expired rows. IP addresses are not stored "
-                    "permanently, and Uvicorn access logging is disabled. The application writes one structured "
-                    "line per request with only the IPv4 /24 or IPv6 /48 network bucket (never the raw client IP) "
-                    "and skips successful GET /healthz requests."
+                    "Raw client IP addresses are not stored permanently: they are read transiently for per-request "
+                    "validation, SSRF checks and per-IP burst rate limiting. Uvicorn access logging is disabled; the structured request log writes "
+                    "only the IPv4 /24 or IPv6 /48 network bucket, never the raw IP. SQLite stores network buckets "
+                    "(IPv4 /24 and IPv6 /48; invoice prefixes IPv4 /16 and IPv6 /32) in challenges, free_calls, "
+                    "paid_networks, honeypot_blocks and the emergency cooldown columns. Exact client keys for burst "
+                    "limits, /topup/status limits, parser-fuzz cooldowns and upstream-failure cooldowns are stored "
+                    "as SHA-256 hashes, never as raw addresses. A challenge row keeps the per-client invoice reuse "
+                    "key (IPv4 address or IPv6 /64) only while needed for idempotent reuse; settlement or prepaid "
+                    "activation clears that reuse key immediately, leaving only the coarse /24 or /48 and /16 or "
+                    "/32 buckets in the row until it expires."
                 ),
             },
             {
-                "heading": "Aggregate metrics",
+                "heading": "Invoice, single-use token and prepaid retention",
                 "text": (
-                    "Daily counters store only aggregate numbers per day and per endpoint: free calls, 402 "
-                    "challenges, top-up invoices created, top-up activations, paid calls and revenue in sats. "
-                    "These counters contain no IP addresses, no user identifiers and no personal data."
+                    f"Lightning invoices expire after {invoice_ttl} seconds (INVOICE_EXPIRY_SECONDS). Pending "
+                    "invoice slots are deleted after 30 seconds. A paid single-use token stays redeemable for at "
+                    f"least {grace_hours} hours ({grace_seconds} seconds, SINGLE_USE_TOKEN_GRACE_SECONDS) after "
+                    f"the invoice expires, so its open or consumed challenge row is kept for {invoice_ttl + grace_seconds} "
+                    f"seconds by default and then deleted by cleanup. A prepaid macaroon is valid for {prepaid_days} "
+                    f"days ({prepaid_seconds} seconds, PREPAID_MACAROON_EXPIRY_SECONDS) from activation and every "
+                    "successful prepaid charge; prepaid challenge rows live until that expiry, and expired prepaid "
+                    "macaroon rows are deleted at their expires_at timestamp. paid_networks keeps only the /24 or "
+                    "/48 network bucket with first/last payment timestamps and a settled-call counter; those rows "
+                    "do not expire automatically."
+                ),
+            },
+            {
+                "heading": "Aggregate metrics and transient rows",
+                "text": (
+                    "Daily counters store only aggregate numbers per day and per endpoint. Metric events are kept "
+                    "for 7 days, rate-limit rows for 24 hours, invalid-request and upstream-failure rows for 1 hour, "
+                    "free-tier rows for the 24-hour free window, in-flight token and prepaid holds for 600 seconds, "
+                    "and archived metric/rate-limit rows for 30 days before cleanup deletes them. These rows hold "
+                    "network buckets or hashed keys only."
                 ),
             },
             {
                 "heading": "Payment data",
                 "text": (
-                    "Lightning invoices, macaroons, payment hashes and payment status are processed to deliver "
-                    "paid calls. Preimages and wallet secrets are never stored or logged. The API never asks "
+                    "Lightning invoices, macaroons, payment hashes, tokens, prepaid charges and ledger receipts "
+                    "are processed to deliver paid calls and are kept as accounting records without network "
+                    "identifiers. Preimages and wallet secrets are never stored or logged. The API never asks "
                     "for an email address."
                 ),
             },
             {
-                "heading": "Target data and retention",
+                "heading": "Target data",
                 "text": (
                     "URLs requested through the tools are processed to deliver the result and are kept only "
-                    "inside transient rate-limit and free-tier windows. Request bodies and results are not "
-                    "sold or shared. Public counters at / and /economics are aggregate and anonymous."
+                    "inside transient rate-limit, free-tier and request-fingerprint windows. Request bodies and "
+                    "results are not sold or shared. Public counters at / and /economics are aggregate and anonymous."
                 ),
             },
         ],

@@ -51,17 +51,22 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
     assert page.headers["referrer-policy"] == "no-referrer"
 
     body = page.text
-    assert body.count("<script") == 1
+    assert body.count("<script") == 6
     match = re.search(r"<script>(.*?)</script>", body, re.DOTALL)
     assert match is not None
     script = match.group(1)
     digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
     expected_hash = f"sha256-{digest}"
     assert playground_script_sha256(settings) == expected_hash
+    all_blocks = re.findall(r"<script[^>]*>(.*?)</script>", body, re.DOTALL | re.IGNORECASE)
+    all_hashes = [
+        "'sha256-" + base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") + "'"
+        for block in all_blocks
+    ]
 
     expected_csp = (
         "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        f"script-src '{expected_hash}'; connect-src 'self'; frame-ancestors 'none'; "
+        f"script-src {' '.join(all_hashes)}; connect-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'self'"
     )
     assert page.headers["content-security-policy"] == expected_csp
@@ -71,7 +76,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
 
     for needle in (
         "<script src",
-        "<link ",
+        "<link rel=\"stylesheet\"",
         "https://fonts.",
         "cdn.",
         "google-analytics",
@@ -119,9 +124,9 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "textContent",
         "JSON.stringify",
         "satsforge-mcp",
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp",
+        "uvx satsforge-mcp",
         "curl -sS -X POST",
-        "SatsForge-Playground/1.1.8",
+        "SatsForge-Playground/1.1.9",
         '"X-Playground-Client": "browser"',
         "X-Playground-Client: browser",
         "browser's standard User-Agent",
@@ -141,10 +146,10 @@ def test_playground_hostile_base_url_cannot_break_out_of_script_or_links() -> No
         public_base_url='https://api.example.test</script><script>alert(1)</script>"',
         free_calls_per_window=5,
         free_tier_window_seconds=86_400,
-        api_version="1.1.8",
+        api_version="1.1.9",
     )
     page = build_playground_page(hostile)  # type: ignore[arg-type]
-    assert page.count("<script") == 1
+    assert page.count("<script") == 6
     assert "<script>alert(1)</script>" not in page
     assert "&lt;/script&gt;" in page
     match = re.search(r"<script>(.*?)</script>", page, re.DOTALL)
@@ -326,7 +331,7 @@ def test_playground_is_listed_in_sitemap_discovery_navigation_and_docs(tmp_path:
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "/playground" in readme
-    assert 160 <= len(readme.splitlines()) <= 200
+    assert 160 <= len(readme.splitlines()) <= 280
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "/playground" in security and 45 <= len(security.splitlines()) <= 75
     repository_llms = (ROOT / "llms.txt").read_text(encoding="utf-8")

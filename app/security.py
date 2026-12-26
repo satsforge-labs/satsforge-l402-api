@@ -26,7 +26,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
@@ -337,6 +337,7 @@ class RawResponse:
     status: int
     headers: dict[str, str]
     body: bytes
+    url: str = ""
 
 
 @dataclass
@@ -346,6 +347,18 @@ class FetchedPage:
     status_code: int
     content_type: str
     text: str
+    size_bytes: int
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class BinaryResponse:
+    requested_url: str
+    final_url: str
+    status_code: int
+    content_type: str
+    headers: dict[str, str]
+    body: bytes
     size_bytes: int
 
 
@@ -522,7 +535,9 @@ class SafeFetcher:
         method: str = "GET",
         body: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
+        max_bytes: int | None = None,
     ) -> RawResponse:
+        limit = self._max_bytes if max_bytes is None else int(max_bytes)
         headers = {
             "User-Agent": self._user_agent,
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
@@ -559,30 +574,30 @@ class SafeFetcher:
                         response_headers[name] = value
 
                 if status in REDIRECT_STATUSES or not (200 <= status < 300):
-                    return RawResponse(status=status, headers=response_headers, body=b"")
+                    return RawResponse(status=status, headers=response_headers, body=b"", url=target.normalized)
 
                 encoding = response_headers.get("content-encoding", "").strip().lower()
                 content_length = response_headers.get("content-length", "").strip()
                 if (
                     encoding in ("", "identity")
                     and content_length.isdigit()
-                    and int(content_length) > self._max_bytes
+                    and int(content_length) > limit
                 ):
                     raise UpstreamTooLargeError(
-                        f"The upstream response exceeds the {self._max_bytes} byte limit."
+                        f"The upstream response exceeds the {limit} byte limit."
                     )
 
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in response.aiter_stream():
                     total += len(chunk)
-                    if total > self._max_bytes:
+                    if total > limit:
                         raise UpstreamTooLargeError(
-                            f"The upstream response exceeds the {self._max_bytes} byte limit."
+                            f"The upstream response exceeds the {limit} byte limit."
                         )
                     chunks.append(chunk)
-                body = _decompress_body(b"".join(chunks), encoding, self._max_bytes)
-                return RawResponse(status=status, headers=response_headers, body=body)
+                body = _decompress_body(b"".join(chunks), encoding, limit)
+                return RawResponse(status=status, headers=response_headers, body=body, url=target.normalized)
         except AppError:
             raise
         except HostResolutionError as exc:
@@ -706,6 +721,38 @@ class SafeFetcher:
         """Fetch a page with one hard deadline covering DNS, connect, redirects and body."""
         return await self._fetch_with_deadline(url, require_html=require_html)
 
+    async def fetch_binary(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 5_000_000,
+        allowed_media_types: tuple[str, ...] = ("application/pdf",),
+        timeout_seconds: float = 30.0,
+    ) -> BinaryResponse:
+        """Fetch a binary resource with DNS pinning, redirect checks and a hard byte cap."""
+        try:
+            async with asyncio.timeout(float(timeout_seconds)):
+                raw = await self._fetch_follow(
+                    url,
+                    require_html=False,
+                    max_bytes=int(max_bytes),
+                    allowed_media_types=allowed_media_types,
+                )
+        except TimeoutError as exc:
+            raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
+        if not isinstance(raw, RawResponse):
+            raise FetchError("The upstream binary response could not be read.")
+        media_type = raw.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        return BinaryResponse(
+            requested_url=url.strip(),
+            final_url=raw.url,
+            status_code=raw.status,
+            content_type=media_type,
+            headers=raw.headers,
+            body=raw.body,
+            size_bytes=len(raw.body),
+        )
+
     async def fetch_form(
         self,
         url: str,
@@ -755,7 +802,9 @@ class SafeFetcher:
         method: str = "GET",
         body: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
-    ) -> FetchedPage:
+        max_bytes: int | None = None,
+        allowed_media_types: tuple[str, ...] | None = None,
+    ) -> FetchedPage | RawResponse:
         target = parse_and_validate_url(url)
         redirects = 0
         while True:
@@ -766,11 +815,14 @@ class SafeFetcher:
                 raise FetchError("Could not resolve the upstream hostname.") from exc
 
             with _pinned_resolution(target.host, target.port, resolved_ips):
+                extra: dict[str, Any] = {}
+                if max_bytes is not None:
+                    extra["max_bytes"] = max_bytes
                 if method == "GET" and body is None and extra_headers is None:
-                    raw = await self._fetch_once(target)
+                    raw = await self._fetch_once(target, **extra)
                 else:
                     raw = await self._fetch_once(
-                        target, method=method, body=body, extra_headers=extra_headers
+                        target, method=method, body=body, extra_headers=extra_headers, **extra
                     )
 
             if raw.status in REDIRECT_STATUSES:
@@ -796,6 +848,12 @@ class SafeFetcher:
 
             content_type_header = raw.headers.get("content-type", "")
             media_type = content_type_header.split(";", 1)[0].strip().lower()
+            if allowed_media_types is not None:
+                if media_type not in allowed_media_types:
+                    raise UnsupportedContentTypeError(
+                        f"The upstream resource has an unsupported type (Content-Type: {media_type or 'missing'})."
+                    )
+                return raw
             if require_html and media_type and media_type not in HTML_CONTENT_TYPES:
                 raise UnsupportedContentTypeError(
                     f"The upstream resource is not HTML (Content-Type: {media_type})."
@@ -809,6 +867,7 @@ class SafeFetcher:
                 content_type=media_type,
                 text=text,
                 size_bytes=len(raw.body),
+                headers=raw.headers,
             )
 
     async def close(self) -> None:

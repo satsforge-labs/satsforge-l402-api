@@ -19,6 +19,7 @@ from typing import Any, Callable, Generic, TypeVar
 import httpx
 
 from . import __version__
+from .bounded_json import BoundedJSONError, loads_bounded
 
 logger = logging.getLogger("app.revenue")
 
@@ -202,8 +203,8 @@ class _SatsConverter(Generic[_RateT]):
             )
             if response.status_code != 200:
                 return None
-            data = response.json()
-        except (httpx.HTTPError, ValueError):
+            data = loads_bounded(response.content, max_bytes=262_144, max_depth=32)
+        except (httpx.HTTPError, BoundedJSONError, ValueError):
             return None
         finally:
             if owned:

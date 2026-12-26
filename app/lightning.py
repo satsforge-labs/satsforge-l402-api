@@ -21,6 +21,7 @@ from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
 
+from .bounded_json import BoundedJSONError, loads_bounded
 from .config import Settings
 from .errors import LightningCircuitOpenError, LightningError, LightningTimeoutError
 
@@ -142,8 +143,8 @@ class LnbitsBackend:
         if response.status_code not in (200, 201):
             raise LightningError(f"LNbits invoice creation failed with HTTP {response.status_code}.")
         try:
-            data = response.json()
-        except ValueError as exc:
+            data = loads_bounded(response.content, max_bytes=262_144, max_depth=32)
+        except (BoundedJSONError, ValueError) as exc:
             raise LightningError("LNbits returned a non-JSON invoice response.") from exc
         if not isinstance(data, dict):
             raise LightningError("LNbits returned an unexpected invoice response.")
@@ -172,8 +173,8 @@ class LnbitsBackend:
         if response.status_code != 200:
             raise LightningError(f"LNbits payment lookup failed with HTTP {response.status_code}.")
         try:
-            data = response.json()
-        except ValueError as exc:
+            data = loads_bounded(response.content, max_bytes=262_144, max_depth=32)
+        except (BoundedJSONError, ValueError) as exc:
             raise LightningError("LNbits returned a non-JSON payment response.") from exc
         if not isinstance(data, dict):
             raise LightningError("LNbits returned an unexpected payment response.")

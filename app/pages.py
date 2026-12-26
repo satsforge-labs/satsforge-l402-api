@@ -20,7 +20,24 @@ from .catalog import (
 from .config import Settings
 from .eur import sats_to_usd
 from .page_security import script_sha256
+from .walkthrough import WALKTHROUGH_CSS, walkthrough_markup, walkthrough_script
 from .page_theme import BASE_THEME_CSS
+from .seo import (
+    FAQ_BY_PATH,
+    SEO_CSS,
+    SEO_ROUTES,
+    TOOL_PAGES,
+    TOOL_SLUGS,
+    breadcrumb_html,
+    breadcrumb_ld,
+    faq_html,
+    howto_ld,
+    json_ld_scripts,
+    organization_ld,
+    seo_meta_html,
+    software_application_ld,
+    structured_data,
+)
 
 
 def _format_usd(value: float) -> str:
@@ -38,16 +55,20 @@ def topup_script_sha256(settings: Settings) -> str:
 
 _SITE_NAV = (
     ("home", "/", "Home"),
+    ("app", "/app", "Web App"),
     ("topup", "/topup", "Top up"),
     ("playground", "/playground", "Playground"),
+    ("pricing", "/pricing", "Pricing"),
     ("economics", "/economics", "Economics"),
     ("llms", "/llms.txt", "llms.txt"),
     ("contact", "/contact", "Contact"),
 )
 _NAV_ACTIVE_BY_PATH = {
     "/": "home",
+    "/app": "app",
     "/topup": "topup",
     "/playground": "playground",
+    "/pricing": "pricing",
     "/economics": "economics",
     "/llms.txt": "llms",
     "/contact": "contact",
@@ -200,7 +221,90 @@ _TOPUP_CSS = """
     .bundle-price { text-align: left; }
     .buttons button, #amounts button { width: 100%; }
   }
+  .saldo-wrap { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin: 2px 0 10px; }
+  #saldo { font-family: var(--mono); background: #1b2333; border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 0.85rem; }
+  .mbo-card { border-color: var(--amber-line); }
 """
+
+
+_MBO_EXPLAINERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "/about": (
+        "Wat is SatsForge?",
+        (
+            "SatsForge geeft je web-tools per keer. Je betaalt met sats via Lightning (L402).",
+            "Je hebt geen account, geen wachtwoord en geen creditcard nodig.",
+            "Nieuwe klanten krijgen 5 gratis lichte calls per netwerk per 24 uur.",
+            "De krachtigste tools staan bovenaan: Security Report, Site Audit, Screenshot/PDF, Reader, PDF naar Markdown en Webhook Box.",
+        ),
+    ),
+    "/economics": (
+        "Waar gaat je geld naartoe?",
+        (
+            "Elke prijs is vast in sats. Je ziet vooraf wat een call kost.",
+            "Een mislukte call kost 0 sats. Alleen een geslaagde call (HTTP 200) telt.",
+            "Het doel is om de kosten van de server en het domein terug te verdienen.",
+            "Je ziet hieronder precies hoeveel calls er zijn gedaan en hoeveel er is betaald.",
+        ),
+    ),
+    "/terms": (
+        "Kort samengevat",
+        (
+            "Je betaalt per geslaagde call met sats of met prepaid saldo.",
+            "Gebruik de API alleen voor openbare websites. Privé-adressen zijn geblokkeerd.",
+            "Prepaid saldo blijft 12 maanden geldig na je laatste gebruik.",
+            "Vragen of een probleem? Mail ons. De contactgegevens staan op de contactpagina.",
+        ),
+    ),
+    "/privacy": (
+        "Je privacy in gewone taal",
+        (
+            "Je hoeft je niet aan te melden. We vragen niet om je naam of e-mailadres.",
+            "We gebruiken geen tracking-cookies en geen advertenties.",
+            "In logs en tellers bewaren we alleen netwerk-buckets (/24 of /48) en gehashte klantsleutels.",
+            "Een open factuur bewaart een hergebruik-sleutel (IPv4 of IPv6 /64); na betaling wissen we die direct.",
+            "Een factuur verloopt standaard na 300 seconden. Een betaald single-use token blijft daarna 24 uur geldig.",
+            "Prepaid saldo blijft 12 maanden geldig na je laatste gebruik. Verlopen prepaid tokens ruimen we op.",
+            "Je betaalt met Lightning. De wallet en je sleutel blijven bij jou.",
+        ),
+    ),
+    "/legal": (
+        "Eerlijk betalen (Fair Billing)",
+        (
+            "Je betaalt alleen als de call lukt (HTTP 200).",
+            "Bij een fout, time-out of blokkade betaal je 0 sats.",
+            "Een prepaid saldo wordt alleen afgeschreven bij een geslaagde call.",
+            "Je ziet het resultaat en de kosten direct in het antwoord.",
+        ),
+    ),
+    "/contact": (
+        "Hulp nodig?",
+        (
+            "Heb je een vraag over betalen, saldo of een tool? Mail ons.",
+            "Vond je een beveiligingsprobleem? Meld het via de beveiligingskanalen hieronder.",
+            "Wil je snel beginnen? Open de 1-klik Web App.",
+            "Wil je de API testen zonder account? Gebruik de Playground.",
+        ),
+    ),
+}
+
+
+def _mbo_explainer_html(path: str, base: str) -> str:
+    entry = _MBO_EXPLAINERS.get(path)
+    if entry is None:
+        return ""
+    heading, lines = entry
+    items = "".join(f"<li>{_esc(line)}</li>" for line in lines)
+    return (
+        '<section class="card mbo-card" id="kort-uitgelegd">'
+        f'<p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>'
+        f'<h2>{_esc(heading)}</h2>'
+        f'<ul class="steps">{items}</ul>'
+        '<div class="cta-row">'
+        f'<a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>'
+        f'<a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>'
+        '</div>'
+        '</section>'
+    )
 
 
 def _esc(value: object) -> str:
@@ -235,7 +339,7 @@ def _site_footer(settings: Settings) -> str:
     base = _esc(settings.public_base_url)
     email = _esc(CONTACT_EMAIL)
     mailto = _esc(CONTACT_MAILTO)
-    version = _esc(getattr(settings, "api_version", "1.1.8"))
+    version = _esc(getattr(settings, "api_version", "1.1.9"))
     return f'''<footer>
     <span>SatsForge Labs &middot; L402 Web Tools API &middot; v{version} &middot; <a href="{mailto}">{email}</a></span>
     <span><a href="{base}/contact">Contact</a> &middot; <a href="{base}/legal">Fair billing</a> &middot; No external scripts, fonts or trackers.</span>
@@ -250,23 +354,31 @@ def _page_shell(
     active: str = "",
     page_css: str = "",
     scripts: str = "",
+    path: str = "",
 ) -> str:
     """Wrap page content in the shared dark-slate and Bitcoin-amber site shell."""
     safe_title = _esc(title)
     topbar = _site_topbar(settings, active=active)
     footer = _site_footer(settings)
     script_block = f"\n<script>{scripts}</script>" if scripts else ""
+    if path in SEO_ROUTES:
+        head_block = seo_meta_html(settings, path) + "\n" + json_ld_scripts(structured_data(settings, path))
+        crumb = breadcrumb_html(settings, path)
+    else:
+        head_block = f"<title>{safe_title}</title>"
+        crumb = ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{safe_title}</title>
-<style>{_PAGE_SHELL_CSS}{page_css}</style>
+{head_block}
+<style>{_PAGE_SHELL_CSS}{page_css}{WALKTHROUGH_CSS}{SEO_CSS}</style>
 </head>
 <body>
 <main>
   {topbar}
+  {crumb}
   {body}
   {footer}
 </main>{script_block}
@@ -597,7 +709,7 @@ def _about_sections_html(document: dict) -> str:
             f"{bundle_sats:,} sats",
             "Valid 12 months after the last activity",
         ),
-        ("Paid calls", "5-35 sats", "Only HTTP 200 settles; failed calls cost 0 sats"),
+        ("Paid calls", "5-50 sats", "Only HTTP 200 settles; failed calls cost 0 sats"),
         ("Account surface", "No account or API key", "Zero KYC, no credit card, no subscription"),
     ]
     blocks.append(_stats_html(items, label="About the API"))
@@ -796,6 +908,17 @@ def build_document_page(
             '<details class="card raw-card"><summary>Complete machine-readable record (JSON)</summary>'
             f"<pre>{raw_json}</pre></details>"
         )
+        if resolved_path in ("/about", "/economics"):
+            sections.append(
+                '<section class="card" id="community-marketplace">'
+                '<p class="eyebrow">Community Marketplace</p>'
+                "<h2>Community Marketplace for third-party L402 tools</h2>"
+                '<p class="muted">Makers register a public HTTPS JSON tool for a 25-sat anti-spam fee, '
+                "set a price from 10 to 2,000 sats and keep 90% of every paid call. SatsForge keeps a "
+                "10% platform fee (minimum 5 sats) as realized revenue for the Level 1 goal. "
+                f'<a href="{base}/app#marketplace">Open the Community Marketplace in the Web App</a>.</p>'
+                "</section>"
+            )
         sections_html = "".join(sections)
     safe_title = _esc(title)
     body = f'''<header class="hero">
@@ -804,16 +927,19 @@ def build_document_page(
     <p class="lead">{_esc(lede)}</p>
     <div class="trust-row">{chips_html}</div>
     <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+      <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
+      <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
       <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
     </div>
   </header>
+  {_mbo_explainer_html(resolved_path, base)}
   {sections_html}'''
     return _page_shell(
         settings,
         title=f"{title} - {settings.app_name}",
         active=_NAV_ACTIVE_BY_PATH.get(resolved_path, ""),
         body=body,
+        path=resolved_path,
     )
 
 
@@ -836,12 +962,16 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         "  -d '{\"url\":\"https://example.com\"}'"
     )
     buttons = []
-    for amount in TOPUP_AMOUNTS:
-        label = f"{amount:,} sats"
-        if amount == HERO_TOPUP_SATS:
-            label += " (recommended)"
+    ui_amounts = (100, 500, HERO_TOPUP_SATS)
+    for amount in ui_amounts:
+        if amount == 100:
+            label = f"{amount} sats (snelle start)"
+        elif amount == 500:
+            label = f"{amount} sats (aanbevolen start)"
+        else:
+            label = f"{amount:,} sats (beste waarde)"
         label += f" ({_format_usd(sats_to_usd(amount, usd_rate))})"
-        css = "primary" if amount == HERO_TOPUP_SATS else ""
+        css = "primary" if amount == 500 else ""
         buttons.append(
             f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
         )
@@ -858,7 +988,16 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         f'<div class="bundle-stat"><strong>{count:,}</strong><span>{_esc(label)}</span></div>'
         for count, label in bundle_stats
     )
-    body = f'''  <header class="hero">
+    walkthrough_html = walkthrough_markup()
+    walkthrough_js = walkthrough_script()
+    topup_faq_html = faq_html(settings, "/topup")
+    body = f'''  <div class="saldo-wrap" aria-label="Lokaal saldo">
+    <span id="saldo" aria-live="polite">Saldo: geen saldo</span>
+    <button type="button" id="clear-balance">Wis lokaal saldo</button>
+    <button type="button" id="copy-key">Kopieer sleutel</button>
+    <button type="button" id="download-key">Download sleutel</button>
+  </div>
+  <header class="hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIGHTNING CHECKOUT &bull; ZERO KYC &bull; NO ACCOUNT OR EMAIL</span>
     <h1>Top up <span class="accent">prepaid credit</span> in sats.</h1>
     <p class="lead">Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie. One payment covers repeat agent calls with no subscription.</p>
@@ -867,6 +1006,17 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       <p><strong>5,000-sat Recommended Bundle</strong> &mdash; one payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
     </div>
   </header>
+  {walkthrough_html}
+  <section class="card mbo-card">
+    <p class="eyebrow">Kort uitgelegd</p>
+    <h2>Zo werkt sats kopen</h2>
+    <ol class="steps">
+      <li>Kies <strong>100 sats</strong> of <strong>500 sats</strong> voor een snelle start. 5.000 sats is het beste voordeel.</li>
+      <li>Scan de QR-code met je Lightning-wallet of klik op <strong>Betaal met WebLN</strong>.</li>
+      <li>De pagina vult je preimage in. Klik op <strong>Activeer saldo</strong>.</li>
+      <li>Je sleutel wordt lokaal bewaard als <code>macaroon:preimage</code>. Gebruik hem in de Web App of met de API.</li>
+    </ol>
+  </section>
   <section class="card bundle-card" id="recommended-bundle" aria-labelledby="bundle-title">
     <div class="bundle-head">
       <div>
@@ -899,7 +1049,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
           <p class="eyebrow">Step 1 &bull; Amount</p>
           <h2 id="amounts-title">Choose your top-up</h2>
         </div>
-        <span class="trust-chip">5,000 / 500 / 100 sats</span>
+        <span class="trust-chip">100 / 500 / 5,000 sats</span>
       </div>
       <div class="buttons" id="amounts" role="group" aria-label="Top-up amount">
         {buttons_html}
@@ -918,8 +1068,9 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
           <input id="preimage" type="text" autocomplete="off" spellcheck="false" placeholder="paste preimage after paying">
           <div class="buttons">
             <button type="button" class="primary" id="activate" disabled>Activate balance</button>
+            <button type="button" id="webln-pay">Betaal met WebLN</button>
           </div>
-          <p class="muted small">The preimage stays in this page only. It is never stored in browser storage or cookies.</p>
+          <p class="muted small">Na activatie bewaart deze pagina je sleutel lokaal in de browser (localStorage als macaroon:preimage). Gebruik "Wis lokaal saldo" om hem te verwijderen.</p>
         </div>
       </div>
       <div id="result" hidden>
@@ -941,13 +1092,13 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         </div>
       </div>
       <ol class="steps">
-        <li><strong>Human buyer:</strong> choose 5,000 sats in Step 1 and scan the Lightning invoice QR code with any wallet.</li>
-        <li>Paste the 64-character preimage from the wallet to activate the prepaid balance.</li>
+        <li><strong>Human buyer:</strong> choose 100 or 500 sats for a quick start (5,000 sats is best value) and scan the Lightning invoice QR code with any wallet, or pay with WebLN.</li>
+        <li>Paste the 64-character preimage from the wallet (or let WebLN fill it) to activate the prepaid balance.</li>
         <li><strong>MCP, A2A or Python agent:</strong> copy the <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> header with one click and send it with each paid request.</li>
       </ol>
       <div class="quick-grid">
         <div class="snippet-box">
-          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.1.8</span></div>
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.1.9</span></div>
           <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
           <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
         </div>
@@ -986,7 +1137,8 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
     <p class="muted">Questions or refunds: <a href="{contact_mailto}">{contact_email}</a> or <a href="{contact_url}">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</p>
     <p class="resources"><a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) <a href="{base}/pricing">pricing</a> <a href="{base}/terms">terms</a> <a href="{base}/privacy">privacy</a> <a href="{base}/legal">fair billing</a> <a href="{base}/llms.txt">llms.txt</a></p>
   </section>
-  <p class="muted small">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free). Same-sats prepaid credit works with MCP, A2A, Python and plain HTTP 402 clients.</p>'''
+  <p class="muted small">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free). Same-sats prepaid credit works with MCP, A2A, Python and plain HTTP 402 clients.</p>
+  {topup_faq_html}'''
     script = f"""
 (function () {{
   "use strict";
@@ -1008,6 +1160,104 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
   var copyAuthBtn = document.getElementById("copy-auth");
   var copyStatusEl = document.getElementById("copy-status");
   var HEADER_PLACEHOLDER = "L402 <macaroon>:<preimage>";
+  var KEY_STORAGE = "satsforge_l402_key";
+  var BALANCE_STORAGE = "satsforge_l402_balance";
+  var saldoEl = document.getElementById("saldo");
+
+  function getStoredKey() {{
+    try {{
+      var value = window.localStorage.getItem(KEY_STORAGE);
+      return value && value.indexOf(":") > 0 ? value : "";
+    }} catch (err) {{ return ""; }}
+  }}
+
+  function renderSaldo(balance) {{
+    if (!saldoEl) return;
+    if (balance !== null && balance !== undefined && balance !== "") {{
+      saldoEl.textContent = "Saldo: " + String(balance) + " sats";
+    }} else if (getStoredKey()) {{
+      saldoEl.textContent = "Saldo: onbekend";
+    }} else {{
+      saldoEl.textContent = "Saldo: geen saldo";
+    }}
+  }}
+
+  function storeKey(macaroon, preimage, balance) {{
+    try {{
+      window.localStorage.setItem(KEY_STORAGE, macaroon + ":" + preimage);
+      window.localStorage.setItem(BALANCE_STORAGE, String(balance));
+    }} catch (err) {{}}
+  }}
+
+  async function copyValue(value) {{
+    var copied = false;
+    if (navigator.clipboard && window.isSecureContext) {{
+      try {{ await navigator.clipboard.writeText(value); copied = true; }} catch (err) {{ copied = false; }}
+    }}
+    if (!copied) {{
+      var helper = document.createElement("textarea");
+      helper.value = value;
+      helper.setAttribute("readonly", "");
+      helper.style.position = "absolute";
+      helper.style.left = "-9999px";
+      document.body.appendChild(helper);
+      try {{ helper.select(); copied = document.execCommand("copy") === true; }} catch (err) {{ copied = false; }} finally {{ document.body.removeChild(helper); }}
+    }}
+    return copied;
+  }}
+
+  async function clearLocalBalance() {{
+    try {{
+      window.localStorage.removeItem(KEY_STORAGE);
+      window.localStorage.removeItem(BALANCE_STORAGE);
+    }} catch (err) {{}}
+    renderSaldo(null);
+    copyStatusEl.textContent = "Lokaal saldo gewist.";
+    copyStatusEl.className = "muted";
+    setStatus("Lokaal saldo gewist. De sleutel is uit deze browser verwijderd.", "ok");
+  }}
+
+  async function copyStoredKey() {{
+    var key = getStoredKey();
+    if (!key) {{ setStatus("Er is nog geen sleutel. Activeer eerst een top-up.", "err"); return; }}
+    var ok = await copyValue("L402 " + key);
+    setStatus(ok ? "Sleutel gekopieerd (L402 macaroon:preimage)." : "Kopieren mislukt. Selecteer de sleutel handmatig.", ok ? "ok" : "err");
+  }}
+
+  function downloadStoredKey() {{
+    var key = getStoredKey();
+    if (!key) {{ setStatus("Er is nog geen sleutel. Activeer eerst een top-up.", "err"); return; }}
+    var blob = new Blob(["L402 " + key + "\\n"], {{ type: "text/plain;charset=utf-8" }});
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "satsforge-l402-key.txt";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () {{ URL.revokeObjectURL(url); }}, 2000);
+    setStatus("Sleutel gedownload. Bewaar het bestand veilig.", "ok");
+  }}
+
+  async function initSaldo() {{
+    var key = getStoredKey();
+    var stored = null;
+    try {{ stored = window.localStorage.getItem(BALANCE_STORAGE); }} catch (err) {{ stored = null; }}
+    if (stored !== null && stored !== "" && !isNaN(Number(stored))) {{ renderSaldo(Number(stored)); }} else {{ renderSaldo(null); }}
+    if (!key) return;
+    try {{
+      var res = await fetch(API_BASE + "/v1/prepaid/balance", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "Authorization": "L402 " + key }},
+        body: "{{}}"
+      }});
+      if (res.ok) {{
+        var data = await res.json().catch(function () {{ return {{}}; }});
+        var balance = Number(data.balance_sats);
+        if (isFinite(balance)) {{ renderSaldo(balance); try {{ window.localStorage.setItem(BALANCE_STORAGE, String(balance)); }} catch (err) {{}} }}
+      }}
+    }} catch (err) {{}}
+  }}
 
   function setStatus(text, css) {{
     statusEl.textContent = text || "";
@@ -1249,6 +1499,8 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
       stopPolling();
       var remaining = res.headers.get("X-L402-Balance-Remaining") || String(data.balance_sats || state.amount);
       var authValue = "L402 " + state.macaroon + ":" + preimage;
+      storeKey(state.macaroon, preimage, remaining);
+      renderSaldo(remaining);
       document.getElementById("balance-line").textContent = "Balance active: " + remaining + " sats available.";
       document.getElementById("auth-header").textContent = "Authorization: " + authValue;
       setQuickstart(authValue);
@@ -1287,8 +1539,37 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
     }}
   }}
 
+  async function payWithWebln() {{
+    if (!state.invoice) {{ setStatus("Maak eerst een invoice.", "err"); return; }}
+    if (!window.webln) {{ setStatus("WebLN is niet beschikbaar in deze browser. Kopieer de invoice en betaal met je wallet.", "err"); return; }}
+    try {{
+      await window.webln.enable();
+      var result = await window.webln.sendPayment(state.invoice);
+      if (result && result.preimage) {{
+        preimageInput.value = String(result.preimage);
+        activateBtn.disabled = false;
+        paymentStatusEl.textContent = "WebLN betaling gelukt. Saldo wordt geactiveerd...";
+        paymentStatusEl.className = "muted ok";
+        await activate();
+      }} else {{
+        setStatus("WebLN gaf geen preimage terug. Vul de preimage handmatig in.", "err");
+      }}
+    }} catch (err) {{
+      setStatus("WebLN-betaling geannuleerd of mislukt.", "err");
+    }}
+  }}
+
   activateBtn.addEventListener("click", activate);
   copyAuthBtn.addEventListener("click", copyAuthorization);
+  var clearBtn = document.getElementById("clear-balance");
+  if (clearBtn) clearBtn.addEventListener("click", clearLocalBalance);
+  var copyKeyBtn = document.getElementById("copy-key");
+  if (copyKeyBtn) copyKeyBtn.addEventListener("click", copyStoredKey);
+  var downloadKeyBtn = document.getElementById("download-key");
+  if (downloadKeyBtn) downloadKeyBtn.addEventListener("click", downloadStoredKey);
+  var weblnBtn = document.getElementById("webln-pay");
+  if (weblnBtn) weblnBtn.addEventListener("click", payWithWebln);
+  initSaldo();
   document.getElementById("amounts").addEventListener("click", function (event) {{
     var target = event.target.closest("button[data-amount]");
     if (!target) return;
@@ -1296,6 +1577,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
   }});
 }})();
 """
+    script = script + "\n" + walkthrough_js
     return _page_shell(
         settings,
         title="Top up prepaid credit - L402 Web Tools",
@@ -1303,6 +1585,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
         body=body,
         page_css=_TOPUP_CSS,
         scripts=script,
+        path="/topup",
     )
 
 
@@ -1430,14 +1713,15 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "availableLanguage": ["en", "nl"],
     }
     offer_summary = (
-        "5-35 sat per successful paid call. Failed paid calls cost 0 sats. "
+        "5-50 sat per successful paid call. Failed paid calls cost 0 sats. "
         f"Free tier: {free_calls} free light calls per {free_hours} hours per client network."
     )
+    usd_rate = float(getattr(settings, "fallback_btc_usd_rate", 60_000.0) or 60_000.0)
     offers = {
         "@type": "AggregateOffer",
-        "priceCurrency": "SAT",
-        "lowPrice": "5",
-        "highPrice": "35",
+        "priceCurrency": "USD",
+        "lowPrice": f"{sats_to_usd(5, usd_rate):.4f}",
+        "highPrice": f"{sats_to_usd(50, usd_rate):.4f}",
         "offerCount": len(ENDPOINTS),
         "description": offer_summary,
     }
@@ -1449,7 +1733,7 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "url": f"{base}/",
         "description": (
             "Pay-per-call web tools for AI agents and developers: live web search, JavaScript rendering, "
-            "clean Markdown, page metadata extraction and DNS/TLS audits. Pricing is 5-35 sat per successful "
+            "clean Markdown, page metadata extraction and DNS/TLS audits. Pricing is 5-50 sat per successful "
             "call over HTTP 402 and Bitcoin Lightning, with zero-KYC access (zero accounts, zero API keys, "
             "zero credit cards, zero monthly subscriptions), 30-second setup, fair billing where failed "
             f"paid calls cost 0 sats, and {free_calls} free light calls every {free_hours} hours (no signup) "
@@ -1459,7 +1743,7 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "termsOfService": f"{base}/terms",
         "provider": provider,
         "contactPoint": contact_point,
-        "priceRange": "5-35 sat",
+        "priceRange": "5-50 sat",
         "offers": offers,
         "keywords": [
             "L402",
@@ -1485,7 +1769,7 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "url": f"{base}/",
         "description": (
             "Pay-per-call developer portal and API for live web search, sandboxed Chromium rendering, clean "
-            "Markdown, metadata extraction and DNS/TLS audits. Fixed pricing is 5-35 sat per successful "
+            "Markdown, metadata extraction and DNS/TLS audits. Fixed pricing is 5-50 sat per successful "
             "paid call, with zero-KYC access (zero accounts, zero API keys, zero credit cards, zero monthly "
             "subscriptions), a free tier and prepaid bundles from "
             f"{min(TOPUP_AMOUNTS):,} to {max(TOPUP_AMOUNTS):,} sats."
@@ -1493,10 +1777,10 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "softwareHelp": f"{base}/llms.txt",
         "provider": provider,
         "contactPoint": contact_point,
-        "priceRange": "5-35 sat",
+        "priceRange": "5-50 sat",
         "offers": offers,
         "permissions": "No account, no API key, no credit card, no KYC",
-        "featureList": [spec.summary for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))],
+        "featureList": [spec.summary for spec in ENDPOINTS],
     }
     faq = {
         "@context": "https://schema.org",
@@ -1504,85 +1788,13 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "mainEntity": [
             {
                 "@type": "Question",
-                "name": "How do L402 payments work on this API?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        "Call a paid endpoint without Authorization and receive HTTP 402 with a BOLT-11 "
-                        "Lightning invoice and a macaroon. Pay the invoice, then retry with Authorization: "
-                        "L402 <macaroon>:<preimage>. Prices are fixed at 5, 10, 15, 20 or 35 sats, failed "
-                        "paid calls cost 0 sats, and each successful paid call returns a signed X-L402-Receipt."
-                    ),
-                },
-            },
-            {
-                "@type": "Question",
-                "name": "Is there a free tier?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        f"Each client network gets {free_calls} free light calls per {free_hours} hours "
-                        "across metadata extraction, clean Markdown, DNS/TLS audit and web search. JavaScript "
-                        "rendering is always paid. Free web searches use DuckDuckGo only."
-                    ),
-                },
-            },
-            {
-                "@type": "Question",
-                "name": "How do I set up the MCP server?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        f"Run {MCP_UVX_COMMAND} with L402_API_BASE_URL set to {base}. Set L402_MCP_NWC_URL "
-                        "for automatic Lightning payments or L402_MCP_AUTHORIZATION for prepaid credit. "
-                        "Tools: web_search, render_extract, clean_markdown, extract_metadata, "
-                        "dns_ssl_audit and free check_balance."
-                    ),
-                },
-            },
-            {
-                "@type": "Question",
-                "name": "How does prepaid credit work?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        "POST /v1/topup with {\"amount_sats\": 5000} returns a multi-use macaroon and a "
-                        "Lightning invoice. Pay it and activate with Authorization: L402 "
-                        "<macaroon>:<preimage>. The 5,000-sat bundle covers up to 1,000 metadata calls, "
-                        "500 clean-markdown calls or 142 JS-renders. Every successful call deducts its fixed "
-                        "price and returns X-L402-Balance-Remaining; failed calls are not charged. Credit "
-                        "expires 12 months after the last activity."
-                    ),
-                },
-            },
-            {
-                "@type": "Question",
-                "name": "Why choose SatsForge instead of a traditional subscription API?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        "Setup takes about 30 seconds with uvx or a plain HTTP 402 request: no account, no "
-                        "email verification, no KYC, no API key and no credit card. Calls cost 5-35 sats "
-                        "each and only successful HTTP 200 calls settle, so failed calls cost 0 sats. "
-                        "Prepaid credit avoids monthly subscriptions: the 5,000-sat bundle covers up to "
-                        "1,000 calls and stays valid for 12 months after the last activity. Agents get "
-                        "L402 Lightning, A2A JSON-RPC, MCP stdio and a signed X-L402-Receipt proof."
-                    ),
-                },
-            },
-            {
-                "@type": "Question",
-                "name": "Who do I contact for support or security reports?",
-                "acceptedAnswer": {
-                    "@type": "Answer",
-                    "text": (
-                        f"Email {CONTACT_EMAIL} for support and security reports, or open an issue at "
-                        f"{CONTACT_URL}. Security reports can also use {base}/.well-known/security.txt."
-                    ),
-                },
-            },
+                "name": question,
+                "acceptedAnswer": {"@type": "Answer", "text": answer},
+            }
+            for question, answer in FAQ_BY_PATH["/"]
         ],
     }
+    application["offers"] = software_application_ld(settings, "/")["offers"]
     return [web_api, application, faq]
 
 
@@ -1607,7 +1819,7 @@ def build_landing_page(
     free_hours = max(1, round(settings.free_tier_window_seconds / 3600))
 
     pricing_rows = []
-    for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
+    for spec in ENDPOINTS:
         usd = _format_usd(sats_to_usd(spec.price_sats, usd_rate))
         pricing_rows.append(
             "<tr>"
@@ -1622,7 +1834,7 @@ def build_landing_page(
 
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
     bundle_rows = []
-    for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
+    for spec in ENDPOINTS:
         bundle_rows.append(
             "<li>"
             f"<span>{html.escape(spec.name, quote=True)}</span>"
@@ -1649,24 +1861,20 @@ def build_landing_page(
         quote=True,
     )
 
-    page_title = html.escape(
-        f"{settings.app_name}: Live Web Tools for AI Agents in 30 Seconds",
-        quote=True,
-    )
-    page_description = html.escape(
-        "Give AI agents live web search, clean Markdown, metadata extraction, sandboxed Chromium JS "
-        "rendering and DNS/TLS security audits in 30 seconds. Zero accounts, zero API keys, zero credit "
-        f"cards, zero monthly subscriptions. {free_calls} free light calls every {free_hours}h (no signup), "
-        "then 5-35 sats per successful call (~$0.004-$0.03); failed calls cost 0 sats. Instant MCP setup.",
-        quote=True,
-    )
-    canonical = html.escape(f"{settings.public_base_url}/", quote=True)
     contact_email = html.escape(CONTACT_EMAIL, quote=True)
     contact_mailto = html.escape(CONTACT_MAILTO, quote=True)
-    json_ld_scripts = "\n".join(
-        _json_ld_script(item)
-        for item in _landing_structured_data(settings, free_calls=free_calls, free_hours=free_hours)
+    landing_ld_items = _landing_structured_data(
+        settings, free_calls=free_calls, free_hours=free_hours
+    ) + [howto_ld(settings), breadcrumb_ld(settings, "/"), organization_ld(settings)]
+    landing_json_ld = "\n".join(_json_ld_script(item) for item in landing_ld_items)
+    landing_head_meta = seo_meta_html(settings, "/")
+    tool_links_html = "".join(
+        f'<article class="card"><h3><a href="{base}/tools/{slug}">'
+        f'{html.escape(SEO_ROUTES[f"/tools/{slug}"].label, quote=True)}</a></h3>'
+        f'<p class="muted small">{html.escape(TOOL_PAGES[slug]["lead"], quote=True)}</p></article>'
+        for slug in TOOL_SLUGS
     )
+    landing_faq_html = faq_html(settings, "/")
     progress_label = html.escape(
         "goal reached" if goal_reached else f"EUR {distance_eur:.2f} remaining", quote=True
     )
@@ -1676,43 +1884,58 @@ def build_landing_page(
         else "Progress updates from settled payments stored in the local state database.",
         quote=True,
     )
+    walkthrough_html = walkthrough_markup()
+    walkthrough_js = walkthrough_script()
+    weapons_html = "".join(
+        f'<li><strong>{html.escape(spec.name, quote=True)}</strong> ({spec.price_sats} sats): '
+        f'{html.escape(spec.summary, quote=True)}</li>'
+        for spec in ENDPOINTS[:6]
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{page_title}</title>
-<meta name="description" content="{page_description}">
-<link rel="canonical" href="{canonical}">
-<meta property="og:title" content="{page_title}">
-<meta property="og:description" content="{page_description}">
-<meta property="og:url" content="{canonical}">
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="{html.escape(settings.app_name, quote=True)}">
-<meta property="og:locale" content="en_US">
-<meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="{page_title}">
-<meta name="twitter:description" content="{page_description}">
-<meta name="twitter:url" content="{canonical}">
-{json_ld_scripts}
-<style>{_LANDING_CSS}</style>
+{landing_head_meta}
+{landing_json_ld}
+<style>{_LANDING_CSS}{WALKTHROUGH_CSS}{SEO_CSS}</style>
 </head>
 <body>
 <main>
   {_site_topbar(settings, active="home")}
+  {breadcrumb_html(settings, "/")}
+  <section class="card mbo-card" id="kort-uitgelegd">
+    <p class="eyebrow">MBO-uitleg &middot; korte zinnen &middot; geen account nodig</p>
+    <h2>Wat kun je hier doen?</h2>
+    <p>Je vraagt een web-tool aan. Je betaalt per keer met sats via Lightning. Geen abonnement. Geen creditcard.</p>
+    <ol class="steps">
+      <li>Open de <a href="{base}/app">1-klik Web App</a> of kies hieronder een tool.</li>
+      <li>Vul een URL, domein of zoekterm in en klik op de knop.</li>
+      <li>Je ziet eerst een Lightning-invoice (HTTP 402). Betaal met je wallet of WebLN.</li>
+      <li>De tool draait in een sandbox. Je krijgt JSON of Markdown terug.</li>
+      <li>Mislukt de call? Dan betaal je 0 sats (Fair Billing).</li>
+    </ol>
+    <h3>Onze sterkste tools staan bovenaan</h3>
+    <ul class="clean">{weapons_html}</ul>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
+      <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
+    </div>
+  </section>
   <header class="hero">
     <div class="hero-grid">
       <div class="hero-copy">
         <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC</span>
-        <h1>Give your AI agents <span class="accent">live web tools</span> in 30 seconds.</h1>
-        <p class="lead">Live web search, clean Markdown, metadata extraction, sandboxed Chromium JS rendering, and DNS/TLS security audits — with <strong>zero accounts, zero API keys, zero credit cards, and zero monthly subscriptions</strong>.</p>
+        <h1>Web-tools voor je <span class="accent">verslag of agent</span> in 30 seconden.</h1>
+        <p class="lead">Security Report, Site Audit, Screenshot/PDF, Reader met Chromium, PDF naar Markdown, Webhook Box en anoniem zoeken &mdash; met <strong>zero accounts, zero API keys, zero credit cards, and zero monthly subscriptions</strong>.</p>
         <div class="hook">
           <span class="hook-badge">Start free</span>
-          <p><strong>{free_calls} free light calls every {free_hours}h (no signup)</strong>, then <strong>5–35 sats</strong> per successful call (<strong>~$0.004–$0.03</strong>). Failed paid calls cost <strong>0 sats</strong>.</p>
+          <p><strong>{free_calls} free light calls every {free_hours}h (no signup)</strong>, then <strong>5–50 sats</strong> per successful call. Failed paid calls cost <strong>0 sats</strong>.</p>
         </div>
         <div class="cta-row">
-          <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+          <a class="btn btn-primary" href="{base}/app">Open 1-Klik Web App</a>
+          <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
           <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
         </div>
         <div class="cmd">
@@ -1730,10 +1953,11 @@ def build_landing_page(
         <div class="hero-stat-grid">
           <div class="hero-stat"><strong>30s</strong><span>Setup with uvx or HTTP 402</span></div>
           <div class="hero-stat"><strong>0 sats</strong><span>Charged when a paid call fails</span></div>
-          <div class="hero-stat"><strong>5–35 sats</strong><span>Per successful call</span></div>
+          <div class="hero-stat"><strong>5–50 sats</strong><span>Per successful call</span></div>
           <div class="hero-stat"><strong>12 mo</strong><span>Prepaid credit validity</span></div>
         </div>
         <ul class="checklist">
+          <li>Security Report, Site Audit, Screenshot/PDF, PDF naar Markdown en Webhook Box</li>
           <li>Crypto proof on every paid call with X-L402-Receipt</li>
           <li>A2A JSON-RPC, MCP stdio and L402 Lightning</li>
           <li>No cookies, no external scripts, no trackers</li>
@@ -1742,6 +1966,8 @@ def build_landing_page(
       </aside>
     </div>
   </header>
+
+  {walkthrough_html}
 
   <section id="pricing">
     <div class="section-head">
@@ -1762,7 +1988,7 @@ def build_landing_page(
         <p class="eyebrow">Prepaid bundle</p>
         <p class="metric">5,000 sats <span class="muted small">approx. {hero_usd}</span></p>
         <p class="muted small">{hero_summary}</p>
-        <p class="muted small">One payment unlocks up to {max_calls:,} calls. Valid 12 months after the last activity. Other top-up amounts: {amount_links}.</p>
+        <p class="muted small">One payment unlocks up to {max_calls:,} calls. Valid 12 months after the last activity. Quick start on <a href="{base}/topup">/topup</a>: 100 or 500 sats first. Other top-up amounts: {amount_links}.</p>
       </article>
       <article class="card">
         <p class="eyebrow">Fair billing</p>
@@ -1821,7 +2047,7 @@ def build_landing_page(
           </tr>
           <tr>
             <th scope="row">Pricing Model</th>
-            <td><span class="yes">Pay per successful call</span> (5–35 sats, €0/month minimum)</td>
+            <td><span class="yes">Pay per successful call</span> (5–50 sats, €0/month minimum)</td>
             <td>$29–$99+/month recurring subscriptions &amp; wasted unused credits</td>
           </tr>
           <tr>
@@ -1862,7 +2088,7 @@ def build_landing_page(
     <div class="grid">
       <article class="card">
         <h3>MCP server</h3>
-        <p class="muted small">The stdio server in <code>mcp_server.py</code> exposes all five tools plus free balance checks. The pinned command above starts it with <code>uvx</code>; set <code>L402_API_BASE_URL</code> when running from a checkout.</p>
+        <p class="muted small">The stdio server in <code>mcp_server.py</code> exposes all paid tools, free balance checks and the new agent-economy tools. The command above starts it with <code>uvx satsforge-mcp</code>; set <code>L402_API_BASE_URL</code> when running from a checkout.</p>
       </article>
       <article class="card">
         <h3>Free call</h3>
@@ -1919,8 +2145,17 @@ def build_landing_page(
     </div>
   </section>
 
+  <section id="tool-pages">
+    <h2>Tool landing pages</h2>
+    <p class="muted">Deep dives with examples and FAQs for the most requested web tools.</p>
+    <div class="grid">{tool_links_html}</div>
+  </section>
+
+  {landing_faq_html}
+
   {_site_footer(settings)}
 </main>
+<script>{walkthrough_js}</script>
 </body>
 </html>
 """
@@ -1973,13 +2208,28 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
     bundle_summary = _esc(format_topup_value(HERO_TOPUP_SATS))
     body = f'''<header class="hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>TRANSPARENT PRICING &bull; FIXED SATS &bull; NO SUBSCRIPTION</span>
-    <h1>Pricing that only settles on <span class="accent">success</span>.</h1>
-    <p class="lead">Fixed satoshi prices with display-only EUR and USD estimates at 1 BTC = EUR {eur_rate:,.2f} and 1 BTC = ${usd_rate:,.2f}.</p>
+    <h1>Vaste prijs in sats. Je betaalt alleen bij <span class="accent">succes</span>.</h1>
+    <p class="lead">Elke tool heeft een vaste prijs in sats. Je ziet hieronder ook een schatting in euro en dollar (1 BTC = EUR {eur_rate:,.2f} en 1 BTC = ${usd_rate:,.2f}).</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/topup">Get 5,000 Sats Credit</a>
+      <a class="btn btn-primary" href="{base}/topup">Koop 100 of 500 sats</a>
+      <a class="btn btn-ghost" href="{base}/app">Open de 1-klik Web App</a>
       <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
     </div>
   </header>
+  <section class="card mbo-card" id="kort-uitgelegd">
+    <p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>
+    <h2>Welke tool past bij jou?</h2>
+    <ol class="steps">
+      <li><strong>Security Report (15 sats):</strong> je krijgt een cijfer op 10 en badges voor DNS, SPF, DMARC en TLS.</li>
+      <li><strong>Site Audit (50 sats):</strong> een compleet rapport van een website in een call.</li>
+      <li><strong>Screenshot / PDF (50 sats):</strong> maak een plaatje of PDF van een pagina in de sandbox.</li>
+      <li><strong>Reader (10 of 35 sats):</strong> lees een pagina als schone Markdown. Met Chromium (35 sats) werkt JavaScript ook.</li>
+      <li><strong>PDF naar Markdown (10 sats):</strong> zet een PDF om naar tekst met een SHA-256-bewijs.</li>
+      <li><strong>Webhook Box (20 sats):</strong> vang request op in een tijdelijke inbox van 1 uur.</li>
+      <li>Daarna: Render &amp; Extract, DNS/TLS Audit, Clean Markdown, Extract Metadata, Web Search, Agent Fix Registry, Agent Reputation en Zero-Knowledge Vault.</li>
+    </ol>
+    <p class="muted small">Nieuwe klanten krijgen 5 gratis lichte calls per netwerk per 24 uur. Mislukte calls kosten 0 sats.</p>
+  </section>
   <section class="card card-highlight">
     <span class="recommended-tag">Recommended</span>
     <p class="eyebrow">Prepaid bundle</p>
@@ -1995,5 +2245,91 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
     <div class="section-head"><div><p class="eyebrow">Prepaid credit</p><h2>Top-up bundles</h2></div></div>
     {tiers_html}
   </section>
-  <p class="muted small">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only. <a href="{base}/api/pricing">JSON pricing</a> &middot; <a href="{base}/economics">economics</a>.</p>'''
-    return _page_shell(settings, title=f"Pricing - {settings.app_name}", body=body)
+  <p class="muted small">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only. <a href="{base}/api/pricing">JSON pricing</a> &middot; <a href="{base}/economics">economics</a>.</p>
+  {faq_html(settings, "/pricing")}'''
+    return _page_shell(settings, title=f"Pricing - {settings.app_name}", body=body, path="/pricing")
+
+
+def build_tool_page(settings: Settings, slug: str) -> str:
+    """Render a static, indexable SEO landing page for one main tool."""
+    page = TOOL_PAGES[slug]
+    meta = SEO_ROUTES[f"/tools/{slug}"]
+    base = _esc(settings.public_base_url)
+    endpoint = _esc(page["endpoint"])
+    price_sats = int(page["price_sats"])
+    price_label = _esc(page["price_label"])
+    features_html = "".join(
+        f'<article class="card"><h3>{_esc(title)}</h3><p class="muted">{_esc(text)}</p></article>'
+        for title, text in page["features"]
+    )
+    steps_html = "".join(f"<li>{_esc(step)}</li>" for step in page["steps"])
+    faq_items = "".join(
+        f'<div class="faq-item"><h3>{_esc(question)}</h3><p>{_esc(answer)}</p></div>'
+        for question, answer in page["faq"]
+    )
+    related_html = "".join(
+        f'<article class="related-card"><h3><a href="{base}{_esc(href)}">{_esc(label)}</a></h3>'
+        f'<p class="muted small">{_esc(text)}</p></article>'
+        for label, href, text in page["related"]
+    )
+    example_json = _esc(json.dumps(page["example_body"], indent=2, ensure_ascii=False))
+    compact_body = json.dumps(page["example_body"], separators=(",", ":"), ensure_ascii=False)
+    curl_example = _esc(
+        f"curl -sS -X POST {settings.public_base_url}{page['endpoint']} \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        f"  -d '{compact_body}'"
+    )
+    app_href = f"{base}/app"
+    marketplace_href = f"{base}/app#marketplace"
+    body = f'''<header class="hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>{_esc(page["eyebrow"])} &bull; NO ACCOUNT OR KYC</span>
+    <h1>{_esc(page["h1"])}</h1>
+    <p class="lead">{_esc(page["lead"])}</p>
+    <p class="muted"><strong>Endpoint:</strong> <code>POST {endpoint}</code> &middot; <strong>Price:</strong> {price_label} ({price_sats} sats) per successful call &middot; <strong>Payment:</strong> Bitcoin Lightning L402 or prepaid sats.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{app_href}">Open the 1-Click Web App</a>
+      <a class="btn btn-ghost" href="{marketplace_href}">Open Community Marketplace</a>
+      <a class="btn btn-ghost" href="{base}/topup">Top up sats</a>
+    </div>
+  </header>
+  <section class="card" id="features">
+    <p class="eyebrow">Features</p>
+    <h2>What this tool does</h2>
+    <div class="grid">{features_html}</div>
+  </section>
+  <section class="card" id="how-it-works">
+    <p class="eyebrow">How it works</p>
+    <h2>Run it in 3 steps</h2>
+    <ol class="steps">{steps_html}</ol>
+  </section>
+  <section class="card" id="example">
+    <p class="eyebrow">Example</p>
+    <h2>Request example</h2>
+    <p class="muted">{_esc(page["example_note"])}</p>
+    <pre class="tool-example"><code>{example_json}</code></pre>
+    <h3>curl example</h3>
+    <pre class="tool-example"><code>{curl_example}</code></pre>
+    <p class="muted small">No token yet? Send the request without Authorization and the API answers HTTP 402 with an L402 macaroon and a Lightning invoice. Pay it and retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
+  </section>
+  <section class="card card-highlight" id="cta">
+    <p class="eyebrow">1-click start</p>
+    <h2>Run this tool in your browser</h2>
+    <p class="muted">Open the Web App, pick the matching tab and pay with Lightning or prepaid sats. Failed paid calls cost 0 sats.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{app_href}">Open the 1-Click Web App</a>
+      <a class="btn btn-ghost" href="{base}/pricing">See all prices</a>
+      <a class="btn btn-ghost" href="{base}/llms.txt">Read the API docs</a>
+    </div>
+  </section>
+  <section class="card faq" id="faq">
+    <p class="eyebrow">FAQ</p>
+    <h2>Frequently asked questions</h2>
+    <div class="faq-list">{faq_items}</div>
+  </section>
+  <section class="card" id="related">
+    <p class="eyebrow">Related</p>
+    <h2>Related tools and docs</h2>
+    <div class="related-grid">{related_html}</div>
+    <p class="muted small">Community Marketplace: third-party L402 tools with a 10% platform fee (minimum 5 sats). <a href="{marketplace_href}">Open the Community Marketplace</a> &middot; <a href="{base}/about">About SatsForge Labs</a> &middot; <a href="{base}/economics">Economics</a>.</p>
+  </section>'''
+    return _page_shell(settings, title=meta.title, body=body, path=f"/tools/{slug}")

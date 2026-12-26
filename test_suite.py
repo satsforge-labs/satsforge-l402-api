@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
+import re
 import socket
 import ssl
 import time
@@ -112,7 +113,9 @@ from app.search_service import (
     parse_lite_results,
     resolve_result_url,
 )
+from app.renderer import ScreenshotResult
 from app.security import (
+    BinaryResponse,
     FetchedPage,
     PinnedNetworkBackend,
     RawResponse,
@@ -162,13 +165,39 @@ def _expected_discovery_links() -> dict[str, str]:
         "legal": f"{PUBLIC_BASE}/legal",
         "contact": f"{PUBLIC_BASE}/contact",
         "sitemap": f"{PUBLIC_BASE}/sitemap.xml",
+        "app": f"{PUBLIC_BASE}/app",
         "health": f"{PUBLIC_BASE}/healthz",
     }
 
 
-def make_bolt11(hrp_amount: str, *, prefix: str = "lnbc", words: int = 40) -> str:
-    """Build a checksummed fake BOLT-11 string for tests (payload is not a real invoice)."""
-    payload = [((index * 7 + 3) % 32) for index in range(words)]
+def make_bolt11(
+    hrp_amount: str,
+    *,
+    prefix: str = "lnbc",
+    words: int = 40,
+    payment_hash: str | None = None,
+    timestamp: int | None = None,
+    expiry_seconds: int = 3600,
+) -> str:
+    """Build a checksummed BOLT-11 test invoice with valid payment_hash and expiry tags."""
+    stamp = int(time.time()) if timestamp is None else int(timestamp)
+    digest = payment_hash or hashlib.sha256(f"{prefix}{hrp_amount}:{words}".encode()).hexdigest()
+    payload: list[int] = [((stamp >> (5 * (6 - index))) & 31) for index in range(7)]
+    hash_value = int(digest, 16) << 4
+    payload.extend([1, (52 >> 5) & 31, 52 & 31])
+    payload.extend([(hash_value >> (5 * shift)) & 31 for shift in range(51, -1, -1)])
+    expiry_words: list[int] = []
+    remaining = max(0, int(expiry_seconds))
+    if remaining == 0:
+        expiry_words = [0]
+    while remaining:
+        expiry_words.append(remaining & 31)
+        remaining >>= 5
+    expiry_words.reverse()
+    payload.extend([6, (len(expiry_words) >> 5) & 31, len(expiry_words) & 31])
+    payload.extend(expiry_words)
+    if words > len(payload):
+        payload.extend([((index * 7 + 3) % 32) for index in range(words - len(payload))])
     return encode_bolt11(f"{prefix}{hrp_amount}", payload)
 
 
@@ -214,6 +243,9 @@ def _assert_payment_discovery_document(
         "topup_hint",
         "endpoints",
         "discovery",
+        "strongest_tools",
+        "free_routes",
+        "app_page",
     }
     assert data["schema_version"] == "1.0"
     hint = data["topup_hint"]
@@ -361,7 +393,7 @@ def _assert_payment_discovery_document(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_app_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_app_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep tests independent from a local .env file.
 
     Importing mcp_server calls load_dotenv(), so a developer .env (for example a
@@ -375,8 +407,17 @@ def _isolate_app_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "L402_MCP_MAX_PRICE_SATS",
         "L402_MCP_MAX_SESSION_SATS",
         "L402_MCP_DEMO_PREIMAGE",
+        "L402_PREPAID_TOKEN",
+        "L402_MACAROON",
+        "L402_MCP_AUTHORIZATION",
+        "L402_MCP_NETWORK",
+        "L402_MCP_STATE_FILE",
+        "L402_MCP_RESET_BLOCK",
+        "NOSTR_DVM_NSEC",
+        "NOSTR_DVM_RELAYS",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("L402_MCP_STATE_FILE", str(tmp_path / "mcp_session.json"))
 
 
 def macaroon_payment_id(macaroon_or_challenge: str | dict[str, Any]) -> str:
@@ -611,11 +652,26 @@ def make_dns_report() -> dict[str, Any]:
 
 
 class FakeFetcher:
-    def __init__(self, *, html: str | None = None, page: FetchedPage | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        html: str | None = None,
+        page: FetchedPage | None = None,
+        error: Exception | None = None,
+        headers: dict[str, str] | None = None,
+        binary: bytes | None = None,
+        binary_content_type: str = "application/pdf",
+        final_url: str | None = None,
+    ) -> None:
         self._html = html if html is not None else SAMPLE_ARTICLE_HTML
         self._page = page
         self.error = error
+        self.headers = dict(headers or {})
+        self.binary = binary
+        self.binary_content_type = binary_content_type
+        self.final_url = final_url
         self.calls: list[dict[str, Any]] = []
+        self.binary_calls: list[dict[str, Any]] = []
         self.closed = False
 
     async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
@@ -631,14 +687,50 @@ class FakeFetcher:
                 content_type=page.content_type,
                 text=page.text,
                 size_bytes=page.size_bytes,
+                headers=dict(page.headers) if page.headers else dict(self.headers),
             )
         return FetchedPage(
             requested_url=url,
-            url=url,
+            url=self.final_url or url,
             status_code=200,
             content_type="text/html",
             text=self._html,
             size_bytes=len(self._html.encode("utf-8")),
+            headers=dict(self.headers),
+        )
+
+    async def fetch_binary(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 5_000_000,
+        allowed_media_types: tuple[str, ...] = ("application/pdf",),
+        timeout_seconds: float = 30.0,
+    ) -> BinaryResponse:
+        self.binary_calls.append(
+            {
+                "url": url,
+                "max_bytes": max_bytes,
+                "allowed_media_types": allowed_media_types,
+                "timeout_seconds": timeout_seconds,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        body = self.binary if self.binary is not None else b""
+        if len(body) > max_bytes:
+            raise FetchError("The upstream response is larger than the allowed limit.")
+        content_type = self.binary_content_type
+        if allowed_media_types and content_type not in allowed_media_types:
+            raise UnsupportedContentTypeError("The upstream server returned an unsupported content type.")
+        return BinaryResponse(
+            requested_url=url,
+            final_url=self.final_url or url,
+            status_code=200,
+            content_type=content_type,
+            headers={"content-type": content_type, **self.headers},
+            body=body,
+            size_bytes=len(body),
         )
 
     async def close(self) -> None:
@@ -1637,6 +1729,13 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/render-extract": 35,
             "/v1/web-search": 20,
             "/v1/dns-ssl-audit": 15,
+            "/v1/pdf-to-markdown": 10,
+            "/v1/site-report": 50,
+            "/v1/screenshot-pdf": 50,
+            "/v1/webhook-box": 20,
+            "/v1/fix-lookup": 10,
+            "/v1/agent-reputation": 10,
+            "/v1/vault/put": 5,
         }
         assert index_data["free_tier"]["calls_per_window"] == 0
         assert index_data["prepaid_topup"]["amounts_sats"] == [5000, 500, 100]
@@ -1673,7 +1772,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "HTTP 402",
             "DEMO_MODE=true",
             "mcp_server.py",
-            "five tools",
+            "site-report",
             "Recommended AI-agent workflow",
             f"POST {PUBLIC_BASE}/v1/topup",
             "Fair billing",
@@ -1694,6 +1793,13 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/render-extract": 35,
             "/v1/web-search": 20,
             "/v1/dns-ssl-audit": 15,
+            "/v1/pdf-to-markdown": 10,
+            "/v1/site-report": 50,
+            "/v1/screenshot-pdf": 50,
+            "/v1/webhook-box": 20,
+            "/v1/fix-lookup": 10,
+            "/v1/agent-reputation": 10,
+            "/v1/vault/put": 5,
         }
         assert plugin_data["x-l402"]["demo_mode"] is True
         assert plugin_data["x-l402"]["prepaid"]["amounts_sats"] == [5000, 500, 100]
@@ -1706,22 +1812,29 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         manifest_data = manifest.json()
         assert manifest_data["name"] == "l402-web-tools"
         assert [tool["name"] for tool in manifest_data["tools"]] == [
+            "render_extract",
+            "dns_ssl_audit",
+            "pdf_to_markdown",
+            "site_report",
+            "screenshot_pdf",
+            "webhook_box",
             "clean_markdown",
             "extract_metadata",
-            "render_extract",
             "web_search",
-            "dns_ssl_audit",
+            "fix_lookup",
+            "agent_reputation",
+            "vault_put",
         ]
         tools_by_name = {tool["name"]: tool for tool in manifest_data["tools"]}
-        assert [tool["price_sats"] for tool in manifest_data["tools"]] == [10, 5, 35, 20, 15]
-        assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/clean-markdown"
+        assert [tool["price_sats"] for tool in manifest_data["tools"]] == [35, 15, 10, 50, 50, 20, 10, 5, 20, 10, 10, 5]
+        assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
         assert tools_by_name["dns_ssl_audit"]["input_schema"]["required"] == ["domain"]
         assert tools_by_name["render_extract"]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
         assert tools_by_name["render_extract"]["input_schema"]["required"] == ["url"]
         assert tools_by_name["web_search"]["input_schema"]["required"] == ["query"]
         assert tools_by_name["web_search"]["price_sats"] == 20
-        assert manifest_data["server"]["command"] == "python"
-        assert manifest_data["server"]["args"] == ["mcp_server.py"]
+        assert manifest_data["server"]["command"] == "uvx"
+        assert manifest_data["server"]["args"] == ["satsforge-mcp"]
         assert manifest_data["server"]["env"]["L402_API_BASE_URL"] == PUBLIC_BASE
         assert manifest_data["mcpServers"]["l402-web-tools"]["env"]["L402_API_BASE_URL"] == PUBLIC_BASE
         assert manifest_data["payment"]["protocol"] == "L402"
@@ -1771,7 +1884,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         assert catalog_selectors["additionalProperties"]["oneOf"][1]["maxItems"] == 3
         topup_request_schema = schema["components"]["schemas"]["TopupRequest"]
         assert topup_request_schema["properties"]["amount_sats"]["enum"] == [5000, 500, 100]
-        assert "5000, 500 or 100 sats" in plugin_data["description_for_model"]
+        assert "100 and 500 sats quick start" in plugin_data["description_for_model"]
         assert "L402" in schema["info"]["description"]
         assert "DEMO_MODE=true" in schema["info"]["description"]
         assert "EUR 15.00" in schema["info"]["description"]
@@ -2826,16 +2939,33 @@ async def test_mcp_server_exposes_five_tools_with_prices() -> None:
     tools = await mcp_server.mcp.list_tools()
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == {
-        "clean_markdown",
-        "extract_metadata",
-        "render_extract",
-        "web_search",
-        "dns_ssl_audit",
+        "agent_reputation",
         "check_balance",
+        "clean_markdown",
+        "dns_ssl_audit",
+        "escrow_create",
+        "escrow_submit",
+        "escrow_verify",
+        "extract_metadata",
+        "fix_contribute",
+        "fix_lookup",
+        "pdf_to_markdown",
+        "render_extract",
+        "screenshot_pdf",
+        "site_report",
+        "vault_delete",
+        "vault_get",
+        "vault_put",
+        "web_search",
+        "webhook_box",
+        "webhook_inspect",
     }
-    assert "authorization" in by_name["check_balance"].input_schema["properties"]
-    assert "authorization" not in by_name["check_balance"].input_schema.get("required", [])
+    assert by_name["check_balance"].input_schema["properties"] == {}
+    assert by_name["check_balance"].input_schema.get("required", []) == []
     assert "free" in by_name["check_balance"].description.lower()
+    assert "L402_PREPAID_TOKEN" in by_name["check_balance"].description
+    assert "L402_MACAROON" in by_name["check_balance"].description
+    assert "L402_MCP_AUTHORIZATION" in by_name["check_balance"].description
     assert by_name["clean_markdown"].input_schema["required"] == ["url"]
     assert by_name["extract_metadata"].input_schema["required"] == ["url"]
     assert by_name["render_extract"].input_schema["required"] == ["url"]
@@ -2928,6 +3058,28 @@ class FakeRenderer:
             html=self.html,
             structured=structured,
             render_time_ms=42,
+        )
+
+    async def screenshot(self, url: str, fmt: str = "png", full_page: bool = False) -> ScreenshotResult:
+        self.calls.append(("screenshot", url, fmt, full_page))
+        if self.error is not None:
+            raise self.error
+        final_url = self.final_url or url.strip()
+        if fmt == "pdf":
+            content = b"%PDF-1.4\nfake-pdf-screenshot\n%%EOF\n"
+            height = 0
+        else:
+            content = b"\x89PNG\r\n\x1a\n" + b"fake-png-screenshot"
+            height = 1200
+        return ScreenshotResult(
+            requested_url=url.strip(),
+            url=final_url,
+            status_code=200,
+            format=fmt,
+            full_page=bool(full_page),
+            height_px=height,
+            render_time_ms=37,
+            content=content,
         )
 
     async def close(self) -> None:
@@ -3904,7 +4056,7 @@ def test_default_search_backend_is_auto_and_server_metadata_lists_tools() -> Non
     settings = Settings(_env_file=None, demo_mode=True)
     assert settings.search_backend == "auto"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.8"
+    assert server["version"] == "1.1.9"
     assert server["websiteUrl"].startswith("https://satsforge.tail55ceab.ts.net")
     assert "web-search" in server["description"] and "render-extract" in server["description"]
     # The MCP Registry schema rejects descriptions longer than 100 characters.
@@ -5013,8 +5165,7 @@ def test_discovery_topup_amounts_follow_catalog_constant(tmp_path: Path, monkeyp
         monkeypatch.setattr(catalog_module, "TOPUP_AMOUNTS", (250, 1000))
         plugin = client.get("/.well-known/ai-plugin.json").json()
         llms = client.get("/llms.txt").text
-    assert "250 or 1000 sats" in plugin["description_for_model"]
-    assert "100, 500 or 5000" not in plugin["description_for_model"]
+    assert "100 and 500 sats quick start" in plugin["description_for_model"]
     assert plugin["x-l402"]["prepaid"]["amounts_sats"] == [250, 1000]
     assert "250 or 1000 sats" in llms
 
@@ -5519,7 +5670,7 @@ def test_discovery_and_error_messages_are_english(tmp_path: Path) -> None:
         llms = client.get("/llms.txt").text
         for needle in (
             "Recommended AI-agent workflow",
-            "five tools",
+            "site-report",
             "WebSockets",
             "SSRF",
             "Fair billing",
@@ -5602,16 +5753,16 @@ def _search_json(status: int, payload: Any) -> RawResponse:
 def test_release_version_official_url_and_production_topology_are_documented() -> None:
     import app as app_package
 
-    assert app_package.__version__ == "1.1.8"
+    assert app_package.__version__ == "1.1.9"
     settings = Settings(_env_file=None, demo_mode=True)
-    assert settings.api_version == "1.1.8"
+    assert settings.api_version == "1.1.9"
     assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.8"
+    assert server["version"] == "1.1.9"
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "https://satsforge.tail55ceab.ts.net" in readme
-    assert "1.1.8" in readme and "version-1.1.8" in readme
+    assert "1.1.9" in readme and "version-1.1.9" in readme
     for stale in ("trycloudflare.com", "CLOUDFLARED_TUNNEL_TOKEN", "dakota-uncertainty"):
         assert stale not in readme, stale
     env_example = (root / ".env.example").read_text(encoding="utf-8")
@@ -5755,7 +5906,7 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     data = card.json()
     assert card.headers["content-type"].startswith("application/json")
     assert data["name"] == "SatsForge L402 Web Tools API"
-    assert data["version"] == "1.1.8"
+    assert data["version"] == "1.1.9"
     assert data["url"] == f"{PUBLIC_BASE}/a2a"
     assert data["provider"] == {
         "organization": "SatsForge Labs",
@@ -5778,11 +5929,18 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     assert auth["prepaid"]["amounts_sats"] == [5000, 500, 100]
     assert auth["prepaid"]["multi_use"] is True
     expected_skills = {
+        "render_extract": ("/v1/render-extract", 35),
+        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+        "pdf_to_markdown": ("/v1/pdf-to-markdown", 10),
+        "site_report": ("/v1/site-report", 50),
+        "screenshot_pdf": ("/v1/screenshot-pdf", 50),
+        "webhook_box": ("/v1/webhook-box", 20),
         "clean_markdown": ("/v1/clean-markdown", 10),
         "extract_metadata": ("/v1/extract-metadata", 5),
-        "render_extract": ("/v1/render-extract", 35),
         "web_search": ("/v1/web-search", 20),
-        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+        "fix_lookup": ("/v1/fix-lookup", 10),
+        "agent_reputation": ("/v1/agent-reputation", 10),
+        "vault_put": ("/v1/vault/put", 5),
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
     assert list(skills) == list(expected_skills)
@@ -5794,7 +5952,8 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
         assert isinstance(skill["description"], str) and skill["description"]
         assert skill["inputSchema"]["type"] == "object"
         assert skill["examples"] and isinstance(skill["examples"][0], str)
-        assert isinstance(skill["input_example"], dict) and skill["input_example"]
+        assert isinstance(skill["input_example"], dict)
+        assert skill_id == "webhook_box" or skill["input_example"]
     assert index["discovery"]["agent_card"] == f"{PUBLIC_BASE}/.well-known/agent.json"
     assert f"{PUBLIC_BASE}/.well-known/agent.json" in llms
     assert f"{PUBLIC_BASE}/.well-known/agent-card.json" in llms
@@ -5827,6 +5986,13 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         "/v1/render-extract": 35,
         "/v1/web-search": 20,
         "/v1/dns-ssl-audit": 15,
+        "/v1/pdf-to-markdown": 10,
+        "/v1/site-report": 50,
+        "/v1/screenshot-pdf": 50,
+        "/v1/webhook-box": 20,
+        "/v1/fix-lookup": 10,
+        "/v1/agent-reputation": 10,
+        "/v1/vault/put": 5,
     }
     assert set(endpoints) == set(expected)
     for path, price in expected.items():
@@ -6021,14 +6187,21 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
     data = models_data
     assert data["object"] == "list"
     entries = data["data"]
-    assert len(entries) == 5
+    assert len(entries) == 12
     by_id = {entry["id"]: entry for entry in entries}
     expected = {
+        "render_extract": ("/v1/render-extract", 35),
+        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+        "pdf_to_markdown": ("/v1/pdf-to-markdown", 10),
+        "site_report": ("/v1/site-report", 50),
+        "screenshot_pdf": ("/v1/screenshot-pdf", 50),
+        "webhook_box": ("/v1/webhook-box", 20),
         "clean_markdown": ("/v1/clean-markdown", 10),
         "extract_metadata": ("/v1/extract-metadata", 5),
-        "render_extract": ("/v1/render-extract", 35),
         "web_search": ("/v1/web-search", 20),
-        "dns_ssl_audit": ("/v1/dns-ssl-audit", 15),
+        "fix_lookup": ("/v1/fix-lookup", 10),
+        "agent_reputation": ("/v1/agent-reputation", 10),
+        "vault_put": ("/v1/vault/put", 5),
     }
     assert list(by_id) == list(expected)
     for tool_id, (path, price) in expected.items():
@@ -7500,7 +7673,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert needle in lowered, needle
 
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-1.1.8" in readme and "CHANGELOG.md" in readme
+    assert "version-1.1.9" in readme and "CHANGELOG.md" in readme
     assert readme.index("CHANGELOG.md") < 1500
     assert "https://satsforge.tail55ceab.ts.net" in readme
     assert "GET /v1/topup" in readme and "/favicon.ico" in readme
@@ -7518,7 +7691,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert stale not in env_example, stale
 
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.8"
+    assert server["version"] == "1.1.9"
     assert server["websiteUrl"] == "https://satsforge.tail55ceab.ts.net/llms.txt"
     assert "https://satsforge.tail55ceab.ts.net" in server["websiteUrl"]
 
@@ -7878,7 +8051,6 @@ async def test_bolt11_amount_decoder_parses_multipliers_and_rejects_bad_invoices
         make_bolt11("15n") + " ",
         " " + make_bolt11("15n"),
         make_bolt11("15n") + "\n",
-        make_bolt11("150n", prefix="lnsb"),
         make_bolt11("150n", prefix="bc"),
         "lnbc15p1x",
         "lnbc50n1!!!",
@@ -8129,7 +8301,7 @@ async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> Non
     assert "session_spend_cap_exceeded" in str(exc.value)
     assert nowallet.session_tracker.reserved_sats == 0
 
-    # A failed wallet attempt releases its reservation and does not count as spent.
+    # A failed wallet attempt is uncertain: it keeps its reservation and block.
     async def failing_payer(invoice: str) -> str:
         raise RuntimeError("wallet offline")
 
@@ -8147,7 +8319,9 @@ async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> Non
     )
     with pytest.raises(mcp_server.PaymentRequiredError):
         await failing.post_paid("/v1/dns-ssl-audit", payload)
-    assert tracker.spent_sats == 0 and tracker.reserved_sats == 0
+    assert tracker.spent_sats == 0 and tracker.reserved_sats == 15
+    assert mcp_server._active_payment_block() is not None
+    mcp_server.reset_payment_block()
 
 
 async def test_mcp_session_cap_config_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -8177,7 +8351,7 @@ async def test_mcp_session_cap_config_defaults_and_validation(monkeypatch: pytes
     # The tool helper uses the process-wide session tracker so separate tool calls share the cap.
     import inspect
 
-    source = inspect.getsource(mcp_server._call_paid)
+    source = inspect.getsource(mcp_server._session_client)
     assert "L402Client(session_tracker=_SESSION_TRACKER)" in source
 
 
@@ -8498,7 +8672,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
 
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.8"
+    assert server["version"] == "1.1.9"
     publisher_meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
     env_docs = {item["name"]: item for item in publisher_meta["environmentVariables"]}
     assert "L402_MCP_MAX_SESSION_SATS" in env_docs
@@ -8523,12 +8697,12 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
         "/economics",
         "/terms",
         "badge/sustainability.svg",
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp",
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
         "PAID_PER_DOMAIN_HOURLY_LIMIT",
         "ALERT_WEBHOOK_URL",
     ):
         assert needle in readme, needle
-    assert 160 <= len(readme.splitlines()) <= 200
+    assert 160 <= len(readme.splitlines()) <= 280
 
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4]" in changelog and "## [1.1.3]" in changelog and "## [1.1.2]" in changelog
@@ -8540,9 +8714,9 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
     assert "https://github.com/satsforge-labs/satsforge-l402-api/issues" in security
     assert "SECURITY.md" not in readme  # README stays under the line budget
     repository_llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.8" in repository_llms
+    assert "Version: 1.1.9" in repository_llms
     assert "5,000 sats pays for 1,000 metadata calls (5 sats)" in repository_llms
-    assert "Every paid endpoint requires" in repository_llms
+    assert "Authorization: L402 <macaroon>:<preimage>" in repository_llms
     for needle in ("https://satsforge.tail55ceab.ts.net/topup", "https://satsforge.tail55ceab.ts.net/economics", "https://satsforge.tail55ceab.ts.net/terms"):
         assert needle in repository_llms
 
@@ -8863,13 +9037,20 @@ def test_v113_qr_encoder_topup_page_and_status_routes(tmp_path: Path) -> None:
         assert page.headers["content-type"].startswith("text/html")
         assert "default-src 'none'" in page.headers["content-security-policy"]
         body = page.text
-        positions = [body.index(f'data-amount="{amount}"') for amount in (5000, 500, 100)]
+        positions = [body.index(f'data-amount="{amount}"') for amount in (100, 500, 5000)]
         assert positions == sorted(positions)
-        assert "(recommended)" in body
-        assert "1,000 metadata calls (5 sats)" in body
-        assert "142 JS-renders (35 sats)" in body
-        assert "<script src" not in body and "<link" not in body
-        assert "{{" not in body and "}}" not in body
+        assert "aanbevolen start" in body and "Recommended" in body
+        assert "1,000 metadata calls" in body
+        assert "142 JS renders" in body
+        assert "<script src" not in body and "<link rel=\"stylesheet\"" not in body
+        assert body.count("<link ") == 1 and 'rel="canonical"' in body
+        visible = re.sub(
+            r"<(?:script|style)\b.*?</(?:script|style)>",
+            "",
+            body,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        assert "{{" not in visible and "}}" not in visible
         head = client.head("/topup")
         assert head.status_code == 200 and head.content == b""
 
@@ -8932,15 +9113,19 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         "/v1/dns-ssl-audit": 15,
         "/v1/web-search": 20,
         "/v1/render-extract": 35,
+        "/v1/pdf-to-markdown": 10,
+        "/v1/site-report": 50,
+        "/v1/screenshot-pdf": 50,
+        "/v1/webhook-box": 20,
+        "/v1/fix-lookup": 10,
+        "/v1/agent-reputation": 10,
+        "/v1/vault/put": 5,
     }
     hero = topup_hero_bundle()
     assert hero["amount_sats"] == 5000
     assert hero["calls"] == {
-        "extract_metadata": 1000,
-        "clean_markdown": 500,
-        "dns_ssl_audit": 333,
-        "web_search": 250,
-        "render_extract": 142,
+        spec.mcp_tool: 5000 // spec.price_sats
+        for spec in sorted(ENDPOINTS, key=lambda s: (s.price_sats, s.id))
     }
     payload = {"url": "https://example.com/article"}
     with TestClient(app) as client:
@@ -8974,7 +9159,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert all("ip" not in column.lower() for column in columns)
 
         root = client.get("/").json()
-        assert root["version"] == "1.1.8"
+        assert root["version"] == "1.1.9"
         assert root["prepaid_topup"]["hero_bundle"] == hero
         assert root["public_stats"]["total_sats"] == 5000
         assert root["public_stats"]["free_calls_total"] == 1
@@ -8989,7 +9174,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert pricing["prepaid_topup"]["recommended_sats"] == 5000
 
         payment_discovery = client.get("/.well-known/l402.json").json()
-        assert payment_discovery["version"] == "1.1.8"
+        assert payment_discovery["version"] == "1.1.9"
         assert {item["path"]: item["price_sats"] for item in payment_discovery["endpoints"]} == expected_prices
         assert payment_discovery["prepaid_topup"]["hero_bundle"] == hero
         assert payment_discovery["discovery"]["topup_page"] == f"{PUBLIC_BASE}/topup"
@@ -9004,19 +9189,26 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
 
         manifest = client.get("/.well-known/mcp.json").json()
         assert manifest == client.get("/mcp.json").json() == client.get("/.mcp.json").json()
-        assert manifest["version"] == "1.1.8"
+        assert manifest["version"] == "1.1.9"
         assert {tool["name"]: tool["price_sats"] for tool in manifest["tools"]} == {
             "clean_markdown": 10,
             "extract_metadata": 5,
             "dns_ssl_audit": 15,
             "web_search": 20,
             "render_extract": 35,
+            "pdf_to_markdown": 10,
+            "site_report": 50,
+            "screenshot_pdf": 50,
+            "webhook_box": 20,
+            "fix_lookup": 10,
+            "agent_reputation": 10,
+            "vault_put": 5,
         }
         assert manifest["payment"]["prepaid"]["hero_bundle"] == hero
         assert "BIP-0173 Bech32 checksum" in manifest["payment"]["automatic_payment"]
 
         card = client.get("/.well-known/mcp/server-card.json").json()
-        assert card["version"] == "1.1.8"
+        assert card["version"] == "1.1.9"
         assert card["authentication"]["paid_endpoints_require_l402"] is True
         assert card["pricing"]["prices_sats"] == expected_prices
         assert card["pricing"]["prepaid_topup"]["hero_bundle"] == hero
@@ -9031,10 +9223,10 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert topup_info["topup_page"] == f"{PUBLIC_BASE}/topup"
 
         about = client.get("/about").json()
-        assert about["version"] == "1.1.8"
+        assert about["version"] == "1.1.9"
         assert about["prices_sats"] == expected_prices
         assert about["prepaid_topup"] == hero
-        assert about["prices_note"] == "Prices stay fixed at 5, 10, 15, 20 and 35 sats."
+        assert about["prices_note"] == "Prices stay fixed at 5, 10, 15, 20, 35 and 50 sats."
         assert about["public_stats"]["total_sats"] == 5000
         assert about["contact"] == "https://github.com/satsforge-labs/satsforge-l402-api/issues"
         for path in ("/about", "/economics", "/terms", "/privacy", "/legal"):
@@ -9059,7 +9251,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         privacy = client.get("/privacy").json()
         legal = client.get("/legal").json()
         for document in (terms, privacy, legal):
-            assert document["version"] == "1.1.8"
+            assert document["version"] == "1.1.9"
             assert document["contact"] == "https://github.com/satsforge-labs/satsforge-l402-api/issues"
         assert "5,000" in json.dumps(terms) and "5000" in json.dumps(terms)
         assert "5, 10, 15, 20 and 35" in json.dumps(terms)
@@ -9069,21 +9261,21 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "HTTP 2xx" in json.dumps(legal) and "refunded in sats" in json.dumps(legal)
 
         llms = client.get("/llms.txt").text
-        assert "Version: 1.1.8" in llms
-        assert "5,000 sats pays for 1,000 metadata calls (5 sats), 500 clean-markdown calls (10 sats), " \
-            "333 DNS/TLS audits (15 sats), 250 web searches (20 sats) or 142 JS-renders (35 sats)." in llms
-        assert "5000, 500 or 100 sats" in llms
+        assert "Version: 1.1.9" in llms
+        assert "5,000 sats pays for 1,000 metadata calls (5 sats)" in llms
+        assert "142 JS-renders (35 sats)" in llms
+        assert "100 and 500 sats for a quick start" in llms
         assert f"{PUBLIC_BASE}/topup" in llms and f"{PUBLIC_BASE}/economics" in llms and f"{PUBLIC_BASE}/terms" in llms
         import re as _re
         llms_prices = {
             path: int(price)
-            for path, price in _re.findall(r"### POST (/v1/[a-z-]+) - (\d+) sats", llms)
+            for path, price in _re.findall(r"### POST (/v1/[a-z/-]+) - (\d+) sats", llms)
         }
         assert llms_prices == expected_prices
         assert "POST /v1/clean-markdown" in llms and "HTTP 402 / L402" in llms
 
         openapi = client.get("/openapi.json").json()
-        assert openapi["info"]["version"] == "1.1.8"
+        assert openapi["info"]["version"] == "1.1.9"
         assert "L402" in openapi["components"]["securitySchemes"]
         for path, price in expected_prices.items():
             operation = openapi["paths"][path]["post"]

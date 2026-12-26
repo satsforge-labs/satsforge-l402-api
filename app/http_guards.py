@@ -206,6 +206,14 @@ def normalize_network_ip(value: str | None) -> str | None:
     return str(network) if network is not None else None
 
 
+def hash_client_identifier(value: str) -> str:
+    """Return a stable non-reversible key for an exact client network identifier."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    return hashlib.sha256(f"l402-client:{text}".encode("utf-8")).hexdigest()[:32]
+
+
 def normalize_reuse_ip(value: str | None) -> str | None:
     """Return the exact invoice-reuse key: IPv4 /32 or IPv6 /64.
 
@@ -463,6 +471,7 @@ STATIC_READ_PATHS = frozenset(
         "/",
         TOPUP_PAGE_PATH,
         "/playground",
+        "/app",
         "/about",
         "/economics",
         "/terms",
@@ -523,9 +532,11 @@ class SqliteRateLimiter:
     ) -> RateLimitResult:
         actual_limit = self._limit if limit is None else int(limit)
         actual_window = self._window if window_seconds is None else float(window_seconds)
+        # Client-IP keys are hashed before storage so raw addresses never land in SQLite.
+        safe_key = hash_client_identifier(key)
         return await asyncio.to_thread(
             self._store.check_rate_limit,
-            f"{self._bucket_prefix}:{key}",
+            f"{self._bucket_prefix}:{safe_key}",
             limit=actual_limit,
             window_seconds=actual_window,
         )
@@ -561,6 +572,18 @@ class SecurityHeadersMiddleware:
                 status_code = int(message.get("status", 0))
                 if no_store_path or status_code == 402:
                     headers["Cache-Control"] = "no-store"
+                if path.startswith("/v1/marketplace/call/"):
+                    headers["X-Content-Trust"] = "untrusted"
+                    headers["X-Marketplace-Provider"] = "third-party"
+                if (
+                    status_code >= 400
+                    or path == "/v1"
+                    or path.startswith("/v1/")
+                    or path == "/hook"
+                    or path.startswith("/hook/")
+                    or path == "/topup/status"
+                ):
+                    headers["X-Robots-Tag"] = "noindex, nofollow"
                 if "content-security-policy" not in headers:
                     content_type = headers.get("content-type", "").lower()
                     if content_type.startswith("text/html"):
@@ -636,6 +659,33 @@ class RateLimitMiddleware:
         error_limited = is_error_rate_limited(path)
         headers_in = Headers(scope=scope)
         failure_token = l402_failure_token_id(headers_in.get("authorization"))
+        attestation_multiplier = 1
+        attestation_token = (headers_in.get("x-agent-attestation") or "").strip()
+        if attestation_token and self._store is not None:
+            multiplier_reader = getattr(self._store, "agent_attestation_multiplier", None)
+            if callable(multiplier_reader):
+                try:
+                    attestation_multiplier = max(
+                        1,
+                        min(
+                            5,
+                            int(
+                                await asyncio.to_thread(
+                                    multiplier_reader,
+                                    hashlib.sha256(attestation_token.encode("utf-8")).hexdigest(),
+                                )
+                            ),
+                        ),
+                    )
+                except Exception:
+                    attestation_multiplier = 1
+
+        def _attested_limit(limiter: Any, base: int | None = None) -> int | None:
+            if attestation_multiplier <= 1:
+                return None
+            raw = base if base is not None else int(getattr(limiter, "_limit", 0) or 0)
+            return max(1, raw * attestation_multiplier)
+
         try:
             if self._store is not None:
                 cooldown = await asyncio.to_thread(self._store.invalid_request_cooldown, cooldown_ip)
@@ -706,14 +756,14 @@ class RateLimitMiddleware:
             elif method in ("GET", "HEAD") and path == TOPUP_QR_PATH:
                 result = await self._limiter.check(
                     f"topup_qr:{client_ip}",
-                    limit=TOPUP_QR_RATE_LIMIT,
+                    limit=TOPUP_QR_RATE_LIMIT * attestation_multiplier,
                     window_seconds=60,
                 )
             elif method in ("GET", "HEAD") and path in STATIC_READ_PATHS:
                 check_limiter = self._read_limiter or self._limiter
-                result = await check_limiter.check(client_ip)
+                result = await check_limiter.check(client_ip, limit=_attested_limit(check_limiter))
             else:
-                result = await self._limiter.check(client_ip)
+                result = await self._limiter.check(client_ip, limit=_attested_limit(self._limiter))
         except StateStoreError:
             logger.warning("Rate limit state store unavailable; returning 503.")
             await _send_json(
@@ -788,6 +838,62 @@ class RateLimitMiddleware:
                         await asyncio.to_thread(recorder, cooldown_ip)
                 except Exception:
                     logger.warning("Could not record a failing paid query.")
+
+
+HONEYPOT_PATHS = frozenset({"/.env", "/.git/config", "/wp-login.php", "/xmlrpc.php"})
+HONEYPOT_BLOCK_SECONDS = 86_400
+
+
+class HoneypotMiddleware:
+    """Return a plain 404 for scanner trap paths and block that /24 or /48 from the free tier for 24 hours."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        store: Any | None = None,
+        trust_proxy_headers: bool = False,
+        trusted_proxy_header: str = "X-Forwarded-For",
+        trusted_proxy_hops: int = 1,
+        trusted_proxy_ips: str | None = None,
+    ) -> None:
+        self.app = app
+        self._store = store
+        self._trust_proxy_headers = trust_proxy_headers
+        self._trusted_proxy_header = trusted_proxy_header
+        self._trusted_proxy_hops = trusted_proxy_hops
+        self._trusted_proxy_ips = trusted_proxy_ips
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", ""))
+        if path not in HONEYPOT_PATHS:
+            await self.app(scope, receive, send)
+            return
+        if self._store is not None:
+            try:
+                client_ip = get_client_ip(
+                    scope,
+                    self._trust_proxy_headers,
+                    trusted_proxy_header=self._trusted_proxy_header,
+                    trusted_proxy_hops=self._trusted_proxy_hops,
+                    trusted_proxy_ips=self._trusted_proxy_ips,
+                )
+                network = normalize_network_ip(client_ip) or client_ip
+                recorder = getattr(self._store, "honeypot_record", None)
+                if callable(recorder):
+                    await asyncio.to_thread(recorder, network, path)
+            except Exception:
+                logger.warning("Could not record a honeypot hit.")
+        response = Response(
+            content=encode_json_response({"error": "not_found", "message": "Not found."}),
+            status_code=404,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+        await response(scope, receive, send)
 
 
 class RequestLogMiddleware:

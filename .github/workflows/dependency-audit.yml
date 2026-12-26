@@ -25,5 +25,8 @@ jobs:
       - name: Install pip-audit
         run: pip install --quiet pip-audit
 
+      - name: Verify hash-locked requirements
+        run: pip install --require-hashes --dry-run --ignore-installed -r requirements.txt
+
       - name: Audit Python dependencies
         run: pip-audit -r requirements.txt

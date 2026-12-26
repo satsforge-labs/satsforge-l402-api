@@ -1,4 +1,4 @@
-"""Security and discovery regression tests for the 1.1.8 hardening release."""
+"""Security and discovery regression tests for the 1.1.9 hardening release."""
 
 from __future__ import annotations
 

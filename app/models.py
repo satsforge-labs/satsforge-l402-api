@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from bs4 import BeautifulSoup
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 
 from .catalog import (
     MAX_SELECTOR_KEYS,
@@ -348,6 +348,186 @@ class FindingsSummary(BaseModel):
     medium: int = 0
     low: int = 0
     info: int = 0
+
+
+class ScreenshotPdfRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"url": "https://example.com", "format": "png", "full_page": False}]},
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048, description="Public http:// or https:// URL on port 80 or 443.")
+    format: Literal["png", "pdf"] = Field(default="png", description="Output format: png or pdf.")
+    full_page: bool = Field(default=False, description="Capture the full page (height capped at 8000 px).")
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+
+class FixLookupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    error_text: str = Field(..., min_length=3, max_length=4000)
+    ecosystem: str | None = Field(default=None, max_length=40)
+    voucher: str | None = Field(default=None, max_length=128)
+
+
+class FixContributeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    error_pattern: str = Field(..., min_length=3, max_length=500)
+    ecosystem: str = Field(..., min_length=2, max_length=40)
+    title: str = Field(..., min_length=3, max_length=160)
+    solution: str = Field(..., min_length=10, max_length=4000)
+    tags: list[str] = Field(default_factory=list, max_length=6)
+
+
+class AgentReputationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pubkey: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    challenge: str | None = Field(default=None, min_length=1, max_length=200)
+    signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{128}$")
+    event: dict[str, Any] | None = None
+
+
+class VaultPutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pubkey: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    signature: str = Field(..., pattern=r"^[0-9a-f]{128}$")
+    note_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+    ciphertext: str = Field(..., min_length=1, max_length=90000)
+    alg: Literal["AES-256-GCM", "ChaCha20-Poly1305"] = "AES-256-GCM"
+    ttl_seconds: int | None = Field(default=None, ge=60, le=2_592_000)
+
+
+class VaultAccessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pubkey: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    note_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]{1,64}")
+    signature: str = Field(..., pattern=r"^[0-9a-f]{128}$")
+
+
+class EscrowCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount_sats: int = Field(..., ge=5, le=5000, description="Escrow amount in sats; platform fee is charged on top.")
+    description: str = Field(..., min_length=1, max_length=500)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    verifier_pubkey: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    verifier_token: str | None = Field(default=None, min_length=8, max_length=200)
+    ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+
+    @model_validator(mode="after")
+    def _require_verifier(self) -> "EscrowCreateRequest":
+        if not (self.expected_sha256 or self.verifier_pubkey or self.verifier_token):
+            raise ValueError("Provide expected_sha256, verifier_pubkey or verifier_token.")
+        return self
+
+
+class EscrowSubmitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    escrow_id: str = Field(..., pattern=r"^[0-9a-f]{16}$")
+    result: Any = Field(..., description="Result delivered by the executor; size capped at 64 KB.")
+    result_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class EscrowVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    escrow_id: str = Field(..., pattern=r"^[0-9a-f]{16}$")
+    approve: bool
+    verifier_token: str | None = Field(default=None, max_length=200)
+    signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{128}$")
+
+
+class MarketplaceRegisterRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "slug": "my-tool",
+                    "name": "My Tool",
+                    "description": "A clear description of the JSON tool that callers invoke.",
+                    "target_url": "https://tools.example.com/api",
+                    "price_sats": 25,
+                    "payout_lightning_address": "maker@example.com",
+                }
+            ]
+        },
+    )
+
+    slug: str = Field(..., pattern=r"^[a-z0-9][a-z0-9-]{1,39}$")
+    name: str = Field(..., min_length=2, max_length=60)
+    description: str = Field(..., min_length=10, max_length=300)
+    target_url: str = Field(..., min_length=8, max_length=2048)
+    price_sats: int = Field(..., ge=10, le=2000)
+    payout_macaroon_key: str | None = Field(default=None, min_length=8, max_length=200)
+    payout_lightning_address: str | None = Field(default=None, max_length=260)
+    pubkey: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("name", "description", "target_url", mode="before")
+    @classmethod
+    def _strip_text(cls, value: Any, info: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, f"The {info.field_name.replace('_', ' ')}")
+            return value.strip()
+        return value
+
+    @field_validator("payout_lightning_address", mode="before")
+    @classmethod
+    def _clean_lightning_address(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("payout_lightning_address must be a string.")
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        import re as _re
+
+        if not _re.fullmatch(r"[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,253}[.][a-z]{2,24}", cleaned):
+            raise ValueError("payout_lightning_address must be a valid Lightning address.")
+        return cleaned
+
+    @field_validator("payout_macaroon_key", mode="before")
+    @classmethod
+    def _clean_macaroon_key(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("payout_macaroon_key must be a string.")
+        _reject_control_chars(value, "The payout macaroon key")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _require_payout_method(self) -> "MarketplaceRegisterRequest":
+        if not (self.payout_macaroon_key or self.payout_lightning_address or self.pubkey):
+            raise ValueError("Provide payout_macaroon_key, payout_lightning_address or pubkey.")
+        return self
+
+
+class MarketplaceEarningsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(..., pattern=r"^[a-z0-9][a-z0-9-]{1,39}$")
+    maker_token: str | None = Field(default=None, min_length=8, max_length=200)
+    payout_macaroon_key: str | None = Field(default=None, min_length=8, max_length=200)
+    action: Literal["view", "request_payout"] = "view"
+
+
+class MarketplaceCallRequest(RootModel[dict[str, Any]]):
+    """Any JSON object, forwarded unchanged to a third-party marketplace tool."""
 
 
 class DnsSslReport(BaseModel):

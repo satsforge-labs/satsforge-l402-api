@@ -25,6 +25,7 @@ from .catalog import (
     build_quick_topup,
     topup_hero_bundle,
 )
+from .bounded_json import MAX_JSON_BYTES, BoundedJSONError, loads_bounded
 from .config import Settings
 from .discovery import _discovery_links
 from .errors import AppError
@@ -219,10 +220,19 @@ def _prevalidation_error(spec: EndpointSpec, body: bytes) -> tuple[int, dict[str
         reject_duplicate_json_keys(body)
     except DuplicateJSONKeyError as exc:
         return 400, {"error": "invalid_json", "message": str(exc)}, {}
+    except BoundedJSONError as exc:
+        return 400, {"error": "invalid_json", "message": str(exc)}, {}
     try:
         prevalidate_paid_request(spec, body)
     except ValidationError as exc:
         return 422, validation_error_payload(exc, prefix_body=True), {}
+    except BoundedJSONError as exc:
+        return 400, {"error": "invalid_json", "message": str(exc)}, {}
+    except RecursionError:
+        return 400, {
+            "error": "invalid_json",
+            "message": "The document is too deeply nested to process.",
+        }, {}
     except AppError as exc:
         payload: dict[str, Any] = dict(exc.details)
         payload["error"] = exc.error_code
@@ -257,8 +267,8 @@ def _request_fingerprint(spec: EndpointSpec, body: bytes) -> str:
 def _target_domain(spec: EndpointSpec, body: bytes) -> str:
     """Extract the normalized target domain from a prevalidated request body."""
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        payload = loads_bounded(body, max_bytes=MAX_JSON_BYTES)
+    except (BoundedJSONError, ValueError):
         return ""
     if not isinstance(payload, dict):
         return ""

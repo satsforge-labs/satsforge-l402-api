@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from .bounded_json import BoundedJSONError, loads_bounded
 from .errors import AppError, SearchError
 from .extractor import sanitize_extracted_text
 from .html_utils import make_soup, normalize_whitespace
@@ -358,9 +359,11 @@ class WebSearchService:
             text = body
         else:
             text = ""
+        if isinstance(body, (bytes, bytearray)) and len(body) > 1_500_000:
+            raise _ProviderError("The search provider response is too large.")
         try:
-            return json.loads(text)
-        except ValueError as exc:
+            return loads_bounded(text, max_bytes=1_500_000, max_depth=32)
+        except (BoundedJSONError, ValueError) as exc:
             raise _ProviderError("The search provider returned invalid JSON.") from exc
 
     async def _search_brave(self, query: str, max_results: int) -> tuple[list[SearchHit], str]:

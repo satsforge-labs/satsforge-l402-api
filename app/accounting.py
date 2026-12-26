@@ -134,8 +134,26 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
     charge_sats = int(charge_row["charge_sats"])
     charge_eur = float(charge_row["charge_eur"])
     deferred_sats = int(active_row["outstanding"])
-    realized_sats = single_sats + charge_sats
-    realized_eur = single_eur + charge_eur
+    try:
+        escrow_row = conn.execute(
+            "SELECT COALESCE(SUM(amount_sats), 0) AS held FROM escrows "
+            "WHERE status IN ('open', 'submitted')"
+        ).fetchone()
+        deferred_sats += int(escrow_row["held"])
+    except sqlite3.OperationalError:
+        pass
+    marketplace_maker_sats = 0
+    try:
+        marketplace_row = conn.execute(
+            "SELECT COALESCE(SUM(maker_sats), 0) AS maker_sats FROM marketplace_calls"
+        ).fetchone()
+        marketplace_maker_sats = int(marketplace_row["maker_sats"])
+    except sqlite3.OperationalError:
+        marketplace_maker_sats = 0
+    # Marketplace calls are collected gross in payments/prepaid_charges; the maker share is a
+    # liability, so only the platform fee counts as realized revenue.
+    realized_sats = single_sats + charge_sats - marketplace_maker_sats
+    realized_eur = single_eur + charge_eur - sats_to_eur(marketplace_maker_sats, rate)
     return {
         "collected_cash_sats": collected_sats,
         "collected_cash_eur": round(collected_eur, 4),
@@ -143,4 +161,5 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
         "deferred_revenue_eur": round(sats_to_eur(deferred_sats, rate), 4),
         "realized_revenue_sats": realized_sats,
         "realized_revenue_eur": round(realized_eur, 4),
+        "marketplace_maker_liability_sats": marketplace_maker_sats,
     }

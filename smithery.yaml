@@ -1,8 +1,6 @@
 # Smithery configuration file: https://smithery.ai/docs/build/project-config
-# Classic stdio startCommand format. Smithery and MCP directories read this file
-# from the repository root to index and start mcp_server.py.
-
-version: "1.1.8"
+# Classic stdio startCommand format. The published satsforge-mcp wheel is the primary command.
+version: "1.1.9"
 
 startCommand:
   type: stdio
@@ -23,18 +21,23 @@ startCommand:
         description: Cumulative maximum in sats that the client will pay automatically during one running MCP server session.
         default: 500
         minimum: 0
+      network:
+        type: string
+        description: Bitcoin network for BOLT-11 invoice validation (mainnet, testnet, regtest or signet).
+        default: mainnet
       nwcUrl:
         type: string
         description: Optional Nostr Wallet Connect (NIP-47) connection string for automatic Lightning payments. Leave empty for demo mode or manual payment.
     required: []
   commandFunction: |-
     (config) => ({
-      command: 'python',
-      args: ['mcp_server.py'],
+      command: 'uvx',
+      args: ['satsforge-mcp'],
       env: {
         L402_API_BASE_URL: config.apiBaseUrl || 'https://satsforge.tail55ceab.ts.net',
         L402_MCP_MAX_PRICE_SATS: String(config.maxPriceSats ?? 100),
         L402_MCP_MAX_SESSION_SATS: String(config.maxSessionSats ?? 500),
+        L402_MCP_NETWORK: config.network || 'mainnet',
         L402_MCP_NWC_URL: config.nwcUrl || ''
       }
     })
@@ -42,4 +45,5 @@ startCommand:
     apiBaseUrl: https://satsforge.tail55ceab.ts.net
     maxPriceSats: 100
     maxSessionSats: 500
+    network: mainnet
     nwcUrl: ""

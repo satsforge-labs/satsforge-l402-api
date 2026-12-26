@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import ssl
@@ -370,8 +371,18 @@ def hostname_matches(pattern: str, hostname: str) -> bool:
     return False
 
 
+def _parse_ip_literal(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    text = str(value).strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
 def analyze_certificate(der: bytes, hostname: str, now: datetime | None = None) -> dict[str, Any]:
-    """Parse a DER certificate and evaluate expiry and hostname matching."""
+    """Parse a DER certificate and evaluate expiry and strict RFC SAN hostname matching."""
     try:
         certificate = x509.load_der_x509_certificate(der)
     except Exception as exc:
@@ -383,11 +394,17 @@ def analyze_certificate(der: bytes, hostname: str, now: datetime | None = None) 
     issuer_dn = _name_to_dict(certificate.issuer)
     subject_dn = _name_to_dict(certificate.subject)
 
+    san_present = False
+    dns_names: list[str] = []
+    ip_names: list[str] = []
     try:
         san_extension = certificate.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+        san_present = True
         dns_names = [str(name) for name in san_extension.value.get_values_for_type(x509.DNSName)]
+        ip_names = [str(address) for address in san_extension.value.get_values_for_type(x509.IPAddress)]
     except x509.ExtensionNotFound:
         dns_names = []
+        ip_names = []
 
     not_before = getattr(certificate, "not_valid_before_utc", None)
     if not_before is None:  # pragma: no cover - older cryptography
@@ -396,11 +413,17 @@ def analyze_certificate(der: bytes, hostname: str, now: datetime | None = None) 
     if not_after is None:  # pragma: no cover - older cryptography
         not_after = certificate.not_valid_after.replace(tzinfo=timezone.utc)
 
-    if dns_names:
-        matches_hostname = any(hostname_matches(name, hostname) for name in dns_names)
+    # RFC 6125 / RFC 9525: SAN is authoritative. Never fall back to the Common Name,
+    # not even when the SAN extension is present but contains only IP addresses.
+    target_ip = _parse_ip_literal(hostname)
+    if target_ip is not None:
+        matches_hostname = bool(san_present) and any(
+            _parse_ip_literal(candidate) == target_ip for candidate in ip_names
+        )
     else:
-        common_name = subject_dn.get("common_name")
-        matches_hostname = hostname_matches(common_name, hostname) if common_name else False
+        matches_hostname = bool(san_present) and any(
+            hostname_matches(name, hostname) for name in dns_names
+        )
 
     days_remaining = math.floor((not_after - moment).total_seconds() / 86400.0)
     expired = moment >= not_after
@@ -510,7 +533,9 @@ async def _open_unverified(
 
 async def _check_chain_trusted(ip: str, port: int, server_hostname: str, timeout: float) -> tuple[bool, str | None]:
     context = ssl.create_default_context(cafile=certifi.where())
-    context.check_hostname = False  # hostname matching is checked separately from the leaf certificate
+    # Strict TLS hostname verification: Python enforces DNS SAN for names and IP SAN
+    # for IP literals, and never falls back to the Common Name.
+    context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:

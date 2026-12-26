@@ -256,10 +256,13 @@ def test_page_csp_hashes_match_inline_scripts_and_api_csp_is_locked_down(tmp_pat
             assert page.status_code == 200, path
             csp = page.headers["content-security-policy"]
             assert csp.startswith("default-src 'none'")
-            scripts = re.findall(r"<script>(.*?)</script>", page.text, re.DOTALL)
-            assert len(scripts) == 1, path
-            digest = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
-            assert f"script-src 'sha256-{digest}'" in csp, path
+            plain_scripts = re.findall(r"<script>(.*?)</script>", page.text, re.DOTALL)
+            assert len(plain_scripts) == 1, path
+            all_blocks = re.findall(r"<script[^>]*>(.*?)</script>", page.text, re.DOTALL | re.IGNORECASE)
+            assert len(all_blocks) == (7 if path == "/topup" else 6), path
+            for block in all_blocks:
+                digest = base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii")
+                assert f"'sha256-{digest}'" in csp, path
             assert "unsafe-inline" not in csp.split("script-src ", 1)[1].split(";", 1)[0]
             assert "<iframe" not in page.text and "onerror=" not in page.text and "onclick=" not in page.text
 

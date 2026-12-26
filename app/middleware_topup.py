@@ -10,10 +10,13 @@ from .a2a import (
     A2AEndpointBridge,
     A2ARequestError,
     A2AResponseBridge,
+    FREE_TOOL_SPECS,
+    TOOL_SPECS,
     parse_a2a_request,
     send_jsonrpc_response,
 )
 from .catalog import PREPAID_BALANCE_PATH, PREPAID_BALANCE_SPEC, TOPUP_PATH, TOPUP_SPEC
+from .config import APP_VERSION
 from .errors import LightningError, StateStoreError
 from .http_guards import _send_json, encode_json_response
 from .middleware_helpers import (
@@ -50,6 +53,20 @@ class TopupMixin:
             )
             return
         settings = self._service.settings
+        if a2a_request.handshake is not None or a2a_request.spec is None:
+            scope["l402_auth"] = "a2a_handshake"
+            scope["l402_context"] = f"a2a_handshake:{a2a_request.handshake}"
+            result = self._a2a_handshake_result(str(a2a_request.handshake), settings)
+            await send_jsonrpc_response(
+                scope,
+                receive,
+                send,
+                200,
+                {"jsonrpc": "2.0", "id": a2a_request.request_id, "result": result},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        spec = a2a_request.spec
         bridge = A2AResponseBridge(send, request=a2a_request, settings=settings)
         endpoint_bridge = A2AEndpointBridge(self.app, request=a2a_request, settings=settings)
         # Route the canonical tool body through the same paid endpoint, free tier,
@@ -57,10 +74,12 @@ class TopupMixin:
         # The inner scope keeps the outer request path intact for logs and errors.
         inner_scope = dict(scope)
         inner_scope["a2a_original_path"] = path
-        if a2a_request.spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool:
-            # Free read-only balance check: no free-tier slot, no billing wrapper.
-            inner_scope["path"] = PREPAID_BALANCE_PATH
-            inner_scope["raw_path"] = PREPAID_BALANCE_PATH.encode("ascii")
+        if spec.kind == "free":
+            # Free tools (balance, fix contribution, vault access, escrow) skip the
+            # paid wrapper entirely and return their JSON through the A2A bridge.
+            inner_path = PREPAID_BALANCE_PATH if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool else spec.path
+            inner_scope["path"] = inner_path
+            inner_scope["raw_path"] = inner_path.encode("ascii")
             chosen = a2a_request.authorization
             if chosen:
                 headers = [
@@ -70,24 +89,57 @@ class TopupMixin:
                 ]
                 headers.append((b"authorization", chosen.encode("latin-1")))
                 inner_scope["headers"] = headers
+            replay = b"{}" if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool else a2a_request.arguments_body
             try:
-                await self.app(inner_scope, _replay_body(b"{}"), bridge)
+                await self.app(inner_scope, _replay_body(replay), bridge)
             finally:
                 for key in ("l402_auth", "l402_context"):
                     if key in inner_scope:
                         scope[key] = inner_scope[key]
             return
-        inner_scope["path"] = a2a_request.spec.path
-        inner_scope["raw_path"] = a2a_request.spec.path.encode("ascii")
+        inner_scope["path"] = spec.path
+        inner_scope["raw_path"] = spec.path.encode("ascii")
         inner_scope["a2a_endpoint_bridge"] = endpoint_bridge
         try:
             await self._handle_paid(
-                inner_scope, _replay_body(a2a_request.arguments_body), bridge, a2a_request.spec
+                inner_scope, _replay_body(a2a_request.arguments_body), bridge, spec
             )
         finally:
             for key in ("l402_auth", "l402_context"):
                 if key in inner_scope:
                     scope[key] = inner_scope[key]
+
+    @staticmethod
+    def _a2a_handshake_result(method: str, settings: Any) -> dict[str, Any]:
+        if method in ("agent/getCard", "agent/getExtendedCard"):
+            from .discovery import build_agent_card
+
+            return build_agent_card(settings)
+        if method == "initialize":
+            return {
+                "protocolVersion": "0.3.0",
+                "serverInfo": {"name": "satsforge-l402-api", "version": APP_VERSION},
+                "capabilities": {"tools": {"listChanged": False}},
+            }
+        tools: list[dict[str, Any]] = []
+        paid_specs = [*TOOL_SPECS.values()]
+        free_specs = [
+            spec for name, spec in FREE_TOOL_SPECS.items() if name != PREPAID_BALANCE_SPEC.mcp_tool
+        ]
+        for spec in (*paid_specs, PREPAID_BALANCE_SPEC, *free_specs):
+            tools.append(
+                {
+                    "name": spec.mcp_tool,
+                    "title": spec.name,
+                    "description": spec.summary,
+                    "price_sats": spec.price_sats,
+                    "endpoint": spec.path,
+                    "method": spec.method,
+                    "inputSchema": spec.input_schema,
+                    "free": spec.kind == "free" or spec.price_sats == 0,
+                }
+            )
+        return {"tools": tools}
 
     # ------------------------------------------------------------------
     # Prepaid top-up: POST /v1/topup

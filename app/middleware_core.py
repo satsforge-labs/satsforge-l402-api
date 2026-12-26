@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import secrets
 from pymacaroons import Macaroon
 from starlette.datastructures import Headers
 from .a2a import A2A_PATHS
@@ -16,6 +17,13 @@ from .errors import LightningError, StateStoreError
 from .http_guards import _send_json, get_client_ip
 from .l402 import PaymentChallenge, build_www_authenticate
 from .lightning import FallbackLightningBackend
+from .marketplace import (
+    MARKETPLACE_CALL_PREFIX,
+    MARKETPLACE_REGISTER_PATH,
+    MARKETPLACE_REGISTER_SPEC,
+    MARKETPLACE_SLUG_RE,
+    marketplace_call_spec,
+)
 from .middleware_helpers import (
     _registrable_domain,
     _service_unavailable,
@@ -136,7 +144,7 @@ class CoreMixin:
             headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
         )
 
-    async def _check_paid_cost_guards(
+    async def _reserve_paid_cost_guards(
         self,
         scope: dict[str, Any],
         receive: Any,
@@ -145,21 +153,22 @@ class CoreMixin:
         body: bytes,
         *,
         token_id: str | None,
-        consume: bool,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
+        """Atomically reserve paid quota before a paid call or invoice precheck."""
         settings = self._service.settings
         domain = _registrable_domain(_target_domain(spec, body))
         is_search = spec.path == "/v1/web-search"
+        reservation_id = secrets.token_hex(16)
         try:
             result = await asyncio.to_thread(
-                self._store.check_paid_guards,
+                self._store.reserve_paid_quota,
+                reservation_id=reservation_id,
                 token_id=token_id,
                 target_domain=domain,
                 domain_limit=settings.paid_per_domain_hourly_limit,
                 domain_global_limit=settings.paid_domain_global_hourly_limit,
                 search_cap=settings.paid_web_search_daily_cap,
                 is_search=is_search,
-                consume=consume,
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", spec.path, exc)
@@ -170,7 +179,7 @@ class CoreMixin:
                 "state_store_unavailable",
                 "The rate-limit state could not be updated. Try again shortly.",
             )
-            return False
+            return False, None
         if not result.allowed:
             await self._send_paid_guard_rejection(
                 scope,
@@ -179,8 +188,8 @@ class CoreMixin:
                 str(result.error or "paid_domain_rate_limited"),
                 result.retry_after,
             )
-            return False
-        return True
+            return False, None
+        return True, result.reservation_id or reservation_id
 
     async def _enforce_paid_cost_guards(
         self,
@@ -192,29 +201,29 @@ class CoreMixin:
         *,
         token_id: str | None = None,
     ) -> bool:
-        """Check paid domain and search caps without consuming before an invoice or paid call."""
-        return await self._check_paid_cost_guards(
-            scope, receive, send, spec, body, token_id=token_id, consume=False
+        """Atomic pending-reservation precheck for paths that issue a new challenge."""
+        allowed, reservation_id = await self._reserve_paid_cost_guards(
+            scope, receive, send, spec, body, token_id=token_id
         )
+        if allowed and reservation_id:
+            await self._release_paid_quota_safely(reservation_id)
+        return allowed
 
-    async def _record_paid_usage_safely(
-        self, spec: EndpointSpec, body: bytes, *, token_id: str | None
-    ) -> None:
-        """Record successful 2xx usage against paid domain and daily search limits."""
-        settings = self._service.settings
-        domain = _registrable_domain(_target_domain(spec, body))
+    async def _release_paid_quota_safely(self, reservation_id: str | None) -> None:
+        if not reservation_id:
+            return
         try:
-            await asyncio.to_thread(
-                self._store.record_paid_usage,
-                token_id=token_id,
-                target_domain=domain,
-                domain_limit=settings.paid_per_domain_hourly_limit,
-                domain_global_limit=settings.paid_domain_global_hourly_limit,
-                search_cap=settings.paid_web_search_daily_cap,
-                is_search=spec.path == "/v1/web-search",
-            )
+            await asyncio.to_thread(self._store.release_paid_quota, reservation_id)
         except StateStoreError as exc:
-            logger.warning("Could not record paid usage for %s: %s", spec.path, exc)
+            logger.warning("Could not release the paid quota reservation: %s", exc)
+
+    async def _rollback_paid_quota_safely(self, reservation_id: str | None) -> None:
+        if not reservation_id:
+            return
+        try:
+            await asyncio.to_thread(self._store.rollback_paid_quota, reservation_id)
+        except StateStoreError as exc:
+            logger.error("Could not roll back the paid quota reservation: %s", exc)
 
     async def _reject_demo_token_in_live(
         self, scope: dict[str, Any], receive: Any, send: Any, payment_id: str
@@ -567,7 +576,9 @@ class CoreMixin:
             "WWW-Authenticate": build_www_authenticate(challenge),
             "Cache-Control": "no-store",
             "X-L402-Price-Sats": str(challenge.price_sats),
+            "X-L402-Pricing-Sats": str(challenge.price_sats),
             "X-L402-Topup-Url": f"{settings.public_base_url}{TOPUP_PATH}",
+            "X-L402-App-Url": f"{settings.public_base_url}/app",
         }
         headers.update(headers_idempotent)
         if extra_headers:
@@ -597,6 +608,26 @@ class CoreMixin:
         if method == TOPUP_SPEC.method and path == TOPUP_SPEC.path:
             await self._handle_topup(scope, receive, send)
             return
+        if method == "POST" and path == MARKETPLACE_REGISTER_PATH:
+            await self._handle_paid(scope, receive, send, MARKETPLACE_REGISTER_SPEC)
+            return
+        if method == "POST" and path.startswith(MARKETPLACE_CALL_PREFIX + "/"):
+            slug = path[len(MARKETPLACE_CALL_PREFIX) + 1 :]
+            if MARKETPLACE_SLUG_RE.fullmatch(slug):
+                try:
+                    tool = await asyncio.to_thread(self._store.marketplace_get_tool, slug)
+                except StateStoreError:
+                    await self._send_unavailable(
+                        scope,
+                        receive,
+                        send,
+                        "state_store_unavailable",
+                        "The marketplace state could not be read. Try again shortly.",
+                    )
+                    return
+                if tool is not None:
+                    await self._handle_paid(scope, receive, send, marketplace_call_spec(tool))
+                    return
         spec = ENDPOINTS_BY_PATH.get(path)
         if spec is None or method != spec.method:
             await self.app(scope, receive, send)

@@ -372,6 +372,7 @@ def test_topup_status_bucket_is_per_network_and_payment_hash() -> None:
 
             return PaymentStatus(paid=True)
 
+    from app.http_guards import hash_client_identifier
     from app.topup_status import TOPUP_STATUS_RATE_LIMIT, TopupStatusService
 
     store = Store()
@@ -379,12 +380,14 @@ def test_topup_status_bucket_is_per_network_and_payment_hash() -> None:
     asyncio.run(service.check("aa" * 32, "198.51.100.1"))
     asyncio.run(service.check("bb" * 32, "198.51.100.1"))
     asyncio.run(service.check("aa" * 32, "203.0.113.1"))
+    first_ip_key = f"topup_status:ip:{hash_client_identifier('198.51.100.1')}"
+    third_ip_key = f"topup_status:ip:{hash_client_identifier('203.0.113.1')}"
     assert [key for key, _limit, _window in store.keys] == [
-        "topup_status:ip:198.51.100.1",
+        first_ip_key,
         f"topup_status:198.51.100.0/24:{'aa' * 32}",
-        "topup_status:ip:198.51.100.1",
+        first_ip_key,
         f"topup_status:198.51.100.0/24:{'bb' * 32}",
-        "topup_status:ip:203.0.113.1",
+        third_ip_key,
         f"topup_status:203.0.113.0/24:{'aa' * 32}",
     ]
     assert [limit for _key, limit, _window in store.keys] == [30, 15, 30, 15, 30, 15]

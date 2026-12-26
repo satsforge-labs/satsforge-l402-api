@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 BACKUP_GLOB = "*.sqlite3"
 MANIFEST_SUFFIX = ".sha256"
+_BACKUP_STAMP_RE = re.compile(r"(\d{8}T\d{6}_\d{6}Z)")
 DRILL_TABLES = ("ledger_events", "payments", "prepaid_charges", "challenges", "tokens", "prepaid_macaroons")
 
 
@@ -66,13 +68,19 @@ def verify_backup_manifest(backup_path: Path) -> tuple[bool, str | None]:
     return True, None
 
 
+def backup_sort_key(path: Path) -> tuple[str, str]:
+    """Order backups by the UTC timestamp in the filename, never by mutable mtime."""
+    match = _BACKUP_STAMP_RE.search(path.name)
+    return (match.group(1) if match else "", path.name)
+
+
 def latest_backup(backups_dir: Path) -> Path | None:
     if not backups_dir.is_dir():
         return None
     candidates = [path for path in backups_dir.glob(BACKUP_GLOB) if path.is_file()]
     if not candidates:
         return None
-    return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
+    return max(candidates, key=backup_sort_key)
 
 
 def _table_counts(conn: sqlite3.Connection) -> dict[str, int]:

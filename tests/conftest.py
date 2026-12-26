@@ -15,7 +15,7 @@ from app.config import Settings
 
 
 @pytest.fixture(autouse=True)
-def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep every test independent from a local .env or shell configuration."""
     for field_name in Settings.model_fields:
         monkeypatch.delenv(field_name.upper(), raising=False)
@@ -25,5 +25,14 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "L402_MCP_MAX_PRICE_SATS",
         "L402_MCP_MAX_SESSION_SATS",
         "L402_MCP_DEMO_PREIMAGE",
+        "L402_PREPAID_TOKEN",
+        "L402_MACAROON",
+        "L402_MCP_AUTHORIZATION",
+        "L402_MCP_NETWORK",
+        "L402_MCP_STATE_FILE",
+        "L402_MCP_RESET_BLOCK",
+        "NOSTR_DVM_NSEC",
+        "NOSTR_DVM_RELAYS",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("L402_MCP_STATE_FILE", str(tmp_path / "mcp_session.json"))

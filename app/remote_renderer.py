@@ -8,6 +8,8 @@ network with a shared header token, HMAC replay headers and least-busy replica s
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import ipaddress
 import json
 import logging
@@ -20,15 +22,18 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .catalog import RENDERER_RENDER_PATH, RENDERER_TOKEN_HEADER
+from .bounded_json import MAX_JSON_DEPTH, BoundedJSONError, loads_bounded
+from .catalog import RENDERER_RENDER_PATH, RENDERER_SCREENSHOT_PATH, RENDERER_TOKEN_HEADER
 from .config import Settings
 from .errors import (
     AppError,
     ContentExtractionError,
     FetchError,
     InvalidURLError,
+    PageTooTallError,
     RenderBusyError,
     RenderError,
+    RenderOutputLimitError,
     RenderUnavailableError,
     SSRFBlockedError,
     TooManyRedirectsError,
@@ -36,7 +41,14 @@ from .errors import (
     UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
-from .renderer import RenderedPage, _RENDER_HARD_GRACE_SECONDS
+from .renderer import (
+    SCREENSHOT_MAX_BYTES,
+    SCREENSHOT_MAX_HEIGHT_PX,
+    SCREENSHOT_TIMEOUT_SECONDS,
+    RenderedPage,
+    ScreenshotResult,
+    _RENDER_HARD_GRACE_SECONDS,
+)
 from .renderer_auth import (
     HEADER_NONCE,
     HEADER_SIGNATURE,
@@ -59,11 +71,15 @@ _ERROR_TYPES: dict[str, type[AppError]] = {
     "upstream_fetch_failed": FetchError,
     "unsupported_content_type": UnsupportedContentTypeError,
     "no_extractable_content": ContentExtractionError,
+    "page_too_tall": PageTooTallError,
+    "render_output_limit": RenderOutputLimitError,
 }
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_SECONDS = 30.0
 ENDPOINT_CACHE_SECONDS = 15.0
 MAX_RENDERER_REPLICAS = 8
+RENDERER_JSON_OVERHEAD_BYTES = 65_536
+RENDERER_JSON_PARSE_LIMIT_BYTES = 16_000_000
 
 
 class RemoteRenderer:
@@ -237,6 +253,15 @@ class RemoteRenderer:
         self._last_endpoints = list(endpoints)
         return endpoints
 
+    def _response_byte_limit(self, path: str) -> int:
+        """Return the maximum sidecar response size for one endpoint call."""
+        if path == RENDERER_SCREENSHOT_PATH:
+            base64_limit = (SCREENSHOT_MAX_BYTES * 4) // 3 + 16
+            return base64_limit + RENDERER_JSON_OVERHEAD_BYTES
+        html_limit = int(self._settings.render_max_html_bytes)
+        # JSON escaping can double quotes/backslashes; leave a small envelope margin.
+        return html_limit * 2 + RENDERER_JSON_OVERHEAD_BYTES
+
     async def _post_once(
         self,
         client: httpx.AsyncClient,
@@ -244,6 +269,8 @@ class RemoteRenderer:
         body: bytes,
         token: str,
         timeout_seconds: float,
+        *,
+        path: str = RENDERER_RENDER_PATH,
     ) -> httpx.Response:
         timestamp = str(int(time.time()))
         nonce = secrets.token_hex(16)
@@ -255,12 +282,43 @@ class RemoteRenderer:
             HEADER_NONCE: nonce,
             HEADER_SIGNATURE: signature,
         }
-        return await client.post(
-            f"{endpoint}{RENDERER_RENDER_PATH}",
-            content=body,
-            headers=headers,
-            timeout=httpx.Timeout(timeout_seconds, connect=min(3.0, timeout_seconds)),
-        )
+        url = f"{endpoint}{path}"
+        max_bytes = self._response_byte_limit(path)
+        timeout = httpx.Timeout(timeout_seconds, connect=min(3.0, timeout_seconds))
+        async with client.stream(
+            "POST", url, content=body, headers=headers, timeout=timeout
+        ) as streamed:
+            status_code = streamed.status_code
+            response_headers = list(streamed.headers.items())
+            declared_raw = streamed.headers.get("content-length")
+            if declared_raw is not None:
+                try:
+                    declared = int(declared_raw.strip())
+                except ValueError:
+                    declared = None
+                if declared is not None and declared > max_bytes:
+                    raise UpstreamTooLargeError(
+                        f"The render service response exceeds the {max_bytes} byte limit."
+                    )
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in streamed.aiter_bytes():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UpstreamTooLargeError(
+                        f"The render service response exceeds the {max_bytes} byte limit."
+                    )
+                chunks.append(chunk)
+            content = b"".join(chunks)
+            request = httpx.Request("POST", url)
+            return httpx.Response(
+                status_code=status_code,
+                headers=response_headers,
+                content=content,
+                request=request,
+            )
 
     async def render(
         self,
@@ -360,10 +418,160 @@ class RemoteRenderer:
             ) from last_transport_error
         raise RenderUnavailableError("The rendering engine is not available. Try again shortly.")
 
+    async def screenshot(self, url: str, fmt: str = "png", full_page: bool = False) -> ScreenshotResult:
+        """Capture a PNG or PDF through the isolated sidecar with failover and hard limits."""
+        if fmt not in ("png", "pdf"):
+            raise InvalidURLError("format must be png or pdf.")
+        base = self._settings.renderer_url.strip().rstrip("/")
+        token = self._settings.renderer_internal_token.get_secret_value()
+        if not base or not token:
+            raise RenderUnavailableError("The render service is not configured.")
+        now = self._clock()
+        if now < self._circuit_open_until:
+            retry_after = max(1, int(round(self._circuit_open_until - now)))
+            raise RenderUnavailableError(
+                "The rendering engine is temporarily unavailable. Try again shortly.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        upgraded = upgrade_render_url(url)
+        payload = {"url": upgraded, "format": fmt, "full_page": bool(full_page)}
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        timeout_seconds = (
+            SCREENSHOT_TIMEOUT_SECONDS
+            + min(2.0, max(0.1, float(self._settings.render_queue_timeout_seconds)))
+            + _RENDER_HARD_GRACE_SECONDS
+            + 4.0
+        )
+        client = await self._get_client(timeout_seconds)
+        endpoints = await self.resolve_endpoints(base)
+        ordered = sorted(enumerate(endpoints), key=lambda item: (self._active.get(item[1], 0), item[0]))
+        ordered_endpoints = [endpoint for _, endpoint in ordered]
+        transport_failures = 0
+        timed_out = False
+        busy_seen = 0
+        last_transport_error: Exception | None = None
+        for index, endpoint in enumerate(ordered_endpoints):
+            self._active[endpoint] = self._active.get(endpoint, 0) + 1
+            try:
+                response = await self._post_once(
+                    client,
+                    endpoint,
+                    body,
+                    token,
+                    timeout_seconds,
+                    path=RENDERER_SCREENSHOT_PATH,
+                )
+            except httpx.TimeoutException as exc:
+                timed_out = True
+                last_transport_error = exc
+                continue
+            except httpx.HTTPError as exc:
+                transport_failures += 1
+                last_transport_error = exc
+                if index + 1 < len(ordered_endpoints):
+                    self._failover_count += 1
+                continue
+            finally:
+                remaining = self._active.get(endpoint, 1) - 1
+                if remaining <= 0:
+                    self._active.pop(endpoint, None)
+                else:
+                    self._active[endpoint] = remaining
+            if response.status_code == 200:
+                self._record_success()
+                return self._parse_screenshot_success(response)
+            code, message, details = self._remote_error_parts(response)
+            if code == "render_busy":
+                busy_seen += 1
+                self._emit_busy()
+                if index + 1 < len(ordered_endpoints):
+                    self._failover_count += 1
+                continue
+            if code == "render_unavailable" or (not code and response.status_code == 503):
+                transport_failures += 1
+                if index + 1 < len(ordered_endpoints):
+                    self._failover_count += 1
+                continue
+            self._record_success()
+            self._raise_remote_error(response, code, message, details)
+        if busy_seen:
+            raise RenderBusyError()
+        if timed_out and transport_failures == 0 and last_transport_error is not None:
+            self._record_failure()
+            raise UpstreamTimeoutError("The page did not finish rendering in time.") from last_transport_error
+        if transport_failures:
+            self._record_failure()
+            raise RenderUnavailableError(
+                "The rendering engine is not available. Try again shortly."
+            ) from last_transport_error
+        raise RenderUnavailableError("The rendering engine is not available. Try again shortly.")
+
+    def _parse_screenshot_success(self, response: httpx.Response) -> ScreenshotResult:
+        try:
+            data = loads_bounded(
+                response.content,
+                max_bytes=RENDERER_JSON_PARSE_LIMIT_BYTES,
+                max_depth=MAX_JSON_DEPTH,
+            )
+        except (BoundedJSONError, ValueError, json.JSONDecodeError) as exc:
+            raise RenderError("The render service returned an invalid response.") from exc
+        if not isinstance(data, dict):
+            raise RenderError("The render service returned an invalid response.")
+        requested_url = data.get("requested_url")
+        final_url = data.get("url")
+        status_code = data.get("status_code")
+        fmt = data.get("format")
+        full_page = data.get("full_page")
+        height_px = data.get("height_px")
+        render_time_ms = data.get("render_time_ms", 0)
+        content_b64 = data.get("content_base64")
+        if (
+            not isinstance(requested_url, str)
+            or not isinstance(final_url, str)
+            or not isinstance(fmt, str)
+            or fmt not in ("png", "pdf")
+            or not isinstance(full_page, bool)
+            or isinstance(status_code, bool)
+            or not isinstance(status_code, int)
+            or isinstance(height_px, bool)
+            or not isinstance(height_px, int)
+            or height_px < 1
+            or height_px > SCREENSHOT_MAX_HEIGHT_PX
+            or isinstance(render_time_ms, bool)
+            or not isinstance(render_time_ms, (int, float))
+            or not isinstance(content_b64, str)
+            or len(content_b64) > (SCREENSHOT_MAX_BYTES * 4) // 3 + 16
+        ):
+            raise RenderError("The render service returned an invalid response.")
+        try:
+            content = base64.b64decode(content_b64.encode("ascii"), validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError) as exc:
+            raise RenderError("The render service returned invalid screenshot data.") from exc
+        if len(content) > SCREENSHOT_MAX_BYTES:
+            raise RenderOutputLimitError(
+                f"The rendered output exceeds the {SCREENSHOT_MAX_BYTES} byte limit."
+            )
+        if not content:
+            raise RenderError("The render service returned no screenshot data.")
+        return ScreenshotResult(
+            requested_url=requested_url,
+            url=final_url,
+            status_code=int(status_code),
+            format=fmt,
+            full_page=full_page,
+            height_px=int(height_px),
+            render_time_ms=int(render_time_ms),
+            content=content,
+        )
+
     def _parse_success(self, response: httpx.Response) -> RenderedPage:
         try:
-            data = response.json()
-        except (ValueError, json.JSONDecodeError) as exc:
+            data = loads_bounded(
+                response.content,
+                max_bytes=RENDERER_JSON_PARSE_LIMIT_BYTES,
+                max_depth=MAX_JSON_DEPTH,
+            )
+        except (BoundedJSONError, ValueError, json.JSONDecodeError) as exc:
             raise RenderError("The render service returned an invalid response.") from exc
         if not isinstance(data, dict):
             raise RenderError("The render service returned an invalid response.")
@@ -400,8 +608,12 @@ class RemoteRenderer:
     @staticmethod
     def _remote_error_parts(response: httpx.Response) -> tuple[str, str, dict[str, Any] | None]:
         try:
-            data = response.json()
-        except (ValueError, json.JSONDecodeError):
+            data = loads_bounded(
+                response.content,
+                max_bytes=RENDERER_JSON_PARSE_LIMIT_BYTES,
+                max_depth=MAX_JSON_DEPTH,
+            )
+        except (BoundedJSONError, ValueError, json.JSONDecodeError):
             data = {}
         if not isinstance(data, dict):
             data = {}

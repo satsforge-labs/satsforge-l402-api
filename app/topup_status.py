@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .http_guards import normalize_network_ip, normalize_reuse_ip
+from .http_guards import hash_client_identifier, normalize_network_ip, normalize_reuse_ip
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ class TopupStatusService:
         exact_ip = normalize_reuse_ip(client_ip or "") or (client_ip or "unknown")
         normalized_hash = (payment_hash or "").strip().lower()
         await self._consume_rate_limit(
-            f"topup_status:ip:{exact_ip}", TOPUP_STATUS_IP_RATE_LIMIT
+            f"topup_status:ip:{hash_client_identifier(exact_ip)}", TOPUP_STATUS_IP_RATE_LIMIT
         )
 
         try:

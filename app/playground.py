@@ -17,6 +17,8 @@ from .config import Settings
 from .page_security import script_sha256
 from .page_theme import BASE_THEME_CSS
 from .pages import _site_footer, _site_topbar
+from .seo import SEO_CSS, TOOL_PAGES, TOOL_SLUGS, breadcrumb_html, seo_head_html
+from .walkthrough import WALKTHROUGH_CSS, walkthrough_markup, walkthrough_script
 
 _PLAYGROUND_ENDPOINTS = (
     ("/v1/extract-metadata", "Public URL", "https://example.com"),
@@ -459,12 +461,12 @@ def build_playground_page(settings: Settings) -> str:
     if free_calls > 0:
         hero_intro = (
             f"{free_calls} free light calls every {free_hours}h (no signup), then "
-            "5–35 sats per successful call (~$0.004–$0.03), with zero accounts, zero API keys, "
+            "5–50 sats per successful call, with zero accounts, zero API keys, "
             "zero credit cards and zero monthly subscriptions."
         )
     else:
         hero_intro = (
-            "Paid calls cost 5 or 15 sats per successful call (~$0.004–$0.03), with zero accounts, "
+            "Paid calls cost 5 to 50 sats per successful call, with zero accounts, "
             "zero API keys, zero credit cards and zero monthly subscriptions."
         )
     safe_free_copy = html.escape(free_copy, quote=True)
@@ -483,31 +485,55 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__FREE_CALLS__", str(free_calls))
         .replace("__ENDPOINTS__", _js_literal(_endpoint_config()))
     )
+    script = script + "\n" + walkthrough_script()
+    walkthrough_html = walkthrough_markup()
+    playground_seo_head = seo_head_html(settings, "/playground")
+    tool_links_html = "".join(
+        f'<li><a href="{base}/tools/{slug}">{html.escape(TOOL_PAGES[slug]["h1"], quote=True)}</a></li>'
+        for slug in TOOL_SLUGS
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Live API playground - SatsForge L402 Web Tools</title>
-<style>{_PLAYGROUND_CSS}</style>
+{playground_seo_head}
+<style>{_PLAYGROUND_CSS}{WALKTHROUGH_CSS}{SEO_CSS}</style>
 </head>
 <body>
 <main>
   {_site_topbar(settings, active="playground")}
+  {breadcrumb_html(settings, "/playground")}
   <header class="hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • BROWSER PLAYGROUND • NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
     <p class="muted small">{safe_free_copy}</p>
+    <div class="cta-row" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px">
+      <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
+      <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
+    </div>
   </header>
+  {walkthrough_html}
+  <section class="card mbo-card" style="border-color:var(--amber-line)">
+    <p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>
+    <h2>Zo test je een tool</h2>
+    <ol class="steps">
+      <li>Kies hieronder een van de twee lichte tools: <strong>Extract Metadata (5 sats)</strong> of <strong>DNS &amp; SSL Audit (15 sats)</strong>.</li>
+      <li>Vul een publieke URL of een domein in.</li>
+      <li>Klik op <strong>Run live test</strong>. Je ziet direct het JSON-antwoord.</li>
+      <li>Krijg je HTTP 402? Dan zie je een Lightning-invoice. Betaal of koop 100 of 500 sats prepaid.</li>
+      <li>Wil je de sterkste tools (Security Report, Site Audit, Screenshot/PDF, Reader, PDF naar Markdown, Webhook Box)? Open de <a href="{base}/app">1-klik Web App</a>.</li>
+    </ol>
+  </section>
   <section class="card">
     <div class="section-head">
       <div>
         <p class="eyebrow">Step 1</p>
         <h2>Pick an endpoint</h2>
       </div>
-      <span class="value-chip">5–35 sats per successful call</span>
+      <span class="value-chip">5–50 sats per successful call</span>
     </div>
     <div class="endpoints" id="endpoints">
       <button type="button" class="endpoint-btn active" data-endpoint="/v1/extract-metadata" aria-pressed="true">{html.escape(metadata.name, quote=True)} &middot; {metadata.price_sats} sats ({trial_label})</button>
@@ -567,6 +593,11 @@ def build_playground_page(settings: Settings) -> str:
     <h3>MCP configuration (uvx)</h3>
     <p class="muted">Pinned server command: <code>{mcp_command}</code>. Set <code>L402_API_BASE_URL</code> and <code>L402_MCP_AUTHORIZATION</code> for paid calls, or <code>L402_MCP_NWC_URL</code> for automatic Lightning payments.</p>
     <pre id="pg-mcp"></pre>
+  </section>
+  <section class="card" id="tool-pages">
+    <h2>Tool landing pages</h2>
+    <p class="muted">Deep dives with examples and FAQs for the most requested web tools.</p>
+    <ul>{tool_links_html}</ul>
   </section>
   <section class="card support-card">
     <h2>Support &amp; fair billing</h2>

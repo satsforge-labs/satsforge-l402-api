@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from .accounting import compute_accounting, goal_progress
-from .drill import manifest_path, write_backup_manifest
+from .drill import backup_sort_key, manifest_path, write_backup_manifest
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, sats_to_eur
 from .http_guards import (
@@ -561,6 +561,14 @@ class CoreMixin:
                             f"INSERT OR IGNORE INTO {table}({column_list}) VALUES({placeholders})",
                             [tuple(row[column] for column in columns) for row in source_rows],
                         )
+                rate_columns = {
+                    str(row["name"])
+                    for row in eph.execute("PRAGMA table_info(rate_limits)").fetchall()
+                }
+                if "source" not in rate_columns:
+                    eph.execute(
+                        "ALTER TABLE rate_limits ADD COLUMN source TEXT NOT NULL DEFAULT ''"
+                    )
                 for table in ("invalid_requests", "upstream_failures"):
                     eph_columns = {
                         str(row["name"])
@@ -649,6 +657,7 @@ class CoreMixin:
                                     )
                         for statement in _STATE_SCHEMA_STATEMENTS:
                             conn.execute(statement)
+                        self._seed_fix_registry_in_tx(conn, self._now())
                         self._select_existing_ledger_key(conn)
                         prepaid_columns = {
                             str(row["name"])
@@ -910,7 +919,7 @@ class CoreMixin:
     def _prune_backups(backups_dir: Path, *, keep: int) -> None:
         snapshots = sorted(
             (path for path in backups_dir.glob("*.sqlite3") if path.is_file()),
-            key=lambda path: (path.stat().st_mtime_ns, path.name),
+            key=backup_sort_key,
         )
         for stale in snapshots[:-keep]:
             for path in (stale, manifest_path(stale)):
@@ -1082,6 +1091,180 @@ class CoreMixin:
 
         self._run_ephemeral("record paid usage limits", op)
 
+    @staticmethod
+    def _paid_guard_checks(
+        *,
+        token_id: str | None,
+        target_domain: str,
+        domain_limit: int,
+        domain_global_limit: int,
+        search_cap: int,
+        is_search: bool,
+    ) -> list[tuple[str, int, float, str]]:
+        domain = (target_domain or "").strip().lower().rstrip(".")
+        token_key = (token_id or "").strip()
+        checks: list[tuple[str, int, float, str]] = []
+        if domain and token_key and int(domain_limit) > 0:
+            checks.append(
+                (
+                    f"paid:domain:token:{token_key}:{domain}",
+                    int(domain_limit),
+                    3600.0,
+                    "paid_domain_rate_limited",
+                )
+            )
+        if domain and int(domain_global_limit) > 0:
+            checks.append(
+                (
+                    f"paid:domain:global:{domain}",
+                    int(domain_global_limit),
+                    3600.0,
+                    "paid_domain_rate_limited",
+                )
+            )
+        if is_search and int(search_cap) > 0:
+            checks.append(
+                ("paid:web_search", int(search_cap), 86400.0, "paid_web_search_cap_reached")
+            )
+        return checks
+
+    def reserve_paid_quota(
+        self,
+        *,
+        reservation_id: str,
+        token_id: str | None,
+        target_domain: str = "",
+        domain_limit: int = 0,
+        domain_global_limit: int = 0,
+        search_cap: int = 0,
+        is_search: bool = False,
+        ttl_seconds: float = 900.0,
+    ) -> PaidGuardResult:
+        """Atomically reserve paid-call quota against counters and pending reservations.
+
+        Pending reservations count against the same windows as committed hits so two
+        concurrent requests cannot both pass the last slot. The reservation is committed
+        only after payment settlement succeeds and is released or rolled back otherwise.
+        """
+        checks = self._paid_guard_checks(
+            token_id=token_id,
+            target_domain=target_domain,
+            domain_limit=domain_limit,
+            domain_global_limit=domain_global_limit,
+            search_cap=search_cap,
+            is_search=is_search,
+        )
+        key_id = str(reservation_id or "").strip()
+        if not key_id:
+            raise StateStoreError("A paid quota reservation needs a reservation_id.")
+        ttl = max(1.0, float(ttl_seconds))
+
+        def op(conn: sqlite3.Connection) -> PaidGuardResult:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM paid_quota_reservations WHERE expires_at <= ?", (now,))
+                for key, limit, window, error in checks:
+                    rate_rows = conn.execute(
+                        "SELECT hit_at FROM rate_limits WHERE key = ? AND hit_at > ? "
+                        "ORDER BY hit_at ASC",
+                        (key, now - window),
+                    ).fetchall()
+                    pending_rows = conn.execute(
+                        "SELECT created_at FROM paid_quota_reservations "
+                        "WHERE key = ? AND created_at > ? AND expires_at > ? "
+                        "ORDER BY created_at ASC",
+                        (key, now - window, now),
+                    ).fetchall()
+                    hit_times = [float(row["hit_at"]) for row in rate_rows] + [
+                        float(row["created_at"]) for row in pending_rows
+                    ]
+                    if len(hit_times) >= limit:
+                        oldest = min(hit_times)
+                        retry = max(1, math.ceil(oldest + window - now))
+                        return PaidGuardResult(False, error, retry)
+                expires_at = now + ttl
+                # The sentinel row makes commit/rollback detect an expired or missing
+                # reservation even when all configured guard keys are disabled.
+                conn.execute(
+                    "INSERT INTO paid_quota_reservations"
+                    "(reservation_id, key, window_seconds, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (key_id, "", 0.0, now, expires_at),
+                )
+                for key, _limit, window, _error in checks:
+                    conn.execute(
+                        "INSERT INTO paid_quota_reservations"
+                        "(reservation_id, key, window_seconds, created_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, ?)",
+                        (key_id, key, float(window), now, expires_at),
+                    )
+                return PaidGuardResult(True, reservation_id=key_id)
+
+        return self._run_ephemeral("reserve paid usage limits", op)
+
+    def commit_paid_quota(self, reservation_id: str) -> None:
+        """Convert a pending paid quota reservation into committed counter hits."""
+        key_id = str(reservation_id or "").strip()
+
+        def op(conn: sqlite3.Connection) -> None:
+            now = self._now()
+            with self._write_transaction(conn):
+                rows = conn.execute(
+                    "SELECT key, window_seconds FROM paid_quota_reservations "
+                    "WHERE reservation_id = ?",
+                    (key_id,),
+                ).fetchall()
+                if not rows:
+                    raise StateStoreError(
+                        "The paid quota reservation is missing or expired."
+                    )
+                for row in rows:
+                    key = str(row["key"] or "")
+                    if not key:
+                        continue
+                    window = max(1.0, float(row["window_seconds"] or 0.0))
+                    conn.execute(
+                        "DELETE FROM rate_limits WHERE key = ? AND hit_at <= ?",
+                        (key, now - window),
+                    )
+                    conn.execute(
+                        "INSERT INTO rate_limits(key, hit_at, source) VALUES(?, ?, ?)",
+                        (key, now, key_id),
+                    )
+                conn.execute(
+                    "DELETE FROM paid_quota_reservations WHERE reservation_id = ?",
+                    (key_id,),
+                )
+
+        self._run_ephemeral("commit paid usage limits", op)
+
+    def rollback_paid_quota(self, reservation_id: str) -> None:
+        """Undo a committed reservation after a failed settlement (compensating rollback)."""
+        key_id = str(reservation_id or "").strip()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM rate_limits WHERE source = ?", (key_id,))
+                conn.execute(
+                    "DELETE FROM paid_quota_reservations WHERE reservation_id = ?",
+                    (key_id,),
+                )
+
+        self._run_ephemeral("rollback paid usage limits", op)
+
+    def release_paid_quota(self, reservation_id: str) -> None:
+        """Drop a pending reservation without recording a counter hit."""
+        key_id = str(reservation_id or "").strip()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM paid_quota_reservations WHERE reservation_id = ?",
+                    (key_id,),
+                )
+
+        self._run_ephemeral("release paid usage limits", op)
+
     def error_rate_cooldown(
         self, client_ip: str, *, limit: int, window_seconds: float
     ) -> int:
@@ -1128,8 +1311,11 @@ class CoreMixin:
 
     @staticmethod
     def _cooldown_exact_key(client_ip: str) -> str:
-        """Key normal cooldowns on the exact client: IPv4 /32 or IPv6 /64."""
-        return normalize_reuse_ip(client_ip) or str(client_ip)
+        """Key cooldowns on a hash of the exact client: IPv4 /32 or IPv6 /64."""
+        from .http_guards import hash_client_identifier
+
+        reuse = normalize_reuse_ip(client_ip) or str(client_ip)
+        return hash_client_identifier(reuse)
 
     @staticmethod
     def _cooldown_network_bucket(client_ip: str) -> str:

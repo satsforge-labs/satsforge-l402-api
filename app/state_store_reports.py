@@ -102,12 +102,20 @@ class ReportsMixin:
                 free_calls = sum_metric("free_call", _FUNNEL_ENDPOINTS)
                 challenges = sum_metric("challenge_402", _PAID_ENDPOINTS)
                 paid_calls = sum_metric("paid_call", _PAID_ENDPOINTS)
+                paid_by_endpoint = {endpoint: int(paid_calls.get(endpoint, 0)) for endpoint in _FUNNEL_ENDPOINTS}
+                calls_by_endpoint = {
+                    endpoint: int(free_calls.get(endpoint, 0)) + int(paid_by_endpoint.get(endpoint, 0))
+                    for endpoint in _FUNNEL_ENDPOINTS
+                }
                 return {
                     "free_calls": free_calls,
                     "challenges_402": challenges,
                     "topup_invoices_created": single_metric("topup_invoice"),
                     "topup_activations": single_metric("topup_activation"),
                     "paid_calls": paid_calls,
+                    "calls_by_endpoint": calls_by_endpoint,
+                    "challenges_by_endpoint": challenges,
+                    "paid_by_endpoint": paid_by_endpoint,
                     "revenue_sats": revenue_sats,
                     "revenue_eur": round(sats_to_eur(revenue_sats, rate), 4),
                     "revenue_sats_by_endpoint": revenue_map,
@@ -144,8 +152,12 @@ class ReportsMixin:
                 "deferred_revenue_eur": accounting["deferred_revenue_eur"],
                 "realized_revenue_sats": accounting["realized_revenue_sats"],
                 "realized_revenue_eur": accounting["realized_revenue_eur"],
+                "marketplace_maker_liability_sats": accounting.get("marketplace_maker_liability_sats", 0),
                 "distance_to_goal_eur": distance_to_goal,
                 "revenue_per_endpoint": revenue_per_endpoint,
+                "calls_by_endpoint": totals_block["calls_by_endpoint"],
+                "challenges_by_endpoint": totals_block["challenges_by_endpoint"],
+                "paid_by_endpoint": totals_block["paid_by_endpoint"],
                 "today": today_block,
                 "totals": totals_block,
                 "daily": daily,
@@ -347,6 +359,7 @@ class ReportsMixin:
                 "deferred_revenue_eur": accounting["deferred_revenue_eur"],
                 "realized_revenue_sats": accounting["realized_revenue_sats"],
                 "realized_revenue_eur": accounting["realized_revenue_eur"],
+                "marketplace_maker_liability_sats": accounting.get("marketplace_maker_liability_sats", 0),
                 "prepaid_macaroons": int(prepaid["macaroons"]),
                 "prepaid_outstanding_sats": outstanding_sats,
                 "prepaid_outstanding_eur": round(sats_to_eur(outstanding_sats, rate), 4),

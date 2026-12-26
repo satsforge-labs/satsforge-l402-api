@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir mcp==2.4.0 httpx==0.29.0 \
     && find /usr/local/lib/python3.14/site-packages -type d -name "__pycache__" -prune -exec rm -rf {} +
 
 COPY --chown=root:root mcp_server.py /app/mcp_server.py
+COPY --chown=root:root app/__init__.py /app/app/__init__.py
 COPY --chown=root:root app/bolt11.py /app/app/bolt11.py
 COPY --chown=root:root app/catalog.py /app/app/catalog.py
 COPY --chown=root:root app/errors.py /app/app/errors.py

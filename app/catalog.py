@@ -27,9 +27,11 @@ CONTACT_EMAIL = "satsforge-labs@proton.me"
 CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
-MCP_UVX_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp"
+MCP_UVX_COMMAND = "uvx satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 RENDERER_RENDER_PATH = "/internal/render"
+RENDERER_SCREENSHOT_PATH = "/internal/screenshot"
 
 # Shared OpenAPI / MCP schema for RenderExtractRequest.selectors. Kept as one constant so the
 # generated FastAPI schema and the catalog schema served to agents cannot drift apart.
@@ -52,7 +54,7 @@ RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
     ),
 }
 
-ENDPOINTS: tuple[EndpointSpec, ...] = (
+_BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
     EndpointSpec(
         id="clean-markdown",
         path="/v1/clean-markdown",
@@ -234,18 +236,350 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
     ),
 )
 
+PDF_TO_MARKDOWN_PATH = "/v1/pdf-to-markdown"
+SITE_REPORT_PATH = "/v1/site-report"
+SCREENSHOT_PDF_PATH = "/v1/screenshot-pdf"
+WEBHOOK_BOX_PATH = "/v1/webhook-box"
+FIX_LOOKUP_PATH = "/v1/fix-lookup"
+FIX_CONTRIBUTE_PATH = "/v1/fix-contribute"
+AGENT_REPUTATION_PATH = "/v1/agent-reputation"
+ESCROW_CREATE_PATH = "/v1/escrow/create"
+ESCROW_SUBMIT_PATH = "/v1/escrow/submit"
+ESCROW_VERIFY_PATH = "/v1/escrow/verify"
+VAULT_PUT_PATH = "/v1/vault/put"
+VAULT_GET_PATH = "/v1/vault/get"
+VAULT_DELETE_PATH = "/v1/vault/delete"
+HOOK_PATH_PREFIX = "/hook/"
+
+
+def _url_schema(description: str = "Public http:// or https:// URL on the standard port (80 or 443).") -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "format": "uri", "maxLength": 2048, "description": description}
+        },
+        "required": ["url"],
+        "additionalProperties": False,
+    }
+
+
+_NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
+    EndpointSpec(
+        id="pdf-to-markdown",
+        path=PDF_TO_MARKDOWN_PATH,
+        method="POST",
+        name="PDF to Markdown",
+        price_sats=10,
+        summary="Convert a public PDF (up to 5 MB and 30 pages) into clean Markdown with a SHA-256 proof.",
+        description=(
+            "Fetches a public PDF through the SSRF-protected fetcher, verifies the application/pdf "
+            "content type and %PDF- signature, caps the download at 5 MB and 30 pages, and extracts "
+            "structured Markdown with pure Python pypdf. Returns source_url, final_url, fetched_at_utc "
+            "and content_sha256. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="url",
+        input_example={"url": "https://example.com/report.pdf"},
+        input_schema=_url_schema("Public URL of a PDF file on port 80 or 443."),
+        output_fields=(
+            "source_url",
+            "final_url",
+            "fetched_at_utc",
+            "content_sha256",
+            "title",
+            "page_count",
+            "markdown",
+            "word_count",
+            "markdown_characters",
+        ),
+        mcp_tool="pdf_to_markdown",
+    ),
+    EndpointSpec(
+        id="site-report",
+        path=SITE_REPORT_PATH,
+        method="POST",
+        name="All-in-1 Site Report",
+        price_sats=50,
+        summary="Run DNS/TLS audit, metadata, clean Markdown, security headers and link overview in one call.",
+        description=(
+            "Bundles DNS/TLS audit, metadata extraction, clean Markdown, an HTTP security header audit "
+            "(CSP, HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy) and an external and "
+            "broken link overview for one public URL. Includes source_url, final_url, fetched_at_utc and "
+            "content_sha256 proof. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="url",
+        input_example={"url": "https://example.com"},
+        input_schema=_url_schema(),
+        output_fields=(
+            "source_url",
+            "final_url",
+            "fetched_at_utc",
+            "content_sha256",
+            "dns_ssl",
+            "metadata",
+            "markdown",
+            "security_headers",
+            "links",
+            "score",
+            "summary",
+        ),
+        mcp_tool="site_report",
+    ),
+    EndpointSpec(
+        id="screenshot-pdf",
+        path=SCREENSHOT_PDF_PATH,
+        method="POST",
+        name="Screenshot or PDF",
+        price_sats=50,
+        summary="Render a public URL to a full-page PNG screenshot or PDF in the isolated Chromium sandbox.",
+        description=(
+            "Uses the isolated l402-renderer sandbox to capture a PNG screenshot or PDF of a public URL. "
+            "Limits: 4 MB output, 8000 px maximum page height with full_page=true, 15 second render timeout. "
+            "Returns a SHA-256 proof hash, UTC timestamp, source_url, final_url and base64 content. "
+            "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="screenshot",
+        input_example={"url": "https://example.com", "format": "png", "full_page": False},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "format": "uri", "maxLength": 2048},
+                "format": {"type": "string", "enum": ["png", "pdf"], "default": "png"},
+                "full_page": {"type": "boolean", "default": False},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "source_url",
+            "final_url",
+            "fetched_at_utc",
+            "content_sha256",
+            "sha256",
+            "format",
+            "size_bytes",
+            "full_page",
+            "height_px",
+            "content_base64",
+        ),
+        mcp_tool="screenshot_pdf",
+    ),
+    EndpointSpec(
+        id="webhook-box",
+        path=WEBHOOK_BOX_PATH,
+        method="POST",
+        name="Disposable Webhook Box",
+        price_sats=20,
+        summary="Create a temporary webhook inbox for one hour that captures up to 25 requests.",
+        description=(
+            "Creates a disposable webhook inbox in SQLite (1 hour TTL, max 25 captured requests, max 64 KB "
+            "body per request, max 500 active boxes). POST /hook/{box_id} accepts public webhooks without auth; "
+            "GET /v1/webhook-box/{box_id} returns captured method, query, headers and body with the read_token. "
+            "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="webhook_box",
+        input_example={},
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        output_fields=("box_id", "read_token", "hook_url", "inbox_url", "expires_at", "max_requests", "max_body_bytes"),
+        mcp_tool="webhook_box",
+    ),
+    EndpointSpec(
+        id="fix-lookup",
+        path=FIX_LOOKUP_PATH,
+        method="POST",
+        name="Agent Fix Lookup",
+        price_sats=10,
+        summary="Look up verified developer fixes for an error message; free when nothing matches.",
+        description=(
+            "Searches the SatsForge Agent Fix Registry for verified fixes matching error_text and optional "
+            "ecosystem. Personal paths and IP addresses are stripped from the query before lookup. Fair billing: "
+            "when nothing matches, prepaid credit is not deducted. A fix_voucher from a valid contribution makes "
+            "the lookup free. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="fix_lookup",
+        input_example={"error_text": "SSLCertVerificationError: certificate verify failed", "ecosystem": "python"},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "error_text": {"type": "string", "minLength": 3, "maxLength": 4000},
+                "ecosystem": {"type": "string", "maxLength": 40},
+                "voucher": {"type": "string", "maxLength": 128},
+            },
+            "required": ["error_text"],
+            "additionalProperties": False,
+        },
+        output_fields=("matched", "fixes", "query_sanitized", "voucher_applied", "billing_waived", "result_count"),
+        mcp_tool="fix_lookup",
+    ),
+    EndpointSpec(
+        id="agent-reputation",
+        path=AGENT_REPUTATION_PATH,
+        method="POST",
+        name="Agent Reputation Attestation",
+        price_sats=10,
+        summary="Verify Nostr Schnorr key ownership and issue a signed 0-100 trust score attestation.",
+        description=(
+            "Verifies a Nostr Schnorr signature (NIP-98 authorization event or challenge signature) or L402 "
+            "payment history, computes a 0-100 trust score from paid calls and accepted fixes, grants higher "
+            "rate limits to proven agents, and returns a SatsForge-signed JSON reputation attestation with an "
+            "HMAC-SHA256 signature and ML-DSA-65 hybrid-ready structure. Free for proven self-queries. "
+            "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="reputation",
+        input_example={"pubkey": "0" * 64},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "challenge": {"type": "string", "maxLength": 200},
+                "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"},
+                "event": {"type": "object"},
+            },
+            "required": ["pubkey"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "pubkey",
+            "proven",
+            "trust_score",
+            "tier",
+            "paid_calls",
+            "accepted_fixes",
+            "self_query",
+            "rate_limit",
+            "attestation",
+        ),
+        mcp_tool="agent_reputation",
+    ),
+    EndpointSpec(
+        id="vault-put",
+        path=VAULT_PUT_PATH,
+        method="POST",
+        name="Zero-Knowledge Vault Put",
+        price_sats=5,
+        summary="Store a client-side encrypted blob (max 64 KB) under a signed Nostr pubkey for 30 days.",
+        description=(
+            "Stores client-side encrypted ciphertext (AES-256-GCM or ChaCha20-Poly1305) under the agent's "
+            "cryptographically signed pubkey. The server never sees plaintext or keys. Limits: 64 KB per note, "
+            "50 notes per key, 30 day TTL. Retrieve and delete for free with POST /v1/vault/get and "
+            "POST /v1/vault/delete. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+        ),
+        input_field="vault_put",
+        input_example={
+            "pubkey": "0" * 64,
+            "signature": "0" * 128,
+            "ciphertext": "AA==",
+            "alg": "AES-256-GCM",
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"},
+                "note_id": {"type": "string", "maxLength": 64},
+                "ciphertext": {"type": "string", "maxLength": 90000},
+                "alg": {"type": "string", "enum": ["AES-256-GCM", "ChaCha20-Poly1305"]},
+                "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 2592000},
+            },
+            "required": ["pubkey", "signature", "ciphertext"],
+            "additionalProperties": False,
+        },
+        output_fields=("note_id", "pubkey", "size_bytes", "alg", "expires_at", "content_sha256"),
+        mcp_tool="vault_put",
+    ),
+)
+
+# Unique weapons and new agent tools first, then the original five endpoints.
+_WEAPON_ORDER = (
+    "/v1/render-extract",
+    "/v1/dns-ssl-audit",
+    PDF_TO_MARKDOWN_PATH,
+    SITE_REPORT_PATH,
+    SCREENSHOT_PDF_PATH,
+    WEBHOOK_BOX_PATH,
+    "/v1/clean-markdown",
+    "/v1/extract-metadata",
+    "/v1/web-search",
+    FIX_LOOKUP_PATH,
+    AGENT_REPUTATION_PATH,
+    VAULT_PUT_PATH,
+)
+_ALL_ENDPOINTS: tuple[EndpointSpec, ...] = (*_BASE_ENDPOINTS, *_NEW_ENDPOINTS)
+_BY_PATH_FOR_ORDER = {spec.path: spec for spec in _ALL_ENDPOINTS}
+ENDPOINTS: tuple[EndpointSpec, ...] = tuple(_BY_PATH_FOR_ORDER[path] for path in _WEAPON_ORDER)
 ENDPOINTS_BY_PATH: dict[str, EndpointSpec] = {spec.path: spec for spec in ENDPOINTS}
 ENDPOINTS_BY_ID: dict[str, EndpointSpec] = {spec.id: spec for spec in ENDPOINTS}
+
+
+def _free_route_spec(
+    id: str,
+    path: str,
+    name: str,
+    summary: str,
+    tool: str,
+    input_example: dict[str, Any],
+    input_field: str = "",
+) -> EndpointSpec:
+    return EndpointSpec(
+        id=id,
+        path=path,
+        method="POST",
+        name=name,
+        price_sats=0,
+        summary=summary,
+        description=summary,
+        input_field=input_field,
+        input_example=input_example,
+        input_schema={"type": "object"},
+        output_fields=(),
+        mcp_tool=tool,
+        kind="free",
+    )
+
+
+FREE_ROUTE_SPECS: tuple[EndpointSpec, ...] = (
+    _free_route_spec(
+        "fix-contribute",
+        FIX_CONTRIBUTE_PATH,
+        "Contribute a Fix",
+        "Submit a new fix for review (free) and receive a one-time fix_voucher.",
+        "fix_contribute",
+        {"error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED", "ecosystem": "python", "title": "Trust the CA bundle", "solution": "Set SSL_CERT_FILE to certifi.where()."},
+        "fix_contribute",
+    ),
+    _free_route_spec(
+        "vault-get", VAULT_GET_PATH, "Vault Get", "Read an encrypted vault note with a signed request (free).", "vault_get", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access"
+    ),
+    _free_route_spec(
+        "vault-delete", VAULT_DELETE_PATH, "Vault Delete", "Delete an encrypted vault note with a signed request (free).", "vault_delete", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access"
+    ),
+    _free_route_spec(
+        "escrow-create", ESCROW_CREATE_PATH, "Escrow Create", "Lock prepaid sats for an agent task with a verifier rule.", "escrow_create", {"amount_sats": 100, "description": "Extract pricing table", "expected_sha256": "0" * 64}
+    ),
+    _free_route_spec(
+        "escrow-submit", ESCROW_SUBMIT_PATH, "Escrow Submit", "Submit escrow work as untrusted result data.", "escrow_submit", {"escrow_id": "0" * 16, "result": "done"}
+    ),
+    _free_route_spec(
+        "escrow-verify", ESCROW_VERIFY_PATH, "Escrow Verify", "Approve or reject escrow work and release or refund sats.", "escrow_verify", {"escrow_id": "0" * 16, "approve": True}
+    ),
+)
+FREE_ROUTE_SPECS_BY_PATH: dict[str, EndpointSpec] = {spec.path: spec for spec in FREE_ROUTE_SPECS}
 
 # Prepaid credit: one multi-use macaroon per top-up. The 5,000-sat hero bundle is listed first.
 TOPUP_PATH = "/v1/topup"
 PREPAID_BALANCE_PATH = "/v1/prepaid/balance"
 BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "extract_metadata",
+    "vault_put",
     "clean_markdown",
+    "pdf_to_markdown",
+    "fix_lookup",
+    "agent_reputation",
     "dns_ssl_audit",
     "web_search",
+    "webhook_box",
     "render_extract",
+    "site_report",
+    "screenshot_pdf",
 )
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
@@ -328,10 +662,17 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
     """Human-readable sentence for the bundle value, shared by docs and pages."""
     labels = {
         "extract_metadata": "metadata calls (5 sats)",
+        "vault_put": "vault puts (5 sats)",
         "clean_markdown": "clean-markdown calls (10 sats)",
+        "pdf_to_markdown": "PDF-to-Markdown calls (10 sats)",
+        "fix_lookup": "fix lookups (10 sats)",
+        "agent_reputation": "reputation attestations (10 sats)",
         "dns_ssl_audit": "DNS/TLS audits (15 sats)",
         "web_search": "web searches (20 sats)",
+        "webhook_box": "webhook boxes (20 sats)",
         "render_extract": "JS-renders (35 sats)",
+        "site_report": "site reports (50 sats)",
+        "screenshot_pdf": "screenshots or PDFs (50 sats)",
     }
     calls = topup_value_breakdown(amount_sats)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
@@ -411,8 +752,10 @@ PREPAID_BALANCE_SPEC = EndpointSpec(
 )
 
 SERVICE_TAGLINE = (
-    "Pay-per-call web tools for AI agents: live web search, JavaScript rendering with structured "
-    "extraction, clean Markdown, page metadata and DNS/TLS security audits. Five free light calls "
-    "per client network (IPv4 /24, IPv6 /48) every 24 hours (render is always paid), then pay per call with Bitcoin Lightning via L402 "
-    "(HTTP 402) or prepaid credit (5,000 sats recommended)."
+    "Weapons first for agents: Site Audit (50 sats), Screenshot/PDF (50 sats), DNS/TLS Security "
+    "Report (15 sats), PDF to Markdown (10 sats), Chromium render-extract (35 sats) and Webhook "
+    "Box (20 sats), plus clean Markdown, metadata, web search and agent ecosystem tools. Five "
+    "free light calls per client network (IPv4 /24, IPv6 /48) every 24 hours (render is always "
+    "paid), then pay per call with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit "
+    "(5,000 sats recommended; 100 and 500 sats for a quick start)."
 )

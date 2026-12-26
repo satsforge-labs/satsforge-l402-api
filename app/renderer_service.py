@@ -9,6 +9,8 @@ Run with ``uvicorn app.renderer_service:app --host 0.0.0.0 --port 8000``.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import logging
 import time
@@ -21,9 +23,9 @@ from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import __version__
-from .catalog import RENDERER_RENDER_PATH, RENDERER_TOKEN_HEADER
-from .errors import AppError
-from .models import RenderExtractRequest
+from .catalog import RENDERER_RENDER_PATH, RENDERER_SCREENSHOT_PATH, RENDERER_TOKEN_HEADER
+from .errors import AppError, RenderUnavailableError
+from .models import RenderExtractRequest, ScreenshotPdfRequest
 from .renderer import PlaywrightRenderer
 from .renderer_auth import (
     HEADER_NONCE,
@@ -155,51 +157,58 @@ def create_renderer_app(
             "kind": "renderer",
         }
 
-    @app.post(RENDERER_RENDER_PATH)
-    async def internal_render(request: Request) -> JSONResponse:
+    async def _read_authorized_body(request: Request) -> tuple[bytes | None, JSONResponse | None]:
         expected = settings.renderer_internal_token.get_secret_value()
         provided = request.headers.get(RENDERER_TOKEN_HEADER, "")
         if not expected or not provided or not hmac.compare_digest(provided, expected):
-            return _error_response(401, "unauthorized", "Invalid internal renderer token.")
+            return None, _error_response(401, "unauthorized", "Invalid internal renderer token.")
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
                 if int(content_length) > MAX_RENDER_REQUEST_BYTES:
-                    return _error_response(413, "payload_too_large", "Render request body is too large.")
+                    return None, _error_response(413, "payload_too_large", "Render request body is too large.")
             except ValueError:
                 pass
         raw = bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
             if len(raw) > MAX_RENDER_REQUEST_BYTES:
-                return _error_response(413, "payload_too_large", "Render request body is too large.")
+                return None, _error_response(413, "payload_too_large", "Render request body is too large.")
         body = bytes(raw)
         timestamp = request.headers.get(HEADER_TIMESTAMP)
         nonce = request.headers.get(HEADER_NONCE)
         signature = request.headers.get(HEADER_SIGNATURE)
         signature_error = verify_render_request(expected, timestamp, nonce, signature, body)
         if signature_error is not None:
-            return _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
+            return None, _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
         try:
             timestamp_value = int(str(timestamp))
         except ValueError:
-            return _error_response(401, "unauthorized", "Invalid renderer timestamp.")
+            return None, _error_response(401, "unauthorized", "Invalid renderer timestamp.")
         if timestamp_value < int(service_started_at) - 1:
-            return _error_response(401, "unauthorized", "Expired renderer timestamp.")
+            return None, _error_response(401, "unauthorized", "Expired renderer timestamp.")
         now = float(now_fn())
         if abs(now - float(timestamp_value)) > MAX_CLOCK_SKEW_SECONDS:
-            return _error_response(401, "unauthorized", "Expired renderer timestamp.")
+            return None, _error_response(401, "unauthorized", "Expired renderer timestamp.")
         if nonce is None:
-            return _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
+            return None, _error_response(401, "unauthorized", "Invalid internal renderer request signature.")
         for key, expiry in list(used_nonces.items()):
             if expiry <= now:
                 used_nonces.pop(key, None)
         if nonce in used_nonces:
-            return _error_response(401, "unauthorized", "Replayed renderer nonce.")
+            return None, _error_response(401, "unauthorized", "Replayed renderer nonce.")
         if len(used_nonces) >= MAX_PENDING_NONCES:
             oldest = min(used_nonces, key=used_nonces.__getitem__)
             used_nonces.pop(oldest, None)
         used_nonces[nonce] = now + MAX_CLOCK_SKEW_SECONDS * 2.0
+        return body, None
+
+    @app.post(RENDERER_RENDER_PATH)
+    async def internal_render(request: Request) -> JSONResponse:
+        body, error = await _read_authorized_body(request)
+        if error is not None:
+            return error
+        assert body is not None
         try:
             payload = RenderExtractRequest.model_validate_json(body)
         except ValidationError as exc:
@@ -217,6 +226,41 @@ def create_renderer_app(
                 "html": rendered.html,
                 "structured": rendered.structured,
                 "render_time_ms": int(rendered.render_time_ms),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post(RENDERER_SCREENSHOT_PATH)
+    async def internal_screenshot(request: Request) -> JSONResponse:
+        body, error = await _read_authorized_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        try:
+            payload = ScreenshotPdfRequest.model_validate_json(body)
+        except ValidationError as exc:
+            return JSONResponse(
+                status_code=422,
+                content=validation_error_payload(exc),
+                headers={"Cache-Control": "no-store"},
+            )
+        capture = getattr(renderer, "screenshot", None)
+        if not callable(capture):
+            raise RenderUnavailableError("The rendering engine does not support screenshots.")
+        shot = await capture(payload.url, payload.format, payload.full_page)
+        content = bytes(shot.content)
+        return JSONResponse(
+            content={
+                "requested_url": shot.requested_url,
+                "url": shot.url,
+                "status_code": int(shot.status_code),
+                "format": shot.format,
+                "full_page": bool(shot.full_page),
+                "height_px": int(shot.height_px),
+                "render_time_ms": int(shot.render_time_ms),
+                "size_bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "content_base64": base64.b64encode(content).decode("ascii"),
             },
             headers={"Cache-Control": "no-store"},
         )

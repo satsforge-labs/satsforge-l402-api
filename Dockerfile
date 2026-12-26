@@ -13,7 +13,7 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir --requirement /tmp/requirements.txt \
+RUN pip install --no-cache-dir --require-hashes --requirement /tmp/requirements.txt \
     && find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} +
 
 # ---------------------------------------------------------------------------

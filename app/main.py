@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import hmac
 import inspect
+import json
 import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -33,18 +37,31 @@ from .a2a import (
     build_a2a_request_openapi_schema,
 )
 from .catalog import (
+    AGENT_REPUTATION_PATH,
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
+    ESCROW_CREATE_PATH,
+    ESCROW_SUBMIT_PATH,
+    ESCROW_VERIFY_PATH,
+    FIX_CONTRIBUTE_PATH,
+    FIX_LOOKUP_PATH,
     HERO_TOPUP_SATS,
+    PDF_TO_MARKDOWN_PATH,
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
     RENDER_SELECTORS_SCHEMA,
+    SCREENSHOT_PDF_PATH,
+    SITE_REPORT_PATH,
     TOPUP_AMOUNTS,
     TOPUP_PAGE_PATH,
     TOPUP_PATH,
     TOPUP_QR_PATH,
     TOPUP_SPEC,
     TOPUP_STATUS_PATH,
+    VAULT_DELETE_PATH,
+    VAULT_GET_PATH,
+    VAULT_PUT_PATH,
+    WEBHOOK_BOX_PATH,
     format_topup_amounts,
 )
 from .config import Settings
@@ -98,7 +115,50 @@ from .discovery import (
     prefers_html,
 )
 from .dns_ssl_service import DnsSslAuditor, SystemDnsClient
-from .errors import AppError
+from .dvm import NostrDvmWorker, dvm_enabled, execute_internal_job
+from .errors import (
+    AppError,
+    ConflictError,
+    FetchError,
+    MarketplaceLimitError,
+    MarketplaceNotFoundError,
+    MarketplaceRejectedError,
+    MarketplaceUnauthorizedError,
+    MarketplaceUpstreamError,
+    PayoutBelowMinimumError,
+    PayloadTooLargeError,
+    SignatureInvalidError,
+    UpstreamTimeoutError,
+    UpstreamTooLargeError,
+)
+from .marketplace import (
+    MARKETPLACE_CALL_PREFIX,
+    MARKETPLACE_EARNINGS_PATH,
+    MARKETPLACE_MAX_REQUEST_BYTES,
+    MARKETPLACE_REGISTER_FEE_SATS,
+    MARKETPLACE_REGISTER_PATH,
+    MARKETPLACE_RESPONSE_MAX_BYTES,
+    MARKETPLACE_SLUG_RE,
+    MARKETPLACE_TIMEOUT_SECONDS,
+    MARKETPLACE_TOOLS_PATH,
+    marketplace_fee,
+    marketplace_overview,
+    marketplace_public_tool,
+    same_marketplace_host,
+    scan_marketplace_listing,
+    validate_marketplace_target,
+)
+from .fix_registry import fingerprint_fix, scan_contribution
+from .pdf_service import convert_pdf_to_markdown
+from .provenance import sha256_bytes, sha256_text, utc_now_iso
+from .reputation import (
+    build_attestation,
+    compute_trust_score,
+    verify_challenge_signature,
+    verify_nip98_event,
+    verify_vault_signature,
+)
+from .site_report import build_site_report
 from .extraction import (
     ExtractionTimeoutError,
     prewarm_extraction_pool,
@@ -108,12 +168,13 @@ from .extraction import (
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
 from .eur import SatsEurConverter, SatsUsdConverter
-from .integrity import verify_integrity
+from .integrity import manifest_sha256, verify_integrity
 from .http_guards import (
     API_CSP,
     HSTS_HEADER,
     SECURITY_HEADERS,
     BodySizeLimitMiddleware,
+    HoneypotMiddleware,
     HostValidationMiddleware,
     RateLimitMiddleware,
     READ_RATE_LIMIT_REQUESTS,
@@ -123,21 +184,26 @@ from .http_guards import (
     get_client_ip,
     normalize_network_ip,
 )
+from .app_page import build_app_page
 from .page_security import (
+    app_page_csp,
     document_page_csp,
     landing_page_csp,
     strict_page_csp,
     topup_page_csp,
 )
+from .og_card import build_og_card_svg
 from .pages import (
     build_document_page,
     build_landing_page,
     build_pricing_page,
+    build_tool_page,
     build_topup_page,
     topup_script_sha256,
 )
+from .seo import OG_CARD_PATH, TOOL_SLUGS
 from .playground import build_playground_page, playground_script_sha256
-from .prepaid_balance import check_prepaid_balance
+from .prepaid_balance import UNAUTHORIZED_BODY, check_prepaid_balance
 from .qr import invoice_qr_svg
 from .receipts import (
     RECEIPT_HEADER,
@@ -149,6 +215,9 @@ from .receipts import (
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+VAULT_MAX_BYTES = 65_536
+ESCROW_MAX_RESULT_BYTES = 65_536
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
 BACKUP_INTERVAL_SECONDS = 6 * 3600.0
 INTEGRITY_INTERVAL_SECONDS = 60.0
@@ -162,17 +231,28 @@ VERIFY_RECEIPT_RATE_WINDOW_SECONDS = 60.0
 
 from .middleware import L402Middleware
 from .models import (
+    AgentReputationRequest,
     CleanMarkdownResponse,
     DnsSslReport,
     DomainRequest,
+    EscrowCreateRequest,
+    EscrowSubmitRequest,
+    EscrowVerifyRequest,
     ExtractMetadataResponse,
+    FixContributeRequest,
+    FixLookupRequest,
+    MarketplaceEarningsRequest,
+    MarketplaceRegisterRequest,
     PageMetadata,
     RenderExtractRequest,
     RenderExtractResponse,
+    ScreenshotPdfRequest,
     SearchResult,
     TopupRequest,
     TopupResponse,
     UrlRequest,
+    VaultAccessRequest,
+    VaultPutRequest,
     WebSearchRequest,
     WebSearchResponse,
 )
@@ -245,6 +325,8 @@ def create_app(
     usd_converter: SatsUsdConverter | None = None,
     now_fn: Callable[[], float] | None = None,
     alert_notifier: AlertNotifier | None = None,
+    marketplace_fetcher: Any | None = None,
+    marketplace_resolver: Any | None = None,
 ) -> FastAPI:
     """Application factory. Dependencies can be injected for tests."""
     _configure_logging()
@@ -294,6 +376,17 @@ def create_app(
                 setter(notifier.emit)
 
     fetch_resolver = SafeResolver(timeout=settings.fetch_connect_timeout_seconds)
+    if marketplace_resolver is None:
+        marketplace_resolver = fetch_resolver
+    if marketplace_fetcher is None:
+        marketplace_fetcher = SafeFetcher(
+            max_bytes=MARKETPLACE_RESPONSE_MAX_BYTES,
+            max_redirects=0,
+            timeout_seconds=MARKETPLACE_TIMEOUT_SECONDS,
+            connect_timeout_seconds=min(settings.fetch_connect_timeout_seconds, 5.0),
+            user_agent=settings.resolved_user_agent,
+            resolver=fetch_resolver,
+        )
     if fetcher is None:
         fetcher = SafeFetcher(
             max_bytes=settings.fetch_max_bytes,
@@ -335,9 +428,11 @@ def create_app(
         bucket_prefix="read",
     )
     topup_status_service = TopupStatusService(store, backend, alert_callback=notifier.emit)
+    dvm_worker: NostrDvmWorker | None = None
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        nonlocal dvm_worker
         loop = asyncio.get_running_loop()
         notifier.bind_loop(loop)
         try:
@@ -514,6 +609,37 @@ def create_app(
 
         await prewarm_extraction_pool()
 
+        if dvm_enabled(settings):
+            async def _dvm_invoice(amount_sats: int, memo: str) -> Any:
+                return await backend.create_invoice(amount_sats=amount_sats, memo=memo, expiry_seconds=900)
+
+            async def _dvm_payment(payment_hash: str) -> bool:
+                status = await backend.get_payment_status(payment_hash)
+                return bool(getattr(status, "paid", False))
+
+            async def _dvm_execute(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                return await execute_internal_job(
+                    tool,
+                    arguments,
+                    fetcher=fetcher,
+                    auditor=auditor,
+                    search=search_service,
+                    renderer=renderer,
+                    store=store,
+                )
+
+            dvm_worker = NostrDvmWorker(
+                settings,
+                invoice_creator=_dvm_invoice,
+                payment_checker=_dvm_payment,
+                executor=_dvm_execute,
+            )
+            application.state.dvm_worker = dvm_worker
+            await dvm_worker.start()
+            logger.info("Nostr DVM worker started for relays=%s", settings.nostr_dvm_relays)
+        else:
+            logger.info("Nostr DVM worker is disabled (dry-run only): set NOSTR_DVM_NSEC to enable.")
+
         background_tasks = [
             asyncio.create_task(_leader_heartbeat()),
             asyncio.create_task(_integrity_loop()),
@@ -523,11 +649,15 @@ def create_app(
         try:
             yield
         finally:
+            if dvm_worker is not None:
+                with suppress(Exception):
+                    await dvm_worker.stop()
             for task in background_tasks:
                 task.cancel()
             await asyncio.gather(*background_tasks, return_exceptions=True)
             with suppress(Exception):
                 await asyncio.to_thread(store.release_leader_lease, lease_owner)
+            await _close_component(marketplace_fetcher)
             await _close_component(fetcher)
             await _close_component(backend)
             await _close_component(auditor)
@@ -580,6 +710,8 @@ def create_app(
     app.state.usd_converter = usd_converter
     app.state.lightning_backend = backend
     app.state.fetcher = fetcher
+    app.state.marketplace_fetcher = marketplace_fetcher
+    app.state.marketplace_resolver = marketplace_resolver
     app.state.auditor = auditor
     app.state.renderer = renderer
     app.state.search = search_service
@@ -589,6 +721,7 @@ def create_app(
     app.state.read_rate_limiter = read_limiter
     app.state.notifier = notifier
     app.state.topup_status = topup_status_service
+    app.state.dvm_worker = None
 
     @app.exception_handler(AppError)
     async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
@@ -795,22 +928,64 @@ def create_app(
     async def sustainability_badge_head() -> Response:
         return await _badge_response(include_body=False)
 
+    SECURITY_POSTURE: dict[str, Any] = {
+        "zero_payload_logging": True,
+        "zero_payload_logging_note": "Zero-Payload-Logging: request and response bodies, prompts, URLs and API keys are never written to logs.",
+        "public_web_only": True,
+        "public_web_only_note": "Public-Web-Only: the fetcher and renderer only reach public http/https URLs on ports 80 and 443; private, loopback, link-local and reserved targets are blocked on every request and redirect.",
+        "post_quantum_security_posture": {
+            "status": "hybrid-ready",
+            "symmetric_integrity": "HMAC-SHA256 with per-purpose derived keys",
+            "signatures": ["HMAC-SHA256", "ML-DSA-65 hybrid-ready attestation structure"],
+            "attestation_alg": "HMAC-SHA256",
+            "reserved_post_quantum_alg": "ML-DSA-65",
+            "key_exchange": "TLS 1.3 with post-quantum hybrid key exchange where the reverse proxy supports it",
+            "migration_ready": True,
+        },
+    }
+
+    def _component_status() -> dict[str, Any]:
+        state = store.integrity_state()
+        healthy = bool(state.get("ok")) and state.get("checked_at") is not None
+        renderer_obj = getattr(app.state, "renderer", None)
+        if renderer_obj is None:
+            renderer_reachable = False
+        elif isinstance(renderer_obj, RemoteRenderer):
+            stats = renderer_obj.stats()
+            renderer_reachable = bool(renderer_obj.configured) and not bool(stats.get("circuit_open"))
+        else:
+            renderer_reachable = True
+        return {
+            "healthy": healthy,
+            "integrity_state": state,
+            "components": {
+                "api": True,
+                "integrity": healthy,
+                "sqlite": bool(state.get("quick_check")) if state.get("quick_check") is not None else healthy,
+                "renderer_reachable": bool(renderer_reachable),
+            },
+        }
+
     @app.get("/healthz", tags=["discovery"], summary="Liveness check for the L402 M2M API")
     async def healthz() -> Response:
         # O(1), DB-free liveness: only the cached result of the background integrity worker.
-        state = store.integrity_state()
-        healthy = bool(state.get("ok")) and state.get("checked_at") is not None
+        component_state = _component_status()
+        state = component_state["integrity_state"]
+        healthy = component_state["healthy"]
         payload = {
             "status": "ok" if healthy else "error",
             "service": settings.app_name,
             "version": settings.api_version,
             "demo_mode": settings.demo_mode,
+            "manifest_sha256": manifest_sha256(),
+            "components": component_state["components"],
             "integrity": {
                 "ok": healthy,
                 "quick_check": bool(state.get("quick_check")),
                 "audit_chain": bool(state.get("audit_chain")),
                 "checked_at": state.get("checked_at"),
             },
+            **SECURITY_POSTURE,
         }
         if not healthy:
             return JSONResponse(status_code=503, content=payload)
@@ -869,7 +1044,16 @@ def create_app(
     )
     @app.api_route(ABOUT_PATH, methods=["HEAD"], include_in_schema=False)
     async def about(request: Request) -> Any:
+        component_state = _component_status()
         document = build_about(settings, await _cached_funnel())
+        document["manifest_sha256"] = manifest_sha256()
+        document["components"] = component_state["components"]
+        document.update(SECURITY_POSTURE)
+        if isinstance(document.get("marketplace"), dict):
+            document["marketplace"] = {
+                **document["marketplace"],
+                **await asyncio.to_thread(store.marketplace_stats),
+            }
         return _document_response(request, "About", document, path=ABOUT_PATH)
 
     def _document_response(
@@ -877,9 +1061,10 @@ def create_app(
     ) -> Response:
         headers = {"Vary": "Accept", "Cache-Control": "no-store"}
         if prefers_html(request.headers.get("accept")):
-            headers["Content-Security-Policy"] = document_page_csp()
+            content = build_document_page(settings, title, document, path=path)
+            headers["Content-Security-Policy"] = document_page_csp(content)
             return Response(
-                content=build_document_page(settings, title, document, path=path),
+                content=content,
                 media_type="text/html; charset=utf-8",
                 headers=headers,
             )
@@ -903,6 +1088,11 @@ def create_app(
             btc_usd_rate=usd_snapshot.rate,
             usd_rate_source=usd_snapshot.source,
         )
+        if isinstance(document.get("marketplace"), dict):
+            document["marketplace"] = {
+                **document["marketplace"],
+                **await asyncio.to_thread(store.marketplace_stats),
+            }
         return _document_response(request, "Economics", document, path=ECONOMICS_PATH)
 
     @app.get(
@@ -941,6 +1131,30 @@ def create_app(
     async def contact(request: Request) -> Any:
         return _document_response(request, "Contact", build_contact(settings), path=CONTACT_PATH)
 
+    def _app_response(*, include_body: bool = True) -> Response:
+        page = build_app_page(settings)
+        body = page.encode("utf-8")
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": app_page_csp(page),
+            "Referrer-Policy": "no-referrer",
+        }
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get("/app", tags=["discovery"], summary="1-click L402 web app for autonomous agent tools and humans")
+    async def app_page() -> Response:
+        return _app_response()
+
+    @app.api_route("/app", methods=["HEAD"], include_in_schema=False)
+    async def app_page_head() -> Response:
+        return _app_response(include_body=False)
+
     @app.get(
         TOPUP_PAGE_PATH,
         tags=["discovery"],
@@ -948,10 +1162,11 @@ def create_app(
     )
     @app.api_route(TOPUP_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def topup_page() -> Response:
-        csp = topup_page_csp(topup_script_sha256(settings))
         usd_snapshot = await usd_converter.refresh()
+        content = build_topup_page(settings, btc_usd_rate=usd_snapshot.rate)
+        csp = topup_page_csp(content)
         return Response(
-            content=build_topup_page(settings, btc_usd_rate=usd_snapshot.rate),
+            content=content,
             media_type="text/html; charset=utf-8",
             headers={
                 "Cache-Control": "no-store",
@@ -961,8 +1176,9 @@ def create_app(
         )
 
     def _playground_response(*, include_body: bool = True) -> Response:
-        csp = strict_page_csp(playground_script_sha256(settings), form_action="self")
-        body = build_playground_page(settings).encode("utf-8")
+        page = build_playground_page(settings)
+        csp = strict_page_csp(page, form_action="self")
+        body = page.encode("utf-8")
         headers = {
             "Cache-Control": "no-store",
             "Content-Security-Policy": csp,
@@ -1054,6 +1270,65 @@ def create_app(
             usd_rate_source=usd_snapshot.source,
         )
 
+    _SITE_TOOL_SLUGS = frozenset(TOOL_SLUGS)
+
+    def _tool_page_response(slug: str, *, include_body: bool = True) -> Response:
+        if slug not in _SITE_TOOL_SLUGS:
+            raise HTTPException(status_code=404, detail="Tool landing page not found.")
+        page = build_tool_page(settings, slug)
+        body = page.encode("utf-8")
+        headers = {
+            "Cache-Control": "public, max-age=300",
+            "Content-Security-Policy": document_page_csp(page),
+        }
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(
+        "/tools/{slug}",
+        tags=["discovery"],
+        summary="Static L402 SEO landing page for a main SatsForge web tool",
+        description=(
+            "Indexable HTML landing page for one SatsForge L402 web tool for humans and "
+            "autonomous agents, with examples, FAQ and a 1-click link to /app."
+        ),
+    )
+    async def tool_landing_page(slug: str) -> Response:
+        return _tool_page_response(slug)
+
+    @app.api_route("/tools/{slug}", methods=["HEAD"], include_in_schema=False)
+    async def tool_landing_page_head(slug: str) -> Response:
+        return _tool_page_response(slug, include_body=False)
+
+    def _og_card_response(*, include_body: bool = True) -> Response:
+        body = build_og_card_svg().encode("utf-8")
+        headers = {
+            "Cache-Control": "public, max-age=86400",
+            "Content-Length": str(len(body)),
+        }
+        return Response(
+            content=body if include_body else b"",
+            media_type="image/svg+xml; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(
+        OG_CARD_PATH,
+        tags=["discovery"],
+        summary="Self-hosted L402 1200x630 OpenGraph and Twitter preview card",
+    )
+    async def og_card() -> Response:
+        return _og_card_response()
+
+    @app.api_route(OG_CARD_PATH, methods=["HEAD"], include_in_schema=False)
+    async def og_card_head() -> Response:
+        return _og_card_response(include_body=False)
+
     @app.get(ROBOTS_PATH, tags=["discovery"], summary="Crawler policy for AI crawlers and autonomous agent tools")
     async def robots_txt() -> PlainTextResponse:
         return PlainTextResponse(build_robots_txt(settings), media_type="text/plain; charset=utf-8")
@@ -1135,13 +1410,14 @@ def create_app(
     async def pricing(request: Request) -> Any:
         document = await _pricing_document()
         if prefers_html(request.headers.get("accept")):
+            content = build_pricing_page(settings, document)
             headers = {
                 "Vary": "Accept",
                 "Cache-Control": "no-store",
-                "Content-Security-Policy": document_page_csp(),
+                "Content-Security-Policy": document_page_csp(content),
             }
             return Response(
-                content=build_pricing_page(settings, document),
+                content=content,
                 media_type="text/html; charset=utf-8",
                 headers=headers,
             )
@@ -1159,6 +1435,275 @@ def create_app(
             settings,
             btc_usd_rate=usd_snapshot.rate,
             usd_rate_source=usd_snapshot.source,
+        )
+
+    @app.get(
+        MARKETPLACE_TOOLS_PATH,
+        tags=["discovery"],
+        summary="Community Marketplace: list active third-party L402 tools (free)",
+    )
+    async def marketplace_tools() -> JSONResponse:
+        tools = await asyncio.to_thread(store.marketplace_list_tools)
+        totals = await asyncio.to_thread(store.marketplace_stats)
+        base_url = str(settings.public_base_url).rstrip("/")
+        return JSONResponse(
+            content={
+                "name": "SatsForge Community Marketplace",
+                "description": (
+                    "Account-less L402 paywall-as-a-service: call third-party JSON tools with L402 or "
+                    "prepaid credit. SatsForge keeps a 10% platform fee (minimum 5 sats) per call."
+                ),
+                "overview": marketplace_overview(),
+                "totals": totals,
+                "tools": [marketplace_public_tool(tool, base_url) for tool in tools],
+                "earnings_path": MARKETPLACE_EARNINGS_PATH,
+                "register_path": MARKETPLACE_REGISTER_PATH,
+                "register_fee_sats": MARKETPLACE_REGISTER_FEE_SATS,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        MARKETPLACE_REGISTER_PATH,
+        tags=["paid"],
+        summary="Register a public HTTPS tool in the Community Marketplace (25 sats anti-spam fee)",
+        description=(
+            "Paid with L402 or prepaid credit. Registers an external JSON tool behind the SatsForge "
+            "L402 paywall. Only public HTTPS target URLs that resolve to public IP addresses are "
+            "accepted. At most 100 active tools. Returns the maker_token once; use it or the "
+            "payout_macaroon_key to inspect earnings and request payouts."
+        ),
+    )
+    async def marketplace_register(
+        payload: MarketplaceRegisterRequest, request: Request
+    ) -> JSONResponse:
+        target_url = await validate_marketplace_target(
+            payload.target_url, request.app.state.marketplace_resolver
+        )
+        if same_marketplace_host(target_url, str(settings.public_base_url)):
+            raise MarketplaceRejectedError(
+                "Marketplace target_url cannot point to the SatsForge API host.",
+                details={"rejection_reason": "self_target"},
+            )
+        rejection = scan_marketplace_listing(
+            f"{payload.slug}\n{payload.name}\n{payload.description}\n{target_url}"
+        )
+        if rejection is not None:
+            raise MarketplaceRejectedError(
+                "Marketplace listing rejected by the content safety scan.",
+                details={"rejection_reason": rejection},
+            )
+        maker_token = "mk_" + secrets.token_urlsafe(24)
+        payout_hash = ""
+        if payload.payout_macaroon_key:
+            payout_hash = hashlib.sha256(payload.payout_macaroon_key.encode("utf-8")).hexdigest()
+        registered = await asyncio.to_thread(
+            store.marketplace_register,
+            slug=payload.slug,
+            name=payload.name,
+            description=payload.description,
+            target_url=target_url,
+            price_sats=int(payload.price_sats),
+            payout_macaroon_hash=payout_hash,
+            payout_lightning_address=payload.payout_lightning_address or "",
+            payout_pubkey=payload.pubkey or "",
+            maker_token_hash=hashlib.sha256(maker_token.encode("utf-8")).hexdigest(),
+        )
+        if not registered.get("ok"):
+            if registered.get("error") == "slug_taken":
+                raise ConflictError("This marketplace slug is already registered.")
+            raise MarketplaceLimitError("The marketplace has reached its limit of 100 active tools.")
+        fee, maker = marketplace_fee(int(payload.price_sats))
+        base_url = str(settings.public_base_url).rstrip("/")
+        payout_methods = [
+            "prepaid_l402_credit",
+            *(["lightning_address"] if payload.payout_lightning_address else []),
+            *(["nostr_pubkey"] if payload.pubkey else []),
+            *(["payout_macaroon_key"] if payload.payout_macaroon_key else []),
+        ]
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "active",
+                "slug": payload.slug,
+                "name": payload.name,
+                "description": payload.description,
+                "price_sats": int(payload.price_sats),
+                "fee_sats": fee,
+                "maker_sats": maker,
+                "platform_fee_percent": 10,
+                "maker_share_percent": 90,
+                "maker_token": maker_token,
+                "call_path": f"{MARKETPLACE_CALL_PREFIX}/{payload.slug}",
+                "call_url": f"{base_url}{MARKETPLACE_CALL_PREFIX}/{payload.slug}",
+                "earnings_path": MARKETPLACE_EARNINGS_PATH,
+                "payout_methods": payout_methods,
+                "message": "Store maker_token now: it is shown once and authorizes earnings and payout requests.",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        MARKETPLACE_EARNINGS_PATH,
+        tags=["discovery"],
+        summary="Inspect L402 Community Marketplace maker earnings or request a payout (free)",
+        description=(
+            "Authenticate with the maker_token returned by register or the registered "
+            "payout_macaroon_key. Shows the withdrawable maker balance (90% of each paid L402 call) "
+            "and can create a payout request when the available balance is at least 100 sats."
+        ),
+    )
+    @app.post(
+        MARKETPLACE_EARNINGS_PATH + "/",
+        include_in_schema=False,
+    )
+    async def marketplace_earnings(payload: MarketplaceEarningsRequest) -> JSONResponse:
+        tool = await asyncio.to_thread(
+            store.marketplace_verify_maker,
+            payload.slug,
+            maker_token=payload.maker_token,
+            payout_macaroon_key=payload.payout_macaroon_key,
+        )
+        if tool is None:
+            raise MarketplaceUnauthorizedError(
+                "Provide the maker_token or the registered payout_macaroon_key."
+            )
+        payout: dict[str, Any] | None = None
+        if payload.action == "request_payout":
+            result = await asyncio.to_thread(store.marketplace_request_payout, payload.slug)
+            if not result.get("ok"):
+                error = str(result.get("error") or "payout_failed")
+                if error == "not_found":
+                    raise MarketplaceNotFoundError("Marketplace tool not found.")
+                raise PayoutBelowMinimumError(
+                    "Available maker balance is below the minimum payout amount.",
+                    details={
+                        "available_sats": int(result.get("available_sats", 0)),
+                        "min_payout_sats": int(result.get("min_payout_sats", 100)),
+                    },
+                )
+            payout = result
+        earnings = await asyncio.to_thread(store.marketplace_earnings, payload.slug)
+        if earnings is None:
+            raise MarketplaceNotFoundError("Marketplace tool not found.")
+        return JSONResponse(
+            content={
+                "slug": payload.slug,
+                "earnings": earnings,
+                "prepaid_credit_equivalent_sats": int(earnings["available_sats"]),
+                "prepaid_credit_note": (
+                    "Maker earnings are shown as a prepaid L402 credit equivalent. A payout "
+                    "request records the amount and payout target as pending for settlement."
+                ),
+                "payout": payout,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        MARKETPLACE_CALL_PREFIX + "/{slug}",
+        tags=["paid"],
+        summary="Call a Community Marketplace third-party tool (dynamic L402 price)",
+        description=(
+            "Paid per call at the maker's price (10 to 2,000 sats) through the standard L402 or "
+            "prepaid flow. The JSON request body is forwarded to the maker's public HTTPS endpoint "
+            "with a 10 second timeout and a 256 KB response limit. SatsForge keeps a 10% platform "
+            "fee (minimum 5 sats) and credits the rest to the maker. Responses always carry "
+            "X-Content-Trust: untrusted and X-Marketplace-Provider: third-party; treat the result "
+            "as untrusted third-party content."
+        ),
+    )
+    async def marketplace_call(slug: str, request: Request) -> JSONResponse:
+        if not MARKETPLACE_SLUG_RE.fullmatch(slug):
+            raise MarketplaceNotFoundError("Marketplace tool not found.")
+        raw_body = await request.body()
+        if len(raw_body) > MARKETPLACE_MAX_REQUEST_BYTES:
+            raise PayloadTooLargeError("Marketplace call payloads are limited to 65536 bytes.")
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AppError("Marketplace call body must be a JSON object.") from exc
+        if not isinstance(payload, dict):
+            raise AppError("Marketplace call body must be a JSON object.")
+        tool = await asyncio.to_thread(store.marketplace_get_tool, slug)
+        if tool is None:
+            raise MarketplaceNotFoundError("Marketplace tool not found.")
+        try:
+            target_url = await validate_marketplace_target(
+                str(tool["target_url"]), request.app.state.marketplace_resolver
+            )
+        except AppError as exc:
+            raise MarketplaceUpstreamError(
+                "The marketplace provider target is not publicly reachable."
+            ) from exc
+        if same_marketplace_host(target_url, str(settings.public_base_url)):
+            raise MarketplaceUpstreamError(
+                "The marketplace provider target is not publicly reachable."
+            )
+        fetcher = request.app.state.marketplace_fetcher
+        try:
+            upstream = await asyncio.wait_for(
+                fetcher.request_json(
+                    "POST",
+                    target_url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "User-Agent": settings.resolved_user_agent,
+                        "X-SatsForge-Marketplace": slug,
+                    },
+                    payload=payload,
+                ),
+                timeout=MARKETPLACE_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as exc:
+            raise UpstreamTimeoutError("Marketplace provider did not answer within 10 seconds.") from exc
+        except (UpstreamTimeoutError, UpstreamTooLargeError, PayloadTooLargeError):
+            raise
+        except FetchError as exc:
+            raise MarketplaceUpstreamError("Marketplace provider request failed.") from exc
+        upstream_status = int(upstream.status)
+        if upstream_status < 200 or upstream_status >= 300:
+            raise MarketplaceUpstreamError(
+                f"Marketplace provider returned HTTP {upstream_status}.",
+                details={"upstream_status": upstream_status},
+            )
+        if len(upstream.body) > MARKETPLACE_RESPONSE_MAX_BYTES:
+            raise UpstreamTooLargeError("Marketplace provider response exceeds 256 KB.")
+        content_type = ""
+        for header_name, header_value in upstream.headers.items():
+            if str(header_name).lower() == "content-type":
+                content_type = str(header_value).lower()
+                break
+        media_type = content_type.split(";", 1)[0].strip()
+        if not (media_type == "application/json" or media_type.endswith("+json")):
+            raise MarketplaceUpstreamError("Marketplace provider did not return JSON.")
+        try:
+            result: Any = json.loads(upstream.body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MarketplaceUpstreamError("Marketplace provider returned invalid JSON.") from exc
+        price_sats = int(tool["price_sats"])
+        # The maker split is recorded by the paywall middleware after settlement succeeds.
+        fee_sats, maker_sats = marketplace_fee(price_sats)
+        return JSONResponse(
+            content={
+                "slug": slug,
+                "provider": "third-party",
+                "upstream_status": upstream_status,
+                "result": result,
+                "content_sha256": hashlib.sha256(upstream.body).hexdigest(),
+                "price_sats": price_sats,
+                "fee_sats": fee_sats,
+                "maker_sats": maker_sats,
+            },
+            headers={
+                "X-Content-Trust": "untrusted",
+                "X-Marketplace-Provider": "third-party",
+                "X-Marketplace-Slug": slug,
+                "X-Marketplace-Fee-Sats": str(fee_sats),
+                "X-Marketplace-Maker-Sats": str(maker_sats),
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.get(
@@ -1454,13 +1999,528 @@ def create_app(
         report = await request.app.state.auditor.audit(payload.domain)
         return DnsSslReport.model_validate(report)
 
+    def _client_network(request: Request) -> str:
+        client_ip = get_client_ip(
+            request.scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
+        )
+        return normalize_network_ip(client_ip) or client_ip or "unknown"
+
+    async def _escrow_prepaid_payment(request: Request) -> tuple[str | None, JSONResponse | None]:
+        token = l402_service.parse_authorization(request.headers.get("authorization"))
+        if not token.valid or token.kind != "prepaid" or not token.payment_id:
+            return None, JSONResponse(
+                status_code=401,
+                content=UNAUTHORIZED_BODY,
+                headers={"WWW-Authenticate": 'L402 realm="satsforge"'},
+            )
+        status = await asyncio.to_thread(store.prepaid_status, token.payment_id)
+        if status != "active":
+            return None, JSONResponse(
+                status_code=401,
+                content=UNAUTHORIZED_BODY,
+                headers={"WWW-Authenticate": 'L402 realm="satsforge"'},
+            )
+        return token.payment_id, None
+
+    @app.post(
+        PDF_TO_MARKDOWN_PATH,
+        tags=["paid"],
+        summary=f"PDF to Markdown ({ENDPOINTS_BY_PATH[PDF_TO_MARKDOWN_PATH].price_sats} sats): L402 PDF extraction for autonomous agent tools",
+        description=(
+            f"{ENDPOINTS_BY_PATH[PDF_TO_MARKDOWN_PATH].description} L402 Lightning micropayments or the free tier; "
+            "returns cryptographic source verification for autonomous agent tools."
+        ),
+    )
+    async def pdf_to_markdown_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return await convert_pdf_to_markdown(request.app.state.fetcher, payload.url)
+
+    site_report_spec = ENDPOINTS_BY_PATH[SITE_REPORT_PATH]
+
+    @app.post(
+        SITE_REPORT_PATH,
+        tags=["paid"],
+        summary=f"{site_report_spec.name} ({site_report_spec.price_sats} sats): L402 all-in-1 site audit for autonomous agent tools",
+        description=(
+            f"{site_report_spec.description} L402 Lightning micropayments or the free tier; built for autonomous agent tools."
+        ),
+    )
+    async def site_report_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return await build_site_report(request.app.state.fetcher, request.app.state.auditor, payload.url)
+
+    screenshot_spec = ENDPOINTS_BY_PATH[SCREENSHOT_PDF_PATH]
+
+    @app.post(
+        SCREENSHOT_PDF_PATH,
+        tags=["paid"],
+        summary=f"{screenshot_spec.name} ({screenshot_spec.price_sats} sats): L402 sandboxed screenshot or PDF for autonomous agent tools",
+        description=(
+            f"{screenshot_spec.description} L402 Lightning micropayments for autonomous agent tools."
+        ),
+    )
+    async def screenshot_pdf_endpoint(
+        payload: ScreenshotPdfRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
+        shot = await request.app.state.renderer.screenshot(payload.url, payload.format, payload.full_page)
+        digest = sha256_bytes(shot.content)
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Disposition"] = f'attachment; filename="satsforge-{shot.format}.{shot.format}"'
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "source_url": payload.url.strip(),
+            "final_url": shot.url,
+            "fetched_at_utc": utc_now_iso(),
+            "content_sha256": digest,
+            "sha256": digest,
+            "format": shot.format,
+            "size_bytes": len(shot.content),
+            "full_page": bool(shot.full_page),
+            "height_px": int(shot.height_px),
+            "render_time_ms": int(shot.render_time_ms),
+            "content_base64": base64.b64encode(shot.content).decode("ascii"),
+        }
+
+    webhook_spec = ENDPOINTS_BY_PATH[WEBHOOK_BOX_PATH]
+
+    @app.post(
+        WEBHOOK_BOX_PATH,
+        tags=["paid"],
+        summary=f"{webhook_spec.name} ({webhook_spec.price_sats} sats): L402 disposable webhook inbox for autonomous agent tools",
+        description=(
+            f"{webhook_spec.description} L402 Lightning micropayments for autonomous agent tools."
+        ),
+    )
+    async def webhook_box_endpoint(request: Request, response: Response) -> dict[str, Any]:
+        raw = await request.body()
+        if raw.strip():
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise AppError("The request body must be an empty JSON object.") from exc
+            if parsed != {}:
+                raise AppError("The request body must be an empty JSON object.")
+        try:
+            box = await asyncio.to_thread(store.webhook_box_create)
+        except StateStoreError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="The maximum of 500 active webhook boxes is reached. Try again later.",
+                headers={"Retry-After": "60"},
+            ) from exc
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "box_id": box["box_id"],
+            "read_token": box["read_token"],
+            "hook_url": f"{settings.public_base_url}/hook/{box['box_id']}",
+            "inbox_url": f"{settings.public_base_url}{WEBHOOK_BOX_PATH}/{box['box_id']}",
+            "created_at": box["created_at"],
+            "expires_at": box["expires_at"],
+            "max_requests": box["max_requests"],
+            "max_body_bytes": box["max_body_bytes"],
+        }
+
+    @app.post("/hook/{box_id}", tags=["paid"], summary="Public webhook capture endpoint for L402 disposable inboxes for autonomous agent tools", description="Captures one public webhook request in a disposable L402 webhook box (no auth; max 64 KB body, max 25 requests).")
+    async def webhook_capture_endpoint(box_id: str, request: Request) -> JSONResponse:
+        if not _HEX16_RE.fullmatch(box_id):
+            raise HTTPException(status_code=404, detail="Webhook box not found.")
+        body_bytes = await request.body()
+        if len(body_bytes) > 65_536:
+            raise PayloadTooLargeError("Webhook body exceeds the 65536 byte limit.")
+        captured_headers: dict[str, str] = {}
+        for index, (name, value) in enumerate(request.headers.items()):
+            if index >= 40:
+                break
+            captured_headers[name.lower()[:80]] = value[:2048]
+        result = await asyncio.to_thread(
+            store.webhook_capture,
+            box_id=box_id,
+            method=request.method,
+            query=request.scope.get("query_string", b"").decode("latin-1")[:2048],
+            headers=captured_headers,
+            body=body_bytes.decode("utf-8", errors="replace"),
+            content_type=request.headers.get("content-type", "")[:128],
+        )
+        if not result.get("ok"):
+            error = result.get("error")
+            if error == "body_too_large":
+                raise PayloadTooLargeError("Webhook body exceeds the 65536 byte limit.")
+            if error == "box_full":
+                raise HTTPException(status_code=429, detail="Webhook box already captured 25 requests.", headers={"Retry-After": "60"})
+            raise HTTPException(status_code=404, detail="Webhook box not found or expired.")
+        return JSONResponse(
+            status_code=200,
+            content={"received": True, "request_id": result["request_id"], "sequence": result["sequence"], "received_at": result["received_at"]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get(WEBHOOK_BOX_PATH + "/{box_id}", tags=["paid"], summary="Read captured requests from a L402 webhook inbox for autonomous agent tools", description="Returns captured method, query, headers and body for a disposable L402 webhook box when the read_token matches.")
+    async def webhook_inspect_endpoint(box_id: str, request: Request) -> JSONResponse:
+        if not _HEX16_RE.fullmatch(box_id):
+            raise HTTPException(status_code=404, detail="Webhook box not found.")
+        token = request.headers.get("x-read-token") or request.query_params.get("read_token") or ""
+        if not token:
+            return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "X-Read-Token or read_token is required."}, headers={"Cache-Control": "no-store"})
+        result = await asyncio.to_thread(store.webhook_box_read, box_id, token)
+        if not result.get("ok"):
+            error = result.get("error")
+            status_code = 404 if error == "not_found" else 401 if error == "unauthorized" else 410
+            return JSONResponse(status_code=status_code, content={"error": str(error)}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            status_code=200,
+            content={"box_id": result["box_id"], "created_at": result["created_at"], "expires_at": result["expires_at"], "max_requests": result["max_requests"], "max_body_bytes": result["max_body_bytes"], "request_count": result["request_count"], "requests": result["requests"]},
+            headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
+        )
+
+    fix_lookup_spec = ENDPOINTS_BY_PATH[FIX_LOOKUP_PATH]
+
+    @app.post(
+        FIX_LOOKUP_PATH,
+        tags=["paid"],
+        summary=f"{fix_lookup_spec.name} ({fix_lookup_spec.price_sats} sats): L402 verified fix registry for autonomous agent tools",
+        description=f"{fix_lookup_spec.description} L402 Lightning micropayments or the free tier for autonomous agent tools.",
+    )
+    async def fix_lookup_endpoint(payload: FixLookupRequest, response: Response) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return await asyncio.to_thread(
+            store.fix_lookup,
+            error_text=payload.error_text,
+            ecosystem=payload.ecosystem,
+            voucher=payload.voucher,
+        )
+
+    @app.post(
+        FIX_CONTRIBUTE_PATH,
+        tags=["paid"],
+        summary="Contribute a fix to the SatsForge Agent Fix Registry (free) for autonomous agent tools",
+        description="Free L402-ecosystem contribution route for autonomous agent tools. New fixes enter pending moderation, are scanned for forbidden patterns and earn a one-time fix_voucher.",
+    )
+    async def fix_contribute_endpoint(payload: FixContributeRequest, request: Request) -> JSONResponse:
+        network = _client_network(request)
+        cooldown = await asyncio.to_thread(store.fix_check_cooldown, network)
+        if cooldown is not None:
+            return JSONResponse(
+                status_code=429,
+                content={"status": "cooldown", "reason": cooldown["reason"], "retry_after": cooldown["retry_after"]},
+                headers={"Retry-After": str(cooldown["retry_after"]), "Cache-Control": "no-store"},
+            )
+        tags_text = " ".join(payload.tags)
+        scan_text = "\n".join((payload.error_pattern, payload.ecosystem, payload.title, payload.solution, tags_text))
+        forbidden = scan_contribution(scan_text)
+        if forbidden is not None:
+            rejection = await asyncio.to_thread(store.fix_record_rejection, network, f"forbidden_{forbidden}")
+            headers = {"Cache-Control": "no-store"}
+            if rejection.get("cooldown"):
+                headers["Retry-After"] = str(rejection.get("retry_after") or 86400)
+            return JSONResponse(
+                status_code=422,
+                content={"status": "rejected", "reason": f"forbidden_{forbidden}", "rejected_in_24h": rejection["rejected_in_24h"], "cooldown": rejection["cooldown"], "retry_after": rejection["retry_after"]},
+                headers=headers,
+            )
+        result = await asyncio.to_thread(
+            store.fix_submit,
+            ecosystem=payload.ecosystem.strip().lower()[:40],
+            error_pattern=payload.error_pattern.strip()[:500],
+            title=payload.title.strip()[:160],
+            solution=payload.solution.strip()[:4000],
+            tags=tags_text.strip()[:300],
+            network=network,
+            fingerprint=fingerprint_fix(payload.title, payload.solution),
+        )
+        status = result.get("status")
+        if status == "cooldown":
+            return JSONResponse(status_code=429, content=result, headers={"Retry-After": str(result.get("retry_after") or 86400), "Cache-Control": "no-store"})
+        if status == "rejected":
+            headers = {"Cache-Control": "no-store"}
+            if result.get("cooldown"):
+                headers["Retry-After"] = str(result.get("retry_after") or 86400)
+            return JSONResponse(status_code=422, content=result, headers=headers)
+        return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
+
+    reputation_spec = ENDPOINTS_BY_PATH[AGENT_REPUTATION_PATH]
+
+    @app.post(
+        AGENT_REPUTATION_PATH,
+        tags=["paid"],
+        summary=f"{reputation_spec.name} ({reputation_spec.price_sats} sats): L402 signed trust attestation for autonomous agent tools",
+        description=f"{reputation_spec.description} L402 Lightning micropayments; free for proven self-queries by autonomous agent tools.",
+    )
+    async def agent_reputation_endpoint(
+        payload: AgentReputationRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
+        settings_local = request.app.state.settings
+        proven = False
+        proof_method: str | None = None
+        proof_reason: str | None = None
+        if payload.event is not None:
+            expected_url = f"{settings_local.public_base_url}{AGENT_REPUTATION_PATH}"
+            proven, proof_reason = await asyncio.to_thread(verify_nip98_event, payload.pubkey, payload.event, expected_url)
+            proof_method = "nip98"
+        elif payload.challenge is not None and payload.signature is not None:
+            proven = await asyncio.to_thread(
+                verify_challenge_signature, payload.pubkey, payload.challenge, payload.signature
+            )
+            proof_method = "challenge"
+            proof_reason = "ok" if proven else "invalid_signature"
+        elif payload.signature is not None:
+            proof_reason = "challenge_required"
+        snapshot = await asyncio.to_thread(store.agent_reputation_get, payload.pubkey)
+        trust_score, tier, multiplier = compute_trust_score(
+            proven=proven,
+            paid_calls=snapshot["paid_calls"],
+            accepted_fixes=snapshot["accepted_fixes"],
+        )
+        issued_at = int(time.time())
+        attestation_secret = settings_local.l402_secret_key.get_secret_value() or settings_local.resolved_integrity_secret
+        attestation = build_attestation(
+            secret=attestation_secret,
+            pubkey=payload.pubkey,
+            trust_score=trust_score,
+            tier=tier,
+            paid_calls=snapshot["paid_calls"],
+            accepted_fixes=snapshot["accepted_fixes"],
+            issued_at=issued_at,
+        )
+        attestation_token: str | None = None
+        if proven:
+            attestation_token = secrets.token_hex(24)
+            await asyncio.to_thread(
+                store.agent_attestation_store,
+                token_hash=sha256_text(attestation_token),
+                pubkey=payload.pubkey,
+                multiplier=multiplier,
+                ttl_seconds=3600,
+            )
+        base_requests = max(1, int(settings_local.rate_limit_requests))
+        window_seconds = max(1, int(settings_local.rate_limit_window_seconds))
+        requests_per_minute = max(1, int(round(base_requests * multiplier * 60.0 / window_seconds)))
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        if attestation_token:
+            response.headers["X-Agent-Attestation"] = attestation_token
+        return {
+            "pubkey": payload.pubkey,
+            "proven": proven,
+            "proof_method": proof_method,
+            "proof_reason": proof_reason,
+            "trust_score": trust_score,
+            "tier": tier,
+            "paid_calls": snapshot["paid_calls"],
+            "accepted_fixes": snapshot["accepted_fixes"],
+            "self_query": bool(proven),
+            "rate_limit": {
+                "tier": tier,
+                "multiplier": multiplier,
+                "requests_per_minute": requests_per_minute,
+                "attestation_token": attestation_token,
+                "header": "X-Agent-Attestation",
+                "expires_in_seconds": 3600 if attestation_token else 0,
+            },
+            "attestation": attestation,
+        }
+
+    @app.post(
+        VAULT_PUT_PATH,
+        tags=["paid"],
+        summary=f"Zero-Knowledge Agent Vault Put ({ENDPOINTS_BY_PATH[VAULT_PUT_PATH].price_sats} sats): L402 encrypted storage for autonomous agent tools",
+        description=f"{ENDPOINTS_BY_PATH[VAULT_PUT_PATH].description} L402 Lightning micropayments or the free tier for autonomous agent tools.",
+    )
+    async def vault_put_endpoint(payload: VaultPutRequest, response: Response) -> dict[str, Any]:
+        try:
+            decoded = base64.b64decode(payload.ciphertext.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise AppError("ciphertext must be valid base64.") from exc
+        if len(decoded) > VAULT_MAX_BYTES:
+            raise PayloadTooLargeError("Vault notes are limited to 65536 bytes.")
+        if not decoded:
+            raise AppError("ciphertext must not be empty.")
+        digest = sha256_bytes(decoded)
+        note_id = payload.note_id or f"note-{digest[:16]}"
+        signed_message = f"satsforge-vault:v1:put:{payload.pubkey}:{payload.note_id or ''}:{sha256_text(payload.ciphertext)}"
+        if not await asyncio.to_thread(verify_vault_signature, payload.pubkey, signed_message, payload.signature):
+            raise SignatureInvalidError("Invalid vault signature for this ciphertext and pubkey.")
+        ttl_seconds = int(payload.ttl_seconds or 30 * 86_400)
+        result = await asyncio.to_thread(
+            store.vault_put,
+            pubkey=payload.pubkey,
+            note_id=note_id,
+            ciphertext=payload.ciphertext,
+            alg=payload.alg,
+            content_sha256=digest,
+            size_bytes=len(decoded),
+            ttl_seconds=ttl_seconds,
+        )
+        if not result.get("ok"):
+            raise ConflictError("Vault note limit reached: at most 50 notes per key.")
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return {key: value for key, value in result.items() if key != "ok"}
+
+    async def _vault_access(payload: VaultAccessRequest, action: str) -> None:
+        signed_message = f"satsforge-vault:v1:{action}:{payload.pubkey}:{payload.note_id}"
+        if not await asyncio.to_thread(verify_vault_signature, payload.pubkey, signed_message, payload.signature):
+            raise SignatureInvalidError(f"Invalid vault signature for this {action} request.")
+
+    @app.post(
+        VAULT_GET_PATH,
+        tags=["paid"],
+        summary="Zero-Knowledge Agent Vault Get (free): L402 encrypted storage for autonomous agent tools",
+        description="Read an encrypted vault note with a signed request. Free route for autonomous agent tools in the L402 ecosystem; the server never sees plaintext.",
+    )
+    async def vault_get_endpoint(payload: VaultAccessRequest, response: Response) -> dict[str, Any]:
+        await _vault_access(payload, "get")
+        result = await asyncio.to_thread(store.vault_get, payload.pubkey, payload.note_id)
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail="Vault note not found or expired.")
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return {key: value for key, value in result.items() if key != "ok"}
+
+    @app.post(
+        VAULT_DELETE_PATH,
+        tags=["paid"],
+        summary="Zero-Knowledge Agent Vault Delete (free): L402 encrypted storage for autonomous agent tools",
+        description="Delete an encrypted vault note with a signed request. Free route for autonomous agent tools in the L402 ecosystem.",
+    )
+    async def vault_delete_endpoint(payload: VaultAccessRequest, request: Request, response: Response) -> dict[str, Any]:
+        await _vault_access(payload, "delete")
+        deleted = await asyncio.to_thread(store.vault_delete, payload.pubkey, payload.note_id)
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        return {"deleted": bool(deleted), "note_id": payload.note_id, "pubkey": payload.pubkey}
+
+    @app.post(
+        ESCROW_CREATE_PATH,
+        tags=["paid"],
+        summary="Agent-to-Agent Task Escrow Create: L402 prepaid settlement for autonomous agent tools",
+        description="Lock prepaid L402 credit for an agent task (max 5000 sats, max 24h TTL, 10% fee with a 5 sat minimum) with expected_sha256 or a verifier for autonomous agent tools.",
+    )
+    async def escrow_create_endpoint(payload: EscrowCreateRequest, request: Request) -> JSONResponse:
+        payment_id, auth_error = await _escrow_prepaid_payment(request)
+        if auth_error is not None:
+            return auth_error
+        assert payment_id is not None
+        fee_sats = max(5, (int(payload.amount_sats) * 10 + 99) // 100)
+        verifier_hash = sha256_text(payload.verifier_token) if payload.verifier_token else None
+        result = await asyncio.to_thread(
+            store.escrow_create,
+            client_payment_id=payment_id,
+            amount_sats=payload.amount_sats,
+            fee_sats=fee_sats,
+            description=payload.description.strip(),
+            expected_sha256=payload.expected_sha256,
+            verifier_pubkey=payload.verifier_pubkey,
+            verifier_token_hash=verifier_hash,
+            ttl_seconds=payload.ttl_seconds,
+        )
+        if not result.get("ok"):
+            error = str(result.get("error"))
+            status_code = 402 if error == "prepaid_insufficient_balance" else 401 if error in ("unsupported_payment", "prepaid_expired") else 400
+            content = {key: value for key, value in result.items() if key != "ok"}
+            headers = {"Cache-Control": "no-store"}
+            if status_code == 402:
+                headers["X-L402-Balance-Remaining"] = str(result.get("balance_sats", 0))
+            return JSONResponse(status_code=status_code, content=content, headers=headers)
+        response_body = {**result["escrow"], "balance_sats": result["balance_sats"], "available_sats": result["available_sats"]}
+        return JSONResponse(
+            status_code=200,
+            content=response_body,
+            headers={"Cache-Control": "no-store", "X-L402-Balance-Remaining": str(result["balance_sats"])},
+        )
+
+    @app.post(
+        ESCROW_SUBMIT_PATH,
+        tags=["paid"],
+        summary="Agent-to-Agent Task Escrow Submit: L402 prepaid settlement for autonomous agent tools",
+        description="Submit agent task result as untrusted data for hash verification or verifier approval in the L402 escrow for autonomous agent tools.",
+    )
+    async def escrow_submit_endpoint(payload: EscrowSubmitRequest, request: Request) -> JSONResponse:
+        payment_id, auth_error = await _escrow_prepaid_payment(request)
+        if auth_error is not None:
+            return auth_error
+        assert payment_id is not None
+        if isinstance(payload.result, str):
+            result_text = payload.result
+        else:
+            result_text = json.dumps(payload.result, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+        if len(result_text.encode("utf-8")) > ESCROW_MAX_RESULT_BYTES:
+            raise PayloadTooLargeError("Escrow results are limited to 65536 bytes.")
+        digest = sha256_text(result_text)
+        if payload.result_sha256 is not None and not hmac.compare_digest(payload.result_sha256, digest):
+            raise AppError("result_sha256 does not match the submitted result.")
+        result = await asyncio.to_thread(
+            store.escrow_submit,
+            escrow_id=payload.escrow_id,
+            executor_payment_id=payment_id,
+            result_text=result_text,
+            result_sha256=digest,
+        )
+        if not result.get("ok"):
+            error = str(result.get("error"))
+            status_code = 404 if error == "escrow_not_found" else 410 if error == "escrow_expired" else 400 if error == "executor_must_differ_from_client" else 401 if error.startswith("executor") else 409
+            return JSONResponse(status_code=status_code, content={"error": error, "status": result.get("status")}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            status_code=200,
+            content={**result["escrow"], "released": bool(result.get("released")), "result_sha256": digest},
+            headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
+        )
+
+    @app.post(
+        ESCROW_VERIFY_PATH,
+        tags=["paid"],
+        summary="Agent-to-Agent Task Escrow Verify: L402 prepaid settlement for autonomous agent tools",
+        description="Approve or reject escrow work with the configured verifier token or Schnorr pubkey and release or refund locked L402 sats for autonomous agent tools.",
+    )
+    async def escrow_verify_endpoint(payload: EscrowVerifyRequest, request: Request) -> JSONResponse:
+        info = await asyncio.to_thread(store.escrow_verification_info, payload.escrow_id)
+        if info is None:
+            return JSONResponse(status_code=404, content={"error": "escrow_not_found"}, headers={"Cache-Control": "no-store"})
+        if info["status"] != "submitted":
+            return JSONResponse(status_code=409, content={"error": "escrow_not_submitted", "status": info["status"]}, headers={"Cache-Control": "no-store"})
+        verified = False
+        if info["verifier_pubkey"]:
+            action = "approve" if payload.approve else "reject"
+            message = f"satsforge-escrow:v1:verify:{payload.escrow_id}:{action}:{info['result_sha256'] or ''}"
+            if payload.signature:
+                verified = await asyncio.to_thread(
+                    verify_vault_signature, str(info["verifier_pubkey"]), message, payload.signature
+                )
+        elif info["verifier_token_hash"]:
+            supplied = payload.verifier_token or request.headers.get("x-escrow-verifier-token") or ""
+            if supplied and hmac.compare_digest(sha256_text(supplied), str(info["verifier_token_hash"])):
+                verified = True
+        else:
+            return JSONResponse(status_code=403, content={"error": "verifier_required", "message": "This escrow has no verifier; it resolves on hash match or expiry."}, headers={"Cache-Control": "no-store"})
+        if not verified:
+            return JSONResponse(status_code=401, content={"error": "invalid_verifier", "message": "The verifier approval proof is missing or invalid."}, headers={"Cache-Control": "no-store"})
+        result = await asyncio.to_thread(store.escrow_resolve, escrow_id=payload.escrow_id, approve=payload.approve)
+        if not result.get("ok"):
+            error = str(result.get("error"))
+            status_code = 404 if error == "escrow_not_found" else 410 if error == "escrow_expired" else 409
+            return JSONResponse(status_code=status_code, content={"error": error, "status": result.get("status")}, headers={"Cache-Control": "no-store"})
+        escrow_data = result["escrow"]
+        return JSONResponse(
+            status_code=200,
+            content={**escrow_data, "released": escrow_data["status"] == "released", "refunded": escrow_data["status"] == "refunded"},
+            headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
+        )
+
     @app.post(
         A2A_PATH,
         tags=["paid"],
         summary="A2A JSON-RPC 2.0 bridge for L402 M2M API and autonomous agent tools",
         description=(
             "JSON-RPC 2.0 bridge for A2A agents. Accepts message/send, tasks/send, tools/call or a direct "
-            "tool name with DataPart or TextPart input and runs the same five L402 tools, free tier and "
+            "tool name with DataPart or TextPart input and runs the same L402 tools, free tier and "
             "Fair Billing rules as /v1/*. HTTP 402 carries a JSON-RPC -32002 error with L402 fields."
         ),
     )
@@ -1754,6 +2814,14 @@ def create_app(
     )
     app.add_middleware(
         RequestLogMiddleware,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_header=settings.trusted_proxy_header,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
+        trusted_proxy_ips=settings.trusted_proxy_ips,
+    )
+    app.add_middleware(
+        HoneypotMiddleware,
+        store=store,
         trust_proxy_headers=settings.trust_proxy_headers,
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,

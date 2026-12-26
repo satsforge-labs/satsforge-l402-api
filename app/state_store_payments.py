@@ -274,7 +274,7 @@ class PaymentsMixin:
                     conn, payment_id, now, str(row["provider"] or "")
                 )
                 conn.execute(
-                    "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
+                    "UPDATE challenges SET status = 'consumed', client_ip = '' WHERE payment_id = ?",
                     (payment_id,),
                 )
                 total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
@@ -338,7 +338,7 @@ class PaymentsMixin:
             ).fetchone()
             if row is None:
                 return None
-            if row["expires_at"] is not None and int(self._now()) > int(row["expires_at"]):
+            if row["expires_at"] is not None and int(self._now()) >= int(row["expires_at"]):
                 return "expired"
             return "active"
 
@@ -493,7 +493,7 @@ class PaymentsMixin:
                     conn, payment_id, now, str(actual_provider or "")
                 )
                 conn.execute(
-                    "UPDATE challenges SET status = 'consumed' WHERE payment_id = ?",
+                    "UPDATE challenges SET status = 'consumed', client_ip = '' WHERE payment_id = ?",
                     (payment_id,),
                 )
                 self._refresh_ledger_revision_in_tx(conn)
@@ -530,7 +530,7 @@ class PaymentsMixin:
                 ).fetchone()
                 if row is None:
                     return PrepaidReservation(False, None, 0, 0)
-                if row["expires_at"] is not None and int(now) > int(row["expires_at"]):
+                if row["expires_at"] is not None and int(now) >= int(row["expires_at"]):
                     return PrepaidReservation(False, None, 0, 0)
                 balance = int(row["balance_sats"])
                 held_row = conn.execute(
@@ -588,7 +588,10 @@ class PaymentsMixin:
                 ).fetchone()
                 if row is None or int(row["balance_sats"]) < amount:
                     return None
-                if row["expires_at"] is not None and int(now) > int(row["expires_at"]):
+                if row["expires_at"] is not None and int(now) >= int(row["expires_at"]):
+                    conn.execute(
+                        "DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,)
+                    )
                     return None
                 new_balance = int(row["balance_sats"]) - amount
                 new_expiry = int(now) + self._prepaid_expiry_seconds

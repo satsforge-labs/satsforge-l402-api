@@ -2,29 +2,88 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
-  "description": "Agent web tools: web-search, render-extract, clean-markdown, DNS/TLS. L402 or 5,000 sats prepaid.",
-  "version": "1.1.8",
+  "description": "Site Audit, Screenshot/PDF, PDF to Markdown, render-extract, web-search, webhook box. L402.",
+  "version": "1.1.9",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
   },
   "websiteUrl": "https://satsforge.tail55ceab.ts.net/llms.txt",
-  "_meta": {
-    "io.modelcontextprotocol.registry/publisher-provided": {
-      "mcpCommand": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.8 satsforge-mcp",
-      "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
-      "actionTriggers": {
-        "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",
-        "render_extract": "Use when a page renders content with JavaScript or you need structured values from CSS selectors (35 sats; always paid).",
-        "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
-        "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
-        "dns_ssl_audit": "Use when you need DNS records, SPF, DMARC or TLS certificate facts for a public domain (15 sats)."
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "satsforge-mcp",
+      "version": "1.1.9",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "L402_API_BASE_URL",
           "description": "Base URL of the deployed L402 Web Tools API.",
           "default": "https://satsforge.tail55ceab.ts.net"
+        },
+        {
+          "name": "L402_MCP_AUTHORIZATION",
+          "description": "Optional active prepaid L402 Authorization header for automatic paid calls (or set L402_PREPAID_TOKEN or L402_MACAROON)."
+        },
+        {
+          "name": "L402_MCP_NWC_URL",
+          "description": "Optional Nostr Wallet Connect (NIP-47) connection string for automatic Lightning payments."
+        },
+        {
+          "name": "L402_MCP_NETWORK",
+          "description": "Bitcoin network for invoice validation: mainnet (default), testnet, regtest or signet.",
+          "default": "mainnet"
+        },
+        {
+          "name": "L402_MCP_MAX_PRICE_SATS",
+          "description": "Maximum price per tool call in sats (integer >= 0).",
+          "default": "100"
+        },
+        {
+          "name": "L402_MCP_MAX_SESSION_SATS",
+          "description": "Cumulative Lightning spend cap per running MCP server session in sats (integer >= 0). Checked against the decoded BOLT-11 invoice amount before any payment.",
+          "default": "500"
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "mcpCommand": "uvx satsforge-mcp",
+      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
+      "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
+      "actionTriggers": {
+        "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",
+        "screenshot_pdf": "Use when you need a full-page PNG screenshot or PDF from an isolated Chromium sandbox (50 sats).",
+        "dns_ssl_audit": "Use when you need a Security Report: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 score for a public domain (15 sats).",
+        "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 proof from a public PDF up to 5 MB and 30 pages (10 sats).",
+        "render_extract": "Use when a page renders content with JavaScript or you need structured values from CSS selectors (35 sats; always paid).",
+        "webhook_box": "Use when you need a disposable webhook inbox for one hour with up to 25 captured requests (20 sats).",
+        "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
+        "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
+        "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",
+        "fix_lookup": "Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
+        "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
+        "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
+        "fix_contribute": "Use to contribute a verified fix to the SatsForge Agent Fix Registry (free; enters pending moderation and earns a one-time fix_voucher).",
+        "vault_get": "Use to read a client-side encrypted vault note with a signed request (free).",
+        "vault_delete": "Use to delete a client-side encrypted vault note with a signed request (free).",
+        "escrow_create": "Use to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
+        "escrow_submit": "Use to submit escrow work as untrusted result data with the executor prepaid Authorization.",
+        "escrow_verify": "Use to approve or reject escrow work and release or refund locked sats with the verifier proof."
+      },
+      "environmentVariables": [
+        {
+          "name": "L402_API_BASE_URL",
+          "description": "Base URL of the deployed L402 Web Tools API.",
+          "default": "https://satsforge.tail55ceab.ts.net"
+        },
+        {
+          "name": "L402_MCP_AUTHORIZATION",
+          "description": "Optional active prepaid L402 Authorization header for automatic paid calls."
         },
         {
           "name": "L402_MCP_NWC_URL",

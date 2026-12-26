@@ -1,4 +1,4 @@
-"""Regression tests for the 1.1.8 release: security gates, balance API and USD display."""
+"""Regression tests for the 1.1.9 release: security gates, balance API and USD display."""
 
 from __future__ import annotations
 
@@ -562,10 +562,17 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
         assert parsed_expiry.tzinfo is not None
         assert data["remaining_calls"] == {
             "extract_metadata": 1000,
+            "vault_put": 1000,
             "clean_markdown": 500,
+            "pdf_to_markdown": 500,
+            "fix_lookup": 500,
+            "agent_reputation": 500,
             "dns_ssl_audit": 333,
             "web_search": 250,
+            "webhook_box": 250,
             "render_extract": 142,
+            "site_report": 100,
+            "screenshot_pdf": 100,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -626,10 +633,17 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
         assert data["low_balance"] is True
         assert data["remaining_calls"] == {
             "extract_metadata": 19,
+            "vault_put": 19,
             "clean_markdown": 9,
+            "pdf_to_markdown": 9,
+            "fix_lookup": 9,
+            "agent_reputation": 9,
             "dns_ssl_audit": 6,
             "web_search": 4,
+            "webhook_box": 4,
             "render_extract": 2,
+            "site_report": 1,
+            "screenshot_pdf": 1,
         }
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -722,14 +736,13 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
             assert via_default["valid"] is True
             assert via_default["balance_sats"] == 500
             assert via_default["remaining_calls"]["clean_markdown"] == 50
-            via_argument = await client.check_balance(authorization)
-            assert via_argument["balance_sats"] == 500
+            # check_balance takes no token argument; tokens come only from the environment.
+            with pytest.raises(TypeError):
+                await client.check_balance(authorization)  # type: ignore[call-arg]
             # The registered MCP tool itself calls the free balance route end to end.
             tool_default = await mcp_server.check_balance()
             assert tool_default["valid"] is True
             assert tool_default["balance_sats"] == 500
-            tool_argument = await mcp_server.check_balance(authorization)
-            assert tool_argument["balance_sats"] == 500
         finally:
             mcp_server._SESSION_CLIENT = previous_client
             await client.aclose()
@@ -739,22 +752,43 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
     registered_tools = asyncio.run(mcp_server.mcp.list_tools())
     registered_names = {tool.name for tool in registered_tools}
     assert registered_names == {
+        "agent_reputation",
         "check_balance",
         "clean_markdown",
         "dns_ssl_audit",
+        "escrow_create",
+        "escrow_submit",
+        "escrow_verify",
         "extract_metadata",
+        "fix_contribute",
+        "fix_lookup",
+        "pdf_to_markdown",
         "render_extract",
+        "screenshot_pdf",
+        "site_report",
+        "vault_delete",
+        "vault_get",
+        "vault_put",
         "web_search",
+        "webhook_box",
+        "webhook_inspect",
     }
     manifest = build_mcp_manifest(settings)
     assert manifest["free_tools"][0]["name"] == "check_balance"
     assert manifest["free_tools"][0]["price_sats"] == 0
     assert sorted(item["name"] for item in manifest["tools"]) == [
+        "agent_reputation",
         "clean_markdown",
         "dns_ssl_audit",
         "extract_metadata",
+        "fix_lookup",
+        "pdf_to_markdown",
         "render_extract",
+        "screenshot_pdf",
+        "site_report",
+        "vault_put",
         "web_search",
+        "webhook_box",
     ]
     paid_prices = {item["name"]: item["price_sats"] for item in manifest["tools"]}
     assert paid_prices == {
@@ -763,6 +797,13 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "extract_metadata": 5,
         "render_extract": 35,
         "web_search": 20,
+        "pdf_to_markdown": 10,
+        "site_report": 50,
+        "screenshot_pdf": 50,
+        "webhook_box": 20,
+        "fix_lookup": 10,
+        "agent_reputation": 10,
+        "vault_put": 5,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -1013,6 +1054,13 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/dns-ssl-audit": round(sats_to_usd(15, usd_rate), 8),
         "/v1/web-search": round(sats_to_usd(20, usd_rate), 8),
         "/v1/render-extract": round(sats_to_usd(35, usd_rate), 8),
+        "/v1/pdf-to-markdown": round(sats_to_usd(10, usd_rate), 8),
+        "/v1/site-report": round(sats_to_usd(50, usd_rate), 8),
+        "/v1/screenshot-pdf": round(sats_to_usd(50, usd_rate), 8),
+        "/v1/webhook-box": round(sats_to_usd(20, usd_rate), 8),
+        "/v1/fix-lookup": round(sats_to_usd(10, usd_rate), 8),
+        "/v1/agent-reputation": round(sats_to_usd(10, usd_rate), 8),
+        "/v1/vault/put": round(sats_to_usd(5, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})
@@ -1075,13 +1123,10 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         assert models_data["btc_usd_rate"] == usd_rate
         assert models_data["btc_usd_source"] == "fallback"
         assert models_data["recommended_topup_usd"] == 4.0
-        assert {entry["endpoint"].rsplit("/", 1)[-1]: entry["price_usd"] for entry in models_data["data"]} == {
-            "extract-metadata": usd_prices["/v1/extract-metadata"],
-            "clean-markdown": usd_prices["/v1/clean-markdown"],
-            "dns-ssl-audit": usd_prices["/v1/dns-ssl-audit"],
-            "web-search": usd_prices["/v1/web-search"],
-            "render-extract": usd_prices["/v1/render-extract"],
-        }
+        assert {
+            entry["endpoint"].removeprefix(PUBLIC_BASE): entry["price_usd"]
+            for entry in models_data["data"]
+        } == usd_prices
 
         x402 = client.get("/.well-known/x402", headers={"Accept": "application/json"})
         assert x402.status_code == 200, x402.text

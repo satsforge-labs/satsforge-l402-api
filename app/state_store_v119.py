@@ -1,0 +1,877 @@
+"""StateStore mixin for v1.1.9: webhook boxes, fix registry, reputation, escrow and vault."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+from typing import Any
+
+from .catalog import ESCROW_CREATE_PATH
+from .errors import StateStoreError
+from .eur import sats_to_eur
+from .fix_registry import SEED_FIXES, fingerprint_fix, match_fixes, sanitize_error_query
+
+WEBHOOK_MAX_REQUESTS = 25
+WEBHOOK_MAX_BODY_BYTES = 65_536
+WEBHOOK_MAX_ACTIVE_BOXES = 500
+FIX_COOLDOWN_SECONDS = 86_400
+FIX_REJECTION_LIMIT = 3
+FIX_VOUCHER_TTL_SECONDS = 7 * 86_400
+ESCROW_FEE_PERCENT = 10
+ESCROW_FEE_MIN_SATS = 5
+VAULT_MAX_NOTES_PER_KEY = 50
+VAULT_MAX_TTL_SECONDS = 30 * 86_400
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _escrow_public(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "escrow_id": str(row["escrow_id"]),
+        "status": str(row["status"]),
+        "amount_sats": int(row["amount_sats"]),
+        "fee_sats": int(row["fee_sats"]),
+        "description": str(row["description"]),
+        "expected_sha256": row["expected_sha256"],
+        "verifier_pubkey": row["verifier_pubkey"],
+        "has_verifier_token": bool(row["verifier_token_hash"]),
+        "executor_assigned": bool(row["executor_payment_id"]),
+        "result_sha256": row["result_sha256"],
+        "created_at": float(row["created_at"]),
+        "expires_at": float(row["expires_at"]),
+        "updated_at": float(row["updated_at"]),
+    }
+
+
+class V119Mixin:
+    """v1.1.9 tables and operations on the main state database."""
+
+    # ------------------------------------------------------------------
+    # Fix registry
+    # ------------------------------------------------------------------
+
+    def _seed_fix_registry_in_tx(self, conn: sqlite3.Connection, now: float) -> None:
+        count = int(conn.execute("SELECT COUNT(*) AS n FROM fixes").fetchone()["n"])
+        if count > 0:
+            return
+        for seed in SEED_FIXES:
+            conn.execute(
+                "INSERT INTO fixes(ecosystem, error_pattern, title, solution, tags, status, contributor_network, "
+                "agent_pubkey, fingerprint, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'approved', 'seed', '', ?, ?, ?)",
+                (
+                    seed["ecosystem"],
+                    seed["error_pattern"],
+                    seed["title"],
+                    seed["solution"],
+                    seed.get("tags", ""),
+                    fingerprint_fix(seed["title"], seed["solution"]),
+                    now,
+                    now,
+                ),
+            )
+
+    def fixes_list(self, status: str | None = None) -> list[dict[str, Any]]:
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if status:
+                rows = conn.execute("SELECT * FROM fixes WHERE status = ? ORDER BY id ASC", (status,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM fixes ORDER BY id ASC").fetchall()
+            return [dict(row) for row in rows]
+
+        return self._run("list fixes", op)
+
+    def fix_approve(self, fix_id: int) -> bool:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                row = conn.execute("SELECT * FROM fixes WHERE id = ?", (int(fix_id),)).fetchone()
+                if row is None:
+                    return False
+                conn.execute(
+                    "UPDATE fixes SET status = 'approved', updated_at = ? WHERE id = ?", (now, int(fix_id))
+                )
+                pubkey = str(row["agent_pubkey"] or "")
+                if pubkey:
+                    self._increment_agent_in_tx(conn, pubkey, accepted_fixes=1, now=now)
+                return True
+
+        return self._run("approve a fix", op)
+
+    def fix_lookup(self, *, error_text: str, ecosystem: str | None = None, voucher: str | None = None) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                rows = [dict(row) for row in conn.execute("SELECT * FROM fixes WHERE status = 'approved'").fetchall()]
+                matches = match_fixes(rows, error_text, ecosystem)
+                voucher_applied = False
+                voucher_error: str | None = None
+                cleaned_voucher = str(voucher or "").strip()
+                if cleaned_voucher:
+                    voucher_row = conn.execute(
+                        "SELECT token_hash, expires_at, used_at FROM fix_vouchers WHERE token_hash = ?",
+                        (_sha256_hex(cleaned_voucher),),
+                    ).fetchone()
+                    if voucher_row is None or voucher_row["used_at"] is not None:
+                        voucher_error = "invalid_or_used"
+                    elif float(voucher_row["expires_at"]) <= now:
+                        voucher_error = "expired"
+                    else:
+                        conn.execute(
+                            "UPDATE fix_vouchers SET used_at = ? WHERE token_hash = ?",
+                            (now, _sha256_hex(cleaned_voucher)),
+                        )
+                        voucher_applied = True
+                matched = bool(matches)
+                return {
+                    "matched": matched,
+                    "result_count": len(matches),
+                    "fixes": matches,
+                    "query_sanitized": sanitize_error_query(error_text),
+                    "voucher_applied": voucher_applied,
+                    "voucher_error": voucher_error,
+                    "billing_waived": (not matched) or voucher_applied,
+                }
+
+        return self._run("look up fixes", op)
+
+    def fix_check_cooldown(self, network: str) -> dict[str, Any] | None:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT blocked_until, reason FROM fix_cooldowns WHERE network = ? AND blocked_until > ?",
+                (network, now),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "blocked_until": float(row["blocked_until"]),
+                "retry_after": max(1, int(float(row["blocked_until"]) - now)),
+                "reason": str(row["reason"]),
+            }
+
+        return self._run("read the fix cooldown", op)
+
+    @staticmethod
+    def _record_fix_rejection_in_tx(
+        conn: sqlite3.Connection, network: str, reason: str, now: float
+    ) -> dict[str, Any]:
+        conn.execute(
+            "INSERT INTO fix_moderation(network, kind, reason, created_at) VALUES(?, 'rejected', ?, ?)",
+            (network, reason, now),
+        )
+        count = int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM fix_moderation WHERE network = ? AND kind = 'rejected' AND created_at > ?",
+                (network, now - FIX_COOLDOWN_SECONDS),
+            ).fetchone()["n"]
+        )
+        cooldown = count >= FIX_REJECTION_LIMIT
+        blocked_until = now + FIX_COOLDOWN_SECONDS
+        if cooldown:
+            conn.execute(
+                "INSERT INTO fix_cooldowns(network, blocked_until, reason) VALUES(?, ?, ?) "
+                "ON CONFLICT(network) DO UPDATE SET blocked_until = excluded.blocked_until, reason = excluded.reason",
+                (network, blocked_until, f"too_many_rejections:{reason}"),
+            )
+        return {
+            "status": "rejected",
+            "reason": reason,
+            "rejected_in_24h": count,
+            "cooldown": cooldown,
+            "retry_after": FIX_COOLDOWN_SECONDS if cooldown else 0,
+        }
+
+    def fix_record_rejection(self, network: str, reason: str) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                return self._record_fix_rejection_in_tx(conn, network, reason, now)
+
+        return self._run("record a fix rejection", op)
+
+    def fix_submit(
+        self,
+        *,
+        ecosystem: str,
+        error_pattern: str,
+        title: str,
+        solution: str,
+        tags: str,
+        network: str,
+        fingerprint: str,
+        agent_pubkey: str = "",
+    ) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                cooldown = conn.execute(
+                    "SELECT blocked_until FROM fix_cooldowns WHERE network = ? AND blocked_until > ?",
+                    (network, now),
+                ).fetchone()
+                if cooldown is not None:
+                    return {
+                        "status": "cooldown",
+                        "reason": "cooldown_active",
+                        "retry_after": max(1, int(float(cooldown["blocked_until"]) - now)),
+                        "cooldown": True,
+                    }
+                duplicate = conn.execute(
+                    "SELECT id, status FROM fixes WHERE fingerprint = ?", (fingerprint,)
+                ).fetchone()
+                if duplicate is not None:
+                    result = self._record_fix_rejection_in_tx(conn, network, "duplicate", now)
+                    result["duplicate_of"] = int(duplicate["id"])
+                    return result
+                cursor = conn.execute(
+                    "INSERT INTO fixes(ecosystem, error_pattern, title, solution, tags, status, contributor_network, "
+                    "agent_pubkey, fingerprint, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                    (
+                        ecosystem,
+                        error_pattern,
+                        title,
+                        solution,
+                        tags,
+                        network,
+                        agent_pubkey,
+                        fingerprint,
+                        now,
+                        now,
+                    ),
+                )
+                fix_id = int(cursor.lastrowid)
+                conn.execute(
+                    "INSERT INTO fix_moderation(network, kind, reason, created_at) VALUES(?, 'accepted', 'new_fix', ?)",
+                    (network, now),
+                )
+                voucher = secrets.token_hex(16)
+                expires_at = now + FIX_VOUCHER_TTL_SECONDS
+                conn.execute(
+                    "INSERT INTO fix_vouchers(token_hash, created_at, expires_at, used_at, fix_id) "
+                    "VALUES(?, ?, ?, NULL, ?)",
+                    (_sha256_hex(voucher), now, expires_at, fix_id),
+                )
+                return {
+                    "status": "pending",
+                    "fix_id": fix_id,
+                    "voucher": voucher,
+                    "voucher_expires_at": expires_at,
+                    "cooldown": False,
+                }
+
+        return self._run("submit a fix", op)
+
+    # ------------------------------------------------------------------
+    # Webhook boxes
+    # ------------------------------------------------------------------
+
+    def webhook_box_create(
+        self,
+        *,
+        ttl_seconds: int = 3600,
+        max_requests: int = WEBHOOK_MAX_REQUESTS,
+        max_body_bytes: int = WEBHOOK_MAX_BODY_BYTES,
+        max_active: int = WEBHOOK_MAX_ACTIVE_BOXES,
+    ) -> dict[str, Any]:
+        now = self._now()
+        box_id = secrets.token_hex(8)
+        read_token = secrets.token_hex(16)
+        expires_at = now + int(ttl_seconds)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM webhook_boxes WHERE expires_at <= ?", (now - 3600.0,))
+                active = int(
+                    conn.execute("SELECT COUNT(*) AS n FROM webhook_boxes WHERE expires_at > ?", (now,)).fetchone()["n"]
+                )
+                if active >= int(max_active):
+                    raise StateStoreError("Webhook box limit reached.")
+                conn.execute(
+                    "INSERT INTO webhook_boxes(box_id, read_token_hash, created_at, expires_at, max_requests, "
+                    "max_body_bytes) VALUES(?, ?, ?, ?, ?, ?)",
+                    (box_id, _sha256_hex(read_token), now, expires_at, int(max_requests), int(max_body_bytes)),
+                )
+            return {
+                "box_id": box_id,
+                "read_token": read_token,
+                "created_at": now,
+                "expires_at": expires_at,
+                "max_requests": int(max_requests),
+                "max_body_bytes": int(max_body_bytes),
+            }
+
+        return self._run("create a webhook box", op)
+
+    def webhook_capture(
+        self,
+        *,
+        box_id: str,
+        method: str,
+        query: str,
+        headers: dict[str, str],
+        body: str,
+        content_type: str,
+    ) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                box = conn.execute("SELECT * FROM webhook_boxes WHERE box_id = ?", (box_id,)).fetchone()
+                if box is None:
+                    return {"ok": False, "error": "not_found"}
+                if float(box["expires_at"]) <= now:
+                    return {"ok": False, "error": "expired"}
+                if len(body.encode("utf-8")) > int(box["max_body_bytes"]):
+                    return {"ok": False, "error": "body_too_large"}
+                count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM webhook_requests WHERE box_id = ?", (box_id,)
+                    ).fetchone()["n"]
+                )
+                if count >= int(box["max_requests"]):
+                    return {"ok": False, "error": "box_full"}
+                cursor = conn.execute(
+                    "INSERT INTO webhook_requests(box_id, method, query, headers_json, body, content_type, received_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (box_id, method[:16], query[:2048], json.dumps(headers, sort_keys=True)[:16384], body, content_type[:128], now),
+                )
+                return {"ok": True, "request_id": int(cursor.lastrowid), "received_at": now, "sequence": count + 1}
+
+        return self._run("capture a webhook request", op)
+
+    def webhook_box_read(self, box_id: str, read_token: str) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            box = conn.execute("SELECT * FROM webhook_boxes WHERE box_id = ?", (box_id,)).fetchone()
+            if box is None:
+                return {"ok": False, "error": "not_found"}
+            if not hmac.compare_digest(str(box["read_token_hash"]), _sha256_hex(str(read_token))):
+                return {"ok": False, "error": "unauthorized"}
+            if float(box["expires_at"]) <= now:
+                return {"ok": False, "error": "expired"}
+            rows = conn.execute(
+                "SELECT id, method, query, headers_json, body, content_type, received_at "
+                "FROM webhook_requests WHERE box_id = ? ORDER BY id ASC",
+                (box_id,),
+            ).fetchall()
+            requests: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    parsed_headers = json.loads(str(row["headers_json"]))
+                except ValueError:
+                    parsed_headers = {}
+                requests.append(
+                    {
+                        "request_id": int(row["id"]),
+                        "method": str(row["method"]),
+                        "query": str(row["query"]),
+                        "headers": parsed_headers if isinstance(parsed_headers, dict) else {},
+                        "body": str(row["body"]),
+                        "content_type": str(row["content_type"]),
+                        "received_at": float(row["received_at"]),
+                    }
+                )
+            return {
+                "ok": True,
+                "box_id": str(box["box_id"]),
+                "created_at": float(box["created_at"]),
+                "expires_at": float(box["expires_at"]),
+                "max_requests": int(box["max_requests"]),
+                "max_body_bytes": int(box["max_body_bytes"]),
+                "request_count": len(requests),
+                "requests": requests,
+            }
+
+        return self._run("read a webhook box", op)
+
+    # ------------------------------------------------------------------
+    # Agent reputation and rate-limit attestations
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _increment_agent_in_tx(
+        conn: sqlite3.Connection, pubkey: str, *, paid_calls: int = 0, accepted_fixes: int = 0, now: float
+    ) -> None:
+        conn.execute(
+            "INSERT INTO agent_reputation(pubkey, paid_calls, accepted_fixes, first_seen_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(pubkey) DO UPDATE SET paid_calls = paid_calls + excluded.paid_calls, "
+            "accepted_fixes = accepted_fixes + excluded.accepted_fixes, updated_at = excluded.updated_at",
+            (pubkey, int(paid_calls), int(accepted_fixes), now, now),
+        )
+
+    def agent_reputation_get(self, pubkey: str) -> dict[str, Any]:
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute("SELECT * FROM agent_reputation WHERE pubkey = ?", (pubkey,)).fetchone()
+            approved = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM fixes WHERE agent_pubkey = ? AND status = 'approved'", (pubkey,)
+                ).fetchone()["n"]
+            )
+            paid_calls = int(row["paid_calls"]) if row is not None else 0
+            accepted = max(int(row["accepted_fixes"]) if row is not None else 0, approved)
+            return {
+                "pubkey": pubkey,
+                "paid_calls": paid_calls,
+                "accepted_fixes": accepted,
+                "first_seen_at": float(row["first_seen_at"]) if row is not None else None,
+                "updated_at": float(row["updated_at"]) if row is not None else None,
+            }
+
+        return self._run("read agent reputation", op)
+
+    def record_agent_payment(self, pubkey: str, count: int = 1) -> None:
+        if len(pubkey) != 64:
+            return
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                self._increment_agent_in_tx(conn, pubkey, paid_calls=max(1, int(count)), now=now)
+
+        self._run("record an agent payment", op)
+
+    def record_agent_fix(self, pubkey: str, count: int = 1) -> None:
+        if len(pubkey) != 64:
+            return
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                self._increment_agent_in_tx(conn, pubkey, accepted_fixes=max(1, int(count)), now=now)
+
+        self._run("record an accepted agent fix", op)
+
+    def agent_attestation_store(self, *, token_hash: str, pubkey: str, multiplier: int, ttl_seconds: int = 3600) -> None:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM agent_attestations WHERE expires_at <= ?", (now,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO agent_attestations(token_hash, pubkey, multiplier, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (token_hash, pubkey, int(multiplier), now, now + int(ttl_seconds)),
+                )
+
+        self._run("store an agent attestation", op)
+
+    def agent_attestation_multiplier(self, token_hash: str) -> int:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT multiplier FROM agent_attestations WHERE token_hash = ? AND expires_at > ?",
+                (token_hash, now),
+            ).fetchone()
+            if row is None:
+                return 1
+            return max(1, min(5, int(row["multiplier"])))
+
+        try:
+            return self._run("read an agent attestation", op)
+        except StateStoreError:
+            return 1
+
+    # ------------------------------------------------------------------
+    # Agent-to-agent task escrow
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _credit_prepaid_in_tx(conn: sqlite3.Connection, payment_id: str, amount_sats: int, now: float, expiry_seconds: int) -> int:
+        conn.execute(
+            "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
+            (int(amount_sats), int(now) + int(expiry_seconds), payment_id),
+        )
+        row = conn.execute("SELECT balance_sats FROM prepaid_macaroons WHERE payment_id = ?", (payment_id,)).fetchone()
+        return int(row["balance_sats"]) if row is not None else 0
+
+    @staticmethod
+    def _refund_due_escrows_in_tx(conn: sqlite3.Connection, now: float, expiry_seconds: int) -> int:
+        due = conn.execute(
+            "SELECT escrow_id, client_payment_id, amount_sats FROM escrows "
+            "WHERE status IN ('open', 'submitted') AND expires_at <= ?",
+            (now,),
+        ).fetchall()
+        for row in due:
+            conn.execute(
+                "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
+                (int(row["amount_sats"]), int(now) + int(expiry_seconds), str(row["client_payment_id"])),
+            )
+            conn.execute(
+                "UPDATE escrows SET status = 'expired', updated_at = ? WHERE escrow_id = ?",
+                (now, str(row["escrow_id"])),
+            )
+        return len(due)
+
+    def escrow_expire_due(self) -> int:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> int:
+            with self._write_transaction(conn):
+                return self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
+
+        count = self._run("expire due escrows", op)
+        if count:
+            self._bump_mutation()
+        return count
+
+    def escrow_create(
+        self,
+        *,
+        client_payment_id: str,
+        amount_sats: int,
+        fee_sats: int,
+        description: str,
+        expected_sha256: str | None,
+        verifier_pubkey: str | None,
+        verifier_token_hash: str | None,
+        ttl_seconds: int,
+    ) -> dict[str, Any]:
+        now = self._now()
+        rate = self._resolve_rate(None)
+        escrow_id = secrets.token_hex(8)
+        total = int(amount_sats) + int(fee_sats)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
+                row = conn.execute(
+                    "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
+                    (client_payment_id,),
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "error": "unsupported_payment"}
+                if row["expires_at"] is not None and int(now) > int(row["expires_at"]):
+                    return {"ok": False, "error": "prepaid_expired"}
+                balance = int(row["balance_sats"])
+                held = int(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(amount_sats), 0) AS held FROM prepaid_holds WHERE payment_id = ?",
+                        (client_payment_id,),
+                    ).fetchone()["held"]
+                )
+                available = balance - held
+                if available < total:
+                    return {
+                        "ok": False,
+                        "error": "prepaid_insufficient_balance",
+                        "balance_sats": balance,
+                        "available_sats": max(0, available),
+                        "required_sats": total,
+                    }
+                conn.execute(
+                    "UPDATE prepaid_macaroons SET balance_sats = balance_sats - ?, expires_at = ? WHERE payment_id = ?",
+                    (total, int(now) + self._prepaid_expiry_seconds, client_payment_id),
+                )
+                conn.execute(
+                    "INSERT INTO escrows(escrow_id, client_payment_id, executor_payment_id, amount_sats, fee_sats, "
+                    "description, expected_sha256, verifier_pubkey, verifier_token_hash, status, result, result_sha256, "
+                    "created_at, expires_at, updated_at) VALUES(?, ?, NULL, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, ?)",
+                    (
+                        escrow_id,
+                        client_payment_id,
+                        int(amount_sats),
+                        int(fee_sats),
+                        description,
+                        expected_sha256,
+                        verifier_pubkey,
+                        verifier_token_hash,
+                        now,
+                        now + int(ttl_seconds),
+                        now,
+                    ),
+                )
+                exact_eur = round(sats_to_eur(int(fee_sats), rate), 8)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="prepaid_charge",
+                    endpoint=ESCROW_CREATE_PATH,
+                    sats=int(fee_sats),
+                    rate=rate,
+                    payment_id=client_payment_id,
+                    created_at=now,
+                    eur_amount=exact_eur,
+                )
+                conn.execute(
+                    "INSERT INTO prepaid_charges(payment_id, endpoint, amount_sats, created_at, btc_eur_rate, "
+                    "eur_amount, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (client_payment_id, ESCROW_CREATE_PATH, int(fee_sats), now, rate, exact_eur, prev_hash, row_hash),
+                )
+                self._refresh_ledger_revision_in_tx(conn)
+                self._apply_milestone_in_tx(conn, rate)
+                escrow = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                return {
+                    "ok": True,
+                    "escrow": _escrow_public(escrow),
+                    "balance_sats": balance - total,
+                    "available_sats": max(0, available - total),
+                }
+
+        result = self._run("create an escrow", op)
+        if result.get("ok"):
+            self._bump_mutation()
+            try:
+                self._record_metric_safely("paid_call", ESCROW_CREATE_PATH)
+            except StateStoreError:
+                pass
+        return result
+
+    def escrow_submit(
+        self,
+        *,
+        escrow_id: str,
+        executor_payment_id: str,
+        result_text: str,
+        result_sha256: str,
+    ) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
+                row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                if row is None:
+                    return {"ok": False, "error": "escrow_not_found"}
+                status = str(row["status"])
+                if status == "expired":
+                    return {"ok": False, "error": "escrow_expired"}
+                if status != "open":
+                    return {"ok": False, "error": "escrow_not_open", "status": status}
+                executor = conn.execute(
+                    "SELECT expires_at FROM prepaid_macaroons WHERE payment_id = ?", (executor_payment_id,)
+                ).fetchone()
+                if executor is None:
+                    return {"ok": False, "error": "executor_auth_required"}
+                if executor["expires_at"] is not None and int(now) > int(executor["expires_at"]):
+                    return {"ok": False, "error": "executor_prepaid_expired"}
+                if str(row["client_payment_id"]) == executor_payment_id:
+                    return {"ok": False, "error": "executor_must_differ_from_client"}
+                new_status = "submitted"
+                if row["expected_sha256"] and hmac.compare_digest(str(row["expected_sha256"]), result_sha256):
+                    self._credit_prepaid_in_tx(
+                        conn, executor_payment_id, int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                    )
+                    new_status = "released"
+                conn.execute(
+                    "UPDATE escrows SET executor_payment_id = ?, status = ?, result = ?, result_sha256 = ?, updated_at = ? "
+                    "WHERE escrow_id = ?",
+                    (executor_payment_id, new_status, result_text, result_sha256, now, escrow_id),
+                )
+                updated = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                return {"ok": True, "escrow": _escrow_public(updated), "released": new_status == "released"}
+
+        result = self._run("submit an escrow result", op)
+        if result.get("ok"):
+            self._bump_mutation()
+        return result
+
+    def escrow_resolve(self, *, escrow_id: str, approve: bool) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
+                row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                if row is None:
+                    return {"ok": False, "error": "escrow_not_found"}
+                status = str(row["status"])
+                if status == "expired":
+                    return {"ok": False, "error": "escrow_expired", "escrow": _escrow_public(row)}
+                if status != "submitted":
+                    return {"ok": False, "error": "escrow_not_submitted", "status": status}
+                executor = str(row["executor_payment_id"] or "")
+                if approve:
+                    if not executor:
+                        return {"ok": False, "error": "escrow_not_submitted"}
+                    self._credit_prepaid_in_tx(conn, executor, int(row["amount_sats"]), now, self._prepaid_expiry_seconds)
+                    new_status = "released"
+                else:
+                    self._credit_prepaid_in_tx(
+                        conn, str(row["client_payment_id"]), int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                    )
+                    new_status = "refunded"
+                conn.execute(
+                    "UPDATE escrows SET status = ?, updated_at = ? WHERE escrow_id = ?",
+                    (new_status, now, escrow_id),
+                )
+                updated = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                return {"ok": True, "escrow": _escrow_public(updated), "released": new_status == "released"}
+
+        result = self._run("resolve an escrow", op)
+        if result.get("ok"):
+            self._bump_mutation()
+        return result
+
+    def escrow_verification_info(self, escrow_id: str) -> dict[str, Any] | None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+            if row is None:
+                return None
+            return {
+                "escrow_id": str(row["escrow_id"]),
+                "status": str(row["status"]),
+                "expected_sha256": row["expected_sha256"],
+                "verifier_pubkey": row["verifier_pubkey"],
+                "verifier_token_hash": row["verifier_token_hash"],
+                "result_sha256": row["result_sha256"],
+                "client_payment_id": str(row["client_payment_id"]),
+                "executor_payment_id": row["executor_payment_id"],
+            }
+
+        return self._run("read escrow verification info", op)
+
+    # ------------------------------------------------------------------
+    # Zero-knowledge vault
+    # ------------------------------------------------------------------
+
+    def vault_put(
+        self,
+        *,
+        pubkey: str,
+        note_id: str,
+        ciphertext: str,
+        alg: str,
+        content_sha256: str,
+        size_bytes: int,
+        ttl_seconds: int,
+    ) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM vault_notes WHERE expires_at <= ?", (now,))
+                count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM vault_notes WHERE pubkey = ? AND note_id != ?",
+                        (pubkey, note_id),
+                    ).fetchone()["n"]
+                )
+                if count >= VAULT_MAX_NOTES_PER_KEY:
+                    return {"ok": False, "error": "note_limit"}
+                expires_at = now + int(ttl_seconds)
+                conn.execute(
+                    "INSERT INTO vault_notes(pubkey, note_id, ciphertext, alg, size_bytes, content_sha256, created_at, "
+                    "expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(pubkey, note_id) DO UPDATE SET ciphertext = excluded.ciphertext, alg = excluded.alg, "
+                    "size_bytes = excluded.size_bytes, content_sha256 = excluded.content_sha256, "
+                    "created_at = excluded.created_at, expires_at = excluded.expires_at",
+                    (pubkey, note_id, ciphertext, alg, int(size_bytes), content_sha256, now, expires_at),
+                )
+            return {
+                "ok": True,
+                "note_id": note_id,
+                "pubkey": pubkey,
+                "size_bytes": int(size_bytes),
+                "alg": alg,
+                "content_sha256": content_sha256,
+                "created_at": now,
+                "expires_at": expires_at,
+            }
+
+        result = self._run("store a vault note", op)
+        if result.get("ok"):
+            self._bump_mutation()
+        return result
+
+    def vault_get(self, pubkey: str, note_id: str) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM vault_notes WHERE expires_at <= ?", (now,))
+                row = conn.execute(
+                    "SELECT * FROM vault_notes WHERE pubkey = ? AND note_id = ?", (pubkey, note_id)
+                ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "not_found"}
+            return {
+                "ok": True,
+                "note_id": str(row["note_id"]),
+                "pubkey": str(row["pubkey"]),
+                "ciphertext": str(row["ciphertext"]),
+                "alg": str(row["alg"]),
+                "size_bytes": int(row["size_bytes"]),
+                "content_sha256": str(row["content_sha256"]),
+                "created_at": float(row["created_at"]),
+                "expires_at": float(row["expires_at"]),
+            }
+
+        return self._run("read a vault note", op)
+
+    def vault_delete(self, pubkey: str, note_id: str) -> bool:
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                cursor = conn.execute(
+                    "DELETE FROM vault_notes WHERE pubkey = ? AND note_id = ?", (pubkey, note_id)
+                )
+                return cursor.rowcount > 0
+
+        deleted = self._run("delete a vault note", op)
+        if deleted:
+            self._bump_mutation()
+        return deleted
+
+    # ------------------------------------------------------------------
+    # Honeypot free-tier blocks
+    # ------------------------------------------------------------------
+
+    def honeypot_record(self, network: str, path: str = "") -> int:
+        """Record a honeypot hit and block the /24 or /48 network from the free tier for 24 hours."""
+        now = self._now()
+        blocked_until = now + 86_400.0
+
+        def op(conn: sqlite3.Connection) -> float:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM honeypot_blocks WHERE blocked_until <= ?", (now,))
+                row = conn.execute(
+                    "SELECT blocked_until, hits FROM honeypot_blocks WHERE network = ?", (network,)
+                ).fetchone()
+                previous = float(row["blocked_until"]) if row is not None else 0.0
+                hits = int(row["hits"]) + 1 if row is not None else 1
+                until = max(blocked_until, previous)
+                conn.execute(
+                    "INSERT INTO honeypot_blocks(network, blocked_until, hits, updated_at) VALUES(?, ?, ?, ?) "
+                    "ON CONFLICT(network) DO UPDATE SET blocked_until = excluded.blocked_until, "
+                    "hits = excluded.hits, updated_at = excluded.updated_at",
+                    (network, until, hits, now),
+                )
+                return until
+
+        return int(self._run_ephemeral("record a honeypot hit", op))
+
+    def honeypot_block_remaining(self, network: str) -> int:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT blocked_until FROM honeypot_blocks WHERE network = ? AND blocked_until > ?",
+                (network, now),
+            ).fetchone()
+            if row is None:
+                return 0
+            return max(1, int(float(row["blocked_until"]) - now + 0.999))
+
+        return self._run_ephemeral("read a honeypot block", op)
+
+    def vault_note_count(self, pubkey: str) -> int:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> int:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM vault_notes WHERE pubkey = ? AND expires_at > ?", (pubkey, now)
+                ).fetchone()["n"]
+            )
+
+        return self._run("count vault notes", op)

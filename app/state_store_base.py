@@ -263,6 +263,178 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_prepaid_charges_payment ON prepaid_charges(payment_id)",
     _CHALLENGES_TABLE_SQL,
     *_CHALLENGES_INDEX_STATEMENTS,
+    """
+    CREATE TABLE IF NOT EXISTS webhook_boxes (
+        box_id TEXT PRIMARY KEY,
+        read_token_hash TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        max_requests INTEGER NOT NULL DEFAULT 25,
+        max_body_bytes INTEGER NOT NULL DEFAULT 65536
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS webhook_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        box_id TEXT NOT NULL REFERENCES webhook_boxes(box_id) ON DELETE CASCADE,
+        method TEXT NOT NULL,
+        query TEXT NOT NULL,
+        headers_json TEXT NOT NULL,
+        body TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        received_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_webhook_requests_box ON webhook_requests(box_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_webhook_boxes_expiry ON webhook_boxes(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS fixes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ecosystem TEXT NOT NULL,
+        error_pattern TEXT NOT NULL,
+        title TEXT NOT NULL,
+        solution TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        contributor_network TEXT NOT NULL DEFAULT '',
+        agent_pubkey TEXT NOT NULL DEFAULT '',
+        fingerprint TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fixes_status ON fixes(status)",
+    "CREATE INDEX IF NOT EXISTS idx_fixes_fingerprint ON fixes(fingerprint)",
+    """
+    CREATE TABLE IF NOT EXISTS fix_vouchers (
+        token_hash TEXT PRIMARY KEY,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        used_at REAL,
+        fix_id INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS fix_moderation (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        network TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('accepted', 'rejected')),
+        reason TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fix_moderation_network ON fix_moderation(network, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS fix_cooldowns (
+        network TEXT PRIMARY KEY,
+        blocked_until REAL NOT NULL,
+        reason TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_reputation (
+        pubkey TEXT PRIMARY KEY,
+        paid_calls INTEGER NOT NULL DEFAULT 0,
+        accepted_fixes INTEGER NOT NULL DEFAULT 0,
+        first_seen_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_attestations (
+        token_hash TEXT PRIMARY KEY,
+        pubkey TEXT NOT NULL,
+        multiplier INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_attestations_pubkey ON agent_attestations(pubkey)",
+    """
+    CREATE TABLE IF NOT EXISTS escrows (
+        escrow_id TEXT PRIMARY KEY,
+        client_payment_id TEXT NOT NULL,
+        executor_payment_id TEXT,
+        amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
+        fee_sats INTEGER NOT NULL CHECK (fee_sats > 0),
+        description TEXT NOT NULL,
+        expected_sha256 TEXT,
+        verifier_pubkey TEXT,
+        verifier_token_hash TEXT,
+        status TEXT NOT NULL CHECK (status IN ('open', 'submitted', 'released', 'refunded', 'expired')),
+        result TEXT,
+        result_sha256 TEXT,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_escrows_status ON escrows(status, expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS vault_notes (
+        pubkey TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        ciphertext TEXT NOT NULL,
+        alg TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY (pubkey, note_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_vault_notes_expiry ON vault_notes(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS marketplace_tools (
+        slug TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        price_sats INTEGER NOT NULL CHECK (price_sats BETWEEN 10 AND 2000),
+        payout_macaroon_hash TEXT NOT NULL DEFAULT '',
+        payout_lightning_address TEXT NOT NULL DEFAULT '',
+        payout_pubkey TEXT NOT NULL DEFAULT '',
+        maker_token_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'paused')) DEFAULT 'active',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_marketplace_tools_status ON marketplace_tools(status, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS marketplace_earnings (
+        slug TEXT PRIMARY KEY REFERENCES marketplace_tools(slug) ON DELETE CASCADE,
+        total_earned_sats INTEGER NOT NULL DEFAULT 0,
+        total_calls INTEGER NOT NULL DEFAULT 0,
+        available_sats INTEGER NOT NULL DEFAULT 0,
+        paid_out_sats INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS marketplace_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        slug TEXT NOT NULL,
+        price_sats INTEGER NOT NULL CHECK (price_sats > 0),
+        fee_sats INTEGER NOT NULL CHECK (fee_sats > 0),
+        maker_sats INTEGER NOT NULL CHECK (maker_sats >= 0),
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_marketplace_calls_slug ON marketplace_calls(slug, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS marketplace_payouts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payout_id TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL,
+        amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
+        target_type TEXT NOT NULL,
+        target TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'rejected')) DEFAULT 'pending',
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_marketplace_payouts_slug ON marketplace_payouts(slug, id)",
 )
 
 _EPHEMERAL_SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -296,10 +468,23 @@ _EPHEMERAL_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS rate_limits (
         key TEXT NOT NULL,
-        hit_at REAL NOT NULL
+        hit_at REAL NOT NULL,
+        source TEXT NOT NULL DEFAULT ''
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_rate_limits_key ON rate_limits(key, hit_at)",
+    """
+    CREATE TABLE IF NOT EXISTS paid_quota_reservations (
+        reservation_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        window_seconds REAL NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY (reservation_id, key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_paid_quota_reservations_key ON paid_quota_reservations(key, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_paid_quota_reservations_expiry ON paid_quota_reservations(expires_at)",
     """
     CREATE TABLE IF NOT EXISTS invalid_requests (
         network TEXT NOT NULL,
@@ -349,12 +534,21 @@ _EPHEMERAL_SCHEMA_STATEMENTS: tuple[str, ...] = (
         expires_at REAL NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS honeypot_blocks (
+        network TEXT PRIMARY KEY,
+        blocked_until REAL NOT NULL,
+        hits INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL
+    )
+    """,
 )
 
 _EPHEMERAL_TABLE_NAMES = frozenset(
     {
         "free_calls",
         "rate_limits",
+        "paid_quota_reservations",
         "invalid_requests",
         "upstream_failures",
         "fingerprint_cooldowns",
@@ -362,6 +556,7 @@ _EPHEMERAL_TABLE_NAMES = frozenset(
         "metric_events",
         "topup_status_cache",
         "topup_locks",
+        "honeypot_blocks",
     }
 )
 
@@ -440,3 +635,4 @@ class PaidGuardResult:
     allowed: bool
     error: str | None = None
     retry_after: int = 0
+    reservation_id: str | None = None

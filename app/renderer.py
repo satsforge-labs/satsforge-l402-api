@@ -47,8 +47,10 @@ from .errors import (
     AppError,
     FetchError,
     HostResolutionError,
+    PageTooTallError,
     RenderBusyError,
     RenderError,
+    RenderOutputLimitError,
     RenderUnavailableError,
     SSRFBlockedError,
     TooManyRedirectsError,
@@ -64,6 +66,9 @@ logger = logging.getLogger("app.render")
 MAX_MATCHES_PER_SELECTOR = 20
 MAX_VALUES_PER_KEY = 50
 MAX_VALUE_LENGTH = 2000
+SCREENSHOT_TIMEOUT_SECONDS = 15.0
+SCREENSHOT_MAX_HEIGHT_PX = 8000
+SCREENSHOT_MAX_BYTES = 4_000_000
 # Runs in a fresh CDP isolated world with pristine DOM prototypes, so hostile page JS
 # cannot shadow outerHTML/document.documentElement to spoof the guard. It returns the
 # exact UTF-8 byte length without allocating a second encoded buffer.
@@ -206,6 +211,18 @@ class RenderedPage:
     html: str
     structured: dict[str, str | list[str] | None] | None
     render_time_ms: int
+
+
+@dataclass(frozen=True)
+class ScreenshotResult:
+    requested_url: str
+    url: str
+    status_code: int
+    format: str
+    full_page: bool
+    height_px: int
+    render_time_ms: int
+    content: bytes
 
 
 # ---------------------------------------------------------------------------
@@ -769,6 +786,210 @@ class PlaywrightRenderer:
                     html=html,
                     structured=structured,
                     render_time_ms=elapsed_ms,
+                )
+            finally:
+                if context is not None:
+                    try:
+                        await asyncio.wait_for(context.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+                    except Exception:
+                        pass
+        finally:
+            try:
+                await self._cancel_popup_tasks()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proxy.close(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+            except Exception:
+                pass
+            if generation is not None:
+                try:
+                    await self._drop_browser_if_broken(generation)
+                except Exception:
+                    pass
+
+    async def screenshot(self, url: str, fmt: str = "png", full_page: bool = False) -> ScreenshotResult:
+        """Capture a PNG screenshot or PDF with a 15 second budget, 8000 px height cap and 4 MB output cap."""
+        requested_url = upgrade_render_url(url.strip())
+        normalized = await self._validate_target(requested_url)
+        timeout = SCREENSHOT_TIMEOUT_SECONDS
+        queue_timeout = min(2.0, max(0.1, float(self._settings.render_queue_timeout_seconds)))
+        deadline = time.monotonic() + timeout
+
+        async def _capture_in_slot() -> ScreenshotResult:
+            try:
+                await asyncio.wait_for(self._semaphore.acquire(), timeout=queue_timeout)
+            except asyncio.TimeoutError as exc:
+                raise RenderBusyError() from exc
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UpstreamTimeoutError("The page did not finish rendering in time.")
+                try:
+                    return await asyncio.wait_for(
+                        self._screenshot_with_browser(requested_url, normalized, fmt, full_page, remaining),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+            finally:
+                self._semaphore.release()
+
+        try:
+            return await asyncio.wait_for(
+                _capture_in_slot(), timeout=timeout + queue_timeout + _RENDER_HARD_GRACE_SECONDS
+            )
+        except asyncio.TimeoutError as exc:
+            raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+
+    async def _screenshot_with_browser(
+        self,
+        requested_url: str,
+        normalized: str,
+        fmt: str,
+        full_page: bool,
+        timeout: float,
+    ) -> ScreenshotResult:
+        started = time.monotonic()
+        pinned_ips: dict[tuple[str, int], str] = {}
+        guard = BrowserRequestGuard(self._resolver, pinned_ips)
+        proxy = self._proxy_factory(self._resolver)
+        share_pins = getattr(proxy, "set_validated_ips", None)
+        if not callable(share_pins):
+            raise RenderUnavailableError("The browser proxy cannot share the validated IP cache.")
+        share_pins(pinned_ips)
+        await proxy.start()
+        context: Any = None
+        browser: Any = None
+        generation: int | None = None
+        try:
+            browser, generation = await self._acquire_browser()
+            try:
+                context = await browser.new_context(
+                    service_workers="block",
+                    accept_downloads=False,
+                    ignore_https_errors=False,
+                    java_script_enabled=True,
+                    viewport={"width": 1280, "height": 720},
+                    user_agent=self._settings.resolved_user_agent,
+                    locale="en-US",
+                    timezone_id="UTC",
+                    permissions=[],
+                    proxy={"server": f"http://127.0.0.1:{proxy.port}"},
+                )
+            except AppError:
+                raise
+            except Exception as exc:
+                logger.error("Headless browser context creation failed: %s", type(exc).__name__)
+                await self._drop_browser_if_broken(generation)
+                raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
+            try:
+                try:
+                    redirect_state = await self._install_guards(context, guard, proxy)
+                    page = await context.new_page()
+                    self._install_popup_guard(context, page)
+                except AppError:
+                    raise
+                except Exception as exc:
+                    logger.error("Headless browser page setup failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
+                    raise RenderUnavailableError("The rendering engine could not start. Try again shortly.") from exc
+                try:
+                    response = await page.goto(
+                        normalized,
+                        wait_until=self._settings.render_wait_until,
+                        timeout=max(1, int(timeout * 1000)),
+                    )
+                except AppError:
+                    raise
+                except Exception as exc:
+                    if proxy.exceeded:
+                        raise UpstreamTooLargeError(self._session_limit_message()) from exc
+                    if redirect_state.get("exceeded"):
+                        raise TooManyRedirectsError("Too many redirects (maximum 3).") from exc
+                    if type(exc).__name__ == "TimeoutError":
+                        raise UpstreamTimeoutError("The page did not finish rendering in time.") from exc
+                    logger.warning("Page navigation failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
+                    raise RenderError("Could not render the upstream page.") from exc
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
+                if response is None:
+                    raise RenderError("The upstream server did not return a response.")
+                status = int(response.status)
+                if status >= 400:
+                    raise FetchError(
+                        f"The upstream server returned HTTP {status}.", details={"upstream_status": status}
+                    )
+                final_url = str(getattr(page, "url", "") or normalized)
+                try:
+                    final_target = validate_target(final_url)
+                except AppError as exc:
+                    raise SSRFBlockedError("The page ended on a blocked URL.") from exc
+                try:
+                    await self._resolver.resolve_public_ips(final_target.host, final_target.port)
+                except AppError as exc:
+                    raise SSRFBlockedError("The page ended on a blocked URL.") from exc
+                except HostResolutionError as exc:
+                    raise FetchError("Could not resolve the upstream hostname.") from exc
+                trusted_bytes = await self._measure_dom_utf8_bytes_isolated(page)
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
+                if trusted_bytes > self._settings.render_max_html_bytes:
+                    raise UpstreamTooLargeError(
+                        f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
+                    )
+                height_px = 720
+                if full_page:
+                    try:
+                        metrics = await page.evaluate(
+                            "() => ({height: Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, "
+                            "document.body ? document.body.scrollHeight : 0)})"
+                        )
+                    except Exception:
+                        metrics = {}
+                    raw_height = metrics.get("height") if isinstance(metrics, dict) else 720
+                    if isinstance(raw_height, bool) or not isinstance(raw_height, (int, float)):
+                        raw_height = 720
+                    if raw_height > SCREENSHOT_MAX_HEIGHT_PX:
+                        raise PageTooTallError()
+                    height_px = max(720, min(SCREENSHOT_MAX_HEIGHT_PX, int(raw_height)))
+                    try:
+                        await page.set_viewport_size({"width": 1280, "height": height_px})
+                    except Exception:
+                        pass
+                try:
+                    if fmt == "pdf":
+                        raw_content = await page.pdf(format="A4", print_background=True)
+                    else:
+                        raw_content = await page.screenshot(type="png", full_page=False)
+                except AppError:
+                    raise
+                except Exception as exc:
+                    if proxy.exceeded:
+                        raise UpstreamTooLargeError(self._session_limit_message()) from exc
+                    logger.warning("Capturing the rendered page failed: %s", type(exc).__name__)
+                    await self._drop_browser_if_broken(generation)
+                    raise RenderError("Could not capture the rendered page.") from exc
+                if proxy.exceeded:
+                    raise UpstreamTooLargeError(self._session_limit_message())
+                if not isinstance(raw_content, (bytes, bytearray)) or not raw_content:
+                    raise RenderError("The browser returned no screenshot data.")
+                content = bytes(raw_content)
+                if len(content) > SCREENSHOT_MAX_BYTES:
+                    raise RenderOutputLimitError(
+                        f"The rendered output exceeds the {SCREENSHOT_MAX_BYTES} byte limit."
+                    )
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return ScreenshotResult(
+                    requested_url=requested_url,
+                    url=final_target.normalized,
+                    status_code=status,
+                    format=fmt,
+                    full_page=full_page,
+                    height_px=height_px,
+                    render_time_ms=elapsed_ms,
+                    content=content,
                 )
             finally:
                 if context is not None:

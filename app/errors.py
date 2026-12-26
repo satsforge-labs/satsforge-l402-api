@@ -24,6 +24,21 @@ class AppError(Exception):
         self.headers = headers or {}
 
 
+class PayloadTooLargeError(AppError):
+    status_code = 413
+    error_code = "payload_too_large"
+
+
+class ConflictError(AppError):
+    status_code = 409
+    error_code = "conflict"
+
+
+class SignatureInvalidError(AppError):
+    status_code = 401
+    error_code = "invalid_signature"
+
+
 class InvalidURLError(AppError):
     status_code = 400
     error_code = "invalid_url"
@@ -79,6 +94,20 @@ class RenderUnavailableError(AppError):
     error_code = "render_unavailable"
 
 
+class RenderOutputLimitError(AppError):
+    """A screenshot or PDF render exceeded an output product limit."""
+
+    status_code = 422
+    error_code = "render_output_limit"
+
+
+class PageTooTallError(RenderOutputLimitError):
+    error_code = "page_too_tall"
+
+    def __init__(self, message: str = "The full-page screenshot exceeds the 8000 px height limit.") -> None:
+        super().__init__(message)
+
+
 class RenderBusyError(RenderUnavailableError):
     """The render queue is full; retry shortly."""
 
@@ -98,6 +127,51 @@ class ExtractionResourceError(AppError):
 class SearchError(AppError):
     status_code = 502
     error_code = "search_upstream_failed"
+
+
+class MarketplaceUpstreamError(AppError):
+    """A third-party marketplace provider failed or returned invalid data."""
+
+    status_code = 502
+    error_code = "marketplace_upstream_error"
+
+
+class MarketplaceNotFoundError(AppError):
+    """A marketplace slug or tool was not found."""
+
+    status_code = 404
+    error_code = "marketplace_tool_not_found"
+
+
+class MarketplaceUnauthorizedError(AppError):
+    """Missing or wrong maker credentials for marketplace earnings."""
+
+    status_code = 401
+    error_code = "marketplace_unauthorized"
+
+
+class PayoutBelowMinimumError(AppError):
+    """Available maker balance is below the minimum payout amount."""
+
+    status_code = 400
+    error_code = "payout_below_minimum"
+
+
+class MarketplaceRejectedError(AppError):
+    """A marketplace listing failed the forbidden or misleading content scan."""
+
+    status_code = 400
+    error_code = "marketplace_listing_rejected"
+
+
+class MarketplaceLimitError(AppError):
+    """The marketplace active-tool limit is reached."""
+
+    status_code = 429
+    error_code = "marketplace_limit_reached"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, headers={"Retry-After": "3600"})
 
 
 class HostResolutionError(Exception):

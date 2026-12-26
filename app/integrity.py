@@ -42,6 +42,17 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def manifest_sha256(manifest_path: str | Path | None = None) -> str | None:
+    """Return the SHA-256 of the manifest file itself (never a secret), or None when it is absent."""
+    path = Path(manifest_path) if manifest_path is not None else _project_root() / MANIFEST_FILENAME
+    try:
+        if not path.is_file():
+            return None
+        return _hash_file(path)
+    except OSError:
+        return None
+
+
 def _canonical(payload: dict) -> bytes:
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -109,9 +120,8 @@ def generate_manifest(
     files = {relative: _hash_file(base / relative) for relative in _collect_sources(base)}
     payload = {"version": MANIFEST_VERSION, "algorithm": ALGORITHM, "files": files}
     manifest = {**payload, "signature": _sign_payload(payload, key)}
-    target.write_text(
-        json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True) + "\n",
-        encoding="utf-8",
+    target.write_bytes(
+        (json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("ascii")
     )
     return manifest
 

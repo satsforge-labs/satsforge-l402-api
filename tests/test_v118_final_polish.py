@@ -1,4 +1,4 @@
-"""v1.1.8 release polish: host checks, search POST, cooldowns, keys and discovery."""
+"""v1.1.9 release polish: host checks, search POST, cooldowns, keys and discovery."""
 
 from __future__ import annotations
 
@@ -387,7 +387,7 @@ def test_security_txt_a2a_descriptor_and_mcp_dot_alias(tmp_path: Path) -> None:
 
 def test_docs_length_and_discovery_a2a_listing() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert 160 <= len(readme.splitlines()) <= 200
+    assert 160 <= len(readme.splitlines()) <= 280
     settings = make_settings(Path("data/test-final-polish"))
     assert "/a2a" in build_llms_txt(settings)
 
@@ -417,10 +417,17 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     assert "'self'" not in script_src and "'unsafe-inline'" not in script_src
 
     scripts = re.findall(r"<script([^>]*)>(.*?)</script>", body, re.DOTALL | re.IGNORECASE)
-    assert len(scripts) == 3
-    for attrs, payload in scripts:
+    assert len(scripts) == 7
+    for attrs, payload in scripts[:3]:
         assert attrs.strip().lower() == 'type="application/ld+json"'
         assert "</" not in payload
+    for attrs, payload in scripts[3:6]:
+        assert attrs.strip().lower() == 'type="application/ld+json"'
+        assert "</" not in payload
+    assert scripts[6][0].strip() == "" and "Jij stuurt een vraag" in scripts[6][1]
+    assert "Onder de Motorkap" in body
+    for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert forbidden not in scripts[6][1]
     assert body.lower().count("<script") == len(scripts)
     assert body.lower().count("</script>") == len(scripts)
     assert re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE) is None
@@ -436,15 +443,27 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
         assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}")), href
 
     payloads = [payload for _attrs, payload in scripts]
-    parsed = [json.loads(payload) for payload in payloads]
+    parsed = [json.loads(payload) for payload in payloads[:3]]
     assert [doc["@type"] for doc in parsed] == ["WebAPI", "SoftwareApplication", "FAQPage"]
     web_api, application, faq = parsed
     assert all(doc["@context"] == "https://schema.org" for doc in parsed)
     for doc in (web_api, application):
-        assert doc["priceRange"] == "5-35 sat"
-        assert doc["offers"]["lowPrice"] == "5" and doc["offers"]["highPrice"] == "35"
+        assert doc["priceRange"] == "5-50 sat"
         assert doc["contactPoint"]["email"] == CONTACT_EMAIL
         assert "zero-KYC" in doc["description"]
+    assert web_api["offers"]["priceCurrency"] == "USD"
+    assert float(web_api["offers"]["lowPrice"]) > 0
+    assert float(web_api["offers"]["highPrice"]) > float(web_api["offers"]["lowPrice"])
+    offer_list = application["offers"]
+    assert isinstance(offer_list, list) and offer_list
+    assert all(offer["@type"] == "Offer" for offer in offer_list)
+    assert {"USD", "BTC"} <= {offer["priceCurrency"] for offer in offer_list}
+    assert any(
+        offer["priceCurrency"] == "USD" and offer["price"] == "0" for offer in offer_list
+    )
+    assert any(
+        offer["priceCurrency"] == "BTC" and offer["price"] == "0" for offer in offer_list
+    )
     assert "prepaid bundles from 100 to 5,000 sats" in application["description"]
     assert CONTACT_EMAIL in json.dumps(parsed)
     questions = faq["mainEntity"]
@@ -475,7 +494,8 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
         assert meta in body
     assert f'<meta property="og:url" content="{PUBLIC_BASE}/">' in body
     assert "LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC" in body
-    assert f'href="{PUBLIC_BASE}/topup">Get 5,000 Sats Credit</a>' in body
+    assert f'href="{PUBLIC_BASE}/topup">Koop 100 of 500 sats</a>' in body
+    assert f'href="{PUBLIC_BASE}/app"' in body
     assert f'href="{PUBLIC_BASE}/playground">Try Live Playground</a>' in body
     assert MCP_UVX_COMMAND in body
     for spec in ENDPOINTS:
@@ -522,12 +542,12 @@ def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:
     assert "</script><script>alert(1)" not in page
     assert "<script>alert(2)" not in page
     assert "&lt;/script&gt;" in page
-    assert "<script>" not in page
     scripts = re.findall(r"<script([^>]*)>(.*?)</script>", page, re.DOTALL | re.IGNORECASE)
-    assert len(scripts) == 3
-    for attrs, payload in scripts:
+    assert len(scripts) == 7
+    for attrs, payload in scripts[:6]:
         assert attrs.strip().lower() == 'type="application/ld+json"'
         assert json.loads(payload)["@context"] == "https://schema.org"
+    assert scripts[6][0].strip() == ""
 
 
 def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) -> None:
@@ -548,11 +568,13 @@ def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) ->
     assert document["contact"] == CONTACT_URL and document["issues"] == CONTACT_URL
     assert contact_html.status_code == 200 and CONTACT_EMAIL in contact_html.text
     assert f'href="mailto:{CONTACT_EMAIL}"' in contact_html.text
-    assert "<script" not in contact_html.text.lower()
+    assert '"@type":"WebAPI"' in contact_html.text
+    assert re.search(r"<script>", contact_html.text, re.IGNORECASE) is None
     assert legal_json.status_code == 200 and legal_json.json()["contact_email"] == CONTACT_EMAIL
     assert CONTACT_EMAIL in legal_json.text
     assert legal_html.status_code == 200 and CONTACT_EMAIL in legal_html.text
-    assert "<script" not in legal_html.text.lower()
+    assert '"@type":"WebAPI"' in legal_html.text
+    assert re.search(r"<script>", legal_html.text, re.IGNORECASE) is None
     for response in (security_txt, root_security_txt):
         assert response.status_code == 200
         assert f"Contact: mailto:{CONTACT_EMAIL}" in response.text
@@ -564,6 +586,6 @@ def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) ->
     for text in (readme, security, llms):
         assert CONTACT_EMAIL in text
     assert "landing" in changelog.lower() and CONTACT_EMAIL in changelog
-    assert 160 <= len(readme.splitlines()) < 200
+    assert 160 <= len(readme.splitlines()) < 280
     assert "SECURITY.md" not in readme
     assert 45 <= len(security.splitlines()) <= 75

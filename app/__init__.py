@@ -5,6 +5,9 @@ import warnings
 warnings.filterwarnings("ignore", message=r".*SOCKS support in urllib3.*", category=Warning)
 warnings.filterwarnings("ignore", category=Warning, module=r"urllib3\.contrib\.socks")
 
-from .config import APP_VERSION
+try:  # Keep the lightweight MCP-only image free of pydantic-settings.
+    from .config import APP_VERSION
+except ImportError:  # pragma: no cover - only used by the minimal MCP-only container
+    APP_VERSION = "1.1.9"
 
 __version__ = APP_VERSION

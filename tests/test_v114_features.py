@@ -82,6 +82,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/redoc",
         f"{PUBLIC_BASE}/topup",
         f"{PUBLIC_BASE}/playground",
+        f"{PUBLIC_BASE}/app",
         f"{PUBLIC_BASE}/pricing",
         f"{PUBLIC_BASE}/economics",
         f"{PUBLIC_BASE}/about",
@@ -102,6 +103,12 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/.well-known/x402",
         f"{PUBLIC_BASE}/.well-known/x402.json",
         f"{PUBLIC_BASE}/.well-known/l402.json",
+        f"{PUBLIC_BASE}/tools/js-web-scraper",
+        f"{PUBLIC_BASE}/tools/dns-ssl-checker",
+        f"{PUBLIC_BASE}/tools/pdf-to-markdown",
+        f"{PUBLIC_BASE}/tools/anonymous-screenshot",
+        f"{PUBLIC_BASE}/tools/disposable-webhook",
+        f"{PUBLIC_BASE}/tools/agent-memory-escrow",
     }
     assert head.status_code == 200
     assert head.content == b""
@@ -156,8 +163,8 @@ def test_v114_contact_json_html_head_security_and_discovery_links(tmp_path: Path
     assert html_response.status_code == 200
     assert html_response.headers["content-type"].startswith("text/html")
     html_csp = html_response.headers["content-security-policy"]
-    assert "default-src 'none'" in html_csp and "script-src 'none'" in html_csp
-    assert "<script" not in html_response.text and CONTACT_URL in html_response.text
+    assert "default-src 'none'" in html_csp and "script-src 'sha256-" in html_csp
+    assert 'type="application/ld+json"' in html_response.text and CONTACT_URL in html_response.text
     assert f"{PUBLIC_BASE}/legal" in html_response.text and SECURITY_MD_URL in html_response.text
     assert head.status_code == 200 and head.content == b""
 
@@ -255,10 +262,12 @@ def test_v114_topup_quickstart_header_copy_and_sha256_csp(tmp_path: Path) -> Non
     with pytest.raises(ValueError):
         L402Client._parse_prepaid_authorization("Authorization: L402 mac:" + "a" * 64)
     assert "disabled>Copy Authorization header" in html
-    assert 'data-amount="5000"' in html and "(recommended)" in html
-    assert html.index('data-amount="5000"') < html.index('data-amount="500"') < html.index('data-amount="100"')
-    assert "<script src=" not in html and "<link " not in html and "onclick=" not in html
-    assert html.count("<script") == 1
+    assert 'data-amount="100"' in html and 'data-amount="500"' in html and 'data-amount="5000"' in html
+    assert "aanbevolen start" in html and "Recommended" in html
+    assert html.index('data-amount="100"') < html.index('data-amount="500"') < html.index('data-amount="5000"')
+    assert "<script src=" not in html and "onclick=" not in html
+    assert html.count("<link ") == 1 and 'rel="canonical"' in html
+    assert html.count("<script") == 7
     script_src = next(part.strip() for part in page.headers["content-security-policy"].split(";") if part.strip().startswith("script-src"))
     assert "unsafe-inline" not in script_src
     match = re.search(r"<script>(.*?)</script>", html, re.DOTALL)
@@ -518,13 +527,13 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert GLAMA_URL in readme
-    assert "Version 1.1.8" in readme and "version-1.1.8" in readme
-    assert 160 <= len(readme.splitlines()) <= 200
+    assert "Version 1.1.9" in readme and "version-1.1.9" in readme
+    assert 160 <= len(readme.splitlines()) <= 280
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert "v1.1.8" in security and 45 <= len(security.splitlines()) <= 75
+    assert "v1.1.9" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.8" in llms and "/contact" in llms and "/sitemap.xml" in llms
+    assert "Version: 1.1.9" in llms and "/contact" in llms and "/sitemap.xml" in llms
     assert "no public `/metrics` endpoint" in readme

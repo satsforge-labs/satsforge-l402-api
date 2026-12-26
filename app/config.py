@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "1.1.8"
+APP_VERSION = "1.1.9"
 
 # Fake values used ONLY while DEMO_MODE=true. Production startup rejects placeholder secrets.
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
@@ -248,6 +248,10 @@ class Settings(BaseSettings):
     brave_api_key: SecretStr = SecretStr("")
     brave_search_api_key: SecretStr = SecretStr("")
     tavily_api_key: SecretStr = SecretStr("")
+
+    # Optional NIP-90 Data Vending Machine worker. Disabled when empty (dry-run only).
+    nostr_dvm_nsec: SecretStr = SecretStr("")
+    nostr_dvm_relays: str = "wss://relay.damus.io,wss://nos.lol"
 
     @field_validator("public_base_url")
     @classmethod

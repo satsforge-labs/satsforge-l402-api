@@ -245,9 +245,13 @@ def test_csp_api_json_and_html_pages_with_script_hash(tmp_path: Path) -> None:
             assert html_doc.headers["content-type"].startswith("text/html")
             html_csp = html_doc.headers["content-security-policy"]
             assert "default-src 'none'" in html_csp
-            assert "script-src 'none'" in html_csp
-            assert "unsafe-inline" not in html_csp.split("script-src")[1].split(";")[0]
-            assert "<script" not in html_doc.text
+            script_src_part = html_csp.split("script-src", 1)[1].split(";", 1)[0]
+            assert "unsafe-inline" not in script_src_part
+            blocks = re.findall(r"<script[^>]*>(.*?)</script>", html_doc.text, re.DOTALL)
+            assert blocks and 'type="application/ld+json"' in html_doc.text
+            for block in blocks:
+                digest = base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii")
+                assert f"'sha256-{digest}'" in script_src_part
 
 
 # ---------------------------------------------------------------------------

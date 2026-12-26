@@ -516,3 +516,196 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         ):
             allowed = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
             raise AppError(f"amount_sats must be one of {allowed}.")
+    elif field == "screenshot":
+        if not set(payload) <= {"url", "format", "full_page"} or "url" not in payload:
+            raise AppError("The request needs url and may contain format and full_page.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        if payload.get("format", "png") not in ("png", "pdf"):
+            raise AppError("format must be png or pdf.")
+        if "full_page" in payload and not isinstance(payload.get("full_page"), bool):
+            raise AppError("full_page must be a boolean.")
+    elif field == "webhook_box":
+        if payload:
+            raise AppError("The request body must be an empty JSON object.")
+    elif field == "fix_lookup":
+        if not set(payload) <= {"error_text", "ecosystem", "voucher"} or "error_text" not in payload:
+            raise AppError("The request needs error_text and may contain ecosystem and voucher.")
+        error_text = payload.get("error_text")
+        if not isinstance(error_text, str) or not 3 <= len(error_text.strip()) <= 4000:
+            raise AppError("error_text must be a string of 3-4000 characters.")
+        for key, limit in (("ecosystem", 40), ("voucher", 128)):
+            value = payload.get(key)
+            if value is not None and (not isinstance(value, str) or len(value) > limit):
+                raise AppError(f"{key} must be a string of at most {limit} characters.")
+    elif field == "fix_contribute":
+        if not set(payload) <= {"error_pattern", "ecosystem", "title", "solution", "tags"}:
+            raise AppError("The request contains an unknown field.")
+        for key, low, high in (
+            ("error_pattern", 3, 500),
+            ("ecosystem", 2, 40),
+            ("title", 3, 160),
+            ("solution", 10, 4000),
+        ):
+            value = payload.get(key)
+            if not isinstance(value, str) or not low <= len(value.strip()) <= high:
+                raise AppError(f"{key} must be a string of {low}-{high} characters.")
+    elif field == "reputation":
+        if "pubkey" not in payload or not isinstance(payload.get("pubkey"), str):
+            raise AppError("pubkey is required.")
+        if len(payload["pubkey"]) != 64 or any(c not in "0123456789abcdef" for c in payload["pubkey"]):
+            raise AppError("pubkey must be 64 lowercase hex characters.")
+    elif field == "vault_put":
+        for key in ("pubkey", "signature", "ciphertext"):
+            if not isinstance(payload.get(key), str) or not payload[key]:
+                raise AppError(f"{key} is required.")
+        if payload.get("alg", "AES-256-GCM") not in ("AES-256-GCM", "ChaCha20-Poly1305"):
+            raise AppError("alg must be AES-256-GCM or ChaCha20-Poly1305.")
+    elif field == "vault_access":
+        for key in ("pubkey", "note_id", "signature"):
+            if not isinstance(payload.get(key), str) or not payload[key]:
+                raise AppError(f"{key} is required.")
+
+
+# --- Bounded JSON parser shared with every trust boundary ---
+from typing import Any, Callable
+
+import json
+from typing import Any, Callable
+
+MAX_JSON_DEPTH = 32
+MAX_JSON_BYTES = 1_048_576
+
+
+class BoundedJSONError(ValueError):
+    """Raised when JSON input is too large, too deep, duplicate-keyed or malformed."""
+
+    def __init__(self, message: str, *, reason: str = "invalid_json") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _reject_constant(token: str) -> Any:
+    raise BoundedJSONError(f"Invalid JSON constant: {token}", reason="invalid_constant")
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise BoundedJSONError("Duplicate JSON keys are not allowed.", reason="duplicate_key")
+        result[key] = value
+    return result
+
+
+def _scan_depth(text: str, max_depth: int) -> None:
+    """Check bracket nesting without recursion, ignoring brackets inside strings."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise BoundedJSONError(
+                    f"JSON nesting exceeds the maximum depth of {max_depth}.",
+                    reason="too_deep",
+                )
+        elif char in "}]":
+            depth -= 1
+            if depth < 0:
+                raise BoundedJSONError("Invalid JSON nesting.", reason="invalid_json")
+
+
+def loads_bounded(
+    value: bytes | bytearray | memoryview | str,
+    *,
+    max_bytes: int = MAX_JSON_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+    reject_duplicate_keys: bool = False,
+    reject_constants: bool = True,
+    object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
+) -> Any:
+    """Parse JSON after enforcing byte-size and nesting-depth limits.
+
+    ``max_depth`` counts container nesting with the root container at depth 1. A
+    UTF-8 byte limit is applied before decoding or scanning. Raises
+    ``BoundedJSONError`` for every limit, duplicate-key, constant or syntax failure.
+    """
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) > max_bytes:
+            raise BoundedJSONError(
+                f"JSON payload exceeds the maximum size of {max_bytes} bytes.",
+                reason="too_large",
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BoundedJSONError("The JSON payload is not valid UTF-8.", reason="invalid_json") from exc
+    elif isinstance(value, str):
+        try:
+            byte_length = len(value.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise BoundedJSONError("The JSON payload contains invalid Unicode.", reason="invalid_json") from exc
+        if byte_length > max_bytes:
+            raise BoundedJSONError(
+                f"JSON payload exceeds the maximum size of {max_bytes} bytes.",
+                reason="too_large",
+            )
+        text = value
+    else:
+        raise BoundedJSONError("JSON input must be text or bytes.", reason="invalid_json")
+
+    if max_depth < 1:
+        raise BoundedJSONError("JSON depth limit must be at least 1.", reason="invalid_json")
+    if not text.strip():
+        raise BoundedJSONError("The JSON payload is empty.", reason="invalid_json")
+    _scan_depth(text, max_depth)
+    hook = object_pairs_hook or (_reject_duplicate_pairs if reject_duplicate_keys else None)
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_constant if reject_constants else None,
+            object_pairs_hook=hook,
+        )
+    except BoundedJSONError:
+        raise
+    except RecursionError as exc:
+        raise BoundedJSONError(
+            f"JSON nesting exceeds the maximum depth of {max_depth}.", reason="too_deep"
+        ) from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise BoundedJSONError("The payload is not valid JSON.", reason="invalid_json") from exc
+
+
+def loads_object_bounded(
+    value: bytes | bytearray | memoryview | str,
+    *,
+    max_bytes: int = MAX_JSON_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+    reject_duplicate_keys: bool = False,
+) -> dict[str, Any]:
+    """Parse JSON and require a top-level object."""
+    parsed = loads_bounded(
+        value,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        reject_duplicate_keys=reject_duplicate_keys,
+    )
+    if not isinstance(parsed, dict):
+        raise BoundedJSONError("JSON value must be an object.", reason="not_object")
+    return parsed

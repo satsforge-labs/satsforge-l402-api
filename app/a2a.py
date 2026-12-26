@@ -1,4 +1,4 @@
-"""Custom A2A (Agent2Agent) JSON-RPC 2.0 bridge for the five L402 tools.
+"""Custom A2A (Agent2Agent) JSON-RPC 2.0 bridge for the L402 tools.
 
 Requests are parsed into strict Pydantic envelopes, converted to the canonical
 ``/v1/*`` tool body and then handled by the existing L402 middleware, free tier,
@@ -19,8 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.datastructures import MutableHeaders
 from starlette.responses import Response
 
+from .bounded_json import MAX_JSON_BYTES, BoundedJSONError, loads_bounded
 from .catalog import (
     ENDPOINTS,
+    FREE_ROUTE_SPECS,
     HERO_TOPUP_SATS,
     PREPAID_BALANCE_SPEC,
     TOPUP_AMOUNTS,
@@ -38,9 +40,19 @@ A2A_PATH = "/a2a"
 A2A_MESSAGE_SEND_PATH = "/v1/message:send"
 A2A_PATHS: tuple[str, ...] = (A2A_PATH, A2A_MESSAGE_SEND_PATH)
 TOOL_SPECS: dict[str, EndpointSpec] = {spec.mcp_tool: spec for spec in ENDPOINTS}
-FREE_TOOL_SPECS: dict[str, EndpointSpec] = {PREPAID_BALANCE_SPEC.mcp_tool: PREPAID_BALANCE_SPEC}
+FREE_TOOL_SPECS: dict[str, EndpointSpec] = {
+    PREPAID_BALANCE_SPEC.mcp_tool: PREPAID_BALANCE_SPEC,
+    **{spec.mcp_tool: spec for spec in FREE_ROUTE_SPECS},
+}
 SEND_METHODS = ("message/send", "tasks/send")
-A2A_METHODS: tuple[str, ...] = (*SEND_METHODS, "tools/call", *TOOL_SPECS, *FREE_TOOL_SPECS)
+A2A_HANDSHAKE_METHODS = ("agent/getCard", "agent/getExtendedCard", "tools/list", "initialize")
+A2A_METHODS: tuple[str, ...] = (
+    *SEND_METHODS,
+    "tools/call",
+    *A2A_HANDSHAKE_METHODS,
+    *TOOL_SPECS,
+    *FREE_TOOL_SPECS,
+)
 _MAX_JSON_DEPTH = 32
 _MAX_TEXT_PART_LENGTH = 32_768
 _METHOD_RE = re.compile(r"^[A-Za-z0-9_./-]{1,64}$")
@@ -176,7 +188,7 @@ class A2AEnvelope(BaseModel):
     jsonrpc: Literal["2.0"]
     id: str | int | None
     method: str = Field(min_length=1, max_length=64)
-    params: dict[str, Any]
+    params: Any = None
 
     @field_validator("id", mode="before")
     @classmethod
@@ -284,11 +296,18 @@ class A2ASendParams(BaseModel):
 @dataclass(frozen=True)
 class A2ARequest:
     request_id: str | int | None
-    spec: EndpointSpec
+    spec: EndpointSpec | None
     arguments_body: bytes
     context_id: str | None = None
     endpoint_path: str = A2A_PATH
     authorization: str | None = None
+    handshake: str | None = None
+
+    @property
+    def tool_spec(self) -> EndpointSpec:
+        if self.spec is None:
+            raise ValueError("A2A handshake requests do not have a tool spec.")
+        return self.spec
 
 
 def build_error_envelope(
@@ -338,23 +357,34 @@ def _load_json_object_bytes(raw: bytes) -> Any:
         raise A2ARequestError(
             400, -32600, "Invalid Request: duplicate JSON keys are not allowed.", data={"reason": "duplicate_json_keys"}
         ) from exc
+    except (BoundedJSONError, ValueError, RecursionError) as exc:
+        raise A2ARequestError(400, -32700, "Parse error.") from exc
     try:
-        text = raw.decode("utf-8")
-        value = json.loads(text, parse_constant=_reject_json_constant)
-        _check_depth(value)
+        value = loads_bounded(
+            raw,
+            max_bytes=MAX_JSON_BYTES,
+            max_depth=_MAX_JSON_DEPTH,
+            reject_duplicate_keys=False,
+        )
         _check_no_surrogates(value)
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+    except (BoundedJSONError, ValueError, RecursionError) as exc:
         raise A2ARequestError(400, -32700, "Parse error.") from exc
     return value
 
 
 def _load_text_part_object(text: str) -> dict[str, Any]:
     try:
-        reject_duplicate_json_keys(text.encode("utf-8"))
-        value = json.loads(text, parse_constant=_reject_json_constant)
-        _check_depth(value)
+        try:
+            encoded = text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _InvalidParams("Invalid params: TextPart must contain a valid JSON object.") from exc
+        loads_bounded(encoded, max_bytes=_MAX_TEXT_PART_LENGTH * 4, max_depth=_MAX_JSON_DEPTH)
+        reject_duplicate_json_keys(encoded)
+        value = loads_bounded(
+            encoded, max_bytes=_MAX_TEXT_PART_LENGTH * 4, max_depth=_MAX_JSON_DEPTH
+        )
         _check_no_surrogates(value)
-    except (DuplicateJSONKeyError, UnicodeEncodeError, ValueError, RecursionError) as exc:
+    except (DuplicateJSONKeyError, BoundedJSONError, UnicodeEncodeError, ValueError, RecursionError) as exc:
         raise _InvalidParams("Invalid params: TextPart must contain a valid JSON object.") from exc
     if not isinstance(value, dict):
         raise _InvalidParams("Invalid params: TextPart must contain a JSON object.")
@@ -491,6 +521,23 @@ def parse_a2a_request(body: bytes, *, endpoint_path: str = A2A_PATH) -> A2AReque
     method = envelope.method
     if method not in A2A_METHODS:
         raise A2ARequestError(400, -32601, "Method not found.", request_id=request_id)
+    if method in A2A_HANDSHAKE_METHODS:
+        # Discovery and handshake calls never need payment or params.
+        return A2ARequest(
+            request_id=request_id,
+            spec=None,
+            arguments_body=b"{}",
+            endpoint_path=endpoint_path,
+            handshake=method,
+        )
+    if not isinstance(envelope.params, dict):
+        raise A2ARequestError(
+            400,
+            -32600,
+            "Invalid Request: params must be a JSON object.",
+            request_id=request_id,
+            data={"details": [{"type": "missing", "loc": ["params"], "msg": "Field required"}]},
+        )
     try:
         spec, arguments, context_id, authorization = _parse_method_payload(method, envelope.params)
         arguments_body = json.dumps(
@@ -654,9 +701,11 @@ def build_generic_error(
 
 
 def _parse_payload(raw_body: bytes) -> Any:
+    if not raw_body:
+        return None
     try:
-        return json.loads(raw_body.decode("utf-8")) if raw_body else None
-    except (UnicodeDecodeError, ValueError):
+        return loads_bounded(raw_body, max_bytes=MAX_JSON_BYTES, max_depth=_MAX_JSON_DEPTH)
+    except (BoundedJSONError, ValueError):
         return None
 
 
@@ -671,7 +720,7 @@ def _wrap_route_response(
     """Build and encode the JSON-RPC envelope; failures become a non-200 error."""
     try:
         if status == 200:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            payload = _parse_payload(raw_body)
             if not isinstance(payload, dict):
                 raise ValueError("endpoint response was not a JSON object")
             return 200, encode_jsonrpc(build_task_result(request, payload))

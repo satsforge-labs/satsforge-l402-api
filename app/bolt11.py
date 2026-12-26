@@ -7,11 +7,42 @@ invoice HRP, BIP-0173 Bech32 checksum and exact satoshi amount have been verifie
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_INDEX = {ch: i for i, ch in enumerate(BECH32_CHARSET)}
-_BOLT11_PREFIXES = ("lnbcrt", "lnbc", "lntb")
+_BOLT11_PREFIXES = ("lnbcrt", "lnbc", "lntbs", "lntb", "lnsb")
 _BOLT11_SAT_MULTIPLIERS = {"m": (100_000, 1), "u": (100, 1), "n": (1, 10), "p": (1, 10_000)}
+SUPPORTED_NETWORKS = ("mainnet", "testnet", "regtest", "signet")
+_NETWORK_HRP_PREFIXES: dict[str, tuple[str, ...]] = {
+    "mainnet": ("lnbc",),
+    "testnet": ("lntb",),
+    "regtest": ("lnbcrt",),
+    "signet": ("lntbs", "lnsb"),
+}
+
+
+def decode_bolt11_network(invoice: str) -> str:
+    """Return the BOLT-11 HRP prefix (lnbc, lntb, lnbcrt, lntbs, lnsb) or raise ValueError."""
+    hrp, _payload = verify_bech32(invoice)
+    for prefix in _BOLT11_PREFIXES:
+        if hrp.startswith(prefix):
+            return prefix
+    raise ValueError("invoice has an unsupported BOLT-11 prefix.")
+
+
+def validate_invoice_network(invoice: str, network: str = "mainnet") -> str:
+    """Reject invoices whose BOLT-11 network prefix does not match the configured network."""
+    normalized = str(network or "mainnet").strip().lower()
+    if normalized not in SUPPORTED_NETWORKS:
+        raise ValueError(f"network must be one of {', '.join(SUPPORTED_NETWORKS)}.")
+    prefix = decode_bolt11_network(invoice)
+    if prefix not in _NETWORK_HRP_PREFIXES[normalized]:
+        raise ValueError(
+            f"invoice prefix '{prefix}' is not valid for {normalized}; expected "
+            f"{' or '.join(_NETWORK_HRP_PREFIXES[normalized])}."
+        )
+    return prefix
 
 
 def _bech32_polymod(values: list[int]) -> int:
@@ -116,6 +147,95 @@ def decode_bolt11_amount_sats(invoice: str) -> int:
 
 
 parse_bolt11_amount_sats = decode_bolt11_amount_sats
+
+
+@dataclass(frozen=True)
+class Bolt11Invoice:
+    """Decoded BOLT-11 invoice fields needed before any wallet payment."""
+
+    amount_sats: int
+    payment_hash: str
+    timestamp: int
+    expiry_seconds: int
+    expires_at: int
+
+
+def _words_to_int(words: list[int]) -> int:
+    value = 0
+    for word in words:
+        value = (value << 5) | int(word)
+    return value
+
+
+def decode_bolt11_invoice(invoice: str) -> Bolt11Invoice:
+    """Decode amount, mandatory payment_hash, timestamp and expiry tag.
+
+    The Bech32 checksum and amount are verified first. Tagged fields are parsed
+    iteratively with strict bounds checks so a malformed or truncated field raises
+    ValueError instead of producing a misleading expiry or payment hash.
+    """
+    _hrp, words = verify_bech32(invoice)
+    amount_sats = decode_bolt11_amount_sats(invoice)
+    if len(words) < 7:
+        raise ValueError("invoice data part is too short for a timestamp.")
+    timestamp = _words_to_int(words[:7])
+    position = 7
+    payment_hash: str | None = None
+    expiry_seconds = 3600
+    seen_unique: set[int] = set()
+    while position < len(words):
+        if position + 3 > len(words):
+            raise ValueError("invoice has a truncated tagged field header.")
+        field_type = words[position]
+        length = (words[position + 1] << 5) | words[position + 2]
+        position += 3
+        if position + length > len(words):
+            raise ValueError("invoice has a truncated tagged field payload.")
+        field_words = words[position : position + length]
+        position += length
+        if field_type == 1:
+            if field_type in seen_unique:
+                raise ValueError("invoice has a duplicate payment_hash field.")
+            seen_unique.add(field_type)
+            if length != 52:
+                raise ValueError("invoice payment_hash field must contain 52 words.")
+            raw = _words_to_int(field_words)
+            if raw & 0xF:
+                raise ValueError("invoice payment_hash field has non-zero padding bits.")
+            payment_hash = (raw >> 4).to_bytes(32, "big").hex()
+        elif field_type == 6:
+            if field_type in seen_unique:
+                raise ValueError("invoice has a duplicate expiry field.")
+            seen_unique.add(field_type)
+            if length < 1 or length > 13:
+                raise ValueError("invoice expiry field has an invalid length.")
+            value = _words_to_int(field_words)
+            if value >= 1 << 64:
+                raise ValueError("invoice expiry value does not fit in 64 bits.")
+            expiry_seconds = value
+    if payment_hash is None:
+        raise ValueError("invoice is missing the payment_hash tagged field.")
+    expires_at = timestamp + expiry_seconds
+    if timestamp <= 0:
+        raise ValueError("invoice timestamp is not valid.")
+    return Bolt11Invoice(
+        amount_sats=amount_sats,
+        payment_hash=payment_hash,
+        timestamp=timestamp,
+        expiry_seconds=expiry_seconds,
+        expires_at=expires_at,
+    )
+
+
+def decode_bolt11_payment_hash(invoice: str) -> str:
+    """Return the lowercase 64-hex payment_hash encoded in a BOLT-11 invoice."""
+    return decode_bolt11_invoice(invoice).payment_hash
+
+
+def decode_bolt11_expiry(invoice: str) -> tuple[int, int]:
+    """Return ``(timestamp, expires_at)`` from the BOLT-11 timestamp and expiry tag."""
+    details = decode_bolt11_invoice(invoice)
+    return details.timestamp, details.expires_at
 
 
 class SessionSpendTracker:
