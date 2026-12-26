@@ -21,6 +21,7 @@ BASE_THEME_CSS = """
     --amber-soft: #FFFBEB;
     --amber-line: #FCD34D;
     --blue: #0284C7;
+    --blue-ink: #0369A1;
     --blue-soft: #E0F2FE;
     --green: #059669;
     --green-soft: #ECFDF5;
@@ -46,7 +47,7 @@ BASE_THEME_CSS = """
     -webkit-font-smoothing: antialiased;
   }
   h1, h2, h3, h4 { color: var(--heading); }
-  a { color: var(--blue); text-decoration: none; }
+  a { color: var(--blue-ink); text-decoration: none; }
   a:hover, a:focus-visible { text-decoration: underline; }
   .topbar {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -98,7 +99,7 @@ BASE_THEME_CSS = """
     margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border);
     color: var(--muted); font-size: 0.86rem;
   }
-  footer a { color: var(--blue); }
+  footer a { color: var(--blue-ink); }
   @media (max-width: 640px) {
     .topbar { padding-top: 16px; align-items: flex-start; flex-direction: column; }
   }

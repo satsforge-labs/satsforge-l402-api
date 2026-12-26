@@ -39,11 +39,11 @@ def build_sustainability_svg(settings: Settings, funnel: dict | None = None) -> 
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_width}" height="20" '
         f'viewBox="0 0 {total_width} 20" role="img" aria-label="{safe_label}">'
         f"<title>{safe_label}</title>"
-        f'<rect width="{total_width}" height="20" rx="3" fill="#121212"/>'
-        f'<rect x="{left_width}" width="{right_width}" height="20" rx="3" fill="#3a2f1c"/>'
+        f'<rect width="{total_width}" height="20" rx="3" fill="#FFFFFF" stroke="#E2E8F0"/>'
+        f'<rect x="{left_width}" width="{right_width}" height="20" rx="3" fill="#F1F5F9"/>'
         f'<rect x="{left_width}" width="{filled}" height="20" fill="#D97706"/>'
-        f'<rect width="{left_width}" height="20" rx="3" fill="#1f1f1f"/>'
-        f'<g fill="#ffffff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">'
+        f'<rect width="{left_width}" height="20" rx="3" fill="#FFFBEB"/>'
+        f'<g fill="#0F172A" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">'
         f'<text x="{left_text_x:.1f}" y="14" text-anchor="middle" font-weight="bold">Self-Sustenance</text>'
         f'<text x="{right_text_x:.1f}" y="14" text-anchor="middle">{pct}% of EUR {goal:.2f}</text>'
         "</g></svg>"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -143,6 +144,18 @@ def test_every_public_page_has_light_theme_ctas_and_unique_20s_csp_safe_animatio
         for token in FORBIDDEN_DARK:
             assert token not in low, (path, token)
         assert EXPECTED_TITLES[path] in html, path
+        ld_blocks = re.findall(
+            r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL
+        )
+        ld_docs = [json.loads(block) for block in ld_blocks]
+        versioned = [
+            doc
+            for doc in ld_docs
+            if doc.get("@type") in ("WebAPI", "SoftwareApplication")
+            and doc.get("softwareVersion") == "1.1.9"
+            and doc.get("version") == "1.1.9"
+        ]
+        assert versioned, path
         assert html.count('id="walkthrough"') == 1, path
         assert 'data-wt-seconds="20"' in html, path
         for control in ('id="wt-play"', 'id="wt-pause"', 'id="wt-replay"', 'id="wt-step-btn"'):
@@ -201,9 +214,16 @@ def test_every_public_page_has_light_theme_ctas_and_unique_20s_csp_safe_animatio
 def test_light_social_card_and_version_1_1_9_manifests(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         card = client.get(OG_CARD_PATH)
+        badge = client.get("/badge/sustainability.svg")
         llms = client.get("/llms.txt")
         llms_full = client.get("/llms-full.txt")
         manifests = {path: client.get(path) for path in WELL_KNOWN_JSON}
+    assert badge.status_code == 200
+    for token in ("#FFFFFF", "#E2E8F0", "#F1F5F9", "#FFFBEB", "#D97706", "#0F172A"):
+        assert token in badge.text, token
+    for dark in ("#121212", "#1f1f1f", "#3a2f1c"):
+        assert dark not in badge.text.lower(), dark
+    assert "<script" not in badge.text.lower()
     assert card.status_code == 200
     card_svg = card.text
     for token in ("#F8FAFC", "#FFFFFF", "#E2E8F0", "#0F172A", "#F59E0B", "#D97706", "#0284C7"):
@@ -244,3 +264,23 @@ def test_every_plain_animation_script_passes_node_syntax_check(tmp_path: Path) -
             timeout=30,
         )
         assert result.returncode == 0, (path, result.stderr)
+
+
+def test_walkthrough_controls_play_pause_replay_step_and_20s_finish(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not installed; the optional DOM harness cannot run here.")
+    with _client(tmp_path) as client:
+        page = client.get("/", headers={"Accept": "text/html"}).text
+    script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
+    script_path = tmp_path / "walkthrough.js"
+    script_path.write_text(script, encoding="utf-8")
+    harness = Path(__file__).resolve().parent / "walkthrough_dom_harness.js"
+    result = subprocess.run(
+        [node, str(harness), str(script_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "WT_DOM_CHECK_OK" in result.stdout

@@ -225,7 +225,7 @@ def test_walkthrough_present_on_four_pages_and_landing_csp_hashes_match(tmp_path
     for block in scripts[:6]:
         assert block.lstrip().startswith("{") and '"@context"' in block
     assert "Jij stuurt een vraag" in scripts[6] and "STEPS" in scripts[6]
-    assert '"run"' in scripts[6] or "Replay" in landing.text
+    assert 'id="wt-replay"' in landing.text and 'getElementById("wt-replay")' in scripts[6]
     csp = landing.headers["content-security-policy"]
     script_src = next(part for part in csp.split(";") if part.strip().startswith("script-src"))
     hashes = re.findall(r"'sha256-([^']+)'", script_src)

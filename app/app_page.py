@@ -15,6 +15,7 @@ from .catalog import (
     SITE_REPORT_PATH,
     WEBHOOK_BOX_PATH,
 )
+from .pages import _cta_row_html
 from .seo import (
     SEO_CSS,
     TOOL_PAGES,
@@ -34,12 +35,12 @@ RENDER_EXTRACT_PATH = "/v1/render-extract"
 WEB_SEARCH_PATH = "/v1/web-search"
 
 _APP_CSS = """
-:root { color-scheme: light; --bg: #F8FAFC; --panel: #FFFFFF; --surface: #FFFFFF; --panel-soft: #F8FAFC; --line: #E2E8F0; --border: #E2E8F0; --line-strong: #CBD5E1; --text: #334155; --heading: #0F172A; --muted: #475569; --amber: #D97706; --amber-bright: #F59E0B; --amber-soft: #FFFBEB; --amber-line: #FCD34D; --blue: #0284C7; --green: #059669; --red: #B91C1C; --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --shadow: 0 1px 2px rgba(15,23,42,0.04),0 10px 28px rgba(15,23,42,0.06); }
+:root { color-scheme: light; --bg: #F8FAFC; --panel: #FFFFFF; --surface: #FFFFFF; --panel-soft: #F8FAFC; --line: #E2E8F0; --border: #E2E8F0; --line-strong: #CBD5E1; --text: #334155; --heading: #0F172A; --muted: #475569; --amber: #D97706; --amber-bright: #F59E0B; --amber-soft: #FFFBEB; --amber-line: #FCD34D; --blue: #0284C7; --blue-ink: #0369A1; --green: #059669; --red: #B91C1C; --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --shadow: 0 1px 2px rgba(15,23,42,0.04),0 10px 28px rgba(15,23,42,0.06); }
 * { box-sizing:border-box; }
 html { color-scheme: light; scroll-behavior:smooth; }
 body { margin:0; background:#F8FAFC; color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; line-height:1.55; -webkit-font-smoothing:antialiased; }
 h1, h2, h3 { color:var(--heading); }
-a { color:var(--blue); }
+a { color:var(--blue-ink); }
 .topbar { display:flex; flex-wrap:wrap; align-items:center; gap:12px; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--line); background:#FFFFFF; box-shadow:0 1px 2px rgba(15,23,42,0.04); }
 .brand { font-weight:800; letter-spacing:-0.01em; color:var(--heading); }
 .nav { display:flex; flex-wrap:wrap; gap:10px 14px; font-size:.92rem; }
@@ -153,11 +154,7 @@ def build_app_page(settings: "Settings") -> str:
       <a class="btn" href="{base}/topup">Sats kopen (top-up)</a>
       <a class="btn" href="/playground">Playground</a>
     </div>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/app">Start direct in /app</a>
-      <a class="btn" href="{base}/playground">Probeer gratis voorbeeld</a>
-      <a class="btn" href="{base}/pricing">Bekijk prijzen vanaf 5 sats</a>
-    </div>
+    {_cta_row_html(base)}
     <div id="global-status" class="status info" role="status" aria-live="polite"></div>
   </section>
 

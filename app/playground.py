@@ -16,7 +16,7 @@ from .catalog import (
 from .config import Settings
 from .page_security import script_sha256
 from .page_theme import BASE_THEME_CSS
-from .pages import _site_footer, _site_topbar
+from .pages import _cta_row_html, _site_footer, _site_topbar
 from .seo import SEO_CSS, TOOL_PAGES, TOOL_SLUGS, breadcrumb_html, seo_head_html
 from .walkthrough import WALKTHROUGH_CSS, walkthrough_markup, walkthrough_script
 
@@ -517,11 +517,7 @@ def build_playground_page(settings: Settings) -> str:
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
     <p class="muted small">{safe_free_copy}</p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/app">Start direct in /app</a>
-      <a class="btn btn-ghost" href="{base}/playground">Probeer gratis voorbeeld</a>
-      <a class="btn btn-ghost" href="{base}/pricing">Bekijk prijzen vanaf 5 sats</a>
-    </div>
+    {_cta_row_html(base)}
   </header>
   {walkthrough_html}
   <section class="card mbo-card" style="border-color:var(--amber-line)">

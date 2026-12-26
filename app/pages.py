@@ -1,4 +1,4 @@
-"""Static HTML pages for the API (dependency-free, zero external assets)."""
+"""Self-contained light-theme HTML pages for the API (zero external assets)."""
 
 from __future__ import annotations
 
@@ -1714,6 +1714,7 @@ def _json_ld_script(data: dict) -> str:
 def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours: int) -> list[dict]:
     """Build the Schema.org WebAPI, SoftwareApplication and FAQPage blocks for GET /."""
     base = settings.public_base_url
+    api_version = getattr(settings, "api_version", "1.1.9")
     provider = {
         "@type": "Organization",
         "name": "SatsForge Labs",
@@ -1744,6 +1745,8 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "@context": "https://schema.org",
         "@type": "WebAPI",
         "name": f"{settings.app_name} (SatsForge Labs)",
+        "version": api_version,
+        "softwareVersion": api_version,
         "alternateName": "SatsForge L402 Web Tools API",
         "url": f"{base}/",
         "description": (
@@ -1778,6 +1781,8 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": settings.app_name,
+        "version": api_version,
+        "softwareVersion": api_version,
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "Web API",
         "operatingSystem": "Any (HTTP API; MCP stdio client)",
@@ -1819,7 +1824,7 @@ def build_landing_page(
     *,
     btc_usd_rate: float | None = None,
 ) -> str:
-    """Render the self-contained dark developer portal for browsers on GET /."""
+    """Render the self-contained light developer portal for browsers on GET /."""
     base = html.escape(settings.public_base_url, quote=True)
     funnel = funnel or {}
     rate = float(funnel.get("eur_rate") or settings.fallback_btc_eur_rate)

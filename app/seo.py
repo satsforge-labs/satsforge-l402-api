@@ -33,7 +33,7 @@ SEO_CSS = """
 .breadcrumb { margin: 0 0 14px; font-size: .84rem; color: #475569; }
 .breadcrumb ol { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; }
 .breadcrumb li + li::before { content: "/"; margin-right: 8px; color: #94A3B8; }
-.breadcrumb a { color: #0284C7; font-weight: 600; }
+.breadcrumb a { color: #0369A1; font-weight: 600; }
 .faq-list { display: grid; gap: 10px; margin-top: 12px; }
 .faq-item { border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; background: #F8FAFC; }
 .faq-item h3 { margin: 0 0 6px; font-size: 1rem; color: #0F172A; }
@@ -913,6 +913,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
+    api_version = getattr(settings, "api_version", "1.1.9")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -921,6 +922,8 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
         "@type": "WebAPI",
         "@id": f"{canonical}#webapi",
         "name": "SatsForge L402 Web Tools API",
+        "version": api_version,
+        "softwareVersion": api_version,
         "alternateName": "SatsForge L402 API",
         "url": canonical,
         "documentation": f"{base}/llms.txt",
@@ -964,6 +967,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
+    api_version = getattr(settings, "api_version", "1.1.9")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {
@@ -1031,6 +1035,8 @@ def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
         "@type": "SoftwareApplication",
         "@id": f"{canonical}#software",
         "name": "SatsForge L402 Web Tools API",
+        "version": api_version,
+        "softwareVersion": api_version,
         "applicationCategory": "DeveloperApplication",
         "applicationSubCategory": "Web API",
         "operatingSystem": "Any (HTTP API; MCP stdio client)",
