@@ -82,8 +82,8 @@ def topup_page_csp(script_hash: str) -> str:
 def document_page_csp(page: str | None = None) -> str:
     """Build the strict CSP for info, legal, pricing and tool HTML pages.
 
-    With page HTML every inline JSON-LD script block is hashed; without a page the legacy
-    script-free policy ``script-src 'none'`` is returned.
+    With page HTML every script block (JSON-LD and the CSP-safe page animation) is
+    hashed; without a page the legacy ``script-src 'none'`` policy is returned.
     """
     script_src = _script_src_for(page) if page is not None else "'none'"
     return (

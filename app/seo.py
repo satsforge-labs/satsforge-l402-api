@@ -30,17 +30,18 @@ OG_CARD_PATH = "/og-card.svg"
 OG_IMAGE_ALT = "SatsForge L402 Web Tools API social preview card"
 
 SEO_CSS = """
-.breadcrumb { margin: 0 0 14px; font-size: .84rem; color: #9aa8c0; }
+.breadcrumb { margin: 0 0 14px; font-size: .84rem; color: #475569; }
 .breadcrumb ol { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; }
-.breadcrumb li + li::before { content: "/"; margin-right: 8px; color: #5d6b83; }
-.breadcrumb a { color: #f7931a; }
+.breadcrumb li + li::before { content: "/"; margin-right: 8px; color: #94A3B8; }
+.breadcrumb a { color: #0284C7; font-weight: 600; }
 .faq-list { display: grid; gap: 10px; margin-top: 12px; }
-.faq-item { border: 1px solid #263043; border-radius: 12px; padding: 12px 14px; background: rgba(5, 9, 13, 0.4); }
-.faq-item h3 { margin: 0 0 6px; font-size: 1rem; }
-.faq-item p { margin: 0; }
+.faq-item { border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; background: #F8FAFC; }
+.faq-item h3 { margin: 0 0 6px; font-size: 1rem; color: #0F172A; }
+.faq-item p { margin: 0; color: #334155; }
 .tool-example { white-space: pre-wrap; word-break: break-word; }
 .related-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-top: 12px; }
-.related-card { border: 1px solid #263043; border-radius: 12px; padding: 12px 14px; background: rgba(5, 9, 13, 0.4); }
+.related-card { border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; background: #F8FAFC; }
+.related-card h3 a { color: #0F172A; }
 """
 
 

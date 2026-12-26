@@ -891,7 +891,7 @@ def create_app(
 
     favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
-        '<rect width="64" height="64" rx="14" fill="#121212"/>'
+        '<rect width="64" height="64" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="2"/>'
         '<path d="M36 6 14 36h14l-4 22 26-32H35z" fill="#f7931a"/>'
         "</svg>"
     )

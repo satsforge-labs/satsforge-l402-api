@@ -523,7 +523,9 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     ):
         assert f'href="{PUBLIC_BASE}{path}"' in body
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
-    assert "color-scheme: dark" in body and "--amber: #f7931a" in body
+    assert "color-scheme: light" in body and "--bg: #F8FAFC" in body
+    assert "--amber: #D97706" in body and "--amber-bright: #F59E0B" in body
+    assert "--blue: #0284C7" in body and "--green: #059669" in body
     assert "background:" in body and "grid-template-columns" in body
 
 
@@ -569,12 +571,15 @@ def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) ->
     assert contact_html.status_code == 200 and CONTACT_EMAIL in contact_html.text
     assert f'href="mailto:{CONTACT_EMAIL}"' in contact_html.text
     assert '"@type":"WebAPI"' in contact_html.text
-    assert re.search(r"<script>", contact_html.text, re.IGNORECASE) is None
+    for response in (contact_html, legal_html):
+        plain_scripts = re.findall(r"<script>(.*?)</script>", response.text, re.DOTALL)
+        assert len(plain_scripts) == 1 and "STEPS" in plain_scripts[0]
+        digest = base64.b64encode(hashlib.sha256(plain_scripts[0].encode("utf-8")).digest()).decode("ascii")
+        assert f"'sha256-{digest}'" in response.headers["content-security-policy"]
     assert legal_json.status_code == 200 and legal_json.json()["contact_email"] == CONTACT_EMAIL
     assert CONTACT_EMAIL in legal_json.text
     assert legal_html.status_code == 200 and CONTACT_EMAIL in legal_html.text
     assert '"@type":"WebAPI"' in legal_html.text
-    assert re.search(r"<script>", legal_html.text, re.IGNORECASE) is None
     for response in (security_txt, root_security_txt):
         assert response.status_code == 200
         assert f"Contact: mailto:{CONTACT_EMAIL}" in response.text

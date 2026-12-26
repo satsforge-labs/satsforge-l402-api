@@ -202,18 +202,30 @@ def test_app_page_single_script_csp_seven_tabs_and_safe_dom(tmp_path: Path) -> N
 
 
 def test_walkthrough_present_on_four_pages_and_landing_csp_hashes_match(tmp_path: Path) -> None:
+    expected_titles = {
+        "/": "Van Vraag -> HTTP 402 -> Lightning QR -> Direct Antwoord zonder Account",
+        "/app": "Kies een taak -> Scan QR of klik WebLN -> Download je schone rapport",
+        "/playground": "Hoe een AI-agent automatisch een 402-challenge oplost",
+        "/topup": "1x 100 of 500 sats opwaarderen -> Honderden calls uitvoeren met één sleutel",
+    }
     with _client(tmp_path) as client:
-        pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in ("/", "/app", "/playground", "/topup")}
+        pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in expected_titles}
     for path, response in pages.items():
         assert response.status_code == 200, path
-        assert "Jij stuurt een vraag" in response.text, path
+        assert "In 20s: " + expected_titles[path] in response.text, path
         assert "Onder de Motorkap" in response.text, path
+        assert 'data-wt-seconds="20"' in response.text, path
+        for button_id in ('id="wt-play"', 'id="wt-pause"', 'id="wt-replay"', 'id="wt-step-btn"'):
+            assert button_id in response.text, (path, button_id)
+    assert "Jij stuurt een vraag" in pages["/"].text
+    assert "Jij stuurt een vraag" not in pages["/app"].text
     landing = pages["/"]
     scripts = re.findall(r"<script[^>]*>(.*?)</script>", landing.text, re.DOTALL)
     assert len(scripts) == 7  # six JSON-LD blocks plus the walkthrough script
     for block in scripts[:6]:
         assert block.lstrip().startswith("{") and '"@context"' in block
     assert "Jij stuurt een vraag" in scripts[6] and "STEPS" in scripts[6]
+    assert '"run"' in scripts[6] or "Replay" in landing.text
     csp = landing.headers["content-security-policy"]
     script_src = next(part for part in csp.split(";") if part.strip().startswith("script-src"))
     hashes = re.findall(r"'sha256-([^']+)'", script_src)

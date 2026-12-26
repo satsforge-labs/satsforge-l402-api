@@ -4,6 +4,11 @@ Notable changes to the L402 Web Tools API are documented here.
 
 ## [1.1.9] - 2026-12-26
 
+### Light marketing theme and per-page 20s feature animations (Fase 5C)
+- Every public HTML page now uses the light slate palette (`#F8FAFC` background, `#FFFFFF` cards, `#E2E8F0` borders, `#0F172A` headings and `#334155` body text) with amber `#F59E0B`/`#D97706` buttons, deep blue `#0284C7` links and emerald `#059669` safety badges; the self-hosted social card matches this theme.
+- Each of the 17 public pages embeds its own 20-second interactive feature animation: a tailored inline SVG scenario, five steps, Play/Pause/Replay/Stap controls and one static inline script covered by an exact SHA-256 CSP hash under `default-src 'none'`.
+- Every public page shows the conversion buttons "Start direct in /app", "Probeer gratis voorbeeld" and "Bekijk prijzen vanaf 5 sats". Version `1.1.9` is synchronized across pages, footers, JSON-LD, `llms.txt`, `llms-full.txt`, README, SECURITY.md, pyproject.toml and all `/.well-known/*` manifests.
+
 ### Community Marketplace (Fase 3B)
 - Accountless L402 micro-tool marketplace: `POST /v1/marketplace/register` costs 25 sats and accepts a public HTTPS `target_url` (validated with `SafeResolver` / `PinnedNetworkBackend`: no private IPs and no redirects), `slug`, `name`, `description`, `price_sats` 10-2,000 and a payout macaroon key, Lightning address or Nostr pubkey. Forbidden and misleading patterns are rejected; SQLite caps active tools at 100.
 - `GET /v1/marketplace/tools` is free; `POST /v1/marketplace/call/{slug}` uses the normal L402 or prepaid paywall at the maker price. SatsForge keeps a 10% platform fee with a 5 sat minimum as realized revenue and books the remainder to the maker balance in SQLite. `POST /v1/marketplace/earnings` shows earnings and accepts a payout request of at least 100 sats.

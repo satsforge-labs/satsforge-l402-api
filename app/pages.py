@@ -53,6 +53,17 @@ def topup_script_sha256(settings: Settings) -> str:
     return script_sha256(build_topup_page(settings))
 
 
+def _cta_row_html(base: str) -> str:
+    """Return the shared primary conversion buttons for every public page."""
+    return (
+        '<div class="cta-row">'
+        f'<a class="btn btn-primary" href="{base}/app">Start direct in /app</a>'
+        f'<a class="btn btn-ghost" href="{base}/playground">Probeer gratis voorbeeld</a>'
+        f'<a class="btn btn-ghost" href="{base}/pricing">Bekijk prijzen vanaf 5 sats</a>'
+        '</div>'
+    )
+
+
 _SITE_NAV = (
     ("home", "/", "Home"),
     ("app", "/app", "Web App"),
@@ -85,7 +96,7 @@ _DOC_PAGE_META = {
     "/terms": ("Legal", "Clear rules for paid API calls, prepaid credit and acceptable use."),
     "/privacy": (
         "Privacy by design",
-        "No signup, no tracking cookies, no ads and no permanent IP storage.",
+        "No signup, no tracking cookies, no ads and no raw-IP retention after settlement.",
     ),
     "/legal": ("Fair billing", "Only HTTP 200 settles. Failed paid calls cost 0 sats."),
     "/contact": ("Support & security", "Get support, open an issue or report a security concern."),
@@ -102,7 +113,7 @@ _DOC_TITLE_TO_PATH = {
 _PAGE_SHELL_CSS = BASE_THEME_CSS + """
   main { width: min(1080px, 100%); margin: 0 auto; padding: 0 22px 56px; }
   a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible {
-    outline: 2px solid var(--amber); outline-offset: 2px;
+    outline: 2px solid var(--blue); outline-offset: 2px;
   }
   .topbar { padding-bottom: 4px; }
   section { margin-top: 34px; }
@@ -117,25 +128,27 @@ _PAGE_SHELL_CSS = BASE_THEME_CSS + """
     font-weight: 750; border: 1px solid transparent; transition: transform 0.15s ease, border-color 0.15s ease;
   }
   .btn:hover { text-decoration: none; transform: translateY(-1px); }
-  .btn-primary { background: var(--amber); color: #171006; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
-  .btn-ghost { border-color: var(--border-strong); color: var(--text); background: rgba(255, 255, 255, 0.025); }
-  .btn-ghost:hover { border-color: var(--amber); }
-  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #ffe1bf; font-size: 0.92rem; }
+  .btn-primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  .btn-primary:hover { background: var(--amber); color: #111827; }
+  .btn-ghost { border-color: var(--border-strong); color: var(--heading); background: var(--surface); }
+  .btn-ghost:hover { border-color: var(--amber); background: var(--amber-soft); }
+  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #78350F; font-size: 0.92rem; }
   .hook p { margin: 0; }
-  .hook strong { color: #fff; }
-  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber); color: #1a1004; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+  .hook strong { color: var(--heading); }
+  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber-bright); color: #111827; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
-  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.10), rgba(12, 19, 27, 0.92)); }
+  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
   .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 14px; }
-  .stat { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.5); }
-  .stat strong { display: block; color: #fff; font-size: 1.12rem; letter-spacing: -0.015em; }
+  .stat { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .stat strong { display: block; color: var(--heading); font-size: 1.12rem; letter-spacing: -0.015em; }
   .stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.78rem; line-height: 1.35; }
   .trust-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-  .trust-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
-  .table-wrap { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+  .trust-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
+  .table-wrap { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm); }
   table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.9rem; }
   th, td { padding: 11px 13px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-  th { background: rgba(255, 255, 255, 0.025); color: var(--muted); font-family: var(--mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  tbody tr:nth-child(even) { background: #F8FAFC; }
+  th { background: #F8FAFC; color: var(--muted); font-family: var(--mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
   tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
   td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   ul.clean { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 9px; }
@@ -147,7 +160,7 @@ _PAGE_SHELL_CSS = BASE_THEME_CSS + """
   dt { color: var(--muted); font-size: 0.82rem; }
   dd { margin: 0; overflow-wrap: anywhere; font-size: 0.88rem; }
   .link-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; list-style: none; margin: 12px 0 0; padding: 0; }
-  .link-grid li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.42); overflow-wrap: anywhere; font-size: 0.8rem; }
+  .link-grid li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: #F8FAFC; overflow-wrap: anywhere; font-size: 0.8rem; }
   .link-grid span { display: block; margin-bottom: 2px; font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }
   details.raw-card { margin-top: 28px; }
   details.raw-card summary { cursor: pointer; color: var(--muted-strong); font-weight: 650; }
@@ -171,42 +184,44 @@ _TOPUP_CSS = """
   .bundle-card {
     margin-top: 18px; padding: 22px;
     border-color: var(--amber-line);
-    background: linear-gradient(150deg, rgba(247, 147, 26, 0.13), rgba(12, 19, 27, 0.96) 58%);
-    box-shadow: 0 22px 58px rgba(0, 0, 0, 0.24);
+    background: linear-gradient(150deg, #FFFBEB, #FFFFFF 58%);
+    box-shadow: var(--shadow-md);
   }
   .bundle-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px; }
   .bundle-price { text-align: right; }
-  .bundle-price strong { display: block; color: var(--amber); font-size: clamp(1.5rem, 3vw, 2.1rem); letter-spacing: -0.03em; line-height: 1.05; }
-  .bundle-formula { margin: 12px 0 4px; color: #fff7ec; font-size: 0.95rem; font-weight: 700; }
+  .bundle-price strong { display: block; color: var(--amber-ink); font-size: clamp(1.5rem, 3vw, 2.1rem); letter-spacing: -0.03em; line-height: 1.05; }
+  .bundle-formula { margin: 12px 0 4px; color: var(--heading); font-size: 0.95rem; font-weight: 700; }
   .bundle-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 9px; margin: 14px 0 2px; }
-  .bundle-stat { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.52); }
-  .bundle-stat strong { display: block; color: #fff; font-size: 1.08rem; letter-spacing: -0.015em; }
+  .bundle-stat { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: #FFFFFF; }
+  .bundle-stat strong { display: block; color: var(--heading); font-size: 1.08rem; letter-spacing: -0.015em; }
   .bundle-stat span { display: block; color: var(--muted); font-size: 0.78rem; }
   .checkout-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr); gap: 16px; align-items: start; margin-top: 16px; }
   .checkout-grid > .card, .checkout-grid > section { margin-top: 0; }
   .checkout-card, .quickstart-card { padding: 20px; }
   .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
-  button { font: inherit; padding: 11px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.03); color: var(--text); cursor: pointer; font-weight: 650; }
-  button:hover:not(:disabled) { border-color: var(--amber); }
-  button.primary { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  button { font: inherit; padding: 11px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--heading); cursor: pointer; font-weight: 650; }
+  button:hover:not(:disabled) { border-color: var(--amber); background: var(--amber-soft); }
+  button.primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); font-weight: 800; box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  button.primary:hover:not(:disabled) { background: var(--amber); color: #111827; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   #amounts button { min-height: 46px; }
   #amounts button.primary { flex: 1 1 220px; }
   .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
-  .ok { color: #9ee6a8; }
-  .err { color: #ff9c9c; }
-  #invoice-box, #result, .activate-box, .copy-box, .support-card { margin-top: 14px; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: rgba(5, 9, 13, 0.44); }
-  #invoice-box { border-color: var(--amber-line); }
-  #copy-auth { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
-  .invoice { margin: 8px 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: #05090d; color: #dbe7f3; font-family: var(--mono); font-size: 0.78rem; overflow-wrap: anywhere; word-break: break-all; }
+  .ok { color: #047857; }
+  .err { color: var(--red); }
+  #invoice-box, #result, .activate-box, .copy-box, .support-card { margin-top: 14px; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: #F8FAFC; }
+  #invoice-box { border-color: var(--amber-line); background: #FFFBEB; }
+  #copy-auth { background: var(--amber-bright); color: #111827; border-color: var(--amber); font-weight: 800; box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  .invoice { margin: 8px 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: #FFFFFF; color: var(--heading); font-family: var(--mono); font-size: 0.78rem; overflow-wrap: anywhere; word-break: break-all; }
   #qr { display: flex; justify-content: center; margin: 12px 0; min-height: 0; }
-  #qr svg { width: 260px; height: auto; max-width: 100%; padding: 8px; border-radius: 10px; background: #fff; }
+  #qr svg { width: 260px; height: auto; max-width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 12px; background: #fff; box-shadow: var(--shadow-md); }
   label { display: block; margin-top: 10px; font-weight: 650; color: var(--muted-strong); }
-  input { font: inherit; width: 100%; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 9px; background: #05090d; color: var(--text); }
-  #result { border-color: rgba(63, 185, 80, 0.35); }
+  input { font: inherit; width: 100%; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 9px; background: #FFFFFF; color: var(--heading); }
+  input:focus { outline: 2px solid var(--blue); outline-offset: 1px; border-color: var(--blue); }
+  #result { border-color: rgba(5, 150, 105, 0.35); }
   .quickstart-card { position: sticky; top: 16px; }
   .quick-grid { display: grid; gap: 10px; margin-top: 12px; }
-  .snippet-box { padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.42); }
+  .snippet-box { padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
   .snippet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .snippet-box pre { margin-top: 8px; }
   .copy-box { border-color: var(--amber-line); background: var(--amber-soft); }
@@ -222,7 +237,7 @@ _TOPUP_CSS = """
     .buttons button, #amounts button { width: 100%; }
   }
   .saldo-wrap { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin: 2px 0 10px; }
-  #saldo { font-family: var(--mono); background: #1b2333; border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 0.85rem; }
+  #saldo { font-family: var(--mono); background: var(--surface); color: var(--heading); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 0.85rem; box-shadow: var(--shadow-sm); }
   .mbo-card { border-color: var(--amber-line); }
 """
 
@@ -356,7 +371,7 @@ def _page_shell(
     scripts: str = "",
     path: str = "",
 ) -> str:
-    """Wrap page content in the shared dark-slate and Bitcoin-amber site shell."""
+    """Wrap page content in the shared light slate and Bitcoin-amber site shell."""
     safe_title = _esc(title)
     topbar = _site_topbar(settings, active=active)
     footer = _site_footer(settings)
@@ -843,7 +858,7 @@ def _economics_sections_html(document: dict) -> str:
 def build_document_page(
     settings: Settings, title: str, document: dict | str, *, path: str = ""
 ) -> str:
-    """Render a strict-CSP, script-free public page for discovery documents."""
+    """Render a strict-CSP public page for discovery documents with one CSP-safe animation script."""
     resolved_path = path or _DOC_TITLE_TO_PATH.get(title, "")
     base = _esc(settings.public_base_url)
     eyebrow, default_lede = _DOC_PAGE_META.get(
@@ -857,8 +872,8 @@ def build_document_page(
             f'<span class="trust-chip">{chip}</span>'
             for chip in (
                 f"v{version}",
-                "Static HTML",
-                "Zero JavaScript",
+                "Self-contained HTML",
+                "One CSP-safe animation",
                 "Zero KYC",
                 "Failed calls cost 0 sats",
             )
@@ -871,8 +886,8 @@ def build_document_page(
         version = _esc(document.get("version") or settings.api_version)
         chips = [
             f"v{version}",
-            "Static HTML",
-            "Zero JavaScript",
+            "Self-contained HTML",
+            "One CSP-safe animation",
             "Zero KYC",
             "Failed calls cost 0 sats",
         ]
@@ -926,12 +941,9 @@ def build_document_page(
     <h1>{safe_title}</h1>
     <p class="lead">{_esc(lede)}</p>
     <div class="trust-row">{chips_html}</div>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
-      <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
-      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
-    </div>
+    {_cta_row_html(base)}
   </header>
+  {walkthrough_markup(resolved_path)}
   {_mbo_explainer_html(resolved_path, base)}
   {sections_html}'''
     return _page_shell(
@@ -939,6 +951,7 @@ def build_document_page(
         title=f"{title} - {settings.app_name}",
         active=_NAV_ACTIVE_BY_PATH.get(resolved_path, ""),
         body=body,
+        scripts=walkthrough_script(resolved_path),
         path=resolved_path,
     )
 
@@ -988,8 +1001,8 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         f'<div class="bundle-stat"><strong>{count:,}</strong><span>{_esc(label)}</span></div>'
         for count, label in bundle_stats
     )
-    walkthrough_html = walkthrough_markup()
-    walkthrough_js = walkthrough_script()
+    walkthrough_html = walkthrough_markup("/topup")
+    walkthrough_js = walkthrough_script("/topup")
     topup_faq_html = faq_html(settings, "/topup")
     body = f'''  <div class="saldo-wrap" aria-label="Lokaal saldo">
     <span id="saldo" aria-live="polite">Saldo: geen saldo</span>
@@ -1005,6 +1018,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       <span class="hook-badge">Best value</span>
       <p><strong>5,000-sat Recommended Bundle</strong> &mdash; one payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
     </div>
+    {_cta_row_html(base)}
   </header>
   {walkthrough_html}
   <section class="card mbo-card">
@@ -1604,35 +1618,36 @@ _LANDING_CSS = BASE_THEME_CSS + """
     font-weight: 700; border: 1px solid transparent; transition: transform 0.15s ease, border-color 0.15s ease;
   }
   .btn:hover { text-decoration: none; transform: translateY(-1px); }
-  .btn-primary { background: var(--amber); color: #171006; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
-  .btn-ghost { border-color: var(--border-strong); color: var(--text); background: rgba(255, 255, 255, 0.025); }
-  .btn-ghost:hover { border-color: var(--amber); }
+  .btn-primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  .btn-primary:hover { background: var(--amber); color: #111827; }
+  .btn-ghost { border-color: var(--border-strong); color: var(--heading); background: var(--surface); }
+  .btn-ghost:hover { border-color: var(--amber); background: var(--amber-soft); }
   .cmd {
     display: flex; align-items: center; gap: 10px; max-width: 100%;
     padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px;
-    background: #05090d;
+    background: #F8FAFC;
   }
   .cmd-label {
     flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber-soft);
-    color: var(--amber); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em;
+    color: var(--amber-ink); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em;
   }
   .cmd pre { margin: 0; padding: 0; border: 0; background: transparent; min-width: 0; }
   section { margin-top: 48px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
-  .metric { margin: 0 0 6px; font-size: 1.45rem; font-weight: 750; letter-spacing: -0.02em; }
+  .metric { margin: 0 0 6px; color: var(--heading); font-size: 1.45rem; font-weight: 750; letter-spacing: -0.02em; }
   .table-wrap { margin-top: 16px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
   table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 0.92rem; }
   th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-  th { background: rgba(255, 255, 255, 0.025); color: var(--muted); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  th { background: #F8FAFC; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
   tbody tr:last-child td { border-bottom: 0; }
   td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .price { color: var(--amber); font-weight: 700; }
+  .price { color: var(--amber-ink); font-weight: 700; }
   ul.clean { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 9px; }
   ul.clean li { display: flex; justify-content: space-between; gap: 14px; padding-bottom: 9px; border-bottom: 1px dashed var(--border); font-size: 0.9rem; }
   ul.clean li:last-child { padding-bottom: 0; border-bottom: 0; }
   ul.clean li span:last-child { text-align: right; }
-  .progress { height: 12px; margin: 14px 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: #060a0e; }
-  .progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #c9740c, var(--amber)); }
+  .progress { height: 12px; margin: 14px 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: #E2E8F0; }
+  .progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #F59E0B, #D97706); }
   .discovery-card { margin-top: 14px; }
   .links { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 10px 0 18px; padding: 0; }
   .links a {
@@ -1642,36 +1657,36 @@ _LANDING_CSS = BASE_THEME_CSS + """
   .links a:hover { border-color: var(--amber); text-decoration: none; }
   .hero-grid { display: grid; grid-template-columns: minmax(0, 1.28fr) minmax(280px, 0.72fr); gap: 28px; align-items: start; }
   .hero-copy { display: flex; flex-direction: column; gap: 18px; }
-  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #ffe1bf; font-size: 0.92rem; }
+  .hook { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 12px; background: var(--amber-soft); color: #78350F; font-size: 0.92rem; }
   .hook p { margin: 0; }
-  .hook strong { color: #fff; }
-  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber); color: #1a1004; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
-  .hero-panel { padding: 20px; background: linear-gradient(160deg, rgba(22, 34, 48, 0.95), rgba(8, 12, 17, 0.96)); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28); }
+  .hook strong { color: var(--heading); }
+  .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber-bright); color: #111827; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+  .hero-panel { padding: 20px; background: linear-gradient(160deg, #FFFFFF, #F8FAFC); box-shadow: var(--shadow-md); }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-  .panel-title { margin: 0 0 14px; font-size: 1.15rem; font-weight: 750; line-height: 1.3; letter-spacing: -0.015em; }
-  .status-chip { display: inline-flex; align-items: center; gap: 7px; color: #9ee6a8; font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.08em; }
+  .panel-title { margin: 0 0 14px; color: var(--heading); font-size: 1.15rem; font-weight: 750; line-height: 1.3; letter-spacing: -0.015em; }
+  .status-chip { display: inline-flex; align-items: center; gap: 7px; color: #047857; font-family: var(--mono); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; }
   .hero-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .hero-stat { padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(5, 9, 13, 0.55); }
-  .hero-stat strong { display: block; color: #fff; font-size: 1.05rem; letter-spacing: -0.015em; }
+  .hero-stat { padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: #F8FAFC; }
+  .hero-stat strong { display: block; color: var(--heading); font-size: 1.05rem; letter-spacing: -0.015em; }
   .hero-stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.77rem; line-height: 1.35; }
   .checklist { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 9px; font-size: 0.87rem; color: var(--muted-strong); }
   .checklist li { display: flex; gap: 9px; align-items: flex-start; }
-  .checklist li::before { content: "✓"; flex: none; color: var(--amber); font-weight: 800; }
+  .checklist li::before { content: "✓"; flex: none; color: var(--green); font-weight: 800; }
   .panel-link { display: inline-block; margin-top: 16px; font-size: 0.88rem; font-weight: 700; }
   .trust-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-  .trust-chip { padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 0.74rem; font-family: var(--mono); }
-  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.10), rgba(12, 19, 27, 0.92)); }
+  .trust-chip { padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.74rem; font-family: var(--mono); }
+  .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
   .compare-wrap { margin-top: 18px; }
   .compare-table { min-width: 820px; }
-  .compare-table th:nth-child(2) { color: var(--amber); background: rgba(247, 147, 26, 0.08); }
+  .compare-table th:nth-child(2) { color: var(--amber-ink); background: #FFFBEB; }
   .compare-table tbody th {
     width: 16%; color: var(--muted); background: transparent; font-family: var(--mono);
     font-size: 0.74rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
   }
   .compare-table tbody tr:last-child th { border-bottom: 0; }
-  .compare-table td:nth-child(2) { background: rgba(247, 147, 26, 0.055); color: #fff7ec; }
+  .compare-table td:nth-child(2) { background: #FFFDF5; color: var(--heading); }
   .compare-table td:nth-child(3) { color: var(--muted); }
-  .compare-table .yes { color: #9ee6a8; font-weight: 700; }
+  .compare-table .yes { color: #047857; font-weight: 700; }
   @media (max-width: 780px) {
     .hero-grid { grid-template-columns: 1fr; }
   }
@@ -1884,8 +1899,8 @@ def build_landing_page(
         else "Progress updates from settled payments stored in the local state database.",
         quote=True,
     )
-    walkthrough_html = walkthrough_markup()
-    walkthrough_js = walkthrough_script()
+    walkthrough_html = walkthrough_markup("/")
+    walkthrough_js = walkthrough_script("/")
     weapons_html = "".join(
         f'<li><strong>{html.escape(spec.name, quote=True)}</strong> ({spec.price_sats} sats): '
         f'{html.escape(spec.summary, quote=True)}</li>'
@@ -1921,6 +1936,7 @@ def build_landing_page(
     <div class="cta-row">
       <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
       <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
+      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
     </div>
   </section>
   <header class="hero">
@@ -1933,11 +1949,7 @@ def build_landing_page(
           <span class="hook-badge">Start free</span>
           <p><strong>{free_calls} free light calls every {free_hours}h (no signup)</strong>, then <strong>5–50 sats</strong> per successful call. Failed paid calls cost <strong>0 sats</strong>.</p>
         </div>
-        <div class="cta-row">
-          <a class="btn btn-primary" href="{base}/app">Open 1-Klik Web App</a>
-          <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
-          <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
-        </div>
+        {_cta_row_html(base)}
         <div class="cmd">
           <span class="cmd-label">MCP</span>
           <pre><code>{mcp_command}</code></pre>
@@ -2162,7 +2174,7 @@ def build_landing_page(
 
 
 def build_pricing_page(settings: Settings, document: dict) -> str:
-    """Render a strict-CSP, script-free HTML pricing sheet with sats, EUR and USD."""
+    """Render a strict-CSP HTML pricing sheet with sats, EUR and USD plus one animation script."""
     base = _esc(settings.public_base_url)
     eur_rate = float(document.get("btc_eur_rate") or settings.fallback_btc_eur_rate)
     usd_rate = float(document.get("btc_usd_rate") or settings.fallback_btc_usd_rate)
@@ -2210,12 +2222,9 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
     <span class="pill"><span class="dot" aria-hidden="true"></span>TRANSPARENT PRICING &bull; FIXED SATS &bull; NO SUBSCRIPTION</span>
     <h1>Vaste prijs in sats. Je betaalt alleen bij <span class="accent">succes</span>.</h1>
     <p class="lead">Elke tool heeft een vaste prijs in sats. Je ziet hieronder ook een schatting in euro en dollar (1 BTC = EUR {eur_rate:,.2f} en 1 BTC = ${usd_rate:,.2f}).</p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{base}/topup">Koop 100 of 500 sats</a>
-      <a class="btn btn-ghost" href="{base}/app">Open de 1-klik Web App</a>
-      <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
-    </div>
+    {_cta_row_html(base)}
   </header>
+  {walkthrough_markup("/pricing")}
   <section class="card mbo-card" id="kort-uitgelegd">
     <p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>
     <h2>Welke tool past bij jou?</h2>
@@ -2247,7 +2256,13 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
   </section>
   <p class="muted small">The internal ledger and the Level 1 revenue goal stay in EUR. USD values are display estimates only. <a href="{base}/api/pricing">JSON pricing</a> &middot; <a href="{base}/economics">economics</a>.</p>
   {faq_html(settings, "/pricing")}'''
-    return _page_shell(settings, title=f"Pricing - {settings.app_name}", body=body, path="/pricing")
+    return _page_shell(
+        settings,
+        title=f"Pricing - {settings.app_name}",
+        body=body,
+        scripts=walkthrough_script("/pricing"),
+        path="/pricing",
+    )
 
 
 def build_tool_page(settings: Settings, slug: str) -> str:
@@ -2281,17 +2296,16 @@ def build_tool_page(settings: Settings, slug: str) -> str:
     )
     app_href = f"{base}/app"
     marketplace_href = f"{base}/app#marketplace"
+    tool_path = f"/tools/{slug}"
+    walkthrough_html = walkthrough_markup(tool_path)
     body = f'''<header class="hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>{_esc(page["eyebrow"])} &bull; NO ACCOUNT OR KYC</span>
     <h1>{_esc(page["h1"])}</h1>
     <p class="lead">{_esc(page["lead"])}</p>
     <p class="muted"><strong>Endpoint:</strong> <code>POST {endpoint}</code> &middot; <strong>Price:</strong> {price_label} ({price_sats} sats) per successful call &middot; <strong>Payment:</strong> Bitcoin Lightning L402 or prepaid sats.</p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="{app_href}">Open the 1-Click Web App</a>
-      <a class="btn btn-ghost" href="{marketplace_href}">Open Community Marketplace</a>
-      <a class="btn btn-ghost" href="{base}/topup">Top up sats</a>
-    </div>
+    {_cta_row_html(base)}
   </header>
+  {walkthrough_html}
   <section class="card" id="features">
     <p class="eyebrow">Features</p>
     <h2>What this tool does</h2>
@@ -2332,4 +2346,10 @@ def build_tool_page(settings: Settings, slug: str) -> str:
     <div class="related-grid">{related_html}</div>
     <p class="muted small">Community Marketplace: third-party L402 tools with a 10% platform fee (minimum 5 sats). <a href="{marketplace_href}">Open the Community Marketplace</a> &middot; <a href="{base}/about">About SatsForge Labs</a> &middot; <a href="{base}/economics">Economics</a>.</p>
   </section>'''
-    return _page_shell(settings, title=meta.title, body=body, path=f"/tools/{slug}")
+    return _page_shell(
+        settings,
+        title=meta.title,
+        body=body,
+        scripts=walkthrough_script(tool_path),
+        path=tool_path,
+    )

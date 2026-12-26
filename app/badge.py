@@ -41,7 +41,7 @@ def build_sustainability_svg(settings: Settings, funnel: dict | None = None) -> 
         f"<title>{safe_label}</title>"
         f'<rect width="{total_width}" height="20" rx="3" fill="#121212"/>'
         f'<rect x="{left_width}" width="{right_width}" height="20" rx="3" fill="#3a2f1c"/>'
-        f'<rect x="{left_width}" width="{filled}" height="20" fill="#f7931a"/>'
+        f'<rect x="{left_width}" width="{filled}" height="20" fill="#D97706"/>'
         f'<rect width="{left_width}" height="20" rx="3" fill="#1f1f1f"/>'
         f'<g fill="#ffffff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">'
         f'<text x="{left_text_x:.1f}" y="14" text-anchor="middle" font-weight="bold">Self-Sustenance</text>'

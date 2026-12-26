@@ -386,35 +386,42 @@ _PLAYGROUND_CSS = BASE_THEME_CSS + """
   .section-head { gap: 10px; margin-bottom: 12px; }
   .value-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
   .endpoints { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 12px; }
-  button { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.025); color: var(--text); cursor: pointer; }
-  button:hover { border-color: var(--amber); }
-  button.endpoint-btn.active { background: var(--amber-soft); color: #ffd9a8; border-color: var(--amber); font-weight: 700; }
-  button.primary { background: var(--amber); color: #171006; border-color: var(--amber); font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.22); }
+  button { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--heading); cursor: pointer; font-weight: 650; }
+  button:hover { border-color: var(--amber); background: var(--amber-soft); }
+  button.endpoint-btn.active { background: var(--amber-soft); color: #92400E; border-color: var(--amber); font-weight: 800; }
+  button.primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); font-weight: 800; box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  button.primary:hover { background: var(--amber); color: #111827; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 9px; background: var(--amber); color: #171006; text-decoration: none; font-weight: 800; box-shadow: 0 10px 30px rgba(247, 147, 26, 0.2); }
-  .btn-link:hover { text-decoration: none; }
+  .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 9px; background: var(--amber-bright); color: #111827; text-decoration: none; font-weight: 800; border: 1px solid var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  .btn-link:hover { text-decoration: none; background: var(--amber); color: #111827; }
   .value-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0 16px; }
-  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.5); }
-  .value-card strong { display: block; margin: 2px 0 3px; color: #fff; font-size: 1.08rem; letter-spacing: -0.015em; }
+  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .value-card strong { display: block; margin: 2px 0 3px; color: var(--heading); font-size: 1.08rem; letter-spacing: -0.015em; }
   .value-card .muted { display: block; }
   label { display: block; font-weight: 650; margin-top: 8px; color: var(--muted-strong); }
-  input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 6px; border: 1px solid var(--border-strong); border-radius: 9px; background: #05090d; color: var(--text); }
-  input:focus { outline: 2px solid var(--amber); outline-offset: 1px; }
-  #pg-result { min-height: 110px; color: #dbe7f3; }
-  #pg-qr { display: block; width: 220px; max-width: 100%; height: auto; margin: 10px 0; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+  input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 6px; border: 1px solid var(--border-strong); border-radius: 9px; background: #FFFFFF; color: var(--heading); }
+  input:focus { outline: 2px solid var(--blue); outline-offset: 1px; border-color: var(--blue); }
+  #pg-result { min-height: 110px; color: var(--heading); }
+  #pg-qr { display: block; width: 220px; max-width: 100%; height: auto; margin: 10px 0; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 8px; box-shadow: var(--shadow-sm); }
   .muted { font-size: 0.9rem; }
   .small { font-size: 0.84rem; }
   .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
-  .ok { color: #9ee6a8; }
-  .err { color: #ff9c9c; }
+  .ok { color: #047857; }
+  .err { color: var(--red); }
   .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
-  .payment-card { border-color: var(--amber-line); background: linear-gradient(180deg, rgba(247, 147, 26, 0.09), rgba(12, 19, 27, 0.94)); }
-  .bundle-offer { margin: 14px 0; padding: 16px; border: 1px solid var(--amber-line); border-radius: 12px; background: rgba(5, 9, 13, 0.55); }
+  .payment-card { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
+  .bundle-offer { margin: 14px 0; padding: 16px; border: 1px solid var(--amber-line); border-radius: 12px; background: #FFFBEB; }
   .bundle-offer h3 { margin: 0 0 6px; font-size: 1.08rem; }
-  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: rgba(5, 9, 13, 0.42); }
+  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
   .invoice-box h3 { margin: 0 0 4px; font-size: 0.95rem; color: var(--muted-strong); }
-  .support-card { border-color: var(--border); }
+  .support-card { border-color: var(--border); background: #FFFFFF; }
   .support-links { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: #FFFFFF; color: var(--heading); font-weight: 700; text-decoration: none; }
+  .btn:hover { border-color: var(--amber); background: var(--amber-soft); text-decoration: none; }
+  .btn-primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
+  .btn-primary:hover { background: var(--amber); color: #111827; }
+  .btn-ghost { border-color: var(--border-strong); background: #FFFFFF; color: var(--heading); }
   footer { margin-top: 36px; padding-top: 18px; font-size: 0.85rem; }
   @media (max-width: 640px) {
     main { padding: 0 16px 40px; }
@@ -485,8 +492,8 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__FREE_CALLS__", str(free_calls))
         .replace("__ENDPOINTS__", _js_literal(_endpoint_config()))
     )
-    script = script + "\n" + walkthrough_script()
-    walkthrough_html = walkthrough_markup()
+    script = script + "\n" + walkthrough_script("/playground")
+    walkthrough_html = walkthrough_markup("/playground")
     playground_seo_head = seo_head_html(settings, "/playground")
     tool_links_html = "".join(
         f'<li><a href="{base}/tools/{slug}">{html.escape(TOOL_PAGES[slug]["h1"], quote=True)}</a></li>'
@@ -510,9 +517,10 @@ def build_playground_page(settings: Settings) -> str:
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
     <p class="muted small">{safe_free_copy}</p>
-    <div class="cta-row" style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px">
-      <a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>
-      <a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/app">Start direct in /app</a>
+      <a class="btn btn-ghost" href="{base}/playground">Probeer gratis voorbeeld</a>
+      <a class="btn btn-ghost" href="{base}/pricing">Bekijk prijzen vanaf 5 sats</a>
     </div>
   </header>
   {walkthrough_html}
