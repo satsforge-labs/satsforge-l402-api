@@ -71,6 +71,13 @@ def _metadata_job(html: str, url: str) -> dict[str, Any]:
         }
 
 
+def _collect_links_job(html: str, base_url: str) -> dict[str, Any]:
+    from .site_report import collect_links
+
+    _check_html_size(html)
+    return collect_links(html, base_url)
+
+
 def _structured_job(html: str, selectors: dict[str, str | list[str]]) -> dict[str, Any]:
     from .renderer import extract_structured_data
 
@@ -277,6 +284,11 @@ async def run_clean_markdown(html: str, url: str) -> dict[str, Any]:
 async def run_extract_metadata(html: str, url: str) -> dict[str, Any]:
     """Run extract_metadata in the bounded process pool."""
     return await _run(_metadata_job, html, url)
+
+
+async def run_collect_links(html: str, base_url: str) -> dict[str, Any]:
+    """Collect internal/external links in the bounded process pool."""
+    return await _run(_collect_links_job, html, base_url)
 
 
 async def run_extract_structured(

@@ -445,6 +445,7 @@ class BillingMixin:
 
         def state_op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
+                self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
                 conn.execute(
                     "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
                     (now - PENDING_INVOICE_TTL_SECONDS,),
@@ -465,14 +466,34 @@ class BillingMixin:
                     "DELETE FROM tokens WHERE status = 'pending' AND created_at <= ?",
                     (now - IN_FLIGHT_TTL_SECONDS,),
                 )
-                expired = "SELECT payment_id FROM prepaid_macaroons WHERE expires_at IS NOT NULL AND expires_at <= ?"
+                # Pending escrow parties must outlive cleanup even if their original
+                # prepaid expiry passed, otherwise release/refund would lose sats.
+                # Prepaid charges are the accounting ledger and reference the
+                # macaroon by FK, so never delete a row that ledger history needs.
+                protected_payment_ids = (
+                    "SELECT client_payment_id FROM escrows WHERE status IN ('open', 'submitted') "
+                    "UNION SELECT executor_payment_id FROM escrows "
+                    "WHERE status IN ('open', 'submitted') AND executor_payment_id IS NOT NULL "
+                    "UNION SELECT payment_id FROM prepaid_charges"
+                )
+                expired = (
+                    "SELECT payment_id FROM prepaid_macaroons WHERE expires_at IS NOT NULL "
+                    f"AND expires_at <= ? AND payment_id NOT IN ({protected_payment_ids})"
+                )
                 conn.execute(
                     f"DELETE FROM prepaid_holds WHERE payment_id IN ({expired})", (int(now),)
                 )
                 conn.execute(
-                    "DELETE FROM prepaid_macaroons WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                    "DELETE FROM prepaid_macaroons WHERE expires_at IS NOT NULL AND expires_at <= ? "
+                    f"AND payment_id NOT IN ({protected_payment_ids})",
                     (int(now),),
                 )
+                conn.execute(
+                    "DELETE FROM webhook_requests WHERE box_id IN "
+                    "(SELECT box_id FROM webhook_boxes WHERE expires_at <= ?)",
+                    (now,),
+                )
+                conn.execute("DELETE FROM webhook_boxes WHERE expires_at <= ?", (now,))
 
         self._run("clean up expired state rows", state_op)
         try:

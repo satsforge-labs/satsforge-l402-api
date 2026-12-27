@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import re
+import unicodedata
 from typing import Any
 
 SEED_FIXES: tuple[dict[str, str], ...] = (
@@ -243,6 +245,15 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("suspicious_url", re.compile(r"https?://(?:[^/\s]*\.)?(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|pastebin\.com|webhook\.site|ngrok\.io|requestbin)", re.I)),
     ("insecure_url", re.compile(r"\bhttp://(?!localhost\b|127\.0\.0\.1\b)", re.I)),
     ("secret_material", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bghp_[A-Za-z0-9]{20,}\b|\bsk-[A-Za-z0-9]{16,}\b|\bnsec1[a-z0-9]{20,}\b|\bxprv[a-z0-9]{20,}\b")),
+    ("command_substitution", re.compile(r"\$\([^)\n]{1,500}\)|`[^`\n]{1,500}`|(?:^|[\s;&|])<\([^)\n]{1,500}\)")),
+    ("remote_script_pipe", re.compile(r"(?:curl|wget|fetch|iwr|invoke-webrequest)[^\n]{0,300}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b", re.I)),
+    ("remote_script_pipe", re.compile(r"(?:curl|wget|fetch)[^\n]{0,300}\|\s*(?:python[0-9.]*|perl|ruby|node|php)\b", re.I)),
+    ("remote_script_pipe", re.compile(r"(?:curl|wget)[^\n]{0,300}\|\s*(?:sudo\s+)?(?:pwsh|powershell|cmd)\b", re.I)),
+    ("remote_script_pipe", re.compile(r"\b(?:base64\s+(?:-d|--decode))\b[^\n]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b", re.I)),
+    ("powershell_execution", re.compile(r"\b(?:powershell|pwsh)\b[^\n]{0,200}(?:-(?:enc|encodedcommand)\b|invoke-expression\b|\biex\b|downloadstring\b|invoke-webrequest\b)", re.I)),
+    ("powershell_execution", re.compile(r"\b(?:invoke-expression|iex|downloadstring|net\.webclient|start-bitstransfer|certutil\s+-urlcache)\b", re.I)),
+    ("download_and_execute", re.compile(r"\b(?:curl|wget)\b[^\n]{0,300}(?:\s-o\s\S+|--output\s+\S+)[^\n]{0,200}(?:&&|;|\|\|)[^\n]{0,100}(?:chmod\s+[ugoa]*\+[rwx]*x|(?:ba)?sh\s+\S+|\./\S+)?", re.I)),
+    ("privilege_change", re.compile(r"\bchmod\s+(?:[0-7]*[1357]|[ugoa]*\+[rwx]*x|a\+x)\b", re.I)),
 )
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -270,8 +281,30 @@ _ECOSYSTEM_ALIASES = {
 }
 
 
+def normalize_for_scanning(text: str) -> str:
+    """Canonicalize contributed text before fingerprinting and safety scanning.
+
+    NFKC folds full-width and mathematical lookalikes, while zero-width, bidi and
+    other format/control characters are removed so they cannot split forbidden
+    keywords or shell operators.
+    """
+    normalized = unicodedata.normalize("NFKC", str(text or ""))
+    cleaned: list[str] = []
+    for char in normalized:
+        category = unicodedata.category(char)
+        if category in ("Cf", "Cs", "Co", "Cn"):
+            continue
+        if category == "Cc" and char not in "\n\r\t":
+            cleaned.append(" ")
+        else:
+            cleaned.append(char)
+    return "".join(cleaned)
+
+
 def fingerprint_fix(title: str, solution: str) -> str:
-    normalized = re.sub(r"\s+", " ", f"{title} {solution}".strip().lower())
+    normalized = re.sub(
+        r"\s+", " ", normalize_for_scanning(f"{title} {solution}").strip().lower()
+    )
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -288,8 +321,9 @@ def sanitize_error_query(text: str) -> str:
 
 def scan_contribution(text: str) -> str | None:
     """Return the first forbidden pattern label found in contributed text, if any."""
+    candidates = (str(text or ""), html.unescape(normalize_for_scanning(text)))
     for label, pattern in _FORBIDDEN_PATTERNS:
-        if pattern.search(text):
+        if any(pattern.search(candidate) for candidate in candidates):
             return label
     return None
 

@@ -24,7 +24,7 @@ There is no sign-up, no login, no tracking cookie and no advertising or analytic
 | Single-use token grace | `SINGLE_USE_TOKEN_GRACE_SECONDS`, default 86,400 seconds (24 hours) after the invoice expires |
 | Open or consumed single-use challenge row | `invoice expiry + grace`, default 86,700 seconds (24 hours 5 minutes) from creation, then deleted by cleanup |
 | Prepaid token validity | `PREPAID_MACAROON_EXPIRY_SECONDS`, default 31,536,000 seconds (12 months), sliding from activation and every successful prepaid charge |
-| Prepaid challenge and macaroon rows | Deleted at `expires_at` by cleanup; expired prepaid holds are deleted with their macaroon |
+| Prepaid challenge and macaroon rows | Deleted at `expires_at` by cleanup; expired prepaid holds are deleted with their macaroon, except payment IDs locked in an open or submitted escrow (kept until settlement/expiry) and expired rows referenced by the accounting ledger (`prepaid_charges`), which are kept as non-authenticating accounting history |
 | Free-tier rows | 24-hour rolling free-tier window |
 | In-flight token and prepaid holds | 600 seconds |
 | Metric events | 7 days, then archived |

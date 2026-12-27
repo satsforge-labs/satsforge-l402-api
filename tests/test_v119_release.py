@@ -547,7 +547,7 @@ def test_dependency_automation_files_are_clean_and_configured() -> None:
     assert "pull_request" in triggers
     assert triggers["schedule"] == [{"cron": "0 3 * * *"}]
     runs = [step.get("run", "") for step in workflow["jobs"]["pip-audit"]["steps"]]
-    assert "pip install --quiet pip-audit" in runs
+    assert "pip install --quiet pip-audit==2.10.1" in runs
     assert "pip-audit -r requirements.txt" in runs
 
 

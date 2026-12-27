@@ -615,6 +615,48 @@ class PlaywrightRenderer:
                     except Exception:
                         pass
 
+    async def _measure_layout_height_isolated(self, page: Any) -> int:
+        """Measure CSS page height through CDP, outside any page-world JavaScript.
+
+        Page.getLayoutMetrics is a browser protocol call, so hostile scripts cannot
+        spoof or NaN-poison the height guard. Fail closed when CDP is unavailable.
+        """
+        context = getattr(page, "context", None)
+        new_cdp_session = getattr(context, "new_cdp_session", None)
+        if not callable(new_cdp_session):
+            raise RenderError("Could not measure the rendered page height.")
+        session: Any = None
+        try:
+            session = await new_cdp_session(page)
+            metrics = await session.send("Page.getLayoutMetrics")
+            if not isinstance(metrics, dict):
+                raise RenderError("The browser returned invalid page layout metrics.")
+            size = metrics.get("cssContentSize")
+            if not isinstance(size, dict):
+                size = metrics.get("contentSize")
+            height = size.get("height") if isinstance(size, dict) else None
+            if (
+                isinstance(height, bool)
+                or not isinstance(height, (int, float))
+                or not math.isfinite(float(height))
+                or float(height) <= 0
+            ):
+                raise RenderError("The browser returned an invalid rendered page height.")
+            return int(math.ceil(float(height)))
+        except RenderError:
+            raise
+        except Exception as exc:
+            logger.warning("Isolated layout measurement failed: %s", type(exc).__name__)
+            raise RenderError("Could not measure the rendered page height.") from exc
+        finally:
+            if session is not None:
+                detach = getattr(session, "detach", None)
+                if callable(detach):
+                    try:
+                        await detach()
+                    except Exception:
+                        pass
+
     async def render(
         self,
         url: str,
@@ -940,20 +982,13 @@ class PlaywrightRenderer:
                         f"The rendered page exceeds the {self._settings.render_max_html_bytes} byte limit."
                     )
                 height_px = 720
-                if full_page:
-                    try:
-                        metrics = await page.evaluate(
-                            "() => ({height: Math.max(document.documentElement ? document.documentElement.scrollHeight : 0, "
-                            "document.body ? document.body.scrollHeight : 0)})"
-                        )
-                    except Exception:
-                        metrics = {}
-                    raw_height = metrics.get("height") if isinstance(metrics, dict) else 720
-                    if isinstance(raw_height, bool) or not isinstance(raw_height, (int, float)):
-                        raw_height = 720
-                    if raw_height > SCREENSHOT_MAX_HEIGHT_PX:
+                measured_height = 720
+                if full_page or fmt == "pdf":
+                    measured_height = await self._measure_layout_height_isolated(page)
+                    if measured_height > SCREENSHOT_MAX_HEIGHT_PX:
                         raise PageTooTallError()
-                    height_px = max(720, min(SCREENSHOT_MAX_HEIGHT_PX, int(raw_height)))
+                if full_page:
+                    height_px = max(720, min(SCREENSHOT_MAX_HEIGHT_PX, measured_height))
                     try:
                         await page.set_viewport_size({"width": 1280, "height": height_px})
                     except Exception:

@@ -36,6 +36,7 @@ from .a2a import (
     build_a2a_payment_error_openapi_schema,
     build_a2a_request_openapi_schema,
 )
+from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import (
     AGENT_REPUTATION_PATH,
     ENDPOINTS,
@@ -1620,8 +1621,17 @@ def create_app(
         if len(raw_body) > MARKETPLACE_MAX_REQUEST_BYTES:
             raise PayloadTooLargeError("Marketplace call payloads are limited to 65536 bytes.")
         try:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
-        except (UnicodeDecodeError, ValueError) as exc:
+            payload = (
+                loads_bounded(
+                    raw_body,
+                    max_bytes=MARKETPLACE_MAX_REQUEST_BYTES,
+                    max_depth=32,
+                    reject_duplicate_keys=True,
+                )
+                if raw_body.strip()
+                else {}
+            )
+        except (BoundedJSONError, UnicodeDecodeError, ValueError) as exc:
             raise AppError("Marketplace call body must be a JSON object.") from exc
         if not isinstance(payload, dict):
             raise AppError("Marketplace call body must be a JSON object.")
@@ -1679,8 +1689,14 @@ def create_app(
         if not (media_type == "application/json" or media_type.endswith("+json")):
             raise MarketplaceUpstreamError("Marketplace provider did not return JSON.")
         try:
-            result: Any = json.loads(upstream.body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+            result: Any = loads_bounded(
+                upstream.body,
+                max_bytes=MARKETPLACE_RESPONSE_MAX_BYTES,
+                max_depth=32,
+                reject_duplicate_keys=True,
+                reject_constants=True,
+            )
+        except (BoundedJSONError, UnicodeDecodeError, ValueError) as exc:
             raise MarketplaceUpstreamError("Marketplace provider returned invalid JSON.") from exc
         price_sats = int(tool["price_sats"])
         # The maker split is recorded by the paywall middleware after settlement succeeds.
@@ -2102,8 +2118,8 @@ def create_app(
         raw = await request.body()
         if raw.strip():
             try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
+                parsed = loads_bounded(raw, max_bytes=65_536, max_depth=8)
+            except (BoundedJSONError, UnicodeDecodeError, ValueError) as exc:
                 raise AppError("The request body must be an empty JSON object.") from exc
             if parsed != {}:
                 raise AppError("The request body must be an empty JSON object.")
@@ -2155,6 +2171,12 @@ def create_app(
                 raise PayloadTooLargeError("Webhook body exceeds the 65536 byte limit.")
             if error == "box_full":
                 raise HTTPException(status_code=429, detail="Webhook box already captured 25 requests.", headers={"Retry-After": "60"})
+            if error == "storage_full":
+                raise HTTPException(
+                    status_code=429,
+                    detail="Webhook storage is temporarily full. Try again later.",
+                    headers={"Retry-After": "60"},
+                )
             raise HTTPException(status_code=404, detail="Webhook box not found or expired.")
         return JSONResponse(
             status_code=200,

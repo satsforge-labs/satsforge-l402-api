@@ -12,13 +12,18 @@ from typing import Any
 from .catalog import ESCROW_CREATE_PATH
 from .errors import StateStoreError
 from .eur import sats_to_eur
-from .fix_registry import SEED_FIXES, fingerprint_fix, match_fixes, sanitize_error_query
+from .fix_registry import SEED_FIXES, fingerprint_fix, match_fixes, sanitize_error_query, scan_contribution
 
 WEBHOOK_MAX_REQUESTS = 25
 WEBHOOK_MAX_BODY_BYTES = 65_536
 WEBHOOK_MAX_ACTIVE_BOXES = 500
+WEBHOOK_MAX_TOTAL_REQUESTS = 20_000
+WEBHOOK_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 FIX_COOLDOWN_SECONDS = 86_400
 FIX_REJECTION_LIMIT = 3
+FIX_MAX_PENDING_PER_NETWORK = 3
+FIX_MAX_ACCEPTED_PER_NETWORK = 25
+FIX_MAX_ACTIVE_VOUCHERS_PER_NETWORK = 5
 FIX_VOUCHER_TTL_SECONDS = 7 * 86_400
 ESCROW_FEE_PERCENT = 10
 ESCROW_FEE_MIN_SATS = 5
@@ -93,6 +98,28 @@ class V119Mixin:
                 row = conn.execute("SELECT * FROM fixes WHERE id = ?", (int(fix_id),)).fetchone()
                 if row is None:
                     return False
+                if str(row["status"]) == "approved":
+                    return True
+                scan_text = "\n".join(
+                    str(row[column] or "")
+                    for column in ("error_pattern", "ecosystem", "title", "solution", "tags")
+                )
+                if scan_contribution(scan_text) is not None:
+                    conn.execute(
+                        "UPDATE fixes SET status = 'rejected', updated_at = ? WHERE id = ?",
+                        (now, int(fix_id)),
+                    )
+                    return False
+                network = str(row["contributor_network"] or "")
+                if network and network != "seed":
+                    accepted = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS n FROM fixes WHERE status = 'approved' AND contributor_network = ? AND id != ?",
+                            (network, int(fix_id)),
+                        ).fetchone()["n"]
+                    )
+                    if accepted >= FIX_MAX_ACCEPTED_PER_NETWORK:
+                        return False
                 conn.execute(
                     "UPDATE fixes SET status = 'approved', updated_at = ? WHERE id = ?", (now, int(fix_id))
                 )
@@ -110,10 +137,11 @@ class V119Mixin:
             with self._write_transaction(conn):
                 rows = [dict(row) for row in conn.execute("SELECT * FROM fixes WHERE status = 'approved'").fetchall()]
                 matches = match_fixes(rows, error_text, ecosystem)
+                matched = bool(matches)
                 voucher_applied = False
                 voucher_error: str | None = None
                 cleaned_voucher = str(voucher or "").strip()
-                if cleaned_voucher:
+                if cleaned_voucher and matched:
                     voucher_row = conn.execute(
                         "SELECT token_hash, expires_at, used_at FROM fix_vouchers WHERE token_hash = ?",
                         (_sha256_hex(cleaned_voucher),),
@@ -123,12 +151,13 @@ class V119Mixin:
                     elif float(voucher_row["expires_at"]) <= now:
                         voucher_error = "expired"
                     else:
-                        conn.execute(
-                            "UPDATE fix_vouchers SET used_at = ? WHERE token_hash = ?",
+                        updated = conn.execute(
+                            "UPDATE fix_vouchers SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
                             (now, _sha256_hex(cleaned_voucher)),
                         )
-                        voucher_applied = True
-                matched = bool(matches)
+                        voucher_applied = updated.rowcount == 1
+                        if not voucher_applied:
+                            voucher_error = "invalid_or_used"
                 return {
                     "matched": matched,
                     "result_count": len(matches),
@@ -225,6 +254,11 @@ class V119Mixin:
                         "retry_after": max(1, int(float(cooldown["blocked_until"]) - now)),
                         "cooldown": True,
                     }
+                fingerprint = fingerprint_fix(title, solution)
+                scan_text = "\n".join((error_pattern, ecosystem, title, solution, tags))
+                forbidden = scan_contribution(scan_text)
+                if forbidden is not None:
+                    return self._record_fix_rejection_in_tx(conn, network, f"forbidden_{forbidden}", now)
                 duplicate = conn.execute(
                     "SELECT id, status FROM fixes WHERE fingerprint = ?", (fingerprint,)
                 ).fetchone()
@@ -232,6 +266,31 @@ class V119Mixin:
                     result = self._record_fix_rejection_in_tx(conn, network, "duplicate", now)
                     result["duplicate_of"] = int(duplicate["id"])
                     return result
+                pending = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM fixes WHERE status = 'pending' AND contributor_network = ?",
+                        (network,),
+                    ).fetchone()["n"]
+                )
+                if pending >= FIX_MAX_PENDING_PER_NETWORK:
+                    return self._record_fix_rejection_in_tx(conn, network, "pending_limit", now)
+                accepted = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM fixes WHERE status = 'approved' AND contributor_network = ?",
+                        (network,),
+                    ).fetchone()["n"]
+                )
+                if accepted >= FIX_MAX_ACCEPTED_PER_NETWORK:
+                    return self._record_fix_rejection_in_tx(conn, network, "accepted_limit", now)
+                active_vouchers = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM fix_vouchers v JOIN fixes f ON f.id = v.fix_id "
+                        "WHERE f.contributor_network = ? AND v.used_at IS NULL AND v.expires_at > ?",
+                        (network, now),
+                    ).fetchone()["n"]
+                )
+                if active_vouchers >= FIX_MAX_ACTIVE_VOUCHERS_PER_NETWORK:
+                    return self._record_fix_rejection_in_tx(conn, network, "voucher_limit", now)
                 cursor = conn.execute(
                     "INSERT INTO fixes(ecosystem, error_pattern, title, solution, tags, status, contributor_network, "
                     "agent_pubkey, fingerprint, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
@@ -289,7 +348,12 @@ class V119Mixin:
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
-                conn.execute("DELETE FROM webhook_boxes WHERE expires_at <= ?", (now - 3600.0,))
+                conn.execute(
+                    "DELETE FROM webhook_requests WHERE box_id IN "
+                    "(SELECT box_id FROM webhook_boxes WHERE expires_at <= ?)",
+                    (now,),
+                )
+                conn.execute("DELETE FROM webhook_boxes WHERE expires_at <= ?", (now,))
                 active = int(
                     conn.execute("SELECT COUNT(*) AS n FROM webhook_boxes WHERE expires_at > ?", (now,)).fetchone()["n"]
                 )
@@ -325,6 +389,12 @@ class V119Mixin:
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
+                conn.execute(
+                    "DELETE FROM webhook_requests WHERE box_id IN "
+                    "(SELECT box_id FROM webhook_boxes WHERE expires_at <= ?)",
+                    (now,),
+                )
+                conn.execute("DELETE FROM webhook_boxes WHERE expires_at <= ?", (now,))
                 box = conn.execute("SELECT * FROM webhook_boxes WHERE box_id = ?", (box_id,)).fetchone()
                 if box is None:
                     return {"ok": False, "error": "not_found"}
@@ -339,10 +409,35 @@ class V119Mixin:
                 )
                 if count >= int(box["max_requests"]):
                     return {"ok": False, "error": "box_full"}
+                total_requests = int(
+                    conn.execute("SELECT COUNT(*) AS n FROM webhook_requests").fetchone()["n"]
+                )
+                if total_requests >= int(WEBHOOK_MAX_TOTAL_REQUESTS):
+                    return {"ok": False, "error": "storage_full"}
+                headers_json = json.dumps(headers, sort_keys=True)[:16384]
+                query_text = query[:2048]
+                content_type_text = content_type[:128]
+                body_bytes = len(body.encode("utf-8"))
+                incoming_bytes = (
+                    body_bytes
+                    + len(headers_json.encode("utf-8"))
+                    + len(query_text.encode("utf-8"))
+                    + len(content_type_text.encode("utf-8"))
+                    + 64
+                )
+                stored_bytes = int(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(LENGTH(CAST(body AS BLOB)) + LENGTH(CAST(headers_json AS BLOB)) "
+                        "+ LENGTH(CAST(query AS BLOB)) + LENGTH(CAST(content_type AS BLOB)) + 64), 0) AS n "
+                        "FROM webhook_requests"
+                    ).fetchone()["n"]
+                )
+                if stored_bytes + incoming_bytes > int(WEBHOOK_MAX_TOTAL_BYTES):
+                    return {"ok": False, "error": "storage_full"}
                 cursor = conn.execute(
                     "INSERT INTO webhook_requests(box_id, method, query, headers_json, body, content_type, received_at) "
                     "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    (box_id, method[:16], query[:2048], json.dumps(headers, sort_keys=True)[:16384], body, content_type[:128], now),
+                    (box_id, method[:16], query_text, headers_json, body, content_type_text, now),
                 )
                 return {"ok": True, "request_id": int(cursor.lastrowid), "received_at": now, "sequence": count + 1}
 
@@ -488,13 +583,13 @@ class V119Mixin:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _credit_prepaid_in_tx(conn: sqlite3.Connection, payment_id: str, amount_sats: int, now: float, expiry_seconds: int) -> int:
-        conn.execute(
+    def _credit_prepaid_in_tx(conn: sqlite3.Connection, payment_id: str, amount_sats: int, now: float, expiry_seconds: int) -> bool:
+        """Credit a prepaid account atomically; fail closed when the row is gone."""
+        cursor = conn.execute(
             "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
             (int(amount_sats), int(now) + int(expiry_seconds), payment_id),
         )
-        row = conn.execute("SELECT balance_sats FROM prepaid_macaroons WHERE payment_id = ?", (payment_id,)).fetchone()
-        return int(row["balance_sats"]) if row is not None else 0
+        return cursor.rowcount == 1
 
     @staticmethod
     def _refund_due_escrows_in_tx(conn: sqlite3.Connection, now: float, expiry_seconds: int) -> int:
@@ -503,16 +598,21 @@ class V119Mixin:
             "WHERE status IN ('open', 'submitted') AND expires_at <= ?",
             (now,),
         ).fetchall()
+        refunded = 0
         for row in due:
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
                 (int(row["amount_sats"]), int(now) + int(expiry_seconds), str(row["client_payment_id"])),
             )
+            if cursor.rowcount != 1:
+                # Never mark an escrow expired when the refund could not be credited.
+                continue
             conn.execute(
                 "UPDATE escrows SET status = 'expired', updated_at = ? WHERE escrow_id = ?",
                 (now, str(row["escrow_id"])),
             )
-        return len(due)
+            refunded += 1
+        return refunded
 
     def escrow_expire_due(self) -> int:
         now = self._now()
@@ -570,10 +670,12 @@ class V119Mixin:
                         "available_sats": max(0, available),
                         "required_sats": total,
                     }
-                conn.execute(
+                debit = conn.execute(
                     "UPDATE prepaid_macaroons SET balance_sats = balance_sats - ?, expires_at = ? WHERE payment_id = ?",
                     (total, int(now) + self._prepaid_expiry_seconds, client_payment_id),
                 )
+                if debit.rowcount != 1:
+                    return {"ok": False, "error": "unsupported_payment"}
                 conn.execute(
                     "INSERT INTO escrows(escrow_id, client_payment_id, executor_payment_id, amount_sats, fee_sats, "
                     "description, expected_sha256, verifier_pubkey, verifier_token_hash, status, result, result_sha256, "
@@ -657,11 +759,21 @@ class V119Mixin:
                     return {"ok": False, "error": "executor_prepaid_expired"}
                 if str(row["client_payment_id"]) == executor_payment_id:
                     return {"ok": False, "error": "executor_must_differ_from_client"}
+                # Keep the executor account alive at least until this escrow expires so
+                # release/resolve can never credit a cleaned-up macaroon.
+                desired_expiry = max(int(now), int(row["expires_at"])) + int(self._prepaid_expiry_seconds)
+                current_expiry = executor["expires_at"]
+                if current_expiry is not None and int(current_expiry) < desired_expiry:
+                    conn.execute(
+                        "UPDATE prepaid_macaroons SET expires_at = ? WHERE payment_id = ?",
+                        (desired_expiry, executor_payment_id),
+                    )
                 new_status = "submitted"
                 if row["expected_sha256"] and hmac.compare_digest(str(row["expected_sha256"]), result_sha256):
-                    self._credit_prepaid_in_tx(
+                    if not self._credit_prepaid_in_tx(
                         conn, executor_payment_id, int(row["amount_sats"]), now, self._prepaid_expiry_seconds
-                    )
+                    ):
+                        return {"ok": False, "error": "executor_account_missing"}
                     new_status = "released"
                 conn.execute(
                     "UPDATE escrows SET executor_payment_id = ?, status = ?, result = ?, result_sha256 = ?, updated_at = ? "
@@ -694,12 +806,16 @@ class V119Mixin:
                 if approve:
                     if not executor:
                         return {"ok": False, "error": "escrow_not_submitted"}
-                    self._credit_prepaid_in_tx(conn, executor, int(row["amount_sats"]), now, self._prepaid_expiry_seconds)
+                    if not self._credit_prepaid_in_tx(
+                        conn, executor, int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                    ):
+                        return {"ok": False, "error": "executor_account_missing"}
                     new_status = "released"
                 else:
-                    self._credit_prepaid_in_tx(
+                    if not self._credit_prepaid_in_tx(
                         conn, str(row["client_payment_id"]), int(row["amount_sats"]), now, self._prepaid_expiry_seconds
-                    )
+                    ):
+                        return {"ok": False, "error": "client_account_missing"}
                     new_status = "refunded"
                 conn.execute(
                     "UPDATE escrows SET status = ?, updated_at = ? WHERE escrow_id = ?",

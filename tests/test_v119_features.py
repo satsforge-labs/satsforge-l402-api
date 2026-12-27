@@ -1027,7 +1027,9 @@ def test_python_package_version_workflow_and_supply_chain_contracts() -> None:
     audit = (ROOT / ".github/workflows/dependency-audit.yml").read_text(encoding="utf-8")
     assert "--require-hashes" in audit
     publish = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
-    assert "id-token: write" in publish and "pypa/gh-action-pypi-publish@release/v1" in publish
+    assert "id-token: write" in publish
+    assert "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086" in publish
+    assert "# release/v1" in publish
     assert "twine check" in publish and "requires-dist: {banned}" in publish
 
 

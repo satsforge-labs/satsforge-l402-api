@@ -958,6 +958,14 @@ def build_document_page(
 
 def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -> str:
     base = _esc(settings.public_base_url)
+    js_base = (
+        json.dumps(settings.public_base_url, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     amounts_json = ", ".join(str(amount) for amount in TOPUP_AMOUNTS)
     demo = "true" if settings.demo_mode else "false"
     hero = HERO_TOPUP_SATS
@@ -1156,10 +1164,11 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
     script = f"""
 (function () {{
   "use strict";
-  var API_BASE = "{base}";
+  var API_BASE = {js_base};
   var AMOUNTS = [{amounts_json}];
   var DEMO = {demo};
   var state = {{ amount: null, macaroon: "", paymentHash: "", invoice: "", activated: false }};
+  var authEpoch = 0;
   var pollTimer = null;
   var pollGeneration = 0;
   var pollDelay = 8000;
@@ -1221,14 +1230,27 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
   }}
 
   async function clearLocalBalance() {{
+    authEpoch += 1;
+    stopPolling();
+    state = {{ amount: null, macaroon: "", paymentHash: "", invoice: "", activated: false }};
     try {{
       window.localStorage.removeItem(KEY_STORAGE);
       window.localStorage.removeItem(BALANCE_STORAGE);
     }} catch (err) {{}}
+    invoiceBox.hidden = true;
+    resultBox.hidden = true;
+    qrEl.textContent = "";
+    var invoiceTextEl = document.getElementById("invoice-text");
+    if (invoiceTextEl) invoiceTextEl.textContent = "";
+    preimageInput.value = "";
+    activateBtn.disabled = true;
+    paymentStatusEl.textContent = "";
+    paymentStatusEl.className = "muted";
+    resetResult();
     renderSaldo(null);
     copyStatusEl.textContent = "Lokaal saldo gewist.";
     copyStatusEl.className = "muted";
-    setStatus("Lokaal saldo gewist. De sleutel is uit deze browser verwijderd.", "ok");
+    setStatus("Lokaal saldo gewist. De sleutel en tijdelijke betaalgegevens zijn uit deze browser verwijderd.", "ok");
   }}
 
   async function copyStoredKey() {{
@@ -1255,6 +1277,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
 
   async function initSaldo() {{
     var key = getStoredKey();
+    var epoch = authEpoch;
     var stored = null;
     try {{ stored = window.localStorage.getItem(BALANCE_STORAGE); }} catch (err) {{ stored = null; }}
     if (stored !== null && stored !== "" && !isNaN(Number(stored))) {{ renderSaldo(Number(stored)); }} else {{ renderSaldo(null); }}
@@ -1265,8 +1288,10 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
         headers: {{ "Content-Type": "application/json", "Authorization": "L402 " + key }},
         body: "{{}}"
       }});
+      if (epoch !== authEpoch || getStoredKey() !== key) return;
       if (res.ok) {{
         var data = await res.json().catch(function () {{ return {{}}; }});
+        if (epoch !== authEpoch || getStoredKey() !== key) return;
         var balance = Number(data.balance_sats);
         if (isFinite(balance)) {{ renderSaldo(balance); try {{ window.localStorage.setItem(BALANCE_STORAGE, String(balance)); }} catch (err) {{}} }}
       }}
@@ -1414,6 +1439,8 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
   async function chooseAmount(amount) {{
     if (AMOUNTS.indexOf(amount) === -1) return;
     stopPolling();
+    var epoch = authEpoch;
+    var generation = pollGeneration;
     state = {{ amount: amount, macaroon: "", paymentHash: "", invoice: "", activated: false }};
     invoiceBox.hidden = true;
     resultBox.hidden = true;
@@ -1429,6 +1456,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
         body: JSON.stringify({{ amount_sats: amount }})
       }});
       var data = await res.json().catch(function () {{ return {{}}; }});
+      if (epoch !== authEpoch || generation !== pollGeneration) return;
       if (res.status !== 402) {{
         setStatus(data.error || ("Could not create invoice (HTTP " + res.status + ")."), "err");
         return;
@@ -1442,18 +1470,20 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
       paymentStatusEl.textContent = "Waiting for payment...";
       paymentStatusEl.className = "muted";
       if (/^ln/i.test(state.invoice)) {{
-        var qrRes = await fetch(API_BASE + "/topup/qr.svg?invoice=" + encodeURIComponent(state.invoice));
-        if (qrRes.ok) {{
-          var svgText = await qrRes.text();
-          var svgDoc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+                  var qrRes = await fetch(API_BASE + "/topup/qr.svg?invoice=" + encodeURIComponent(state.invoice));
+          if (epoch !== authEpoch || generation !== pollGeneration) return;
+          if (qrRes.ok) {{
+            var svgText = await qrRes.text();
+            if (epoch !== authEpoch || generation !== pollGeneration) return;
+            var svgDoc = new DOMParser().parseFromString(svgText, "image/svg+xml");
           var svgRoot = svgDoc.documentElement;
           if (svgRoot && svgRoot.nodeName.toLowerCase() === "svg" && !svgDoc.querySelector("parsererror")) {{
-            svgRoot.querySelectorAll("script, foreignObject").forEach(function (node) {{ node.remove(); }});
+            svgRoot.querySelectorAll("script, foreignObject, iframe, object, embed, use, image").forEach(function (node) {{ node.remove(); }});
             var nodes = [svgRoot].concat(Array.prototype.slice.call(svgRoot.querySelectorAll("*")));
             nodes.forEach(function (node) {{
               Array.prototype.slice.call(node.attributes || []).forEach(function (attr) {{
                 var name = attr.name.toLowerCase();
-                if (name.indexOf("on") === 0 || name === "style" || (name === "href" && attr.value.indexOf("#") !== 0 && attr.value.indexOf("data:image/") !== 0)) {{
+                if (name.indexOf("on") === 0 || name === "style" || name === "src" || name === "href" || name.slice(-5) === ":href") {{
                   node.removeAttribute(attr.name);
                 }}
               }});
@@ -1485,6 +1515,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
 
   async function activate() {{
     if (state.activated) return;
+    var epoch = authEpoch;
     var preimage = preimageInput.value.trim();
     if (!/^[0-9a-fA-F]{{64}}$/.test(preimage)) {{
       setStatus("Enter the 64-character hex preimage from your wallet.", "err");
@@ -1504,6 +1535,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
         body: JSON.stringify({{ amount_sats: state.amount }})
       }});
       var data = await res.json().catch(function () {{ return {{}}; }});
+      if (epoch !== authEpoch || !state.macaroon) return;
       if (!res.ok) {{
         setStatus(data.error || ("Activation failed (HTTP " + res.status + ")."), "err");
         activateBtn.disabled = false;
@@ -1557,8 +1589,10 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
     if (!state.invoice) {{ setStatus("Maak eerst een invoice.", "err"); return; }}
     if (!window.webln) {{ setStatus("WebLN is niet beschikbaar in deze browser. Kopieer de invoice en betaal met je wallet.", "err"); return; }}
     try {{
+      var epoch = authEpoch;
       await window.webln.enable();
       var result = await window.webln.sendPayment(state.invoice);
+      if (epoch !== authEpoch || !state.macaroon) return;
       if (result && result.preimage) {{
         preimageInput.value = String(result.preimage);
         activateBtn.disabled = false;

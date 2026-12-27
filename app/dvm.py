@@ -13,6 +13,7 @@ import logging
 import time
 from typing import Any, Awaitable, Callable
 
+from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import ENDPOINTS_BY_PATH
 from .config import Settings
 from .errors import AppError
@@ -67,8 +68,13 @@ def parse_job_request(event: Any) -> dict[str, Any]:
     if not isinstance(content, str) or len(content.encode("utf-8")) > _MAX_JOB_CONTENT_BYTES:
         raise AppError("DVM job content must be JSON text of at most 16 KB.", details={"error": "invalid_job_content"})
     try:
-        payload = json.loads(content)
-    except ValueError as exc:
+        payload = loads_bounded(
+            content,
+            max_bytes=_MAX_JOB_CONTENT_BYTES,
+            max_depth=16,
+            reject_duplicate_keys=True,
+        )
+    except (BoundedJSONError, ValueError) as exc:
         raise AppError("DVM job content is not valid JSON.", details={"error": "invalid_job_content"}) from exc
     if not isinstance(payload, dict):
         raise AppError("DVM job content must be a JSON object.", details={"error": "invalid_job_content"})
@@ -243,9 +249,16 @@ class NostrRelayTransport:
         results: list[dict[str, Any]] = []
         for event in events or []:
             try:
-                results.append(json.loads(event.as_json()))
+                parsed_event = loads_bounded(
+                    event.as_json(),
+                    max_bytes=1024 * 1024,
+                    max_depth=32,
+                    reject_duplicate_keys=True,
+                )
             except Exception:
                 continue
+            if isinstance(parsed_event, dict):
+                results.append(parsed_event)
         return results
 
     async def publish(self, event: dict[str, Any]) -> None:

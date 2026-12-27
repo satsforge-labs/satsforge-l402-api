@@ -34,15 +34,27 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
     if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH):
         return None
     try:
-        data = json.loads(response_body.decode("utf-8"))
+        data = loads_bounded(response_body, max_bytes=min(len(response_body), 262_144), max_depth=24)
     except (UnicodeDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
-    if spec.path == FIX_LOOKUP_PATH and data.get("billing_waived") is True:
-        return "fix_voucher" if data.get("voucher_applied") is True else "no_fix_match"
-    if spec.path == AGENT_REPUTATION_PATH and data.get("self_query") is True:
-        return "own_reputation"
+    candidates: list[dict[str, Any]] = [data]
+    result = data.get("result")
+    if isinstance(result, dict):
+        candidates.append(result)
+        artifacts = result.get("artifacts")
+        if isinstance(artifacts, list) and artifacts and isinstance(artifacts[0], dict):
+            parts = artifacts[0].get("parts")
+            if isinstance(parts, list) and parts and isinstance(parts[0], dict):
+                part_data = parts[0].get("data")
+                if isinstance(part_data, dict):
+                    candidates.append(part_data)
+    for candidate in candidates:
+        if spec.path == FIX_LOOKUP_PATH and candidate.get("billing_waived") is True:
+            return "fix_voucher" if candidate.get("voucher_applied") is True else "no_fix_match"
+        if spec.path == AGENT_REPUTATION_PATH and candidate.get("self_query") is True:
+            return "own_reputation"
     return None
 
 

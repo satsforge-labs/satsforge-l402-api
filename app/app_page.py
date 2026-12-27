@@ -343,7 +343,8 @@ _APP_SCRIPT = r"""
     pendingCall: null,
     topupTimer: null,
     webhookBox: null,
-    webhookTimer: null
+    webhookTimer: null,
+    authEpoch: 0
   };
 
   function byId(id) { return document.getElementById(id); }
@@ -352,11 +353,21 @@ _APP_SCRIPT = r"""
     while (node.firstChild) { node.removeChild(node.firstChild); }
   }
 
+  function isSafeHref(href, allowBlob) {
+    if (typeof href !== "string" || !href || href.length > 4096) { return false; }
+    if (/[\u0000-\u001f\u007f\s]/.test(href)) { return false; }
+    if (href.indexOf("//") === 0 || href.indexOf("/\\") === 0) { return false; }
+    if (href.charAt(0) === "/") { return true; }
+    if (/^https?:\/\//i.test(href)) { return true; }
+    return allowBlob === true && /^blob:/.test(href);
+  }
+
   function el(tag, attrs, children) {
     var node = document.createElement(tag);
     if (attrs) {
       Object.keys(attrs).forEach(function (key) {
         var value = attrs[key];
+        if (key === "allowBlob") { return; }
         if (value === null || value === undefined || value === false) { return; }
         if (key === "text") { node.textContent = String(value); }
         else if (key === "className") { node.className = String(value); }
@@ -364,7 +375,7 @@ _APP_SCRIPT = r"""
           node.addEventListener(key.slice(2), value);
         } else if (key === "href") {
           var href = String(value);
-          if (href.indexOf("/") === 0 || href.indexOf("http://") === 0 || href.indexOf("https://") === 0 || href.indexOf("blob:") === 0) {
+          if (isSafeHref(href, attrs.allowBlob === true)) {
             node.setAttribute("href", href);
           }
         } else { node.setAttribute(key, String(value)); }
@@ -398,7 +409,7 @@ _APP_SCRIPT = r"""
   function downloadBlob(filename, content, mediaType) {
     var blob = new Blob([content], { type: mediaType || "text/plain;charset=utf-8" });
     var url = URL.createObjectURL(blob);
-    var link = el("a", { href: url, download: filename });
+    var link = el("a", { href: url, download: filename, allowBlob: true });
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -448,24 +459,59 @@ _APP_SCRIPT = r"""
   }
 
   function clearLocalBalance() {
+    state.authEpoch += 1;
+    if (state.topupTimer) { window.clearInterval(state.topupTimer); state.topupTimer = null; }
+    if (state.webhookTimer) { window.clearInterval(state.webhookTimer); state.webhookTimer = null; }
     state.key = null;
     state.balance = null;
+    state.pendingTopup = null;
+    state.pendingCall = null;
+    state.webhookBox = null;
     removeStorage(KEY_STORAGE);
     removeStorage(BALANCE_STORAGE);
+    var topupPanel = byId("topup-panel");
+    if (topupPanel) { topupPanel.setAttribute("hidden", "hidden"); }
+    var topupInvoice = byId("topup-invoice");
+    if (topupInvoice) { topupInvoice.textContent = ""; }
+    var topupPreimage = byId("topup-preimage");
+    if (topupPreimage) { topupPreimage.value = ""; }
+    var topupSummary = byId("topup-summary");
+    if (topupSummary) { topupSummary.textContent = ""; }
+    var topupStatus = byId("topup-status-text");
+    if (topupStatus) { topupStatus.textContent = ""; }
+    var topupQr = byId("topup-qr");
+    if (topupQr) { topupQr.removeAttribute("src"); topupQr.setAttribute("hidden", "hidden"); }
+    var payPanel = byId("pay-panel");
+    if (payPanel) { payPanel.setAttribute("hidden", "hidden"); }
+    var payInvoice = byId("pay-invoice");
+    if (payInvoice) { payInvoice.textContent = ""; }
+    var payPreimage = byId("pay-preimage");
+    if (payPreimage) { payPreimage.value = ""; }
+    var payStatus = byId("pay-status-text");
+    if (payStatus) { payStatus.textContent = ""; }
+    var payQr = byId("pay-qr");
+    if (payQr) { payQr.removeAttribute("src"); payQr.setAttribute("hidden", "hidden"); }
+    ["report-result", "reader-result", "search-result", "site-result", "pdf-result", "shot-result", "hook-result"].forEach(function (id) {
+      var node = byId(id);
+      if (node) { clearNode(node); }
+    });
     renderKeyUI();
-    setStatus("Lokaal saldo gewist. De sleutel is uit deze browser verwijderd.", "info");
+    setStatus("Lokaal saldo gewist. De sleutel en tijdelijke betaalgegevens zijn uit deze browser verwijderd.", "info");
   }
 
   function refreshBalance() {
     var auth = authHeader();
     if (!auth) { renderKeyUI(); return; }
+    var keyAtStart = getKey();
     fetch("/v1/prepaid/balance", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": auth, "Accept": "application/json" },
       body: "{}"
     }).then(function (res) {
+      if (getKey() !== keyAtStart) { return null; }
       if (res.status === 200) {
         return res.json().then(function (data) {
+          if (getKey() !== keyAtStart) { return; }
           state.balance = Number(data.balance_sats || 0);
           renderKeyUI();
         });
@@ -560,8 +606,10 @@ _APP_SCRIPT = r"""
   }
 
   function callPaid(path, body, onSuccess) {
+    var epoch = state.authEpoch;
     setStatus("Bezig met " + path + "...", "info");
     return apiCall(path, body).then(function (res) {
+      if (epoch !== state.authEpoch) { return res; }
       if (res.status === 200) {
         setStatus("Klaar.", "ok");
         refreshBalance();
@@ -575,17 +623,21 @@ _APP_SCRIPT = r"""
       }
       handleResponseError(res);
       return res;
-    }).catch(function () { setStatus("Netwerkfout. Probeer opnieuw.", "error"); });
+    }).catch(function () {
+      if (epoch === state.authEpoch) { setStatus("Netwerkfout. Probeer opnieuw.", "error"); }
+    });
   }
 
   function retryPendingCallWithHeader(auth) {
     var pending = state.pendingCall;
     if (!pending) { return Promise.resolve(null); }
+    var epoch = state.authEpoch;
     var headers = { "Content-Type": "application/json", "Accept": "application/json", "Authorization": auth };
     return fetch(pending.path, { method: "POST", headers: headers, body: JSON.stringify(pending.body || {}) })
       .then(function (res) {
         return res.text().then(function (text) {
           var data = safeJson(text);
+          if (epoch !== state.authEpoch || state.pendingCall !== pending) { return; }
           if (res.status === 200) {
             state.pendingCall = null;
             byId("pay-panel").setAttribute("hidden", "hidden");
@@ -605,9 +657,11 @@ _APP_SCRIPT = r"""
       setStatus("WebLN is niet beschikbaar in deze browser. Open de Lightning-wallet of kopieer de invoice.", "error");
       return Promise.resolve(false);
     }
+    var epoch = state.authEpoch;
     return window.webln.enable().then(function () {
       return window.webln.sendPayment(String(invoice));
     }).then(function (result) {
+      if (epoch !== state.authEpoch) { return false; }
       if (result && result.preimage) {
         onPreimage(String(result.preimage));
         return true;
@@ -615,7 +669,7 @@ _APP_SCRIPT = r"""
       setStatus("WebLN gaf geen preimage terug. Vul de preimage handmatig in.", "error");
       return false;
     }).catch(function () {
-      setStatus("WebLN-betaling geannuleerd of mislukt.", "error");
+      if (epoch === state.authEpoch) { setStatus("WebLN-betaling geannuleerd of mislukt.", "error"); }
       return false;
     });
   }
@@ -636,6 +690,7 @@ _APP_SCRIPT = r"""
       return;
     }
     var auth = "L402 " + pending.macaroon + ":" + value;
+    var epoch = state.authEpoch;
     fetch("/v1/topup", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json", "Authorization": auth },
@@ -643,6 +698,7 @@ _APP_SCRIPT = r"""
     }).then(function (res) {
       return res.text().then(function (text) {
         var data = safeJson(text);
+        if (epoch !== state.authEpoch || state.pendingTopup !== pending) { return; }
         if (res.status === 200) {
           var balance = Number(data.balance_sats !== undefined ? data.balance_sats : (data.prepaid_balance_sats || pending.amount_sats));
           setKey(pending.macaroon, value);
@@ -677,6 +733,7 @@ _APP_SCRIPT = r"""
   }
 
   function startTopup(amount) {
+    var epoch = state.authEpoch;
     setStatus("Top-up van " + String(amount) + " sats voorbereiden...", "info");
     fetch("/v1/topup", {
       method: "POST",
@@ -685,6 +742,7 @@ _APP_SCRIPT = r"""
     }).then(function (res) {
       return res.text().then(function (text) {
         var data = safeJson(text);
+        if (epoch !== state.authEpoch) { return; }
         if (res.status === 402) {
           if (state.topupTimer) { window.clearInterval(state.topupTimer); state.topupTimer = null; }
           state.pendingTopup = data;
@@ -938,7 +996,7 @@ _APP_SCRIPT = r"""
     var blob = base64ToBlob(data.content_base64, mediaType);
     var url = URL.createObjectURL(blob);
     var actions = el("div", { className: "row" }, [
-      el("a", { className: "btn btn-small", href: url, text: "Download " + format, download: "satsforge-" + format + "." + format }),
+      el("a", { className: "btn btn-small", href: url, text: "Download " + format, download: "satsforge-" + format + "." + format, allowBlob: true }),
       el("button", { type: "button", className: "btn btn-small", text: "Open in nieuw tabblad", onclick: function () { window.open(url, "_blank", "noopener"); } })
     ]);
     target.appendChild(actions);
@@ -1122,8 +1180,10 @@ _APP_SCRIPT = r"""
     byId("marketplace-refresh").addEventListener("click", loadMarketplace);
 
     byId("hook-create").addEventListener("click", function () {
+      var epoch = state.authEpoch;
       setStatus("Webhook Box maken...", "info");
       apiCall("__HOOK_PATH__", {}).then(function (res) {
+        if (epoch !== state.authEpoch) { return; }
         if (res.status === 200) {
           setStatus("Webhook Box klaar. Stuur een request naar de hook-URL.", "ok");
           refreshBalance();
@@ -1131,7 +1191,9 @@ _APP_SCRIPT = r"""
         } else if (res.status === 402) {
           showEndpointPayment(res.data, { path: "__HOOK_PATH__", body: {}, onSuccess: function (data) { startWebhook(data); } });
         } else { handleResponseError(res); }
-      }).catch(function () { setStatus("Netwerkfout bij maken van Webhook Box.", "error"); });
+      }).catch(function () {
+        if (epoch === state.authEpoch) { setStatus("Netwerkfout bij maken van Webhook Box.", "error"); }
+      });
     });
   }
 

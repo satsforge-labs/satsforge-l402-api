@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import Tag
 
+from .bounded_json import BoundedJSONError, loads_bounded
 from .extractor import remove_hidden_dom_nodes, sanitize_extracted_text, sanitize_value
 from .html_utils import extract_title, make_soup, normalize_whitespace
 
@@ -165,10 +166,19 @@ def _extract_json_ld(soup: Any) -> list[Any] | None:
             logger.debug("Skipping an oversized JSON-LD block on the page.")
             continue
         try:
-            data = json.loads(raw, strict=False)
-        except RecursionError:
-            return None
-        except (json.JSONDecodeError, TypeError, ValueError):
+            data = loads_bounded(
+                raw,
+                max_bytes=max(1, len(raw.encode("utf-8"))),
+                max_depth=MAX_JSON_LD_DEPTH,
+                reject_constants=True,
+            )
+        except BoundedJSONError as exc:
+            if exc.reason == "too_deep":
+                logger.debug("Rejecting JSON-LD nested deeper than %d levels.", MAX_JSON_LD_DEPTH)
+                return None
+            logger.debug("Skipping a malformed JSON-LD block on the page.")
+            continue
+        except (RecursionError, TypeError, ValueError):
             logger.debug("Skipping a malformed JSON-LD block on the page.")
             continue
         if not _within_depth_limit(data):

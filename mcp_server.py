@@ -158,6 +158,11 @@ def _load_persisted_state() -> dict[str, Any]:
 def _write_persisted_state(state: dict[str, Any]) -> None:
     path = _mcp_state_path()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # mkdir(mode=...) is subject to umask and does not tighten an existing directory.
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     fd, temporary = tempfile.mkstemp(prefix=".mcp_session.", dir=str(path.parent))
     try:
         try:

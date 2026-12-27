@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import EndpointSpec
 from .config import Settings
 
@@ -122,8 +123,8 @@ def normalized_request_target(spec: EndpointSpec, body: bytes) -> str:
     The raw body is never placed in a receipt; only its SHA-256 digest is exposed.
     """
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        payload = loads_bounded(body, max_bytes=1024 * 1024, max_depth=32, reject_duplicate_keys=True)
+    except (BoundedJSONError, ValueError):
         return ""
     if not isinstance(payload, dict):
         return ""
@@ -242,8 +243,8 @@ class ReceiptService:
         if matched_index is None:
             return None
         try:
-            payload = json.loads(payload_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            payload = loads_bounded(payload_bytes, max_bytes=4096, max_depth=16, reject_duplicate_keys=True)
+        except (BoundedJSONError, ValueError):
             return None
         if not _valid_payload(payload):
             return None

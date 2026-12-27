@@ -198,6 +198,10 @@ def make_bolt11(
     payload.extend(expiry_words)
     if words > len(payload):
         payload.extend([((index * 7 + 3) % 32) for index in range(words - len(payload))])
+    # BOLT-11 ends with a 104-word (520-bit) recoverable ECDSA signature. Test
+    # invoices carry a deterministic non-zero placeholder so parsers enforce the
+    # real wire layout and reject unsigned payloads.
+    payload.extend([((index * 11 + 7) % 31) + 1 for index in range(104)])
     return encode_bolt11(f"{prefix}{hrp_amount}", payload)
 
 

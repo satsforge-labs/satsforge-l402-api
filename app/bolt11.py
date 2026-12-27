@@ -176,20 +176,27 @@ def decode_bolt11_invoice(invoice: str) -> Bolt11Invoice:
     """
     _hrp, words = verify_bech32(invoice)
     amount_sats = decode_bolt11_amount_sats(invoice)
-    if len(words) < 7:
-        raise ValueError("invoice data part is too short for a timestamp.")
+    # The BOLT-11 signature is always the final 104 five-bit words (65 bytes).
+    # Tagged fields end strictly before it; treating signature words as tags lets
+    # malformed or unsigned invoices spoof hashes and expiry values.
+    if len(words) < 7 + 104:
+        raise ValueError("invoice is missing the 104-word BOLT-11 signature.")
+    tag_end = len(words) - 104
+    signature_words = words[tag_end:]
+    if not any(signature_words):
+        raise ValueError("invoice signature is empty or unsigned.")
     timestamp = _words_to_int(words[:7])
     position = 7
     payment_hash: str | None = None
     expiry_seconds = 3600
     seen_unique: set[int] = set()
-    while position < len(words):
-        if position + 3 > len(words):
+    while position < tag_end:
+        if position + 3 > tag_end:
             raise ValueError("invoice has a truncated tagged field header.")
         field_type = words[position]
         length = (words[position + 1] << 5) | words[position + 2]
         position += 3
-        if position + length > len(words):
+        if position + length > tag_end:
             raise ValueError("invoice has a truncated tagged field payload.")
         field_words = words[position : position + length]
         position += length
@@ -213,6 +220,8 @@ def decode_bolt11_invoice(invoice: str) -> Bolt11Invoice:
             if value >= 1 << 64:
                 raise ValueError("invoice expiry value does not fit in 64 bits.")
             expiry_seconds = value
+    if position != tag_end:
+        raise ValueError("invoice has malformed tagged field boundaries.")
     if payment_hash is None:
         raise ValueError("invoice is missing the payment_hash tagged field.")
     expires_at = timestamp + expiry_seconds

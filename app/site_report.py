@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 from .errors import AppError, FetchError
-from .extraction import run_clean_markdown, run_extract_metadata
+from .extraction import run_clean_markdown, run_collect_links, run_extract_metadata
 from .provenance import provenance_fields, sha256_text
 
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -136,7 +136,7 @@ async def build_site_report(fetcher: Any, auditor: Any, url: str) -> dict[str, A
         except AppError as exc:
             dns_ssl = {"available": False, "error": exc.error_code}
     security_headers = audit_security_headers(page.headers)
-    collected = collect_links(page.text, page.url)
+    collected = await run_collect_links(page.text, page.url)
     broken = await _check_external_links(fetcher, collected["external"])
     dns_score = int(dns_ssl.get("score", 0)) if isinstance(dns_ssl.get("score"), (int, float)) else 0
     dns_score = max(0, min(100, dns_score))
