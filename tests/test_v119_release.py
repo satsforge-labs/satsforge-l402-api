@@ -527,7 +527,7 @@ def test_dependency_automation_files_are_clean_and_configured() -> None:
     pip = updates["pip"]
     assert pip["directory"] == "/"
     assert pip["schedule"] == {
-        "interval": "daily",
+        "interval": "weekly",
         "time": "04:00",
         "timezone": "Europe/Amsterdam",
     }
