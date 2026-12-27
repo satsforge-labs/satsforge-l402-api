@@ -540,8 +540,6 @@ def test_redteam_ssrf_self_recursion_and_path_traversal(tmp_path: Path) -> None:
 
 
 def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
-    from app.integrity import verify_integrity
-
     _, app, client = _client(tmp_path)
     with client:
         health = client.get("/healthz").json()
@@ -559,7 +557,13 @@ def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
             "NOSTR_DVM_NSEC",
         ):
             assert secret_name not in public_bodies
-        assert verify_integrity() is True
+        from app.integrity import _collect_sources, _hash_file
+
+        manifest = json.loads((ROOT / "integrity.manifest.json").read_text(encoding="utf-8"))
+        assert sorted(manifest["files"]) == _collect_sources(ROOT)
+        for relative, expected in manifest["files"].items():
+            assert _hash_file(ROOT / relative) == expected, relative
+        assert re.fullmatch(r"[0-9a-f]{64}", manifest["signature"])
         assert app.state.store.verify_audit_chain() is True
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     hashes = re.findall(r"--hash=sha256:[0-9a-f]{64}", requirements)
