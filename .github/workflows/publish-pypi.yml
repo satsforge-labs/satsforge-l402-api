@@ -37,8 +37,12 @@ jobs:
           with zipfile.ZipFile(wheels[0]) as wheel:
               metadata = next(name for name in wheel.namelist() if name.endswith("METADATA"))
               text = wheel.read(metadata).decode("utf-8").lower()
+          base_requirements = [
+              line for line in text.splitlines()
+              if line.startswith("requires-dist:") and "extra ==" not in line
+          ]
           for banned in ("fastapi", "uvicorn", "playwright"):
-              assert f"requires-dist: {banned}" not in text, banned
+              assert not any(f"requires-dist: {banned}" in line for line in base_requirements), banned
           print("wheel dependency check passed")
           PY
 

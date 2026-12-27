@@ -66,6 +66,24 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: ./mcp-publisher login github-oidc
 
+      - name: Wait for PyPI package availability
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          identifier="$(jq -r '.packages[0].identifier' server.json)"
+          version="$(jq -r '.packages[0].version' server.json)"
+          for attempt in $(seq 1 90); do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${identifier}/${version}/json" || true)"
+            if [ "$status" = "200" ]; then
+              echo "${identifier} ${version} is available on PyPI"
+              exit 0
+            fi
+            echo "Waiting for ${identifier} ${version} on PyPI (HTTP ${status}), attempt ${attempt}/90"
+            sleep 5
+          done
+          echo "Timed out waiting for ${identifier} ${version} on PyPI" >&2
+          exit 1
+
       - name: Publish server.json
         if: steps.check.outputs.skip != 'true'
         run: ./mcp-publisher publish server.json
