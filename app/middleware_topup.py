@@ -14,6 +14,7 @@ from .a2a import (
     A2AResponseBridge,
     FREE_TOOL_SPECS,
     TOOL_SPECS,
+    build_input_required_result,
     parse_a2a_request,
     send_jsonrpc_response,
 )
@@ -81,6 +82,16 @@ class TopupMixin:
                 send,
                 200,
                 {"jsonrpc": "2.0", "id": a2a_request.request_id, "result": result},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        if a2a_request.input_required:
+            await send_jsonrpc_response(
+                scope,
+                receive,
+                send,
+                200,
+                build_input_required_result(a2a_request),
                 headers={"Cache-Control": "no-store"},
             )
             return

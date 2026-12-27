@@ -2,7 +2,7 @@
   "algorithm": "sha256",
   "files": {
     "app/__init__.py": "670d40a22c1e37e49a27406530c14c3642eb25f15327042011629c6a7c82c9e4",
-    "app/a2a.py": "e69bcdfa02ed206b7172f118f9c3a7abff5007b3d2ef65826f0120b1eb3afca1",
+    "app/a2a.py": "f9f5a77c3d7b8ec7345a2380e0a3712a9475002d7b6fec2d1485c0dae1a767e8",
     "app/accounting.py": "01e61fffb38264149fbda999edd36a562e8dbdb83895fad84708198c43367d87",
     "app/agent_errors.py": "9f1c198d12fa68776e91cc9bac8c0ec3aec7dc553bba9fdb7c1587aaa7db3b61",
     "app/alerts.py": "b60e3af771755b8e485e4347e1c0e3e5b4e44e4ce98e40b9aa8048384d8fcbd3",
@@ -16,7 +16,7 @@
     "app/cli.py": "52d17e599e62508704cea19efd91656a506c1e4d8e0eea6bebef05e70aef1142",
     "app/config.py": "08087b5af06385f7fdda179142a7cd49912a94285dec7b2b126326df6c7765a1",
     "app/developer_assets.py": "f9852b228f2c8ab8f6b95588cda4b661d9c255f04b4e7ba51502476b03dba205",
-    "app/discovery.py": "8bb8fac54336dfba167381f3533aabac542cbac164b13793df6a60590a71839e",
+    "app/discovery.py": "c173d12ca0218326669fc7033e10c72d4dcce045a8d6327bcd0ae4bd03a9c4e4",
     "app/dns_ssl_service.py": "5cd5e63a5c2cad2ed59ff4a5f160d39bf3808ef86cdad3b7d55b5cfed4a68899",
     "app/drill.py": "23ea038fbe06d2655ca007b70dcea32b33d18d97cd0e6f8c5f181aae7861f501",
     "app/dvm.py": "49901467f641e15eec2944b289ef4f2292799a6647c41f0f47732fb1cc93c72d",
@@ -40,7 +40,7 @@
     "app/middleware_core.py": "818358240ec1d13d2bb3d5741393a932293f96e1081d368672d158bf52d4e3ef",
     "app/middleware_helpers.py": "e9fecd001dd71ff1143c2bef8d8a014668689ff347c6b64cb54ab1faeb0d4117",
     "app/middleware_paid.py": "f7921131d3acbf3d0680f858024b44b64596112cd4fe2b3a4561e246e5693e08",
-    "app/middleware_topup.py": "f77e1db1d0dc35ae27506d34c0b44f23a8da08361f08da207e71300697c71b3f",
+    "app/middleware_topup.py": "ffd928d152cd175dbe58eb7e2164d4ca6a456138582b955219693c091a350a53",
     "app/models.py": "f49bcd1dbf151ecb48f757e3539ddf3c887c5d5e1fcaf00da4c0ddbea98f28fc",
     "app/offload.py": "28d2f126dce4a1352414693ed0b37080dbf0ec25183d9acd5609b54ce16456fd",
     "app/og_card.py": "7bec130c712fd79b998bc00aeabfa7652fbd2b4c77eb11f47c7048e583203eca",
@@ -87,6 +87,6 @@
     "app/x402.py": "93c6f7a77412102b38cf63c0d458a015f317a1d51080983b4ca775d9e8d053e8",
     "mcp_server.py": "81aaa3b8b6c65ac74129e2f2d803ccb1dcef981111ac0fa674a173c2a5123308"
   },
-  "signature": "b3ba7f85049860838a727ef493498d53e0782ca5252f684e8e824a6257239735",
+  "signature": "cfb12853b210a0226e85f9c4adb7ca4cfc3769b259537c9385f02b99f2e6872d",
   "version": 1
 }

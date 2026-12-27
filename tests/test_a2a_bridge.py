@@ -621,7 +621,7 @@ def test_a2a_prompt_injection_stripping_and_schema_lockdown(tmp_path: Path) -> N
             ({"jsonrpc": "2.0", "id": "extra-message", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "data", "data": {"tool": "extract_metadata", "url": base_url}}], "extra": "x"}}}, 422),
             ({"jsonrpc": "2.0", "id": "extra-params", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "data", "data": {"tool": "extract_metadata", "url": base_url}}]}, "extra": "x"}}, 422),
             ({"jsonrpc": "2.0", "id": "bad-tool-type", "method": "tools/call", "params": {"name": "extract_metadata", "arguments": ["not", "an", "object"]}}, 422),
-            ({"jsonrpc": "2.0", "id": "bad-text", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "not json"}]}}}, 422),
+            ({"jsonrpc": "2.0", "id": "bad-text", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "not json"}]}}}, 200),
             ({"jsonrpc": "2.0", "id": "dup-text", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": '{"tool":"extract_metadata","url":"https://example.com/a","url":"https://example.com/b"}'}]}}}, 422),
             ({"jsonrpc": "2.0", "id": "multi-parts", "method": "message/send", "params": {"message": {"role": "user", "parts": [{"kind": "data", "data": {"tool": "extract_metadata", "url": base_url}}, {"kind": "data", "data": {"tool": "clean_markdown", "url": base_url}}]}}}, 422),
             ({"jsonrpc": "2.0", "id": "null-url", "method": "extract_metadata", "params": {"url": "https://example.com/\u0000"}}, 422),

@@ -36,12 +36,14 @@ from .catalog import (
     topup_credited_sats,
     topup_hero_bundle,
 )
-from .config import Settings
+from .config import APP_VERSION, Settings
 from .eur import sats_to_eur, sats_to_usd
 from .marketplace import marketplace_overview
 from .receipts import VERIFY_RECEIPT_PATH
 from .x402 import x402_discovery_document
 
+_AGENT_INPUT_MODES = ["application/json", "text/plain"]
+_AGENT_OUTPUT_MODES = ["application/json", "text/markdown"]
 AGENT_CARD_PATH = "/.well-known/agent.json"
 AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
 X402_DISCOVERY_PATH = "/.well-known/x402"
@@ -285,6 +287,25 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "escrow_create": "Use when an agent wants to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
     "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in escrow (free route; prepaid Authorization required).",
     "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases or refunds sats (free route).",
+}
+
+_SKILL_NATURAL_EXAMPLES: dict[str, str] = {
+    "render_extract": "Test Render & Extract for https://example.com/app and extract the .price selector",
+    "dns_ssl_audit": "Check DNS and SSL for example.com",
+    "pipeline": "Run a full domain deep dive for example.com",
+    "watch": "Watch https://example.com for SSL or content changes for 7 days",
+    "batch_markdown": "Test Batch Markdown for https://example.com and https://example.org",
+    "report_share": "Create a shareable proof report for https://example.com",
+    "pdf_to_markdown": "Convert https://example.com/report.pdf to Markdown",
+    "site_report": "Audit https://example.com and return a full site report",
+    "screenshot_pdf": "Take a full-page PNG screenshot of https://example.com",
+    "webhook_box": "Create a temporary webhook inbox for testing",
+    "clean_markdown": "Extract clean Markdown from https://example.com/article",
+    "extract_metadata": "Extract metadata from https://example.com/article",
+    "web_search": "Search the web for bitcoin lightning l402",
+    "fix_lookup": "Look up a verified fix for SSLCertVerificationError in python",
+    "agent_reputation": "Check the trust score and reputation attestation for a Nostr pubkey",
+    "vault_put": "Store an encrypted blob with the Zero-Knowledge Vault Put tool",
 }
 
 
@@ -1168,19 +1189,26 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     skills: list[dict[str, Any]] = []
     for spec in ENDPOINTS:
         trigger = _ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)
+        examples = [
+            json.dumps({"tool": spec.mcp_tool, **spec.input_example}, separators=(",", ":"))
+        ]
+        natural_example = _SKILL_NATURAL_EXAMPLES.get(spec.mcp_tool)
+        if natural_example:
+            examples.append(natural_example)
         skills.append(
             {
                 "id": spec.mcp_tool,
                 "name": spec.name,
+                "version": APP_VERSION,
                 "description": (
                     f"{spec.description} {trigger} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402. "
                     f"{shared_skill_line}"
                 ),
                 "action_trigger": trigger,
                 "tags": ["l402", "web", spec.id],
-                "examples": [json.dumps(spec.input_example, separators=(",", ":"))],
-                "inputModes": ["application/json"],
-                "outputModes": ["application/json"],
+                "examples": examples,
+                "inputModes": list(_AGENT_INPUT_MODES),
+                "outputModes": list(_AGENT_OUTPUT_MODES),
                 "inputSchema": spec.input_schema,
                 "input_example": spec.input_example,
                 "outputFields": list(spec.output_fields),
@@ -1195,7 +1223,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     return {
         "name": AGENT_CARD_NAME,
         "description": SERVICE_TAGLINE,
-        "version": settings.api_version,
+        "version": APP_VERSION,
         "protocolVersion": "0.3.0",
         "url": a2a_url,
         "additionalInterfaces": [
