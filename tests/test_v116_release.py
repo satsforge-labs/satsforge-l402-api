@@ -42,6 +42,7 @@ from app.receipts import RECEIPT_HEADER, VERIFY_RECEIPT_PATH
 from app.security import validate_target
 from app.state_store import StateStore
 from test_suite import (
+
     INVOICE_5,
     TEST_PREIMAGE,
     TEST_SECRET,
@@ -178,19 +179,19 @@ def test_live_mode_refuses_demo_provider_tokens_macaroons_and_challenges(tmp_pat
             json={"url": "https://example.com/article"},
             headers={"Authorization": f"L402 {token_macaroon}:{TEST_PREIMAGE}"},
         )
-        assert paid.status_code == 401 and paid.json() == UNAUTHORIZED_BODY
+        assert paid.status_code == 401 and _strip_agent_fields(paid.json()) == UNAUTHORIZED_BODY
         paid_prepaid = client.post(
             "/v1/clean-markdown",
             json={"url": "https://example.com/article"},
             headers={"Authorization": f"L402 {prepaid_macaroon}:{TEST_PREIMAGE}"},
         )
-        assert paid_prepaid.status_code == 401 and paid_prepaid.json() == UNAUTHORIZED_BODY
+        assert paid_prepaid.status_code == 401 and _strip_agent_fields(paid_prepaid.json()) == UNAUTHORIZED_BODY
         topup = client.post(
             "/v1/topup",
             json={"amount_sats": 100},
             headers={"Authorization": f"L402 {prepaid_macaroon}:{TEST_PREIMAGE}"},
         )
-        assert topup.status_code == 401 and topup.json() == UNAUTHORIZED_BODY
+        assert topup.status_code == 401 and _strip_agent_fields(topup.json()) == UNAUTHORIZED_BODY
         fresh = client.post(
             "/v1/clean-markdown",
             json={"url": "https://example.com/article"},
@@ -1037,7 +1038,7 @@ def test_reopen_invoice_reuse_uses_exact_ip_while_quotas_stay_networked(tmp_path
 def test_glama_manifest_and_mcp_dockerfile_support_directory_inspection() -> None:
     glama = json.loads((ROOT / "glama.json").read_text(encoding="utf-8"))
     assert glama["$schema"] == "https://glama.ai/mcp/schemas/server.json"
-    assert glama["version"] == "1.1.9"
+    assert glama["version"] == "1.2.0"
     assert glama["maintainers"] == ["Paggayoue"]
     assert len(glama["maintainers"]) == len(set(glama["maintainers"]))
     assert glama["dockerfile"] == "Dockerfile.mcp"
@@ -1682,3 +1683,12 @@ def test_paid_input_prevalidation_covers_topup_amounts_and_mcp_error_details() -
             "/v1/web-search", {"query": "   "}
         )
     assert "query: string_too_short" in str(exc_info.value)
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

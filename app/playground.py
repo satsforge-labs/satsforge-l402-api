@@ -395,7 +395,7 @@ _PLAYGROUND_CSS = BASE_THEME_CSS + """
   .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 9px; background: var(--amber-bright); color: #111827; text-decoration: none; font-weight: 800; border: 1px solid var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
   .btn-link:hover { text-decoration: none; background: var(--amber); color: #111827; }
   .value-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0 16px; }
-  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
   .value-card strong { display: block; margin: 2px 0 3px; color: var(--heading); font-size: 1.08rem; letter-spacing: -0.015em; }
   .value-card .muted { display: block; }
   label { display: block; font-weight: 650; margin-top: 8px; color: var(--muted-strong); }
@@ -412,7 +412,7 @@ _PLAYGROUND_CSS = BASE_THEME_CSS + """
   .payment-card { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
   .bundle-offer { margin: 14px 0; padding: 16px; border: 1px solid var(--amber-line); border-radius: 12px; background: #FFFBEB; }
   .bundle-offer h3 { margin: 0 0 6px; font-size: 1.08rem; }
-  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
   .invoice-box h3 { margin: 0 0 4px; font-size: 0.95rem; color: var(--muted-strong); }
   .support-card { border-color: var(--border); background: #FFFFFF; }
   .support-links { display: flex; flex-wrap: wrap; gap: 6px 14px; }
@@ -484,7 +484,7 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
         .replace(
             "__PLAYGROUND_UA__",
-            _js_literal(f"Mozilla/5.0 (compatible; SatsForge-Playground/{settings.api_version})"),
+            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{settings.api_version})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
         .replace("__METADATA_CALLS__", str(metadata_calls))
@@ -511,7 +511,7 @@ def build_playground_page(settings: Settings) -> str:
 <main>
   {_site_topbar(settings, active="playground")}
   {breadcrumb_html(settings, "/playground")}
-  <header class="hero">
+  <header class="hero hero-band">
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • BROWSER PLAYGROUND • NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
@@ -519,9 +519,10 @@ def build_playground_page(settings: Settings) -> str:
     <p class="muted small">{safe_free_copy}</p>
     {_cta_row_html(base)}
   </header>
+  <img class="demo-terminal" src="{base}/demo-terminal.svg" width="1280" height="720" alt="15-second terminal demo: agent request, HTTP 402 for 5 sats, Lightning payment, clean Markdown response">
   {walkthrough_html}
-  <section class="card mbo-card" style="border-color:var(--amber-line)">
-    <p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>
+  <section class="card plain-card">
+    <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Zo test je een tool</h2>
     <ol class="steps">
       <li>Kies hieronder een van de twee lichte tools: <strong>Extract Metadata (5 sats)</strong> of <strong>DNS &amp; SSL Audit (15 sats)</strong>.</li>

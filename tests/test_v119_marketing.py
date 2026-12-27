@@ -1,4 +1,4 @@
-"""Fase 5C marketing and UI redesign tests for v1.1.9."""
+"""Fase 5C marketing and UI redesign tests for v1.2.0."""
 
 from __future__ import annotations
 
@@ -46,17 +46,18 @@ EXPECTED_TITLES = {
     "/contact": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
 }
 
-LIGHT_TOKENS = (
+HYBRID_TOKENS = (
     "color-scheme: light",
-    "--bg: #F8FAFC",
-    "#FFFFFF",
-    "#E2E8F0",
-    "#0F172A",
-    "#334155",
+    "#0B1120",
+    "#111827",
     "#F59E0B",
-    "#D97706",
-    "#0284C7",
-    "#059669",
+    "#10B981",
+    "#38BDF8",
+    "#F1F5F9",
+    "#FFFFFF",
+    "#CBD5E1",
+    "#0F172A",
+    "#2563EB",
 )
 
 FORBIDDEN_DARK = (
@@ -138,8 +139,8 @@ def test_every_public_page_has_light_theme_ctas_and_unique_20s_csp_safe_animatio
         assert response.status_code == 200, path
         html = response.text
         low = html.lower()
-        assert "1.1.9" in html and "1.1.8" not in html, path
-        for token in LIGHT_TOKENS:
+        assert "1.2.0" in html and "1.1.8" not in html, path
+        for token in HYBRID_TOKENS:
             assert token.lower() in low, (path, token)
         for token in FORBIDDEN_DARK:
             assert token not in low, (path, token)
@@ -152,8 +153,8 @@ def test_every_public_page_has_light_theme_ctas_and_unique_20s_csp_safe_animatio
             doc
             for doc in ld_docs
             if doc.get("@type") in ("WebAPI", "SoftwareApplication")
-            and doc.get("softwareVersion") == "1.1.9"
-            and doc.get("version") == "1.1.9"
+            and doc.get("softwareVersion") == "1.2.0"
+            and doc.get("version") == "1.2.0"
         ]
         assert versioned, path
         assert html.count('id="walkthrough"') == 1, path
@@ -219,27 +220,27 @@ def test_light_social_card_and_version_1_1_9_manifests(tmp_path: Path) -> None:
         llms_full = client.get("/llms-full.txt")
         manifests = {path: client.get(path) for path in WELL_KNOWN_JSON}
     assert badge.status_code == 200
-    for token in ("#FFFFFF", "#E2E8F0", "#F1F5F9", "#FFFBEB", "#D97706", "#0F172A"):
+    for token in ("#FFFFFF", "#CBD5E1", "#F1F5F9", "#0B1120", "#F59E0B", "#10B981", "#0F172A"):
         assert token in badge.text, token
     for dark in ("#121212", "#1f1f1f", "#3a2f1c"):
         assert dark not in badge.text.lower(), dark
     assert "<script" not in badge.text.lower()
     assert card.status_code == 200
     card_svg = card.text
-    for token in ("#F8FAFC", "#FFFFFF", "#E2E8F0", "#0F172A", "#F59E0B", "#D97706", "#0284C7"):
-        assert token in card_svg
+    for token in ("#0B1120", "#111827", "#FFFFFF", "#CBD5E1", "#0F172A", "#F59E0B", "#10B981", "#38BDF8", "#2563EB"):
+        assert token in card_svg, token
     assert "#f7931a" not in card_svg.lower()
     assert "<script" not in card_svg.lower()
     for response in (llms, llms_full):
         assert response.status_code == 200
-        assert "1.1.9" in response.text and "1.1.8" not in response.text
+        assert "1.2.0" in response.text and "1.1.8" not in response.text
     for path, response in manifests.items():
         assert response.status_code == 200, path
-        assert "1.1.9" in response.text, path
+        assert "1.2.0" in response.text, path
         assert "1.1.8" not in response.text, path
     for name in ("pyproject.toml", "server.json", "glama.json", "smithery.yaml", "README.md", "SECURITY.md"):
         text = (Path(__file__).resolve().parent.parent / name).read_text(encoding="utf-8")
-        assert "1.1.9" in text and "1.1.8" not in text, name
+        assert "1.2.0" in text and "1.1.8" not in text, name
     tool_routes = {f"/tools/{slug}" for slug in TOOL_SLUGS}
     assert tool_routes <= set(PUBLIC_HTML_ROUTES)
 

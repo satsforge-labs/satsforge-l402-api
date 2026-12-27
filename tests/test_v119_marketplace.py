@@ -286,7 +286,7 @@ def test_marketplace_tools_list_call_split_earnings_and_accounting(tmp_path: Pat
         assert len(data["content_sha256"]) == 64
         assert fetcher.calls[-1]["url"] == TARGET
         assert fetcher.calls[-1]["payload"] == call_payload
-        assert fetcher.calls[-1]["headers"]["X-SatsForge-Marketplace"] == SLUG
+        assert fetcher.calls[-1]["headers"]["X-SatFetch-Marketplace"] == SLUG
 
         # Prepaid call.
         topup, _ = prepaid_session(client, 100)

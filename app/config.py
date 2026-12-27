@@ -12,7 +12,11 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "1.1.9"
+APP_VERSION = "1.2.0"
+BRAND_NAME: str = "SatFetch"
+BRAND_TAGLINE: str = (
+    "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
+)
 
 # Fake values used ONLY while DEMO_MODE=true. Production startup rejects placeholder secrets.
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
@@ -109,9 +113,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    app_name: str = "L402 Web Tools API"
+    app_name: str = BRAND_NAME
     api_version: str = Field(default_factory=lambda: APP_VERSION)
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
+
+    # Opt-in dual-rail x402 (USDC on Base mainnet -> prepaid L402 macaroon bridge).
+    x402_receiving_address: str = ""
+    x402_base_rpc_url: str = "https://mainnet.base.org"
 
     # Payment mode
     demo_mode: bool = False
@@ -213,6 +221,9 @@ class Settings(BaseSettings):
     # while downloading, before the isolated parser worker touches it.
     fetch_max_bytes: int = Field(default=1_500_000, ge=65_536, le=10_000_000)
     fetch_max_redirects: int = Field(default=3, ge=0, le=10)
+    fetch_max_concurrency: int = Field(default=4, ge=1, le=16)
+    watch_interval_seconds: int = Field(default=21_600, ge=60, le=604_800)
+    watch_max_active: int = Field(default=250, ge=1, le=10_000)
     dns_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
     tls_timeout_seconds: float = Field(default=8.0, ge=1.0, le=30.0)
     user_agent: str = ""
@@ -276,6 +287,29 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_lnbits_url(cls, value: str) -> str:
         return value.strip().rstrip("/")
+
+    @field_validator("x402_receiving_address")
+    @classmethod
+    def _validate_x402_address(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", cleaned):
+            raise ValueError("X402_RECEIVING_ADDRESS must be a 20-byte 0x-prefixed EVM address.")
+        return cleaned
+
+    @field_validator("x402_base_rpc_url")
+    @classmethod
+    def _validate_x402_rpc_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            raise ValueError("X402_BASE_RPC_URL must not be empty.")
+        parts = urlsplit(cleaned)
+        if parts.scheme.lower() != "https" or not parts.hostname:
+            raise ValueError("X402_BASE_RPC_URL must be an https:// URL with a host.")
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("X402_BASE_RPC_URL must not contain credentials.")
+        return cleaned
 
     @field_validator("renderer_url")
     @classmethod

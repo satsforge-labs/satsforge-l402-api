@@ -1,4 +1,4 @@
-"""Security and discovery regression tests for the 1.1.9 hardening release."""
+"""Security and discovery regression tests for the 1.2.0 hardening release."""
 
 from __future__ import annotations
 
@@ -458,7 +458,7 @@ def test_discovery_routes_openapi_and_version_are_consistent(tmp_path: Path) -> 
         assert openapi.status_code == 200
         schema = openapi.json()
         info = schema["info"]
-        assert info["title"].startswith("L402 Web Tools API")
+        assert "SatFetch" in info["title"] and "L402" in info["title"]
         assert info["version"] == APP_VERSION
         assert "/llms-full.txt" in schema["paths"]
         summary_text = info["summary"].lower()
@@ -552,13 +552,12 @@ def test_dependency_automation_files_are_clean_and_configured() -> None:
 
 
 def test_readme_badge_and_v118_docs_are_synchronized() -> None:
-    badge = (
-        "[![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)]"
-        "(https://github.com/Sagargupta16/awesome-mcp-servers)"
-    )
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert readme.splitlines()[2].endswith(badge)
-    assert "\n\n\n" not in readme
+    readme_lines = readme.splitlines()
+    assert readme_lines[0] == "# SatFetch"
+    assert "Public Beta (`v1.2.0`)" in readme
+    assert "satsforge-labs@proton.me" in readme
+    assert (chr(10) * 3) not in readme
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     section = changelog.split("## [1.1.8] - 2026-12-25", 1)[1].split("## [1.1.7]", 1)[0]
     assert "punycode" in section and "free-tier" in section

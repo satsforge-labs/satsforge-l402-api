@@ -1,6 +1,6 @@
 # Smithery configuration file: https://smithery.ai/docs/build/project-config
 # Classic stdio startCommand format. The published satsforge-mcp wheel is the primary command.
-version: "1.1.9"
+version: "1.2.0"
 
 startCommand:
   type: stdio

@@ -14,6 +14,7 @@ from .catalog import (
     TOPUP_SPEC,
 )
 from .errors import LightningError, StateStoreError
+from .eur import DEFAULT_FALLBACK_BTC_USD_RATE
 from .http_guards import _send_json, get_client_ip
 from .l402 import PaymentChallenge, build_www_authenticate
 from .lightning import FallbackLightningBackend
@@ -32,6 +33,7 @@ from .middleware_helpers import (
     logger,
 )
 from .receipts import ReceiptService, build_receipt
+from .x402 import build_x402_accepts
 
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -58,11 +60,15 @@ class CoreMixin:
         store: StateStore,
         converter: SatsEurConverter,
         receipts: ReceiptService | None = None,
+        usd_converter: Any | None = None,
+        fetcher: Any | None = None,
     ) -> None:
         self.app = app
         self._service = service
         self._store = store
         self._converter = converter
+        self._usd_converter = usd_converter
+        self._fetcher = fetcher
         self._receipts = receipts or ReceiptService(self._service.settings)
         # All invoice coalescing, token reservations and prepaid holds live in SQLite,
         # so multiple API workers and replicas coordinate without in-process state.
@@ -345,6 +351,18 @@ class CoreMixin:
             provider=str(record.get("provider") or ""),
         )
 
+    async def _usd_rate(self) -> float:
+        """Return the cached BTC/USD rate for x402 pricing and dry-run output."""
+        converter = getattr(self, "_usd_converter", None)
+        if converter is not None:
+            try:
+                rate = float(await converter.get_rate())
+                if rate > 0:
+                    return rate
+            except Exception:  # pragma: no cover - defensive fallback
+                pass
+        return float(DEFAULT_FALLBACK_BTC_USD_RATE)
+
     async def _record_metric_safely(self, metric: str, endpoint: str) -> None:
         try:
             await asyncio.to_thread(self._store.record_metric, metric, endpoint)
@@ -561,6 +579,16 @@ class CoreMixin:
         scope["l402_auth"] = "none"
         scope["l402_context"] = f"challenge:{reason}"
         body = build_payment_required_body(challenge, spec, settings, reason, extra=extra_body)
+        accepts = build_x402_accepts(
+            settings,
+            resource=TOPUP_PATH if is_prepaid else spec.path,
+            price_sats=int(amount_sats or 0) if is_prepaid else spec.price_sats,
+            btc_usd_rate=await self._usd_rate(),
+            description=f"{spec.name} via USDC on Base",
+        )
+        if accepts:
+            body["accepts"] = accepts
+            body["x402"] = {"x402Version": 1, "accepts": accepts}
         if idempotency_key:
             headers_idempotent = {"Idempotency-Key": idempotency_key}
         else:

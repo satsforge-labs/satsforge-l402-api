@@ -1,4 +1,4 @@
-"""Regression tests for the 1.1.9 release: security gates, balance API and USD display."""
+"""Regression tests for the 1.2.0 release: security gates, balance API and USD display."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ from app.security import validate_target
 from app.state_store import StateStore
 from app.state_store_core import SQLITE_BUSY_RETRIES
 from test_suite import (
+
     PUBLIC_BASE,
     SAMPLE_ARTICLE_HTML,
     TEST_PREIMAGE,
@@ -555,24 +556,24 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
         data = response.json()
         assert data["valid"] is True
         assert data["payment_id"] == payment_id
-        assert data["balance_sats"] == 5000
+        assert data["balance_sats"] == 5500
         assert data["initial_sats"] == 5000
         assert isinstance(data["expires_at"], str) and data["expires_at"].endswith("Z")
         parsed_expiry = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
         assert parsed_expiry.tzinfo is not None
         assert data["remaining_calls"] == {
-            "extract_metadata": 1000,
-            "vault_put": 1000,
-            "clean_markdown": 500,
-            "pdf_to_markdown": 500,
-            "fix_lookup": 500,
-            "agent_reputation": 500,
-            "dns_ssl_audit": 333,
-            "web_search": 250,
-            "webhook_box": 250,
-            "render_extract": 142,
-            "site_report": 100,
-            "screenshot_pdf": 100,
+            "extract_metadata": 1100,
+            "vault_put": 1100,
+            "clean_markdown": 550,
+            "pdf_to_markdown": 550,
+            "fix_lookup": 550,
+            "agent_reputation": 550,
+            "dns_ssl_audit": 366,
+            "web_search": 275,
+            "webhook_box": 275,
+            "render_extract": 157,
+            "site_report": 110,
+            "screenshot_pdf": 110,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -581,11 +582,11 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
         assert quick["body"] == {"amount_sats": 5000}
         assert "5,000 sats" in quick["description"]
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["x-l402-balance-remaining"] == "5000"
+        assert response.headers["x-l402-balance-remaining"] == "5500"
 
         # Repeated free checks do not consume any credit.
         again = client.post("/v1/prepaid/balance", headers=headers)
-        assert again.status_code == 200 and again.json()["balance_sats"] == 5000
+        assert again.status_code == 200 and again.json()["balance_sats"] == 5500
 
         # Invalid, malformed and single-use credentials share one uniform 401.
         invalid_variants = [
@@ -604,7 +605,7 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
         for bad_headers in invalid_variants:
             rejected = client.post("/v1/prepaid/balance", headers=bad_headers)
             assert rejected.status_code == 401, bad_headers
-            assert rejected.json() == UNAUTHORIZED_BODY
+            assert _strip_agent_fields(rejected.json()) == UNAUTHORIZED_BODY
             assert rejected.headers["www-authenticate"] == "L402"
             assert rejected.headers["cache-control"] == "no-store"
 
@@ -668,7 +669,7 @@ def test_prepaid_balance_live_mode_refuses_demo_provider_rows(tmp_path: Path) ->
         payment_id = macaroon_payment_id(challenge)
         normal = client.post("/v1/prepaid/balance", headers={"Authorization": authorization})
         assert normal.status_code == 200, normal.text
-        assert normal.json()["balance_sats"] == 500
+        assert normal.json()["balance_sats"] == 525
 
         conn = sqlite3.connect(str(tmp_path / "api_state.db"))
         try:
@@ -682,10 +683,10 @@ def test_prepaid_balance_live_mode_refuses_demo_provider_rows(tmp_path: Path) ->
 
         denied = client.post("/v1/prepaid/balance", headers={"Authorization": authorization})
         assert denied.status_code == 401
-        assert denied.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(denied.json()) == UNAUTHORIZED_BODY
         assert denied.headers["www-authenticate"] == "L402"
         assert denied.headers["cache-control"] == "no-store"
-        assert app.state.store.prepaid_balance(payment_id) == 500
+        assert app.state.store.prepaid_balance(payment_id) == 525
 
 
 def test_prepaid_balance_is_rate_limited_to_30_per_minute(tmp_path: Path) -> None:
@@ -701,7 +702,7 @@ def test_prepaid_balance_is_rate_limited_to_30_per_minute(tmp_path: Path) -> Non
         assert limited.status_code == 429
         assert limited.json()["error"] == "rate_limit_exceeded"
         assert int(limited.headers["retry-after"]) >= 1
-        assert app.state.store.prepaid_balance(payment_id) == 500
+        assert app.state.store.prepaid_balance(payment_id) == 525
 
 
 def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) -> None:
@@ -734,15 +735,15 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         try:
             via_default = await client.check_balance()
             assert via_default["valid"] is True
-            assert via_default["balance_sats"] == 500
-            assert via_default["remaining_calls"]["clean_markdown"] == 50
+            assert via_default["balance_sats"] == 525
+            assert via_default["remaining_calls"]["clean_markdown"] == 52
             # check_balance takes no token argument; tokens come only from the environment.
             with pytest.raises(TypeError):
                 await client.check_balance(authorization)  # type: ignore[call-arg]
             # The registered MCP tool itself calls the free balance route end to end.
             tool_default = await mcp_server.check_balance()
             assert tool_default["valid"] is True
-            assert tool_default["balance_sats"] == 500
+            assert tool_default["balance_sats"] == 525
         finally:
             mcp_server._SESSION_CLIENT = previous_client
             await client.aclose()
@@ -778,15 +779,19 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
     assert manifest["free_tools"][0]["price_sats"] == 0
     assert sorted(item["name"] for item in manifest["tools"]) == [
         "agent_reputation",
+        "batch_markdown",
         "clean_markdown",
         "dns_ssl_audit",
         "extract_metadata",
         "fix_lookup",
         "pdf_to_markdown",
+        "pipeline",
         "render_extract",
+        "report_share",
         "screenshot_pdf",
         "site_report",
         "vault_put",
+        "watch",
         "web_search",
         "webhook_box",
     ]
@@ -804,6 +809,10 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "fix_lookup": 10,
         "agent_reputation": 10,
         "vault_put": 5,
+        "batch_markdown": 40,
+        "pipeline": 75,
+        "report_share": 15,
+        "watch": 50,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -834,8 +843,8 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         assert data["price_sats"] == 0
         assert data["valid"] is True
         assert data["payment_id"] == payment_id
-        assert data["balance_sats"] == 500
-        assert data["remaining_calls"]["extract_metadata"] == 100
+        assert data["balance_sats"] == 525
+        assert data["remaining_calls"]["extract_metadata"] == 105
         assert data["low_balance"] is False
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -858,7 +867,7 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         assert outer_response.status_code == 200, outer_response.text
         outer_data = outer_response.json()["result"]["artifacts"][0]["parts"][0]["data"]
         assert outer_data["valid"] is True
-        assert outer_data["balance_sats"] == 500
+        assert outer_data["balance_sats"] == 525
 
         # An explicit authorization argument overrides a wrong outer header.
         overridden = {
@@ -877,7 +886,7 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
             },
         )
         assert override_response.status_code == 200, override_response.text
-        assert override_response.json()["result"]["artifacts"][0]["parts"][0]["data"]["balance_sats"] == 500
+        assert override_response.json()["result"]["artifacts"][0]["parts"][0]["data"]["balance_sats"] == 525
 
         # Invalid credentials keep the exact uniform HTTP 401 body through A2A.
         denied = {
@@ -892,9 +901,9 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
             headers={"Accept": "application/json", "User-Agent": "v118-agent/1.0"},
         )
         assert denied_response.status_code == 401
-        assert denied_response.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(denied_response.json()) == UNAUTHORIZED_BODY
         # The rejected request did not spend any balance.
-        assert a2a_app.state.store.prepaid_balance(payment_id) == 500
+        assert a2a_app.state.store.prepaid_balance(payment_id) == 525
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1070,10 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/fix-lookup": round(sats_to_usd(10, usd_rate), 8),
         "/v1/agent-reputation": round(sats_to_usd(10, usd_rate), 8),
         "/v1/vault/put": round(sats_to_usd(5, usd_rate), 8),
+        "/v1/pipeline": round(sats_to_usd(75, usd_rate), 8),
+        "/v1/watch": round(sats_to_usd(50, usd_rate), 8),
+        "/v1/batch-markdown": round(sats_to_usd(40, usd_rate), 8),
+        "/v1/report/share": round(sats_to_usd(15, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})
@@ -1444,3 +1457,12 @@ def test_ledger_tamper_detected_and_recovery_drill_restores_clean_backup(tmp_pat
     assert recovered["quick_check"] is True
     assert recovered["audit_chain"] is True
     assert recovered["row_counts"]["ledger_events"] == 1
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

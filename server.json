@@ -3,7 +3,7 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "Site Audit, Screenshot/PDF, PDF to Markdown, render-extract, web-search, webhook box. L402.",
-  "version": "1.1.9",
+  "version": "1.2.0",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "satsforge-mcp",
-      "version": "1.1.9",
+      "version": "1.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -53,7 +53,7 @@
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "mcpCommand": "uvx satsforge-mcp",
-      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
+      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp",
       "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
       "actionTriggers": {
         "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",
@@ -65,10 +65,10 @@
         "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
         "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
         "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",
-        "fix_lookup": "Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
+        "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
         "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
         "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
-        "fix_contribute": "Use to contribute a verified fix to the SatsForge Agent Fix Registry (free; enters pending moderation and earns a one-time fix_voucher).",
+        "fix_contribute": "Use to contribute a verified fix to the SatFetch Agent Fix Registry (free; enters pending moderation and earns a one-time fix_voucher).",
         "vault_get": "Use to read a client-side encrypted vault note with a signed request (free).",
         "vault_delete": "Use to delete a client-side encrypted vault note with a signed request (free).",
         "escrow_create": "Use to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",

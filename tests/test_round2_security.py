@@ -505,14 +505,14 @@ def test_uniform_401_for_all_l402_auth_failures(tmp_path: Path) -> None:
         expected = {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
         for response in (body_wrong_preimage, body_tampered, body_wrong_resource):
             assert response.status_code == 401
-            assert response.json() == expected
+            assert _strip_agent_fields(response.json()) == expected
             assert response.headers["www-authenticate"] == "L402"
         # A valid token for the other endpoint still works (the wrong-resource failure did not burn it).
         ok = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(challenge, TEST_PREIMAGE))
         assert ok.status_code == 200
         # The redeemed token now fails with the same uniform 401.
         replay = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(challenge, TEST_PREIMAGE))
-        assert replay.status_code == 401 and replay.json() == expected
+        assert replay.status_code == 401 and _strip_agent_fields(replay.json()) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -844,3 +844,12 @@ def test_revenue_funnel_and_concentration_ignore_expired_or_non_5000_topups(tmp_
     expired = store.report(btc_eur_rate=75_000.0)
     assert expired["prepaid_concentration"]["active_macaroons"] == 0
     assert expired["prepaid_concentration"]["largest_share_pct"] == 0.0
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

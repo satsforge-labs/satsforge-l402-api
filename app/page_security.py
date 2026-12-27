@@ -28,11 +28,17 @@ def all_script_sources(page: str) -> list[str]:
 
 
 def _script_src_for(value: str) -> str:
-    """Accept either a page HTML string or a legacy bare script hash source."""
-    if "<script" in value.lower():
+    """Accept either a page HTML string or a legacy bare script hash source.
+
+    A page without scripts must yield ``'none'`` instead of being mistaken for a
+    bare hash source (which would leak the whole document into the CSP header).
+    """
+    stripped = (value or "").strip()
+    looks_like_page = bool(stripped) and "<" in stripped and not stripped.startswith("sha256-")
+    if looks_like_page:
         hashes = all_script_sources(value)
     else:
-        hashes = [value] if value else []
+        hashes = [stripped] if stripped else []
     return " ".join(f"'{source}'" for source in hashes) if hashes else "'none'"
 
 

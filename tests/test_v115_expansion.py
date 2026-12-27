@@ -55,6 +55,7 @@ from app.renderer_service import (
 from app.security import upgrade_render_url
 from app.state_store import StateStore, verify_audit_chain
 from test_suite import (
+
     PUBLIC_BASE,
     FakeAuditor,
     FakeFetcher,
@@ -101,7 +102,7 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         tavily_api_key="must-be-ignored",
     )
     assert settings.renderer_internal_token.get_secret_value() == "sidecar-secret"
-    assert settings.api_version == "1.1.9"
+    assert settings.api_version == "1.2.0"
     for forbidden in (
         "l402_secret_key",
         "alby_nwc_url",
@@ -135,7 +136,7 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     with TestClient(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.1.9"
+        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.2.0"
         assert client.get("/openapi.json").status_code == 404
 
         payload = {"url": "https://example.com/page"}
@@ -481,7 +482,7 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
         btc_eur_rate=75_000.0,
         extend_from_now=True,
     )
-    assert activation.activated_now and activation.balance_sats == 5000
+    assert activation.activated_now and activation.balance_sats == 5500
 
     clock["now"] += 60
     hold = store.reserve_prepaid_hold(
@@ -489,7 +490,7 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     )
     assert hold.allowed and hold.hold_id
     charge = store.settle_prepaid_hold(hold.hold_id, btc_eur_rate=76_000.0)
-    assert charge is not None and charge.balance_sats == 4965
+    assert charge is not None and charge.balance_sats == 5465
 
     assert store.verify_audit_chain() is True
     assert verify_audit_chain(db) is True
@@ -542,12 +543,12 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     report = store.report(btc_eur_rate=75_000.0)
     assert report["collected_cash_sats"] == 5010
     assert report["collected_cash_eur"] == pytest.approx(3.758, abs=1e-6)
-    assert report["deferred_revenue_sats"] == 4965
+    assert report["deferred_revenue_sats"] == 5465
     assert report["realized_revenue_sats"] == 45
     assert report["realized_revenue_eur"] == pytest.approx(0.0346, abs=1e-6)
     digest_accounting = report["digest"]["accounting"]
     assert digest_accounting["collected_cash_sats"] == 5010
-    assert digest_accounting["deferred_revenue_sats"] == 4965
+    assert digest_accounting["deferred_revenue_sats"] == 5465
     assert digest_accounting["realized_revenue_sats"] == 45
     assert report["goal_basis"] == "realized_revenue"
     assert report["eur_remaining_to_goal"] == pytest.approx(15.0 - report["realized_revenue_eur"], abs=1e-4)
@@ -555,7 +556,7 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     assert report["digest"]["goal"]["total_eur"] == report["realized_revenue_eur"]
     funnel = store.funnel_report(btc_eur_rate=75_000.0)
     assert funnel["collected_cash_sats"] == 5010
-    assert funnel["deferred_revenue_sats"] == 4965
+    assert funnel["deferred_revenue_sats"] == 5465
     assert funnel["realized_revenue_sats"] == 45
     assert funnel["goal_basis"] == "realized_revenue"
     assert funnel["distance_to_goal_eur"] == pytest.approx(15.0 - funnel["realized_revenue_eur"], abs=1e-4)
@@ -716,7 +717,7 @@ def test_prepaid_macaroon_expiry_slides_12_months_from_last_activity(tmp_path: P
         clock["now"] += 30 * 86_400 + 1
         assert client.get("/healthz").status_code == 200
         expired = client.post("/v1/clean-markdown", json=payload, headers=headers)
-        assert expired.status_code == 401 and expired.json() == UNAUTHORIZED_BODY
+        assert expired.status_code == 401 and _strip_agent_fields(expired.json()) == UNAUTHORIZED_BODY
     assert app.state.store.prepaid_balance(payment_id) == 70
     assert app.state.store.prepaid_status(payment_id) == "expired"
 
@@ -799,15 +800,15 @@ def test_paid_domain_limit_and_web_search_cap_are_atomic_and_unbilled(
         first = client.post("/v1/clean-markdown", json={"url": "https://www.example.com/a"}, headers=headers)
         second = client.post("/v1/clean-markdown", json={"url": "https://example.com/b"}, headers=headers)
         assert first.status_code == 200 and second.status_code == 200
-        assert second.headers["x-l402-balance-remaining"] == "4980"
+        assert second.headers["x-l402-balance-remaining"] == "5480"
         limited = client.post("/v1/clean-markdown", json={"url": "https://example.com/c"}, headers=headers)
         assert limited.status_code == 429
         assert limited.json()["error"] == "paid_domain_rate_limited"
         assert int(limited.headers["retry-after"]) >= 1
-        assert app.state.store.prepaid_balance(topup_id := _payment_id(topup)) == 4980
+        assert app.state.store.prepaid_balance(topup_id := _payment_id(topup)) == 5480
         other = client.post("/v1/clean-markdown", json={"url": "https://other.test/x"}, headers=headers)
         assert other.status_code == 200
-        assert app.state.store.prepaid_balance(topup_id) == 4970
+        assert app.state.store.prepaid_balance(topup_id) == 5470
 
         # Unauthenticated search attempts do not consume the paid search cap.
         for _ in range(2):
@@ -817,11 +818,11 @@ def test_paid_domain_limit_and_web_search_cap_are_atomic_and_unbilled(
         one = client.post("/v1/web-search", json=search_payload, headers=headers)
         two = client.post("/v1/web-search", json=search_payload, headers=headers)
         assert one.status_code == 200 and two.status_code == 200
-        assert two.headers["x-l402-balance-remaining"] == "4930"
+        assert two.headers["x-l402-balance-remaining"] == "5430"
         search_blocked = client.post("/v1/web-search", json=search_payload, headers=headers)
         assert search_blocked.status_code == 429
         assert search_blocked.json()["error"] == "paid_web_search_cap_reached"
-        assert app.state.store.prepaid_balance(topup_id) == 4930
+        assert app.state.store.prepaid_balance(topup_id) == 5430
         assert topup_id
 
 
@@ -845,7 +846,7 @@ def test_replayed_single_use_token_cannot_burn_paid_domain_quota(tmp_path: Path)
         assert ok.status_code == 200
         for _ in range(3):
             replay = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(first))
-            assert replay.status_code == 401 and replay.json() == UNAUTHORIZED_BODY
+            assert replay.status_code == 401 and _strip_agent_fields(replay.json()) == UNAUTHORIZED_BODY
         second = request_challenge(client, "/v1/clean-markdown", payload)
         ok2 = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(second))
         assert ok2.status_code == 200, ok2.text
@@ -891,7 +892,7 @@ def test_alert_notifier_payload_and_failures(caplog: pytest.LogCaptureFixture) -
     sent = captured[0]
     assert str(sent.url) == "https://hooks.example/secret-path-token"
     assert sent.method == "POST"
-    assert sent.headers["user-agent"] == "SatsForge-Alerts/1.1.9"
+    assert sent.headers["user-agent"] == "SatFetch-Alerts/1.2.0"
     payload = json.loads(sent.content)
     assert payload["service"] == "satsforge-l402"
     assert payload["event"] == "nwc_circuit_open" and payload["message"] == "opened"
@@ -1111,7 +1112,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
 
 def test_pyproject_entrypoint_and_docs_contracts() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.9"
+    assert pyproject["project"]["version"] == "1.2.0"
     assert pyproject["project"]["scripts"]["satsforge-mcp"] == "mcp_server:main"
     assert "mcp_server" in pyproject["tool"]["setuptools"]["py-modules"]
     assert "app" in pyproject["tool"]["setuptools"]["packages"]
@@ -1123,7 +1124,7 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
     assert "badge/sustainability.svg" in readme
     assert "https://glama.ai/mcp/servers/satsforge-labs/satsforge-l402-api" in readme
     assert "mcp-index.tensorblock.co" in readme and "tensorblock.co/mcp/servers" in readme
-    assert "| | SatsForge L402 | Traditional APIs |" in readme
+    assert "| | SatFetch L402 | Traditional APIs |" in readme
     assert "EUR 0/month" in readme and "No API key" in readme and "pay per sat" in readme
     assert "uvx satsforge-mcp" in readme
     assert "Claude or Cursor" in readme
@@ -1204,7 +1205,7 @@ def test_goal_badge_and_milestone_use_realized_revenue_not_unspent_topup(tmp_pat
         # 5,000 sats at 1,000,000 EUR/BTC = EUR 50.00 collected cash, but it is deferred.
         assert report["collected_cash_eur"] == pytest.approx(50.0)
         assert report["realized_revenue_eur"] == 0.0
-        assert report["deferred_revenue_eur"] == pytest.approx(50.0)
+        assert report["deferred_revenue_eur"] == pytest.approx(55.0)
         assert report["goal_exceeded"] is False
         assert report["eur_remaining_to_goal"] == pytest.approx(1.0)
         assert report["digest"]["goal"]["goal_exceeded"] is False
@@ -1239,7 +1240,7 @@ def test_paid_domain_guard_groups_subdomains_under_registrable_domain(tmp_path: 
         assert blocked.status_code == 429 and blocked.json()["error"] == "paid_domain_rate_limited"
         other = client.post("/v1/clean-markdown", json={"url": "https://other.test/x"}, headers=headers)
         assert other.status_code == 200
-        assert app.state.store.prepaid_balance(_payment_id(topup)) == 4970
+        assert app.state.store.prepaid_balance(_payment_id(topup)) == 5470
 
 
 async def test_alert_notifier_cooldown_dedupes_repeated_event_alerts() -> None:
@@ -1319,3 +1320,12 @@ def test_seccomp_blocks_terminal_ioctls_and_filters_prctl() -> None:
     assert 0 not in options
     for kept in ("chroot", "fork", "execve"):
         assert kept in unconditional
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

@@ -1,0 +1,518 @@
+"""StateStore mixin for SatFetch v1.2.0 tables.
+
+Covers scheduled watches, shareable proof reports, x402 on-chain settlements, the
+Level 1 bounty pioneer registry and cached ``/v1/try/{tool}`` demo responses.
+Every write runs inside the shared ``BEGIN IMMEDIATE`` transaction helper so the
+same double-spend and replay guarantees hold for the new features.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from typing import Any
+
+from .catalog import REPORT_MAX_STORED, REPORT_TTL_SECONDS, WATCH_MAX_ACTIVE
+from .errors import StateStoreError
+from .eur import sats_to_eur
+
+X402_RAIL = "x402_base_usdc"
+LIGHTNING_RAIL = "lightning_l402"
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
+class V12Mixin:
+    """SatFetch v1.2.0 persistence: watches, reports, x402, bounty, try cache."""
+
+    # ------------------------------------------------------------------
+    # x402 on-chain settlement (single payment or prepaid top-up)
+    # ------------------------------------------------------------------
+
+    def x402_payment_seen(self, tx_hash: str) -> bool:
+        """Return True when a Base tx_hash was already credited."""
+        tx = str(tx_hash or "").strip().lower()
+
+        def op(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)
+            ).fetchone()
+            return row is not None
+
+        return self._run("read the x402 payment state", op)
+
+    def x402_credit_topup(
+        self,
+        *,
+        tx_hash: str,
+        payer: str,
+        paid_micro_usdc: int,
+        amount_sats: int,
+        credited_sats: int,
+        payment_id: str,
+        payment_hash: str,
+        expires_at: int,
+        provider: str = "x402_base_usdc",
+        btc_eur_rate: float | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
+        tx = str(tx_hash or "").strip().lower()
+        rate = self._resolve_rate(btc_eur_rate)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            with self._write_transaction(conn):
+                if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    return {"settled": False, "replay": True}
+                conn.execute(
+                    "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
+                    "credited_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, '/v1/topup', ?)",
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(credited_sats), now),
+                )
+                initial_sats = int(credited_sats)
+                conn.execute(
+                    "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
+                    "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payment_id, payment_hash, int(amount_sats), initial_sats, provider, now, now, int(expires_at)),
+                )
+                amount_eur = sats_to_eur(int(amount_sats), rate)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="prepaid_topup",
+                    endpoint="/v1/topup",
+                    sats=int(amount_sats),
+                    rate=rate,
+                    payment_id=payment_id,
+                    created_at=now,
+                    receipt=receipt,
+                    payment_rail=provider,
+                )
+                conn.execute(
+                    "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
+                    "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
+                    "VALUES(?, ?, '/v1/topup', ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?, ?)",
+                    (payment_id, payment_hash, int(amount_sats), provider, now, rate, amount_eur, prev_hash, row_hash, provider),
+                )
+                self._refresh_ledger_revision_in_tx(conn)
+                return {
+                    "settled": True,
+                    "replay": False,
+                    "payment_id": payment_id,
+                    "balance_sats": initial_sats,
+                    "amount_sats": int(amount_sats),
+                    "bonus_sats": initial_sats - int(amount_sats),
+                    "expires_at": int(expires_at),
+                    "created_at": now,
+                }
+
+        result = self._run("credit the x402 top-up", op)
+        if result.get("settled"):
+            self._bump_mutation()
+            self._record_metric_safely("topup_activation", "/v1/topup")
+            self._record_metric_safely("paid_call", "/v1/topup")
+        return result
+
+    def x402_settle_single(
+        self,
+        *,
+        tx_hash: str,
+        payer: str,
+        paid_micro_usdc: int,
+        endpoint: str,
+        amount_sats: int,
+        provider: str = "x402_base_usdc",
+        btc_eur_rate: float | None = None,
+        receipt: dict[str, Any] | None = None,
+        leftover: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Claim ``tx_hash`` once and book a paid single-use call on the ledger."""
+        tx = str(tx_hash or "").strip().lower()
+        rate = self._resolve_rate(btc_eur_rate)
+        payment_id = "x402:" + tx[2:34]
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            with self._write_transaction(conn):
+                if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    return {"settled": False, "replay": True}
+                conn.execute(
+                    "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
+                    "credited_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(amount_sats), endpoint, now),
+                )
+                amount_eur = sats_to_eur(int(amount_sats), rate)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="single",
+                    endpoint=endpoint,
+                    sats=int(amount_sats),
+                    rate=rate,
+                    payment_id=payment_id,
+                    created_at=now,
+                    receipt=receipt,
+                    payment_rail=provider,
+                )
+                conn.execute(
+                    "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
+                    "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
+                    "VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?, ?, ?, ?)",
+                    (payment_id, tx[2:], endpoint, int(amount_sats), provider, now, rate, amount_eur, prev_hash, row_hash, provider),
+                )
+                if isinstance(leftover, dict):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
+                        "balance_sats, provider, created_at, activated_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            str(leftover["payment_id"]),
+                            str(leftover["payment_hash"]),
+                            int(leftover["amount_sats"]),
+                            int(leftover["balance_sats"]),
+                            provider,
+                            now,
+                            now,
+                            int(leftover["expires_at"]),
+                        ),
+                    )
+                self._refresh_ledger_revision_in_tx(conn)
+                total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
+                return {
+                    "settled": True,
+                    "replay": False,
+                    "payment_id": payment_id,
+                    "total_sats": total,
+                    "total_eur": total_eur,
+                    "milestone_reached_now": milestone_now,
+                }
+
+        result = self._run("settle the x402 payment", op)
+        if result.get("settled"):
+            self._bump_mutation()
+            self._record_metric_safely("paid_call", endpoint)
+        if result.get("settled") and result.get("milestone_reached_now"):
+            self._log_milestone(int(result.get("total_sats") or 0), float(result.get("total_eur") or 0.0), rate)
+        return result
+
+    # ------------------------------------------------------------------
+    # Scheduled watches
+    # ------------------------------------------------------------------
+
+    def count_active_watches(self) -> int:
+        def op(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM watches WHERE status = 'active' AND expires_at > ?",
+                (time.time(),),
+            ).fetchone()
+            return int(row["n"])
+
+        return self._run("count active watches", op)
+
+    def create_watch(self, watch: dict[str, Any]) -> dict[str, Any]:
+        """Insert a watch after enforcing the global 250 active-watch cap atomically."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = time.time()
+            with self._write_transaction(conn):
+                active = conn.execute(
+                    "SELECT COUNT(*) AS n FROM watches WHERE status = 'active' AND expires_at > ?",
+                    (now,),
+                ).fetchone()
+                if int(active["n"]) >= WATCH_MAX_ACTIVE:
+                    raise StateStoreError("watch_limit_reached")
+                conn.execute(
+                    "INSERT INTO watches(watch_id, read_token_hash, url, domain, duration_days, price_sats, "
+                    "notify, webhook_url, nostr_npub, status, created_at, expires_at, next_check_at, "
+                    "last_change_at, check_count, payment_rail) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, ?)",
+                    (
+                        watch["watch_id"],
+                        watch["read_token_hash"],
+                        watch["url"],
+                        watch["domain"],
+                        int(watch["duration_days"]),
+                        int(watch["price_sats"]),
+                        watch["notify"],
+                        watch.get("webhook_url", ""),
+                        watch.get("nostr_npub", ""),
+                        now,
+                        float(watch["expires_at"]),
+                        now,
+                        now,
+                        str(watch.get("payment_rail") or LIGHTNING_RAIL),
+                    ),
+                )
+            return {"watch_id": watch["watch_id"], "expires_at": float(watch["expires_at"]), "next_check_at": now}
+
+        return self._run("create the watch", op)
+
+    def get_watch(self, watch_id: str, read_token: str, *, now: float | None = None) -> dict[str, Any] | None:
+        """Return a watch and its latest checks when the read token matches."""
+        token_hash = _hash_token(read_token)
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ?", (str(watch_id or ""),)
+            ).fetchone()
+            if row is None:
+                return None
+            import hmac as _hmac
+
+            if not _hmac.compare_digest(str(row["read_token_hash"]), token_hash):
+                return None
+            checks = conn.execute(
+                "SELECT checked_at, http_status, content_sha256, tls_days_remaining, changed, error "
+                "FROM watch_checks WHERE watch_id = ? ORDER BY id DESC LIMIT 20",
+                (row["watch_id"],),
+            ).fetchall()
+            data = dict(row)
+            data.pop("read_token_hash", None)
+            data["active"] = data["status"] == "active" and float(data["expires_at"]) > current
+            data["recent_checks"] = [dict(item) for item in checks]
+            return data
+
+        return self._run("read the watch", op)
+
+    def due_watches(self, *, now: float | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM watches WHERE status = 'active' AND expires_at > ? AND next_check_at <= ? "
+                "ORDER BY next_check_at ASC LIMIT ?",
+                (current, current, max(1, min(100, int(limit)))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._run("read due watches", op)
+
+    def expire_watches(self, *, now: float | None = None) -> int:
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> int:
+            with self._write_transaction(conn):
+                cursor = conn.execute(
+                    "UPDATE watches SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+                    (current,),
+                )
+                return int(cursor.rowcount or 0)
+
+        return self._run("expire watches", op)
+
+    def record_watch_check(
+        self,
+        *,
+        watch_id: str,
+        checked_at: float,
+        next_check_at: float,
+        http_status: int | None,
+        content_sha256: str | None,
+        tls_days_remaining: int | None,
+        changed: bool,
+        error: str,
+        expected_content_sha256: str | None,
+        expected_http_status: int | None,
+        expected_tls_days: int | None,
+    ) -> dict[str, Any]:
+        """Store one check result with optimistic compare-and-set on the baseline.
+
+        ``expected_*`` are the baseline values read by the worker before the check.
+        If a concurrent worker already updated the watch, this write is a no-op so a
+        change is notified exactly once.
+        """
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                row = conn.execute("SELECT * FROM watches WHERE watch_id = ?", (watch_id,)).fetchone()
+                if row is None:
+                    return {"updated": False}
+                if (row["last_content_sha256"] or None) != (expected_content_sha256 or None) or row["last_status"] != expected_http_status:
+                    return {"updated": False}
+                conn.execute(
+                    "INSERT INTO watch_checks(watch_id, checked_at, http_status, content_sha256, "
+                    "tls_days_remaining, changed, error) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        watch_id,
+                        checked_at,
+                        http_status,
+                        content_sha256,
+                        tls_days_remaining,
+                        1 if changed else 0,
+                        error[:500],
+                    ),
+                )
+                new_status = http_status if http_status is not None else row["last_status"]
+                new_hash = content_sha256 if content_sha256 is not None else row["last_content_sha256"]
+                new_tls = tls_days_remaining if tls_days_remaining is not None else row["last_tls_days"]
+                conn.execute(
+                    "UPDATE watches SET last_checked_at = ?, next_check_at = ?, last_status = ?, "
+                    "last_content_sha256 = ?, last_tls_days = ?, last_change_at = CASE WHEN ? THEN ? ELSE last_change_at END, "
+                    "last_error = ?, check_count = check_count + 1 WHERE watch_id = ?",
+                    (
+                        checked_at,
+                        next_check_at,
+                        new_status,
+                        new_hash,
+                        new_tls,
+                        1 if changed else 0,
+                        checked_at,
+                        error[:500],
+                        watch_id,
+                    ),
+                )
+                # Keep history bounded per watch.
+                conn.execute(
+                    "DELETE FROM watch_checks WHERE watch_id = ? AND id NOT IN "
+                    "(SELECT id FROM watch_checks WHERE watch_id = ? ORDER BY id DESC LIMIT 200)",
+                    (watch_id, watch_id),
+                )
+                return {"updated": True, "tls_days_remaining": new_tls}
+
+        return self._run("record the watch check", op)
+
+    # ------------------------------------------------------------------
+    # Public proof reports
+    # ------------------------------------------------------------------
+
+    def store_public_report(self, report: dict[str, Any], *, now: float | None = None) -> bool:
+        """Store a public report; returns False when the 2,000-report cap is full."""
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM public_reports WHERE expires_at <= ?", (current,))
+                count = conn.execute("SELECT COUNT(*) AS n FROM public_reports").fetchone()
+                if int(count["n"]) >= REPORT_MAX_STORED:
+                    return False
+                conn.execute(
+                    "INSERT INTO public_reports(report_id, kind, target, score, content_sha256, fetched_at_utc, "
+                    "report_json, created_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(report["report_id"]),
+                        str(report["kind"]),
+                        str(report["target"]),
+                        int(report["score"]),
+                        str(report["content_sha256"]),
+                        str(report["fetched_at_utc"]),
+                        json.dumps(report, ensure_ascii=False, separators=(",", ":")),
+                        current,
+                        current + REPORT_TTL_SECONDS,
+                    ),
+                )
+                return True
+
+        return self._run("store the public report", op)
+
+    def get_public_report(self, report_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT report_json, expires_at FROM public_reports WHERE report_id = ? AND expires_at > ?",
+                (str(report_id or ""), current),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                data = json.loads(row["report_json"])
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(data, dict):
+                return None
+            data["expires_at_epoch"] = float(row["expires_at"])
+            return data
+
+        return self._run("read the public report", op)
+
+    # ------------------------------------------------------------------
+    # Bounty pioneers
+    # ------------------------------------------------------------------
+
+    def bounty_claim(
+        self,
+        *,
+        npub: str,
+        pubkey: str,
+        receipt_id: str,
+        reward_eur: float,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Register a verified pioneer once; receipt_id and pubkey must be unique."""
+        current = time.time() if now is None else now
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                by_receipt = conn.execute(
+                    "SELECT npub FROM bounty_pioneers WHERE receipt_id = ?", (receipt_id,)
+                ).fetchone()
+                if by_receipt is not None:
+                    if str(by_receipt["npub"]) == npub:
+                        return {"created": False, "already": True, "npub": npub}
+                    return {"created": False, "already": False, "reason": "receipt_already_used"}
+                existing = conn.execute(
+                    "SELECT * FROM bounty_pioneers WHERE npub = ? OR pubkey = ?", (npub, pubkey)
+                ).fetchone()
+                if existing is not None:
+                    return {"created": False, "already": True, "npub": str(existing["npub"])}
+                conn.execute(
+                    "INSERT INTO bounty_pioneers(npub, pubkey, receipt_id, reward_eur, created_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (npub, pubkey, receipt_id, float(reward_eur), current),
+                )
+                return {"created": True, "already": False, "npub": npub}
+
+        return self._run("record the bounty claim", op)
+
+    def list_bounty_pioneers(self, limit: int = 100) -> list[dict[str, Any]]:
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT npub, reward_eur, created_at FROM bounty_pioneers ORDER BY created_at ASC LIMIT ?",
+                (max(1, min(500, int(limit))),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._run("list bounty pioneers", op)
+
+    def is_bounty_pioneer(self, pubkey: str) -> bool:
+        def op(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM bounty_pioneers WHERE pubkey = ?", (str(pubkey or ""),)
+            ).fetchone()
+            return row is not None
+
+        return self._run("read the bounty pioneer state", op)
+
+    # ------------------------------------------------------------------
+    # /v1/try/{tool} cached sample responses
+    # ------------------------------------------------------------------
+
+    def get_try_cache(self, tool: str, *, max_age_seconds: float = 86_400.0) -> dict[str, Any] | None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT payload_json, created_at FROM try_cache WHERE tool = ?", (str(tool),)
+            ).fetchone()
+            if row is None:
+                return None
+            if self._now() - float(row["created_at"]) > float(max_age_seconds):
+                return None
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                return None
+            return payload if isinstance(payload, dict) else None
+
+        return self._run("read the try cache", op)
+
+    def set_try_cache(self, tool: str, payload: dict[str, Any]) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            with self._write_transaction(conn):
+                conn.execute(
+                    "INSERT INTO try_cache(tool, payload_json, created_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(tool) DO UPDATE SET payload_json = excluded.payload_json, created_at = excluded.created_at",
+                    (str(tool), json.dumps(payload, ensure_ascii=False, separators=(",", ":")), self._now()),
+                )
+
+        self._run("write the try cache", op)

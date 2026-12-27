@@ -8,14 +8,11 @@ Unicode bidi controls, hidden DOM nodes and fake tool/system delimiters.
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Any
 
 from bs4 import BeautifulSoup, Comment, Tag
 
-# Zero-width and bidi formatting controls used for invisible prompt injection.
-_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+from .prompt_guard import sanitize_extracted_text as _guard_sanitize_extracted_text
 
 # Known chat/template/tool-call delimiters from popular LLM formats.
 _DELIMITER_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -57,10 +54,8 @@ _OPACITY_ZERO_RE = re.compile(r"opacity:0+(?:\.0+)?(?:!important)?(?:;|$)")
 
 
 def normalize_unicode(value: str) -> str:
-    """Normalize to NFKC and remove invisible/bidi/control characters."""
-    text = unicodedata.normalize("NFKC", value or "")
-    text = _INVISIBLE_RE.sub("", text)
-    return _CONTROL_RE.sub("", text)
+    """Normalize to NFKC and remove invisible/bidi/control characters via the shared guard."""
+    return _guard_sanitize_extracted_text(value or "")
 
 
 def strip_html_comments(value: str) -> str:

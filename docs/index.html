@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>SatFetch Docs — Pay-per-call web tools &amp; agent infrastructure</title>
+<meta name="description" content="Free SatFetch v1.2.0 documentation hub: L402 and x402 payments, web tools, 1-call pipelines, watchdogs, batch Markdown, proof reports, free try endpoints and MCP quickstart.">
+<style>
+  :root {
+    --midnight: #0B1120;
+    --midnight-soft: #111827;
+    --amber: #F59E0B;
+    --amber-ink: #92400E;
+    --emerald: #10B981;
+    --cyan: #38BDF8;
+    --pearl: #F1F5F9;
+    --white: #FFFFFF;
+    --border: #CBD5E1;
+    --border-soft: #E2E8F0;
+    --ink: #0F172A;
+    --text: #334155;
+    --muted: #475569;
+    --cobalt: #2563EB;
+    --cobalt-dark: #1D4ED8;
+    --radius: 14px;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--pearl);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  [hidden] { display: none !important; }
+  a { color: var(--cobalt-dark); text-decoration: none; }
+  a:hover, a:focus-visible { text-decoration: underline; }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  code, pre { font-family: var(--mono); }
+  code { background: #E2E8F0; color: var(--ink); border-radius: 5px; padding: 1px 5px; font-size: 0.9em; }
+  pre {
+    margin: 10px 0 0;
+    padding: 13px 14px;
+    overflow-x: auto;
+    background: var(--midnight);
+    color: #E2E8F0;
+    border: 1px solid #1E293B;
+    border-radius: 11px;
+    font-size: 0.8rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  pre code { background: transparent; color: inherit; padding: 0; font-size: inherit; }
+  .wrap { width: min(1120px, 100%); margin: 0 auto; padding: 0 22px; }
+  .hero {
+    background:
+      radial-gradient(circle at 12% 10%, rgba(245, 158, 11, 0.18), transparent 34%),
+      radial-gradient(circle at 88% 4%, rgba(56, 189, 248, 0.16), transparent 32%),
+      linear-gradient(160deg, var(--midnight), var(--midnight-soft));
+    color: #E2E8F0;
+    padding: 18px 0 52px;
+    border-bottom: 1px solid #1E293B;
+  }
+  .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0 0; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; color: #FFFFFF; font-weight: 800; font-size: 1.08rem; letter-spacing: -0.01em; }
+  .brand:hover { text-decoration: none; }
+  .brand-mark { width: 18px; height: 18px; border-radius: 5px; background: linear-gradient(135deg, #F59E0B, #D97706); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.18); transform: rotate(45deg); }
+  .brand-sub { color: var(--amber); font-family: var(--mono); font-size: 0.72rem; letter-spacing: 0.08em; }
+  .nav { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.86rem; }
+  .nav a { color: #CBD5E1; font-weight: 600; }
+  .nav a:hover { color: var(--amber); text-decoration: none; }
+  .beta {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 12px; border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 999px;
+    background: rgba(245, 158, 11, 0.12); color: #FDE68A;
+    font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.03em;
+  }
+  .hero h1 { margin: 20px 0 8px; color: #FFFFFF; font-size: clamp(2rem, 5vw, 3.1rem); line-height: 1.05; letter-spacing: -0.035em; max-width: 22ch; }
+  .hero h1 .grad { color: var(--amber); }
+  .hero p.tagline { margin: 0; max-width: 70ch; color: #CBD5E1; font-size: clamp(1rem, 1.7vw, 1.16rem); }
+  .hero .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .chip { display: inline-flex; padding: 5px 10px; border: 1px solid #334155; border-radius: 999px; background: rgba(15, 23, 42, 0.55); color: #CBD5E1; font-family: var(--mono); font-size: 0.72rem; }
+  .hero-cta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 10px; font-weight: 750; border: 1px solid transparent; cursor: pointer; font: inherit; }
+  .btn-primary { background: var(--cobalt); color: #FFFFFF; border-color: var(--cobalt); }
+  .btn-primary:hover { background: var(--cobalt-dark); text-decoration: none; }
+  .btn-amber { background: var(--amber); color: #111827; border-color: #D97706; }
+  .btn-amber:hover { background: #D97706; color: #111827; text-decoration: none; }
+  .btn-ghost { background: transparent; color: #E2E8F0; border-color: #334155; }
+  .btn-ghost:hover { border-color: var(--amber); color: #FFFFFF; text-decoration: none; }
+  main { padding-bottom: 60px; }
+  section { margin-top: 44px; }
+  h2 { margin: 0 0 8px; color: var(--ink); font-size: clamp(1.4rem, 2.6vw, 1.95rem); line-height: 1.14; letter-spacing: -0.02em; }
+  h3 { margin: 0 0 6px; color: var(--ink); font-size: 1.02rem; line-height: 1.3; }
+  p { margin: 8px 0; }
+  .eyebrow { margin: 0 0 6px; color: var(--amber-ink); font-family: var(--mono); font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+  .muted { color: var(--muted); }
+  .small { font-size: 0.88rem; }
+  .card { background: var(--white); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
+  .card-dark { background: linear-gradient(160deg, var(--midnight), var(--midnight-soft)); border: 1px solid #1E293B; color: #CBD5E1; }
+  .card-dark h3 { color: #FFFFFF; }
+  .card-dark .eyebrow { color: var(--amber); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-top: 14px; }
+  .table-wrap { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--white); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05); }
+  table { width: 100%; min-width: 660px; border-collapse: collapse; font-size: 0.88rem; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--border-soft); text-align: left; vertical-align: top; }
+  thead th { background: #F8FAFC; color: var(--muted); font-family: var(--mono); font-size: 0.69rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  tbody tr:nth-child(even) { background: #F8FAFC; }
+  tbody tr:last-child td { border-bottom: 0; }
+  .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .price { color: var(--amber-ink); font-weight: 800; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .tabs button { font: inherit; padding: 8px 13px; border-radius: 9px; border: 1px solid var(--border); background: #F8FAFC; color: var(--ink); cursor: pointer; font-weight: 700; }
+  .tabs button[aria-selected="true"] { background: var(--cobalt); color: #FFFFFF; border-color: var(--cobalt); }
+  .callout { border-color: #FCD34D; background: #FFFBEB; }
+  .badge-line { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 7px 12px; border: 1px solid #A7F3D0; border-radius: 999px; background: #ECFDF5; color: #065F46; font-family: var(--mono); font-size: 0.74rem; font-weight: 700; }
+  .step-list { margin: 10px 0 0; padding-left: 20px; }
+  .step-list li { margin: 6px 0; }
+  .link-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; list-style: none; margin: 12px 0 0; padding: 0; }
+  .link-grid li { padding: 9px 11px; border: 1px solid var(--border-soft); border-radius: 10px; background: #F8FAFC; font-size: 0.86rem; overflow-wrap: anywhere; }
+  .faq-item { border: 1px solid var(--border-soft); border-radius: 12px; padding: 12px 14px; background: #F8FAFC; margin-top: 10px; }
+  .faq-item h3 { margin-bottom: 4px; font-size: 0.98rem; }
+  .faq-item p { margin: 0; }
+  .terminal-visual { margin-top: 20px; }
+  .terminal-visual img { display: block; width: 100%; height: auto; border: 1px solid #1E293B; border-radius: 12px; background: var(--midnight); }
+  footer { margin-top: 48px; padding: 22px 0 34px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.86rem; }
+  footer .foot-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 20px; }
+  footer a { color: var(--cobalt-dark); }
+  @media (max-width: 640px) {
+    .wrap { padding: 0 16px; }
+    .hero { padding-bottom: 36px; }
+    .btn { width: 100%; }
+    section { margin-top: 32px; }
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <nav class="topbar" aria-label="Documentation">
+      <a class="brand" href="#top" id="brand-link"><span class="brand-mark" aria-hidden="true"></span><span>SatFetch <span class="brand-sub">DOCS</span></span></a>
+      <div class="nav">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#l402">L402</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#gamechangers">Pipelines</a>
+        <a href="#x402">x402</a>
+        <a href="#mcp">MCP</a>
+        <a href="#tools">Tools</a>
+        <a href="#faq">FAQ</a>
+      </div>
+    </nav>
+    <div id="top" style="margin-top:20px"><span class="beta">Public Beta (v1.2.0)</span></div>
+    <h1>Pay-per-call web tools for <span class="grad">agents and builders.</span></h1>
+    <p class="tagline">SatFetch is pay-per-call web tools &amp; agent infrastructure powered by Bitcoin Lightning (L402) and x402. No account, no API key, no credit card. Only HTTP 200 settles — failed calls cost 0 sats.</p>
+    <div class="chips">
+      <span class="chip">L402 · Lightning</span>
+      <span class="chip">x402 · USDC on Base</span>
+      <span class="chip">MCP · HTTP + stdio</span>
+      <span class="chip">Zero-Payload-Logging</span>
+      <span class="chip">SSRF pinned</span>
+      <span class="chip">Sandboxed Chromium</span>
+    </div>
+    <div class="hero-cta">
+      <a class="btn btn-amber" id="cta-app" href="#quickstart">Open the Web App</a>
+      <a class="btn btn-primary" id="cta-mcp" href="#mcp">Connect MCP</a>
+      <a class="btn btn-ghost" id="cta-demo" href="#demo">Watch the 15s demo</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <noscript>
+    <section class="card callout">
+      <h2>JavaScript is off</h2>
+      <p>Enable JavaScript to load API links, code samples and the endpoint table. The API itself works without a browser at all: send any request with an HTTP client and follow the HTTP 402 challenge.</p>
+    </section>
+  </noscript>
+
+  <section id="quickstart">
+    <p class="eyebrow">Start in 30 seconds</p>
+    <h2>Quickstart</h2>
+    <p class="muted">Use the free sample endpoints first, or pay per call with a Lightning preimage. All links and code samples on this page are built from one central <code>API_BASE</code> constant in the page script, so a future switch to a new domain is a one-line edit.</p>
+    <div class="grid-2">
+      <article class="card">
+        <h3>1 · Free sample, no wallet</h3>
+        <p class="muted small">Real cached output with 0 sats and no free-tier quota used.</p>
+        <pre><code id="code-try"></code></pre>
+      </article>
+      <article class="card">
+        <h3>2 · Paid call with L402</h3>
+        <p class="muted small">Send without Authorization to receive HTTP 402, pay the invoice, then retry with the macaroon and preimage.</p>
+        <pre><code id="code-l402"></code></pre>
+      </article>
+      <article class="card">
+        <h3>3 · Prepaid top-up with bonus</h3>
+        <p class="muted small">One payment gives a reusable prepaid macaroon. 500 sats credits 525 sats (+5%); 5,000 sats credits 5,500 sats (+10%). 100 sats credits 100 sats.</p>
+        <pre><code id="code-topup"></code></pre>
+      </article>
+      <article class="card">
+        <h3>4 · Remote MCP over HTTP</h3>
+        <p class="muted small">Streamable HTTP MCP at <code>POST /mcp</code>, with the same L402 paywall as <code>/v1/*</code>.</p>
+        <pre><code id="code-mcp-http"></code></pre>
+      </article>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h3>Developer links</h3>
+      <ul class="link-grid" id="doc-links"></ul>
+    </div>
+  </section>
+
+  <section id="demo">
+    <p class="eyebrow">15-second terminal demo</p>
+    <h2>Request → 402 → Lightning → Markdown</h2>
+    <p class="muted">A self-hosted vector animation shows a 5-sat L402 call end to end. It is served at <code>/demo-terminal.svg</code> and embedded on the homepage, the playground and the README.</p>
+    <div class="terminal-visual" id="terminal-visual"></div>
+  </section>
+
+  <section id="l402">
+    <p class="eyebrow">Payment flow</p>
+    <h2>How L402 works</h2>
+    <ol class="step-list">
+      <li><strong>Call any paid endpoint without Authorization.</strong> You get HTTP 402 with <code>WWW-Authenticate: L402</code>, a <code>macaroon</code>, a BOLT-11 <code>invoice</code>, <code>price_sats</code>, <code>expires_at</code>, <code>agent_instruction</code> and machine-readable next steps.</li>
+      <li><strong>Pay the BOLT-11 invoice</strong> with any Lightning wallet and keep the 64-hex preimage.</li>
+      <li><strong>Retry the same request</strong> with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Single-use tokens unlock one call. Prepaid macaroons work across every tool.</li>
+      <li><strong>Only HTTP 200 settles.</strong> Invalid input, timeouts and upstream failures cost 0 sats. Each successful paid call can return a signed <code>X-L402-Receipt</code>.</li>
+    </ol>
+    <div class="grid">
+      <article class="card">
+        <h3>Free tier</h3>
+        <p class="muted small">5 free light calls per client network (IPv4 /24, IPv6 /48) every 24 hours. <code>/v1/render-extract</code> is always paid. Scripting clients with empty or default User-Agent skip the free tier.</p>
+      </article>
+      <article class="card">
+        <h3>Prepaid bonuses</h3>
+        <p class="muted small">Top up 500 sats → 525 sats spendable (+5%). Top up 5,000 sats → 5,500 sats spendable (+10%). Top up 100 sats → 100 sats. Prepaid credit is valid 12 months after the last activity.</p>
+      </article>
+      <article class="card">
+        <h3>Dry-run for agents</h3>
+        <p class="muted small">Send <code>X-Dry-Run: true</code> or add <code>?dry_run=true</code> to any paid <code>/v1/*</code> call. SatFetch validates input and returns <code>estimated_cost_sats</code>, <code>estimated_cost_eur</code>, <code>requires_chromium</code> and <code>max_output_bytes</code> with no cost or quota use.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="pricing">
+    <p class="eyebrow">Transparent pricing</p>
+    <h2>Endpoints &amp; prices</h2>
+    <p class="muted">Fixed prices in sats. Every paid <code>/v1/*</code> response includes <code>agent_instruction</code> and <code>fault_source</code> on errors, and <code>charged_sats: 0</code> plus <code>retryable</code>.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th scope="col">Tool</th><th scope="col">Endpoint</th><th scope="col" class="num">Price</th><th scope="col">What it returns</th></tr>
+        </thead>
+        <tbody id="endpoint-rows"></tbody>
+      </table>
+    </div>
+    <p class="muted small">Prices above are the core catalog. Pipelines, watchdogs, batch Markdown and proof reports are listed in the next section. All paid calls can also be paid in USDC on Base through x402 when enabled.</p>
+  </section>
+
+  <section id="gamechangers">
+    <p class="eyebrow">SatFetch v1.2.0 gamechangers</p>
+    <h2>Pipelines, watchdogs, batch &amp; proof reports</h2>
+    <div class="grid-2">
+      <article class="card">
+        <h3>1-call pipelines · <code>POST /v1/pipeline</code></h3>
+        <p class="muted small"><strong>domain_deep_dive — 75 sats.</strong> DNS/TLS audit + full site report + full-page screenshot proof hash in one paid call.</p>
+        <p class="muted small"><strong>research_brief — 110 sats.</strong> Web search (top 3 results) + clean Markdown per source, with <code>content_sha256</code> source verification and <code>X-Content-Trust: untrusted</code>.</p>
+        <p class="muted small">Hard policy: 0 free calls, HTTP 402 from the first call. Settlement is atomic after successful execution.</p>
+        <pre><code id="code-pipeline"></code></pre>
+      </article>
+      <article class="card">
+        <h3>Scheduled watchdogs · <code>POST /v1/watch</code></h3>
+        <p class="muted small">Register a public <code>https://</code> URL for checks every 6 hours by the background worker: HTTP status, content-hash change and TLS certificate expiry under 14 days. Notify by Nostr DM or an SSRF-validated webhook.</p>
+        <p class="muted small"><strong>50 sats / 7 days</strong> or <strong>150 sats / 30 days</strong>. Max 250 active watches globally. Read status free at <code>GET /v1/watch/{watch_id}</code> with the <code>read_token</code>.</p>
+        <pre><code id="code-watch"></code></pre>
+      </article>
+      <article class="card">
+        <h3>Multi-page batch Markdown · <code>POST /v1/batch-markdown</code></h3>
+        <p class="muted small">Fetch up to 5 public URLs in parallel, bounded by the shared fetch concurrency semaphore. Each URL returns clean Markdown and <code>content_sha256</code>. If every URL fails, 0 sats are charged. <strong>40 sats</strong> per batch.</p>
+        <pre><code id="code-batch"></code></pre>
+      </article>
+      <article class="card">
+        <h3>Viral proof reports · <code>GET /report/{report_id}</code></h3>
+        <p class="muted small"><strong>POST /v1/report/share</strong> or add <code>"share": true</code> to <code>dns-ssl-audit</code> / <code>site-report</code> to create a public read-only proof page valid for 7 days (max 2,000 stored reports). Pages are escaped and served with a strict CSP <code>default-src 'none'</code>.</p>
+        <p><span class="badge-line">Verified by SatFetch L402 — Score 9/10</span></p>
+        <p class="muted small">Each report shows <code>content_sha256</code>, <code>fetched_at_utc</code> and a CTA: <strong>Scan your own website in 10 seconds (15 sats)</strong>.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="free-tools">
+    <p class="eyebrow">Zero-wallet tools</p>
+    <h2>Free try endpoints &amp; URL safety</h2>
+    <div class="grid-2">
+      <article class="card">
+        <h3><code>GET/POST /v1/try/{tool}</code> · 0 sats</h3>
+        <p class="muted small">Runs a fixed, safe default input (<code>example.com</code>, cached) for any tool so agents and visitors see real output without spending their 5 free calls.</p>
+        <pre><code id="code-try-tool"></code></pre>
+      </article>
+      <article class="card">
+        <h3><code>POST /v1/url-safety</code> · 0 sats (PoW + rate limit)</h3>
+        <p class="muted small">Checks a URL before an agent visits it: redirect chains, suspicious patterns and hidden prompt-injection content. Protected with a small proof-of-work challenge and per-network rate limit.</p>
+        <pre><code id="code-url-safety"></code></pre>
+      </article>
+    </div>
+    <div class="grid">
+      <article class="card">
+        <h3>Level 1 (€ 15.00) Bounty</h3>
+        <p class="muted small">When realized revenue passes the € 15.00 infrastructure threshold, the builder or agent behind it can claim the bounty with a valid <code>receipt_id</code> and a Nostr Schnorr signature, registering a strictly validated <code>npub1…</code> in the Verified Pioneer Hall of Fame and earning the 100/100 Pioneer badge in <code>/v1/agent-reputation</code>.</p>
+        <pre><code id="code-bounty"></code></pre>
+      </article>
+      <article class="card">
+        <h3>Public stats · <code>GET /public-stats</code></h3>
+        <p class="muted small">Public alias for the live funnel, realized revenue toward Level 1, payment counts and Verified Pioneer Hall of Fame.</p>
+        <pre><code id="code-stats"></code></pre>
+      </article>
+    </div>
+  </section>
+
+  <section id="x402">
+    <p class="eyebrow">Dual rail</p>
+    <h2>Opt-in x402: USDC on Base → prepaid macaroon</h2>
+    <div class="grid-2">
+      <article class="card card-dark">
+        <p class="eyebrow">x402</p>
+        <h3>Pay in USDC on Base, get L402 credit</h3>
+        <p>When <code>X402_RECEIVING_ADDRESS</code> is configured, HTTP 402 responses and <span style="font-family:var(--mono)">/.well-known/x402</span> include an <code>accepts</code> entry for USDC on Base (<code>eip155:8453</code>, contract <code>0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913</code>) with the exact USDC micro-amount.</p>
+        <p>Send <code>X-PAYMENT</code> or <code>PAYMENT-SIGNATURE</code> with a Base mainnet transaction hash. SatFetch verifies the receipt on-chain via bounded JSON-RPC: status <code>0x1</code>, a USDC <code>Transfer</code> log to the receiving address for at least the required amount, and no replay in SQLite.</p>
+        <p>Confirmed USDⓈ payments are recorded in the ledger with <code>payment_rail: "x402_base_usdc"</code> and count toward the Level 1 € 15.00 goal. Top-ups and leftover value return a reusable prepaid token in <code>X-L402-Prepaid-Token</code>.</p>
+        <p class="small">Without <code>X402_RECEIVING_ADDRESS</code>, x402 stays cleanly disabled.</p>
+      </article>
+      <article class="card">
+        <h3>Discover &amp; pay</h3>
+        <pre><code id="code-x402"></code></pre>
+        <h3 style="margin-top:14px">Top-up with rail x402</h3>
+        <pre><code id="code-x402-topup"></code></pre>
+        <p class="muted small">Replay protection is atomic in SQLite (<code>BEGIN IMMEDIATE</code>): one transaction hash can never be claimed twice.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="mcp">
+    <p class="eyebrow">Agent integrations</p>
+    <h2>MCP quickstart</h2>
+    <p class="muted">Two ways to connect: remote Streamable HTTP MCP at <code>POST /mcp</code> (supports <code>Authorization: L402 …</code>) or the lightweight stdio server <code>uvx satsforge-mcp</code>. Use the tabs for a ready-to-paste config.</p>
+    <div class="tabs" role="tablist" aria-label="MCP client">
+      <button type="button" role="tab" id="mcp-tab-claude" data-client="claude" aria-selected="true" aria-controls="mcp-config-code">Claude Desktop</button>
+      <button type="button" role="tab" id="mcp-tab-cursor" data-client="cursor" aria-selected="false" aria-controls="mcp-config-code" tabindex="-1">Cursor</button>
+      <button type="button" role="tab" id="mcp-tab-cline" data-client="cline" aria-selected="false" aria-controls="mcp-config-code" tabindex="-1">Cline</button>
+      <button type="button" role="tab" id="mcp-tab-openclaw" data-client="openclaw" aria-selected="false" aria-controls="mcp-config-code" tabindex="-1">OpenClaw</button>
+    </div>
+    <div class="grid-2">
+      <article class="card">
+        <h3 id="mcp-config-title">Claude Desktop</h3>
+        <p class="muted small" id="mcp-config-note">Paste this into the client MCP configuration file. The remote HTTP endpoint bills per paid tool call with L402; the stdio command uses <code>uvx satsforge-mcp</code>.</p>
+        <pre><code id="mcp-config-code" role="tabpanel" aria-labelledby="mcp-tab-claude"></code></pre>
+      </article>
+      <article class="card">
+        <h3>Download-ready configs &amp; skill</h3>
+        <ul class="link-grid" id="mcp-links"></ul>
+        <p class="muted small" style="margin-top:12px">The 30-second self-funding agent quickstarts live in <code>examples/quickstart/</code>: <code>python_self_funding.py</code>, <code>ts_mcp_agent.ts</code> and <code>curl_l402.sh</code>. Each snippet stays at or under 30 lines.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="tools">
+    <p class="eyebrow">Tool landing pages</p>
+    <h2>Explore the tools</h2>
+    <div class="grid" id="tool-cards"></div>
+  </section>
+
+  <section id="faq">
+    <p class="eyebrow">Questions</p>
+    <h2>FAQ</h2>
+    <div class="grid-2">
+      <div class="faq-item">
+        <h3>Do I need an account, API key or credit card?</h3>
+        <p>No. There is no signup, no email, no API key and no KYC. Pay per call with Lightning or prepaid sats, or use USDC on Base through x402 when configured.</p>
+      </div>
+      <div class="faq-item">
+        <h3>What happens if a paid call fails?</h3>
+        <p>Failed calls cost 0 sats. Only HTTP 200 settles. Prepaid holds and single-use tokens are released on errors, and batch Markdown charges 0 sats when all URLs fail.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Is SatFetch safe for untrusted web content?</h3>
+        <p>Fetching is SSRF-pinned to public IPs on ports 80 and 443, DNS rebinding and private ranges are blocked, the renderer runs in an isolated sandbox and output is marked <code>X-Content-Trust: untrusted</code>.</p>
+      </div>
+      <div class="faq-item">
+        <h3>How do I avoid paying for a call I won't use?</h3>
+        <p>Send <code>X-Dry-Run: true</code> (or <code>?dry_run=true</code>) to validate input and see the price, EUR estimate, Chromium requirement and max output size for free.</p>
+      </div>
+      <div class="faq-item">
+        <h3>Can I switch the docs to another API domain?</h3>
+        <p>Yes. Every link and code sample on this page is generated from the single <code>const API_BASE</code> at the top of the script. Change that one line and the whole hub follows.</p>
+      </div>
+      <div class="faq-item">
+        <h3>What is the Level 1 bounty?</h3>
+        <p>Once realized revenue reaches € 15.00, a valid <code>receipt_id</code> plus a Nostr Schnorr signature lets the builder claim the bounty and enter the Verified Pioneer Hall of Fame with a 100/100 Pioneer badge.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot-row">
+    <span>SatFetch v1.2.0 · Public Beta · Pay-per-call web tools &amp; agent infrastructure.</span>
+    <span>Feedback, bug reports &amp; security disclosures: <a href="mailto:satsforge-labs@proton.me">satsforge-labs@proton.me</a> · <a href="https://github.com/satsforge-labs/satsforge-l402-api">GitHub</a></span>
+  </div>
+</footer>
+
+<script>
+const API_BASE = "https://satsforge.tail55ceab.ts.net";
+
+(function () {
+  "use strict";
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function make(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (typeof text === "string") {
+      node.textContent = text;
+    }
+    return node;
+  }
+
+  function setText(id, text) {
+    var node = byId(id);
+    if (node) {
+      node.textContent = text;
+    }
+  }
+
+  function apiUrl(path) {
+    return API_BASE + path;
+  }
+
+  function makeLink(path, label, className) {
+    var anchor = document.createElement("a");
+    anchor.href = apiUrl(path);
+    anchor.textContent = label;
+    if (className) {
+      anchor.className = className;
+    }
+    return anchor;
+  }
+
+  function addListItem(listId, node) {
+    var list = byId(listId);
+    if (!list) {
+      return;
+    }
+    var item = document.createElement("li");
+    item.appendChild(node);
+    list.appendChild(item);
+  }
+
+  /* ---------- Hero links ---------- */
+  var appCta = byId("cta-app");
+  if (appCta) {
+    appCta.href = apiUrl("/app");
+    appCta.textContent = "Open the Web App";
+    appCta.removeAttribute("target");
+  }
+  var mcpCta = byId("cta-mcp");
+  if (mcpCta) {
+    mcpCta.href = apiUrl("/SKILL.md");
+  }
+  var demoTab = byId("cta-demo");
+  if (demoTab) {
+    demoTab.href = apiUrl("/demo-terminal.svg");
+  }
+
+  /* ---------- Code samples (all derived from API_BASE) ---------- */
+  setText(
+    "code-try",
+    "# Free cached sample, 0 sats, no wallet\ncurl -sS " + apiUrl("/v1/try/site-report") + " \\\n  -H 'Accept: application/json'"
+  );
+  setText(
+    "code-l402",
+    "# 1. No Authorization -> HTTP 402 with L402 challenge\ncurl -sS -X POST " + apiUrl("/v1/dns-ssl-audit") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"domain\":\"example.com\"}'\n\n# 2. Pay the BOLT-11 invoice, then retry with macaroon + preimage\ncurl -sS -X POST " + apiUrl("/v1/dns-ssl-audit") + " \\\n  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"domain\":\"example.com\"}'"
+  );
+  setText(
+    "code-topup",
+    "# Top-up 500 sats -> 525 sats spendable (+5% bonus)\ncurl -sS -X POST " + apiUrl("/v1/topup") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"amount_sats\":500}'\n\n# Top-up 5,000 sats -> 5,500 sats spendable (+10% bonus)\n# Pay the invoice, then repeat with: Authorization: L402 <macaroon>:<preimage>"
+  );
+  setText(
+    "code-mcp-http",
+    "# Streamable HTTP MCP (initialize, tools/list, tools/call)\ncurl -sS -X POST " + apiUrl("/mcp") + " \\\n  -H 'Content-Type: application/json' \\\n  -H 'Accept: application/json, text/event-stream' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'"
+  );
+  setText(
+    "code-pipeline",
+    "curl -sS -X POST " + apiUrl("/v1/pipeline") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"mode\":\"domain_deep_dive\",\"domain\":\"example.com\"}'\n\ncurl -sS -X POST " + apiUrl("/v1/pipeline") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"mode\":\"research_brief\",\"query\":\"bitcoin lightning l402 agents\"}'"
+  );
+  setText(
+    "code-watch",
+    "curl -sS -X POST " + apiUrl("/v1/watch") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"url\":\"https://example.com\",\"duration\":\"7d\"}'\n\n# Free status read with the returned read_token\ncurl -sS '" + apiUrl("/v1/watch/{watch_id}?read_token=<read_token>") + "'"
+  );
+  setText(
+    "code-batch",
+    "curl -sS -X POST " + apiUrl("/v1/batch-markdown") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"urls\":[\"https://example.com\",\"https://example.org\"]}'"
+  );
+  setText(
+    "code-try-tool",
+    "curl -sS " + apiUrl("/v1/try/dns-ssl-audit") + "\ncurl -sS " + apiUrl("/v1/try/clean-markdown") + "\n# GET or POST both work; 0 sats and no free-tier quota used."
+  );
+  setText(
+    "code-url-safety",
+    "# 1. Get a PoW challenge\ncurl -sS " + apiUrl("/v1/url-safety") + "\n\n# 2. POST the URL with the solved nonce\ncurl -sS -X POST " + apiUrl("/v1/url-safety") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"url\":\"https://example.com\",\"pow_challenge\":\"<challenge>\",\"pow_nonce\":\"<nonce>\"}'"
+  );
+  setText(
+    "code-bounty",
+    "curl -sS " + apiUrl("/public-stats") + "\n\ncurl -sS -X POST " + apiUrl("/v1/bounty/claim") + " \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"npub\":\"npub1...\",\"receipt_id\":\"<receipt_id>\",\"signature\":\"<schnorr_hex>\"}'"
+  );
+  setText(
+    "code-stats",
+    "curl -sS " + apiUrl("/public-stats")
+  );
+  setText(
+    "code-x402",
+    "# Discovery: accepts[] includes USDC on Base (eip155:8453) when enabled\ncurl -sS " + apiUrl("/.well-known/x402") + "\n\n# Pay an endpoint with a Base mainnet transaction hash\ncurl -sS -X POST " + apiUrl("/v1/clean-markdown") + " \\\n  -H 'X-PAYMENT: 0x<base_mainnet_tx_hash>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"url\":\"https://example.com\"}'"
+  );
+  setText(
+    "code-x402-topup",
+    "curl -sS -X POST " + apiUrl("/v1/topup") + " \\\n  -H 'X-PAYMENT: 0x<base_mainnet_tx_hash>' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"amount_sats\":500,\"rail\":\"x402\"}'\n# Response header X-L402-Prepaid-Token carries a reusable prepaid macaroon."
+  );
+
+  /* ---------- Documentation links ---------- */
+  [
+    ["/llms.txt", "llms.txt — full agent guide"],
+    ["/llms-full.txt", "llms-full.txt — complete reference"],
+    ["/SKILL.md", "SKILL.md — agent skill file"],
+    ["/install.sh", "install.sh — one-line installer"],
+    ["/openapi.json", "openapi.json — OpenAPI schema"],
+    ["/healthz", "healthz — live status & version"],
+    ["/claude-desktop.json", "claude-desktop.json"],
+    ["/cursor.json", "cursor.json"],
+    ["/demo-terminal.svg", "demo-terminal.svg — 15s demo"],
+    ["/public-stats", "public-stats — live counters"]
+  ].forEach(function (entry) {
+    addListItem("doc-links", makeLink(entry[0], entry[1]));
+  });
+
+  /* ---------- Terminal demo visual ---------- */
+  var visual = byId("terminal-visual");
+  if (visual) {
+    var img = document.createElement("img");
+    img.src = apiUrl("/demo-terminal.svg");
+    img.alt = "15-second SatFetch L402 terminal demo: request, HTTP 402 for 5 sats, Lightning payment, clean Markdown response";
+    img.loading = "lazy";
+    img.width = 960;
+    img.height = 540;
+    visual.appendChild(img);
+  }
+
+  /* ---------- Endpoint pricing table ---------- */
+  var endpoints = [
+    ["Clean Markdown", "POST /v1/clean-markdown", "10 sats", "Clean, LLM-ready Markdown from a public web page (JavaScript not executed)."],
+    ["Extract Metadata", "POST /v1/extract-metadata", "5 sats", "OpenGraph, JSON-LD, canonical URL, language and external links."],
+    ["Render & Extract", "POST /v1/render-extract", "35 sats", "Sandboxed headless Chromium render to Markdown, metadata and CSS selector JSON. Always paid."],
+    ["Web Search", "POST /v1/web-search", "20 sats", "Live ranked search results with title, URL and snippet."],
+    ["DNS & SSL Audit", "POST /v1/dns-ssl-audit", "15 sats", "DNS records, SPF, DMARC, TLS certificate facts, findings and a 0–100 score."],
+    ["PDF to Markdown", "POST /v1/pdf-to-markdown", "10 sats", "Public PDF (up to 5 MB, 30 pages) to Markdown with content_sha256 proof."],
+    ["All-in-1 Site Report", "POST /v1/site-report", "50 sats", "DNS/TLS, metadata, Markdown, security headers and links in one call."],
+    ["Screenshot or PDF", "POST /v1/screenshot-pdf", "50 sats", "Full-page PNG or PDF from the isolated Chromium sandbox with SHA-256 proof."],
+    ["Disposable Webhook Box", "POST /v1/webhook-box", "20 sats", "Temporary webhook inbox: 1 hour, up to 25 requests, 64 KB each, read_token protected."],
+    ["Agent Fix Lookup", "POST /v1/fix-lookup", "10 sats", "Verified developer fixes for an error message; free when nothing matches."],
+    ["Agent Reputation", "POST /v1/agent-reputation", "10 sats", "Signed 0–100 Nostr Schnorr trust attestation with rate-limit multiplier."],
+    ["Zero-Knowledge Vault Put", "POST /v1/vault/put", "5 sats", "Client-side encrypted blob (max 64 KB, 50 notes per key, 30-day TTL)."],
+    ["1-Call Pipeline", "POST /v1/pipeline", "75 / 110 sats", "domain_deep_dive 75 sats or research_brief 110 sats. Zero free calls."],
+    ["Scheduled Watchdog", "POST /v1/watch", "50 / 150 sats", "Checks every 6h for 7 days (50 sats) or 30 days (150 sats). Max 250 active."],
+    ["Batch Markdown", "POST /v1/batch-markdown", "40 sats", "Up to 5 public URLs in parallel; 0 sats if all URLs fail."],
+    ["Share Proof Report", "POST /v1/report/share", "15 sats", "Public read-only proof page at GET /report/{report_id}, valid 7 days."],
+    ["Prepaid Top-up", "POST /v1/topup", "100 / 500 / 5,000 sats", "Reusable L402 macaroon. 500 -> 525 sats (+5%); 5,000 -> 5,500 sats (+10%)."],
+    ["Free Sample", "GET/POST /v1/try/{tool}", "0 sats", "Fixed, safe, cached input (example.com) for every tool; no free-tier quota used."],
+    ["URL Safety", "POST /v1/url-safety", "0 sats", "Local redirect, suspicious-pattern and hidden prompt-injection check with PoW + rate limit."],
+    ["Public Stats", "GET /public-stats", "0 sats", "Live funnel, Level 1 € 15.00 progress and Verified Pioneer Hall of Fame."],
+    ["Bounty Claim", "POST /v1/bounty/claim", "0 sats", "Claim Pioneer status with receipt_id + Nostr Schnorr signature (npub validated)."]
+  ];
+  var tbody = byId("endpoint-rows");
+  if (tbody) {
+    endpoints.forEach(function (row) {
+      var tr = document.createElement("tr");
+      var nameCell = document.createElement("td");
+      nameCell.appendChild(make("strong", "", row[0]));
+      var pathCell = document.createElement("td");
+      pathCell.appendChild(make("code", "", row[1]));
+      var priceCell = make("td", "num price", row[2]);
+      var descCell = make("td", "", row[3]);
+      tr.appendChild(nameCell);
+      tr.appendChild(pathCell);
+      tr.appendChild(priceCell);
+      tr.appendChild(descCell);
+      tbody.appendChild(tr);
+    });
+  }
+
+  /* ---------- MCP configs ---------- */
+  var mcpServerCommand = {
+    command: "uvx",
+    args: ["satsforge-mcp"],
+    env: { L402_API_BASE_URL: API_BASE }
+  };
+  var mcpConfigs = {
+    claude: {
+      title: "Claude Desktop",
+      note: "Paste into claude_desktop_config.json. Uses the stdio server via uvx satsforge-mcp with the API base set.",
+      config: { mcpServers: { satfetch: mcpServerCommand } }
+    },
+    cursor: {
+      title: "Cursor",
+      note: "Paste into .cursor/mcp.json (project) or Cursor Settings -> MCP. Remote HTTP uses the L402 paywall at POST /mcp.",
+      config: {
+        mcpServers: {
+          satfetch: {
+            url: apiUrl("/mcp"),
+            headers: { Accept: "application/json, text/event-stream" }
+          }
+        }
+      }
+    },
+    cline: {
+      title: "Cline",
+      note: "Paste into cline_mcp_settings.json. Choose the stdio command or swap in the remote url from Cursor.",
+      config: { mcpServers: { satfetch: mcpServerCommand } }
+    },
+    openclaw: {
+      title: "OpenClaw",
+      note: "Paste into your OpenClaw MCP server map. The stdio server exposes every L402 tool and free balance check.",
+      config: { mcpServers: { satfetch: mcpServerCommand } }
+    }
+  };
+  var mcpCode = byId("mcp-config-code");
+  var mcpTitle = byId("mcp-config-title");
+  var mcpNote = byId("mcp-config-note");
+
+  function renderMcp(clientKey) {
+    var entry = mcpConfigs[clientKey] || mcpConfigs.claude;
+    if (mcpTitle) {
+      mcpTitle.textContent = entry.title;
+    }
+    if (mcpNote) {
+      mcpNote.textContent = entry.note;
+    }
+    if (mcpCode) {
+      mcpCode.textContent = JSON.stringify(entry.config, null, 2);
+      mcpCode.setAttribute("aria-labelledby", "mcp-tab-" + clientKey);
+    }
+    var buttons = document.querySelectorAll("[data-client]");
+    for (var i = 0; i < buttons.length; i += 1) {
+      var selected = buttons[i].getAttribute("data-client") === clientKey;
+      buttons[i].setAttribute("aria-selected", selected ? "true" : "false");
+      buttons[i].setAttribute("tabindex", selected ? "0" : "-1");
+    }
+  }
+
+  var tabButtons = document.querySelectorAll("[data-client]");
+  for (var b = 0; b < tabButtons.length; b += 1) {
+    tabButtons[b].addEventListener("click", function (event) {
+      var key = event.currentTarget.getAttribute("data-client");
+      renderMcp(key);
+    });
+  }
+  renderMcp("claude");
+
+  [
+    ["/mcp", "POST /mcp — remote MCP endpoint"],
+    ["/SKILL.md", "SKILL.md — agent instructions"],
+    ["/skill.md", "skill.md — lowercase alias"],
+    ["/install.sh", "install.sh — installer script"],
+    ["/claude-desktop.json", "claude-desktop.json"],
+    ["/cursor.json", "cursor.json"]
+  ].forEach(function (entry) {
+    addListItem("mcp-links", makeLink(entry[0], entry[1]));
+  });
+
+  /* ---------- Tool landing cards ---------- */
+  var tools = [
+    ["js-web-scraper", "JavaScript Web Scraper", "Headless Chromium renders SPAs into clean Markdown, metadata and selector JSON. 35 sats."],
+    ["dns-ssl-checker", "DNS, SPF, DMARC & SSL Checker", "Instant domain security report with a 0–100 score and findings. 15 sats."],
+    ["pdf-to-markdown", "PDF to Markdown", "Public PDFs up to 5 MB and 30 pages into clean Markdown with SHA-256 proof. 10 sats."],
+    ["anonymous-screenshot", "Anonymous Screenshot & PDF", "Full-page PNG or PDF capture from an isolated Chromium sandbox. 50 sats."],
+    ["disposable-webhook", "Disposable Webhook Box", "Temporary webhook inbox for one hour with live inspection. 20 sats."],
+    ["agent-memory-escrow", "Agent Vault, Fix Registry & Escrow", "Zero-knowledge vault, verified fix registry and prepaid escrow for agents."]
+  ];
+  var toolCards = byId("tool-cards");
+  if (toolCards) {
+    tools.forEach(function (tool) {
+      var card = make("article", "card");
+      var heading = make("h3", "");
+      heading.appendChild(makeLink("/tools/" + tool[0], tool[1]));
+      card.appendChild(heading);
+      card.appendChild(make("p", "muted small", tool[2]));
+      var demo = make("p", "small");
+      demo.appendChild(makeLink("/tools/" + tool[0], "Open tool page →"));
+      card.appendChild(demo);
+      toolCards.appendChild(card);
+    });
+  }
+
+  /* ---------- Brand link back to top ---------- */
+  var brandLink = byId("brand-link");
+  if (brandLink) {
+    brandLink.href = "#top";
+  }
+})();
+</script>
+</body>
+</html>

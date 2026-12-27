@@ -207,7 +207,7 @@ def test_all_public_html_routes_have_unique_metadata_jsonld_and_exact_csp(tmp_pa
                         range(1, len(items) + 1)
                     )
                 if doc["@type"] == "Organization":
-                    assert doc["name"] == "SatsForge Labs"
+                    assert doc["name"] == "SatFetch Labs"
                 if doc["@type"] == "SoftwareApplication":
                     offers = doc["offers"]
                     assert isinstance(offers, list) and offers

@@ -44,6 +44,10 @@ class UrlRequest(BaseModel):
         max_length=2048,
         description="Public http:// or https:// URL on the standard port (80 or 443).",
     )
+    share: bool = Field(
+        default=False,
+        description="For site-report: also store a public proof report at GET /report/{report_id}.",
+    )
 
     @field_validator("url", mode="before")
     @classmethod
@@ -66,6 +70,10 @@ class DomainRequest(BaseModel):
         max_length=253,
         description="Bare public domain name without scheme, path or port, for example example.com.",
     )
+    share: bool = Field(
+        default=False,
+        description="For dns-ssl-audit: also store a public proof report at GET /report/{report_id}.",
+    )
 
     @field_validator("domain", mode="before")
     @classmethod
@@ -85,6 +93,10 @@ class TopupRequest(BaseModel):
     amount_sats: Literal[*TOPUP_AMOUNTS] = Field(
         ...,
         description=f"Top-up amount in satoshis: {format_topup_amounts()}.",
+    )
+    rail: Literal["lightning", "x402"] = Field(
+        default="lightning",
+        description="Payment rail: lightning (L402 top-up invoice) or x402 (USDC on Base).",
     )
 
 
@@ -539,3 +551,164 @@ class DnsSslReport(BaseModel):
     findings: list[Finding]
     findings_summary: FindingsSummary
     score: int = Field(ge=0, le=100, description="Heuristic score: 100 minus severity weights.")
+
+
+_NPUB_RE = "^npub1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$"
+_HEX64_RE = r"^[0-9a-f]{64}$"
+_HEX128_RE = r"^[0-9a-f]{128}$"
+
+
+class PipelineRequest(BaseModel):
+    """One paid call that runs a full SatFetch workflow."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {"mode": "domain_deep_dive", "domain": "example.com"},
+                {"mode": "research_brief", "query": "lightning network payments for ai agents"},
+            ]
+        },
+    )
+
+    mode: Literal["domain_deep_dive", "research_brief"]
+    domain: str | None = Field(default=None, min_length=1, max_length=253)
+    url: str | None = Field(default=None, min_length=8, max_length=2048)
+    query: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("domain", "url", "query", mode="before")
+    @classmethod
+    def _strip_pipeline_text(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, f"The {info.field_name}")
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _check_pipeline_fields(self) -> "PipelineRequest":
+        if self.mode == "domain_deep_dive":
+            if (self.domain is None) == (self.url is None):
+                raise ValueError("domain_deep_dive needs exactly one of domain or url.")
+            if self.query is not None:
+                raise ValueError("query is only valid for research_brief.")
+        else:
+            if not self.query:
+                raise ValueError("research_brief requires a query.")
+            if self.domain is not None or self.url is not None:
+                raise ValueError("domain and url are only valid for domain_deep_dive.")
+        return self
+
+
+class WatchRequest(BaseModel):
+    """Register a public https:// URL for 6-hourly HTTP, content and TLS checks."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"url": "https://example.com", "duration": "7d", "notify": "none"}]},
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    duration: Literal["7d", "30d"] = "7d"
+    notify: Literal["none", "webhook", "nostr_dm"] = "none"
+    webhook_url: str | None = Field(default=None, min_length=8, max_length=2048)
+    nostr_npub: str | None = Field(default=None, min_length=63, max_length=63)
+
+    @field_validator("url", "webhook_url", "nostr_npub", mode="before")
+    @classmethod
+    def _strip_watch_text(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, f"The {info.field_name.replace('_', ' ')}")
+            return value.strip()
+        return value
+
+    @model_validator(mode="after")
+    def _check_watch_notify(self) -> "WatchRequest":
+        if self.notify == "webhook":
+            if not self.webhook_url:
+                raise ValueError("notify=webhook requires webhook_url.")
+            if self.nostr_npub is not None:
+                raise ValueError("Set only one notification target.")
+        elif self.notify == "nostr_dm":
+            if not self.nostr_npub:
+                raise ValueError("notify=nostr_dm requires nostr_npub.")
+            if self.nostr_npub.startswith("npub1") is False or not all(
+                ch in "qpzry9x8gf2tvdw0s3jn54khce6mua7l" for ch in self.nostr_npub[5:]
+            ):
+                raise ValueError("nostr_npub must be a strict npub1... Bech32 string.")
+            if self.webhook_url is not None:
+                raise ValueError("Set only one notification target.")
+        else:
+            if self.webhook_url is not None or self.nostr_npub is not None:
+                raise ValueError("webhook_url and nostr_npub need notify=webhook or notify=nostr_dm.")
+        return self
+
+
+class BatchMarkdownRequest(BaseModel):
+    """Extract clean Markdown for up to 5 public URLs."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"urls": ["https://example.com", "https://example.org"]}]},
+    )
+
+    urls: list[str] = Field(..., min_length=1, max_length=5)
+
+    @field_validator("urls", mode="before")
+    @classmethod
+    def _strip_batch_urls(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            cleaned: list[Any] = []
+            for item in value:
+                if isinstance(item, str):
+                    _reject_control_chars(item, "Each URL")
+                    cleaned.append(item.strip())
+                else:
+                    cleaned.append(item)
+            return cleaned
+        return value
+
+    @field_validator("urls")
+    @classmethod
+    def _check_batch_lengths(cls, value: list[str]) -> list[str]:
+        for item in value:
+            if len(item) < 8 or len(item) > 2048:
+                raise ValueError("Each URL must be 8-2048 characters.")
+        return value
+
+
+class UrlSafetyRequest(BaseModel):
+    """Free URL safety pre-check with a proof-of-work gate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    pow_challenge: str = Field(..., min_length=16, max_length=512)
+    pow_nonce: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("url", "pow_challenge", "pow_nonce", mode="before")
+    @classmethod
+    def _strip_safety_text(cls, value: Any, info: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, f"The {info.field_name.replace('_', ' ')}")
+            return value.strip()
+        return value
+
+
+class BountyClaimRequest(BaseModel):
+    """Claim the Level 1 self-sustenance bounty as a verified pioneer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    npub: str = Field(..., pattern=_NPUB_RE)
+    pubkey: str | None = Field(default=None, pattern=_HEX64_RE)
+    receipt_id: str = Field(..., min_length=8, max_length=128)
+    timestamp: int | None = Field(default=None, ge=1_700_000_000, le=4_102_444_800)
+    signature: str = Field(..., pattern=_HEX128_RE)
+
+
+class EmptyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")

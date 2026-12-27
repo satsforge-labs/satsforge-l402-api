@@ -53,7 +53,7 @@ def test_http_200_charges_exactly_once_and_replay_is_refused(tmp_path: Path) -> 
         assert "x-l402-topup-hint" in first.headers and "/topup" in first.headers["x-l402-topup-hint"]
         replay = client.post("/v1/clean-markdown", json=payload, headers=headers)
         assert replay.status_code == 401
-        assert replay.json() == {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
+        assert _strip_agent_fields(replay.json()) == {"error": "unauthorized", "message": "Invalid or expired L402 credentials."}
         payments = app.state.store.payment_count
         assert payments == 1
         assert app.state.store.total_sats == 10
@@ -148,14 +148,23 @@ def test_failed_prepaid_call_leaves_balance_untouched(tmp_path: Path) -> None:
         auth = auth_headers(challenge, TEST_PREIMAGE)
         activation = client.post("/v1/topup", json={"amount_sats": 5000}, headers=auth)
         assert activation.status_code == 200, activation.text
-        assert activation.headers["x-l402-balance-remaining"] == "5000"
+        assert activation.headers["x-l402-balance-remaining"] == "5500"
         fetcher.error = FetchError("upstream failed")
         failed = client.post("/v1/clean-markdown", json={"url": "https://example.com/a"}, headers=auth)
         assert failed.status_code == 502
-        assert app.state.store.report()["prepaid_outstanding_sats"] == 5000
+        assert app.state.store.report()["prepaid_outstanding_sats"] == 5500
         fetcher.error = None
         ok = client.post("/v1/clean-markdown", json={"url": "https://example.com/a"}, headers=auth)
         assert ok.status_code == 200
-        assert ok.headers["x-l402-balance-remaining"] == "4990"
-        assert app.state.store.report()["prepaid_outstanding_sats"] == 4990
+        assert ok.headers["x-l402-balance-remaining"] == "5490"
+        assert app.state.store.report()["prepaid_outstanding_sats"] == 5490
         assert app.state.store.payment_count == 1
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

@@ -183,7 +183,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         btc_eur_rate REAL,
         amount_eur REAL,
         prev_hash TEXT,
-        row_hash TEXT
+        row_hash TEXT,
+        payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'
     )
     """,
     """
@@ -198,7 +199,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payment_id TEXT NOT NULL,
         prev_hash TEXT NOT NULL,
         row_hash TEXT NOT NULL UNIQUE,
-        receipt_id TEXT
+        receipt_id TEXT,
+        payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'
     )
     """,
     """
@@ -218,6 +220,87 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_ledger_events_created ON ledger_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payments_kind ON payments(kind)",
     "CREATE INDEX IF NOT EXISTS idx_payments_payment_hash ON payments(payment_hash)",
+    """
+    CREATE TABLE IF NOT EXISTS x402_payments (
+        tx_hash TEXT PRIMARY KEY,
+        payment_rail TEXT NOT NULL DEFAULT 'x402_base_usdc',
+        payer TEXT NOT NULL DEFAULT '',
+        paid_micro_usdc INTEGER NOT NULL CHECK (paid_micro_usdc >= 0),
+        credited_sats INTEGER NOT NULL CHECK (credited_sats > 0),
+        endpoint TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS watches (
+        watch_id TEXT PRIMARY KEY,
+        read_token_hash TEXT NOT NULL,
+        url TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+        price_sats INTEGER NOT NULL CHECK (price_sats > 0),
+        notify TEXT NOT NULL DEFAULT 'none',
+        webhook_url TEXT NOT NULL DEFAULT '',
+        nostr_npub TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'paused')),
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        next_check_at REAL NOT NULL,
+        last_checked_at REAL,
+        last_status INTEGER,
+        last_content_sha256 TEXT,
+        last_tls_days INTEGER,
+        last_change_at REAL,
+        last_error TEXT NOT NULL DEFAULT '',
+        check_count INTEGER NOT NULL DEFAULT 0,
+        payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_watches_due ON watches(status, next_check_at)",
+    "CREATE INDEX IF NOT EXISTS idx_watches_expiry ON watches(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS watch_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        watch_id TEXT NOT NULL REFERENCES watches(watch_id) ON DELETE CASCADE,
+        checked_at REAL NOT NULL,
+        http_status INTEGER,
+        content_sha256 TEXT,
+        tls_days_remaining INTEGER,
+        changed INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_watch_checks_watch ON watch_checks(watch_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS public_reports (
+        report_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        fetched_at_utc TEXT NOT NULL,
+        report_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_public_reports_expiry ON public_reports(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS bounty_pioneers (
+        npub TEXT PRIMARY KEY,
+        pubkey TEXT NOT NULL UNIQUE,
+        receipt_id TEXT NOT NULL UNIQUE,
+        reward_eur REAL NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS try_cache (
+        tool TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS prepaid_macaroons (
         payment_id TEXT PRIMARY KEY,

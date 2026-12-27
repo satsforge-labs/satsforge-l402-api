@@ -15,7 +15,8 @@ from .catalog import (
     SITE_REPORT_PATH,
     WEBHOOK_BOX_PATH,
 )
-from .pages import _cta_row_html
+from .pages import _cta_row_html, code_tabs_html, code_tabs_script, public_beta_banner
+from .page_theme import HYBRID_COMPONENT_CSS
 from .seo import (
     SEO_CSS,
     TOOL_PAGES,
@@ -35,10 +36,10 @@ RENDER_EXTRACT_PATH = "/v1/render-extract"
 WEB_SEARCH_PATH = "/v1/web-search"
 
 _APP_CSS = """
-:root { color-scheme: light; --bg: #F8FAFC; --panel: #FFFFFF; --surface: #FFFFFF; --panel-soft: #F8FAFC; --line: #E2E8F0; --border: #E2E8F0; --line-strong: #CBD5E1; --text: #334155; --heading: #0F172A; --muted: #475569; --amber: #D97706; --amber-bright: #F59E0B; --amber-soft: #FFFBEB; --amber-line: #FCD34D; --blue: #0284C7; --blue-ink: #0369A1; --green: #059669; --red: #B91C1C; --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --shadow: 0 1px 2px rgba(15,23,42,0.04),0 10px 28px rgba(15,23,42,0.06); }
+:root { color-scheme: light; --bg: #F1F5F9; --panel: #FFFFFF; --surface: #FFFFFF; --panel-soft: #F1F5F9; --line: #CBD5E1; --border: #CBD5E1; --line-strong: #94A3B8; --text: #1E293B; --heading: #0F172A; --muted: #475569; --amber: #F59E0B; --amber-bright: #F59E0B; --amber-soft: #FFFBEB; --amber-line: #FCD34D; --blue: #2563EB; --blue-ink: #1D4ED8; --green: #10B981; --red: #DC2626; --mono: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --shadow: 0 1px 2px rgba(15,23,42,0.04),0 10px 28px rgba(15,23,42,0.06); }
 * { box-sizing:border-box; }
 html { color-scheme: light; scroll-behavior:smooth; }
-body { margin:0; background:#F8FAFC; color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; line-height:1.55; -webkit-font-smoothing:antialiased; }
+body { margin:0; background:#F1F5F9; color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; line-height:1.55; -webkit-font-smoothing:antialiased; }
 h1, h2, h3 { color:var(--heading); }
 a { color:var(--blue-ink); }
 .topbar { display:flex; flex-wrap:wrap; align-items:center; gap:12px; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--line); background:#FFFFFF; box-shadow:0 1px 2px rgba(15,23,42,0.04); }
@@ -62,8 +63,8 @@ p, li { color:var(--text); }
 .btn:hover { border-color:var(--amber); background:var(--amber-soft); }
 .btn:focus-visible, button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
 .btn:disabled { opacity:.55; cursor:not-allowed; }
-.btn-primary { background:var(--amber-bright); color:#111827; border-color:var(--amber); box-shadow:0 8px 22px rgba(245,158,11,0.24); }
-.btn-primary:hover { background:var(--amber); color:#111827; border-color:var(--amber); }
+.btn-primary { background:#2563EB; color:#FFFFFF; border-color:#2563EB; box-shadow:0 8px 22px rgba(37,99,235,0.24); }
+.btn-primary:hover { background:#1D4ED8; color:#FFFFFF; border-color:#1D4ED8; }
 .btn-small { min-height:34px; padding:6px 10px; font-size:.85rem; }
 input, select, textarea { width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--line-strong); background:#FFFFFF; color:var(--heading); font-size:1rem; font-family:inherit; }
 input:focus, select:focus, textarea:focus { border-color:var(--blue); }
@@ -84,14 +85,14 @@ pre { white-space:pre-wrap; word-break:break-word; background:#F1F5F9; color:var
 .invoice-box { border:1px dashed var(--amber); border-radius:12px; padding:14px; margin:12px 0; background:var(--amber-soft); }
 .invoice-box[hidden] { display:none !important; }
 .qr { width:180px; height:180px; background:#fff; border:1px solid var(--line); border-radius:10px; padding:8px; display:block; margin:10px 0; box-shadow:var(--shadow); }
-.badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:.8rem; font-weight:800; margin:3px 4px 3px 0; border:1px solid var(--line); background:#F8FAFC; color:var(--heading); }
+.badge { display:inline-block; padding:4px 10px; border-radius:999px; font-size:.8rem; font-weight:800; margin:3px 4px 3px 0; border:1px solid var(--line); background:#F1F5F9; color:var(--heading); }
 .badge.ok { background:#ECFDF5; color:#047857; border-color:#A7F3D0; }
 .badge.warn { background:#FFFBEB; color:#92400E; border-color:#FDE68A; }
 .badge.bad { background:#FEF2F2; color:#B91C1C; border-color:#FECACA; }
 .grade { font-size:2rem; font-weight:900; color:var(--amber); }
 .preview { max-width:100%; max-height:420px; border:1px solid var(--line); border-radius:10px; display:block; margin-top:10px; background:#FFFFFF; }
 .pdf-frame { width:100%; height:420px; border:1px solid var(--line); border-radius:10px; margin-top:10px; background:#fff; }
-.hook-item { border:1px solid var(--line); border-radius:10px; padding:10px; margin:8px 0; background:#F8FAFC; }
+.hook-item { border:1px solid var(--line); border-radius:10px; padding:10px; margin:8px 0; background:#F1F5F9; }
 footer { border-top:1px solid var(--line); padding:22px 18px 40px; background:#FFFFFF; color:var(--muted); font-size:.9rem; }
 footer .inner { width:min(1080px,100%); margin:0 auto; }
 code { font-family:var(--mono); background:#F1F5F9; color:var(--heading); border-radius:5px; padding:1px 5px; font-size:.9em; }
@@ -108,7 +109,7 @@ def _app_shell(settings: "Settings", body: str, script: str) -> str:
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"{seo_head}\n"
-        f"<style>{_APP_CSS}{WALKTHROUGH_CSS}{SEO_CSS}</style>\n"
+        f"<style>{_APP_CSS}{HYBRID_COMPONENT_CSS}{WALKTHROUGH_CSS}{SEO_CSS}</style>\n"
         "</head>\n<body>\n"
         f"{body}\n"
         f"<script>{script}</script>\n"
@@ -127,7 +128,7 @@ def build_app_page(settings: "Settings") -> str:
     )
     body = f"""
 <header class="topbar">
-  <div class="brand"><a href="/" style="color:inherit;text-decoration:none">SatsForge L402</a></div>
+  <div class="brand"><a href="/" style="color:inherit;text-decoration:none">SatFetch L402</a></div>
   <nav class="nav" aria-label="Hoofdnavigatie">
     <a href="{base}/">Start</a>
     <a href="{base}/app">Web App</a>
@@ -144,8 +145,9 @@ def build_app_page(settings: "Settings") -> str:
   </div>
 </header>
 <main>
+  {public_beta_banner()}
   {breadcrumb_html(settings, "/app")}
-  <section>
+  <section class="hero-band">
     <p class="muted">1-klik web app &middot; geen account, geen creditcard, geen API-sleutel</p>
     <h1>Doe je webtaak in een paar klikken.</h1>
     <p class="lead">Kies een tab, vul een URL, domein of zoekterm in en klik op de knop. Je krijgt JSON of Markdown terug. Betaal per keer met Lightning (L402) of met prepaid sats. Nieuwe klanten krijgen 5 gratis lichte calls per netwerk per 24 uur.</p>
@@ -163,10 +165,16 @@ def build_app_page(settings: "Settings") -> str:
   <section class="card" id="topup-card" aria-labelledby="topup-title">
     <h2 id="topup-title">1. Sats kopen (prepaid saldo)</h2>
     <p class="muted">Kies 100 of 500 sats voor een snelle start. 5.000 sats is het voordeelbundel. Je betaalt een Lightning-invoice en bewaart de sleutel lokaal in je browser.</p>
+    <div class="bonus-strip">
+      <span><strong>Top-up bonus</strong></span>
+      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats &rarr; 100 sats</span>
+    </div>
     <div class="row">
       <button type="button" class="btn topup-amount" data-amount="100">100 sats</button>
-      <button type="button" class="btn topup-amount" data-amount="500">500 sats</button>
-      <button type="button" class="btn topup-amount" data-amount="5000">5.000 sats (beste waarde)</button>
+      <button type="button" class="btn topup-amount" data-amount="500">500 sats &rarr; 525 sats (+5% bonus)</button>
+      <button type="button" class="btn topup-amount" data-amount="5000">5,000 sats &rarr; 5,500 sats (+10% bonus)</button>
     </div>
     <div id="topup-panel" class="invoice-box" hidden>
       <h3>Betaal deze Lightning-invoice</h3>
@@ -275,7 +283,7 @@ def build_app_page(settings: "Settings") -> str:
     <div class="card tab-panel" id="panel-marketplace" role="tabpanel" aria-labelledby="tab-marketplace" hidden>
       <span id="marketplace"></span>
       <h3>Community Marketplace</h3>
-      <p class="muted">Accountloze L402 paywall-as-a-service: externe makers en AI-agents bieden hun eigen publieke HTTPS JSON-tool aan. Jij betaalt per call de makerprijs (10 tot 2.000 sats) met Lightning of prepaid sats. SatsForge houdt 10% platform-fee (minimaal 5 sats) en boekt 90% bij de maker. Antwoorden van derden zijn onbetrouwbaar: bekijk ze altijd als platte tekst.</p>
+      <p class="muted">Accountloze L402 paywall-as-a-service: externe makers en AI-agents bieden hun eigen publieke HTTPS JSON-tool aan. Jij betaalt per call de makerprijs (10 tot 2.000 sats) met Lightning of prepaid sats. SatFetch houdt 10% platform-fee (minimaal 5 sats) en boekt 90% bij de maker. Antwoorden van derden zijn onbetrouwbaar: bekijk ze altijd als platte tekst.</p>
       <div class="row">
         <button type="button" class="btn" id="marketplace-refresh">Ververs marketplace</button>
         <a class="btn" href="/llms.txt">API-uitleg voor makers</a>
@@ -319,12 +327,16 @@ def build_app_page(settings: "Settings") -> str:
     <p class="muted">Uitleg, voorbeelden en FAQ per hoofdtoepassing.</p>
     <ul>{app_tool_links_html}</ul>
   </section>
+  <section class="card" id="quickstart-tabs">
+    {code_tabs_html(base)}
+    <p class="muted">Remote Streamable HTTP MCP: <code>POST {base}/mcp</code> &middot; Server skill: <a href="{base}/SKILL.md">SKILL.md</a> &middot; Install: <a href="{base}/install.sh">install.sh</a>.</p>
+  </section>
   {app_faq_html}
 </main>
-<footer><div class="inner"><p>SatsForge Labs &middot; L402 Web Tools API v{html.escape(settings.api_version, quote=True)} &middot; <a href="/about">Over</a> &middot; <a href="/terms">Voorwaarden</a> &middot; <a href="/privacy">Privacy</a> &middot; <a href="/legal">Fair billing</a> &middot; <a href="/contact">Contact</a></p></div></footer>
+<footer><div class="inner"><p>SatFetch Labs &middot; L402 Web Tools API v{html.escape(settings.api_version, quote=True)} &middot; <a href="/about">Over</a> &middot; <a href="/terms">Voorwaarden</a> &middot; <a href="/privacy">Privacy</a> &middot; <a href="/legal">Fair billing</a> &middot; <a href="/contact">Contact</a></p></div></footer>
 """
     body = body.replace("__CLEAN_PATH__", CLEAN_MARKDOWN_PATH).replace("__RENDER_PATH__", RENDER_EXTRACT_PATH)
-    return _app_shell(settings, body, _APP_SCRIPT)
+    return _app_shell(settings, body, _APP_SCRIPT + "\n" + code_tabs_script())
 
 
 APP_PAGE_CSS_MARKERS = (":root", "@media")

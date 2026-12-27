@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 from pydantic import ValidationError
 from starlette.datastructures import Headers
 from .a2a import (
@@ -15,10 +17,26 @@ from .a2a import (
     parse_a2a_request,
     send_jsonrpc_response,
 )
-from .catalog import PREPAID_BALANCE_PATH, PREPAID_BALANCE_SPEC, TOPUP_PATH, TOPUP_SPEC
+from .catalog import (
+    PREPAID_BALANCE_PATH,
+    PREPAID_BALANCE_SPEC,
+    TOPUP_PATH,
+    TOPUP_SPEC,
+    topup_bonus_sats,
+    topup_credited_sats,
+)
 from .config import APP_VERSION
-from .errors import LightningError, StateStoreError
+from .errors import AppError, LightningError, StateStoreError
 from .http_guards import _send_json, encode_json_response
+from .x402 import (
+    X402_HEADER_NAMES,
+    build_x402_accepts,
+    extract_x402_payment,
+    sats_equivalent_for_micro,
+    usdc_micro_for_sats,
+    verify_usdc_transfer,
+    x402_enabled,
+)
 from .middleware_helpers import (
     _iso_epoch,
     _prevalidation_error,
@@ -239,7 +257,8 @@ class TopupMixin:
         btc_eur_rate = await self._converter.get_rate()
         # The activation response body is fully determined before the database write,
         # so the receipt can commit to its exact SHA-256 inside the same transaction.
-        response_payload = self._topup_payload(token, amount_sats)
+        credited_expected = topup_credited_sats(amount_sats)
+        response_payload = self._topup_payload(token, credited_expected)
         receipt_payload, receipt_token = self._build_receipt(
             endpoint=TOPUP_PATH,
             target_text=f"amount_sats={amount_sats}",
@@ -271,7 +290,7 @@ class TopupMixin:
             return
         anchored_receipt = (
             receipt_token
-            if activation.activated_now and activation.balance_sats == amount_sats
+            if activation.activated_now and activation.balance_sats == credited_expected
             else None
         )
         await self._send_topup_active(
@@ -344,6 +363,11 @@ class TopupMixin:
         except ValidationError:  # pragma: no cover - already handled by _prevalidation_error
             return
         amount_sats = int(request_model.amount_sats)
+        rail = str(getattr(request_model, "rail", "lightning") or "lightning")
+        has_x402_header = any(headers.get(name) for name in X402_HEADER_NAMES)
+        if rail == "x402" or has_x402_header:
+            await self._handle_topup_x402(scope, receive, send, amount_sats, headers)
+            return
 
         if not authorization:
             await self._issue_challenge(
@@ -422,11 +446,179 @@ class TopupMixin:
             scope, receive, send, token=token, amount_sats=amount_sats
         )
 
+    async def _handle_topup_x402(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        amount_sats: int,
+        headers: Headers,
+    ) -> None:
+        settings = self._service.settings
+        if not x402_enabled(settings):
+            await _send_json(
+                scope, receive, send, 400,
+                {
+                    "error": "x402_disabled",
+                    "message": "The x402 rail is not enabled on this server. Use the Lightning top-up rail.",
+                    "payment_rail": "x402_base_usdc",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        tx_hash, header_error = extract_x402_payment(headers)
+        if header_error or not tx_hash:
+            await self._issue_challenge(
+                scope, receive, send, spec=TOPUP_SPEC, reason="x402_payment_required", amount_sats=amount_sats
+            )
+            return
+        if getattr(self, "_fetcher", None) is None:
+            await _send_json(
+                scope, receive, send, 503,
+                {"error": "x402_unavailable", "message": "x402 verification is not available."},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        usd_rate = await self._usd_rate()
+        required_micro = usdc_micro_for_sats(amount_sats, usd_rate)
+        try:
+            seen = await asyncio.to_thread(self._store.x402_payment_seen, tx_hash)
+        except StateStoreError:
+            await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be read. Try again shortly.")
+            return
+        if seen:
+            await _send_json(
+                scope, receive, send, 409,
+                {
+                    "error": "x402_tx_already_used",
+                    "message": "This Base transaction hash was already credited and cannot be replayed.",
+                    "payment_rail": "x402_base_usdc",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            verification = await verify_usdc_transfer(
+                self._fetcher, settings, tx_hash, required_micro=required_micro
+            )
+        except AppError as exc:
+            await _send_json(
+                scope, receive, send, int(getattr(exc, "status_code", 503)),
+                {"error": getattr(exc, "error_code", "x402_error"), "message": exc.message, **exc.details},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        if not verification.get("ok"):
+            accepts = build_x402_accepts(
+                settings, resource=TOPUP_PATH, price_sats=amount_sats,
+                btc_usd_rate=usd_rate, description="Prepaid top-up via USDC on Base",
+            )
+            await _send_json(
+                scope, receive, send, 402,
+                {
+                    "error": str(verification.get("error") or "x402_payment_invalid"),
+                    "message": str(verification.get("message") or "The on-chain payment is not sufficient."),
+                    "payment_rail": "x402_base_usdc",
+                    "accepts": accepts,
+                    "x402": {"x402Version": 1, "accepts": accepts},
+                    "paid_micro_usdc": verification.get("paid_micro_usdc", 0),
+                    "required_micro_usdc": required_micro,
+                    "tx_hash": tx_hash,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        paid_micro = int(verification.get("paid_micro_usdc") or 0)
+        paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
+        overpayment_sats = max(0, paid_sats_equivalent - amount_sats)
+        bonus = topup_credited_sats(amount_sats) - amount_sats
+        credited = amount_sats + bonus + overpayment_sats
+        minted = self._service.create_prepaid_token(caveat_amount_sats=amount_sats)
+        payment_id = str(minted["payment_id"])
+        payment_hash = str(minted["payment_hash"])
+        expires_at = int(minted["expires_at"])
+        expires_iso = _iso_epoch(expires_at)
+        payload: dict[str, Any] = {
+            "status": "active",
+            "rail": "x402_base_usdc",
+            "amount_sats": amount_sats,
+            "paid_sats_equivalent": paid_sats_equivalent,
+            "bonus_sats": bonus,
+            "overpayment_sats": overpayment_sats,
+            "credited_sats": credited,
+            "balance_sats": credited,
+            "payment_id": payment_id,
+            "expires_at": expires_iso,
+            "macaroon": str(minted["macaroon"]),
+            "l402_prepaid_token": str(minted["token"]),
+            "message": (
+                "Prepaid balance is active. Send the returned prepaid L402 token as "
+                "'Authorization: L402 <macaroon>:<preimage>' to any paid endpoint. "
+                "Each successful call deducts that endpoint's price."
+            ),
+        }
+        receipt_payload, receipt_token = self._build_receipt(
+            endpoint=TOPUP_PATH,
+            target_text=f"amount_sats={amount_sats};rail=x402",
+            response_body=encode_json_response(payload),
+            sats_charged=amount_sats,
+        )
+        btc_eur_rate = await self._converter.get_rate()
+        try:
+            result = await asyncio.to_thread(
+                self._store.x402_credit_topup,
+                tx_hash=tx_hash,
+                payer=str(verification.get("payer") or ""),
+                paid_micro_usdc=paid_micro,
+                amount_sats=amount_sats,
+                credited_sats=credited,
+                payment_id=payment_id,
+                payment_hash=payment_hash,
+                expires_at=expires_at,
+                btc_eur_rate=btc_eur_rate,
+                receipt=receipt_store_fields(receipt_payload),
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", TOPUP_PATH, exc)
+            await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment was verified but could not be recorded. Retry with the same X-PAYMENT.")
+            return
+        if not result or not result.get("settled"):
+            await _send_json(
+                scope, receive, send, 409,
+                {"error": "x402_tx_already_used", "message": "This Base transaction hash was already credited and cannot be replayed."},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        headers_out = {
+            "X-L402-Balance-Remaining": str(credited),
+            "X-L402-Paid-Sats": str(amount_sats),
+            "X-L402-Bonus-Sats": str(bonus),
+            "X-L402-Prepaid-Token": str(minted["token"]),
+            "X-PAYMENT-RESPONSE": base64.b64encode(
+                json.dumps(
+                    {"success": True, "tx_hash": tx_hash, "network": "eip155:8453", "rail": "x402_base_usdc"},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).decode("ascii"),
+            RECEIPT_HEADER: receipt_token,
+            "Cache-Control": "no-store",
+        }
+        logger.info(
+            "x402 top-up credited: amount_sats=%d credited_sats=%d tx=%s",
+            amount_sats, credited, tx_hash[:18],
+        )
+        await _send_json(scope, receive, send, 200, payload, headers=headers_out)
+
     @staticmethod
     def _topup_payload(token: ParsedToken, balance_sats: int) -> dict[str, Any]:
+        amount = int(token.amount_sats or 0)
+        bonus = max(0, int(balance_sats) - amount) if balance_sats >= amount else topup_bonus_sats(amount)
         return {
             "status": "active",
+            "rail": "lightning_l402",
             "amount_sats": token.amount_sats,
+            "bonus_sats": bonus,
+            "credited_sats": int(balance_sats),
             "balance_sats": balance_sats,
             "payment_id": token.payment_id,
             "expires_at": _iso_epoch(token.expires_at or 0),

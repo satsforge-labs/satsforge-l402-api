@@ -20,8 +20,10 @@ from .catalog import (
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
     REPOSITORY_URL,
+    PUBLIC_BETA_BADGE,
     SERVICE_TAGLINE,
     TOPUP_AMOUNTS,
+    TOPUP_BONUS_PERCENT,
     TOPUP_PAGE_PATH,
     TOPUP_PATH,
     TOPUP_SPEC,
@@ -29,12 +31,16 @@ from .catalog import (
     build_quick_topup,
     format_topup_amounts,
     format_topup_value,
+    topup_bonus_label,
+    topup_bonus_sats,
+    topup_credited_sats,
     topup_hero_bundle,
 )
 from .config import Settings
 from .eur import sats_to_eur, sats_to_usd
 from .marketplace import marketplace_overview
 from .receipts import VERIFY_RECEIPT_PATH
+from .x402 import x402_discovery_document
 
 AGENT_CARD_PATH = "/.well-known/agent.json"
 AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
@@ -134,9 +140,9 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/.well-known/x402.json",
     "/.well-known/l402.json",
 )
-PROVIDER_NAME = "SatsForge Labs"
+PROVIDER_NAME = "SatFetch Labs"
 PROVIDER_URL = REPOSITORY_URL
-AGENT_CARD_NAME = "SatsForge L402 Web Tools API"
+AGENT_CARD_NAME = "SatFetch L402 Web Tools API"
 GOAL_PURPOSE = "infrastructure self-sustenance threshold (VPS + domain)"
 EFFECTIVE_DATE = "2026-12-22"
 
@@ -270,7 +276,7 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
     "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
     "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
-    "fix_lookup": "Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
+    "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
     "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
     "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
     "fix_contribute": "Use when an agent wants to submit a new fix for moderation and earn a one-time fix_voucher (free).",
@@ -441,7 +447,7 @@ def openapi_description(settings: Settings) -> str:
         "(15 total), at most 6 combinator segments and 3 attribute brackets per selector; nested "
         ":has()/:not() pseudo-selectors are rejected. Extracted Markdown and metadata strip HTML comments, "
         "zero-width/bidi controls, hidden DOM nodes (including opacity:0 and transparent text) and fake "
-        "system/tool delimiters to block indirect prompt injection after NFKC normalization, whitespace collapse and Markdown prefix stripping. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`; the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.\n"
+        "system/tool delimiters to block indirect prompt injection after NFKC normalization, whitespace collapse and Markdown prefix stripping. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`; extraction routes also return `X-Prompt-Injection-Findings` (comma-separated detection codes, or `none`) and `X-Prompt-Injection-Count`, while batch, research_brief and PDF bodies include `prompt_injection_findings`; the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.\n"
         "- `POST /v1/web-search` uses the same SSRF-safe fetcher with automatic provider fallback "
         "(Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML), strips control characters from queries "
         "and drops result URLs that are not public http/https URLs. Free-tier searches skip Tavily and Brave "
@@ -464,6 +470,28 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "",
         f"Base URL: {base}",
         f"Version: {settings.api_version}",
+        f"Badge: {PUBLIC_BETA_BADGE}",
+        "",
+        "## MCP servers (Claude Desktop, Cursor, Cline, OpenClaw)",
+        "",
+        "```json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "satfetch": {
+                        "command": "uvx",
+                        "args": ["satsforge-mcp"],
+                        "env": {"L402_API_BASE_URL": base},
+                    }
+                }
+            },
+            indent=2,
+        ),
+        "```",
+        "",
+        f"Remote Streamable HTTP MCP: `POST {base}/mcp` (JSON-RPC 2.0, `tools/list`, `tools/call`, L402 via `Authorization`).",
+        f"Skill: `{base}/SKILL.md` (alias `/skill.md`). Install: `{base}/install.sh`. IDE configs: `{base}/claude-desktop.json`, `{base}/cursor.json`.",
+        f"Quickstarts: `examples/quickstart/python_self_funding.py`, `examples/quickstart/ts_mcp_agent.ts`, `examples/quickstart/curl_l402.sh`.",
         "",
         "## Start here: strongest tools (weapons first)",
         "",
@@ -474,7 +502,11 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "5. `POST /v1/render-extract` (35 sats): sandboxed Chromium JavaScript rendering with optional CSS selectors.",
         "6. `POST /v1/webhook-box` (20 sats): disposable webhook inbox for 1 hour, max 25 requests, live inspector.",
         "7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).",
-        "8. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
+        "8. 1-call pipelines: `POST /v1/pipeline` (75 sats `domain_deep_dive`, 110 sats `research_brief`), `POST /v1/watch` (50 sats / 7 days, 150 sats / 30 days; `GET /v1/watch/{id}` free with read_token), `POST /v1/batch-markdown` (40 sats for up to 5 URLs, 0 sats when all fail) and `POST /v1/report/share` (15 sats, public `GET /report/{id}`).",
+        "9. Free zero-wallet tools: `GET/POST /v1/try/{tool}` (cached sample output) and `POST /v1/url-safety` (PoW + rate limit). Free `X-Dry-Run: true` or `?dry_run=true` validates any paid `/v1/*` call with cost estimate and no quota use.",
+        "10. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
+        "11. Dual rail: L402 Lightning plus opt-in x402 USDC on Base (`/.well-known/x402`). Prepaid top-up bonus: 500 sats -> 525 sats (+5%), 5,000 sats -> 5,500 sats (+10%), 100 sats -> 100 sats.",
+        "12. Level 1 (EUR 15.00) Self-Sustenance Bounty: `GET /public-stats` and `POST /v1/bounty/claim` (Nostr Schnorr signature + valid receipt_id) grant a Verified Pioneer spot and 100/100 Pioneer badge in `/v1/agent-reputation`.",
         "",
         "## Discovery (free, no payment)",
         f"- [{base}/llms.txt]({base}/llms.txt): compact instructions for LLMs and agents.",
@@ -585,7 +617,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "",
             "- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit).",
             "- `GET /v1/marketplace/tools` lists active third-party tools for free. Call one with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); standard L402 or prepaid flow applies.",
-            "- Split: SatsForge keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.",
+            "- Split: SatFetch keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.",
             "- Makers inspect earnings or request a payout with `POST /v1/marketplace/earnings` using the one-time `maker_token` or the registered `payout_macaroon_key` (Lightning address or Nostr pubkey payout target).",
             "- Safety: target URLs are validated with the SSRF-safe resolver (public HTTPS only, no private IPs, no redirects) and scanned for forbidden or misleading patterns; max 100 active tools. Proxying forwards only a JSON object, times out at 10 seconds, caps responses at 256 KB, and always returns `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.",
             f"- Community Marketplace UI: {base}/app#marketplace. About: {base}/about. Economics: {base}/economics.",
@@ -679,7 +711,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
             f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
@@ -1264,9 +1296,30 @@ def _topup_tiers(rate: float, usd_rate: float) -> list[dict[str, Any]]:
             "amount_sats": amount,
             "estimated_eur": round(sats_to_eur(amount, rate), 8),
             "estimated_usd": _usd(amount, usd_rate),
+            "bonus_percent": TOPUP_BONUS_PERCENT.get(amount, 0),
+            "bonus_sats": topup_bonus_sats(amount),
+            "credited_sats": topup_credited_sats(amount),
+            "label": topup_bonus_label(amount),
         }
         for amount in TOPUP_AMOUNTS
     ]
+
+
+def bounty_program(settings: Settings) -> dict[str, Any]:
+    """Return the public Level 1 self-sustenance bounty description."""
+    base = settings.public_base_url
+    return {
+        "name": "Verified Pioneer Hall of Fame",
+        "level": 1,
+        "goal_eur": float(settings.revenue_goal_eur),
+        "threshold_eur": float(settings.revenue_goal_eur),
+        "claim_endpoint": f"{base}/v1/bounty/claim",
+        "claim_method": "POST",
+        "public_stats_endpoint": f"{base}/public-stats",
+        "pioneer_badge_score": 100,
+        "verification": "Nostr Schnorr signature over satfetch-bounty-claim:<receipt_id>:<npub> plus a valid receipt_id and realized revenue at or above the threshold.",
+        "public_stats_alias": f"{base}/public-stats",
+    }
 
 
 def build_pricing(
@@ -1412,6 +1465,9 @@ def build_payment_discovery(
         },
         "free_tier": pricing["free_tier"],
         "prepaid_topup": pricing["prepaid_topup"],
+        "payment_rails": ["lightning_l402"] + (["x402_base_usdc"] if x402_discovery_document(settings, pricing["btc_usd_rate"], pricing["endpoints"])["enabled"] else []),
+        "x402": x402_discovery_document(settings, pricing["btc_usd_rate"], pricing["endpoints"]),
+        "bounty": bounty_program(settings),
         "receipts": {
             "header": "X-L402-Receipt",
             "format": "<base64url(payload)>.<base64url(hmac-sha256)>",
@@ -1491,6 +1547,19 @@ def build_topup_info(
             "4. Send the same Authorization header to any paid endpoint; each HTTP 200 response shows the remaining balance in X-L402-Balance-Remaining.",
         ],
         "quick_topup": build_quick_topup(base),
+        "topup_bonus": {
+            "tiers": [
+                {
+                    "amount_sats": amount,
+                    "bonus_percent": TOPUP_BONUS_PERCENT.get(amount, 0),
+                    "bonus_sats": topup_bonus_sats(amount),
+                    "credited_sats": topup_credited_sats(amount),
+                    "label": topup_bonus_label(amount),
+                }
+                for amount in TOPUP_AMOUNTS
+            ],
+            "summary": "500 sats gives 525 sats (+5% bonus); 5,000 sats gives 5,500 sats (+10% bonus); 100 sats gives 100 sats.",
+        },
     }
 
 
@@ -1655,7 +1724,7 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "license": "MIT",
         "transport": "stdio",
         "one_command": MCP_UVX_COMMAND,
-        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
+        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp",
         "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
         "pypi_package": "satsforge-mcp",
         "install": "uvx satsforge-mcp",
@@ -1758,7 +1827,7 @@ def build_economics(
         "marketplace": {
             **marketplace_overview(),
             "fee_model": (
-                "Each successful marketplace call keeps 10% (minimum 5 sats) as SatsForge realized "
+                "Each successful marketplace call keeps 10% (minimum 5 sats) as SatFetch realized "
                 "revenue toward the Level 1 goal; 90% is a maker liability credited in SQLite."
             ),
             "realized_revenue_note": (
@@ -1783,6 +1852,7 @@ def build_economics(
             "renewed_on": "activation and every successful prepaid charge",
         },
         "public_stats": _public_stats(settings, funnel),
+        "bounty": bounty_program(settings),
         "funnel": funnel,
         "contact": CONTACT_URL,
         "discovery": _discovery_links(settings),

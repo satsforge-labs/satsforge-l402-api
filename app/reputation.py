@@ -202,3 +202,77 @@ def require_public_key(value: str) -> str:
     if len(cleaned) != 64 or any(ch not in "0123456789abcdef" for ch in cleaned):
         raise AppError("pubkey must be 64 lowercase hex characters.")
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Nostr npub (Bech32) decoding and pioneer trust
+# ---------------------------------------------------------------------------
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GEN = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+_NPUB_STRICT_RE = __import__("re").compile(r"^npub1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$")
+
+
+def _bech32_polymod(values: list[int]) -> int:
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= _BECH32_GEN[i]
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str) -> list[int]:
+    return [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+
+
+def _convertbits(data: list[int], frombits: int, tobits: int, pad: bool = True) -> list[int] | None:
+    acc = 0
+    bits = 0
+    ret: list[int] = []
+    maxv = (1 << tobits) - 1
+    for value in data:
+        if value < 0 or (value >> frombits):
+            return None
+        acc = (acc << frombits) | value
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            ret.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            ret.append((acc << (tobits - bits)) & maxv)
+    elif bits >= frombits or ((acc << (tobits - bits)) & maxv):
+        return None
+    return ret
+
+
+def decode_nostr_npub(npub: str) -> str | None:
+    """Strictly decode a Bech32 ``npub1...`` to a 64-char hex x-only pubkey."""
+    cleaned = str(npub or "").strip()
+    if not _NPUB_STRICT_RE.fullmatch(cleaned):
+        return None
+    hrp = "npub"
+    data_part = cleaned[len(hrp) + 1:]
+    try:
+        data = [_BECH32_CHARSET.index(char) for char in data_part]
+    except ValueError:
+        return None
+    if _bech32_polymod(_bech32_hrp_expand(hrp) + data) != 1:
+        return None
+    payload = data[:-6]
+    converted = _convertbits(payload, 5, 8, pad=False)
+    if converted is None or len(converted) != 32:
+        return None
+    return bytes(converted).hex()
+
+
+def compute_pioneer_trust_score(
+    *, proven: bool, paid_calls: int, accepted_fixes: int, pioneer: bool = False
+) -> tuple[int, str, int]:
+    """Trust score where a verified Level 1 pioneer gets 100/100 and the pioneer tier."""
+    if pioneer:
+        return 100, "pioneer", 4
+    return compute_trust_score(proven=proven, paid_calls=paid_calls, accepted_fixes=accepted_fixes)

@@ -1,6 +1,6 @@
 """Community Marketplace: third-party L402 tools with a 10% platform fee.
 
-All money values are integer satoshis. SatsForge keeps ``max(5, floor(price * 10%))``
+All money values are integer satoshis. SatFetch keeps ``max(5, floor(price * 10%))``
 and credits the rest to the maker's withdrawable SQLite balance.
 """
 
@@ -48,8 +48,8 @@ MARKETPLACE_REGISTER_SPEC = EndpointSpec(
     price_sats=MARKETPLACE_REGISTER_FEE_SATS,
     summary="Register a public HTTPS tool in the Community Marketplace (25 sats anti-spam fee).",
     description=(
-        "Register an external maker tool behind the SatsForge L402 paywall. The target_url must be a "
-        "public HTTPS endpoint. SatsForge keeps a 10% platform fee (minimum 5 sats) per successful call "
+        "Register an external maker tool behind the SatFetch L402 paywall. The target_url must be a "
+        "public HTTPS endpoint. SatFetch keeps a 10% platform fee (minimum 5 sats) per successful call "
         "and credits 90% to the maker's withdrawable SQLite balance. At most 100 active tools."
     ),
     input_field="marketplace_register",
@@ -184,7 +184,7 @@ def marketplace_overview() -> dict[str, Any]:
         "name": "Community Marketplace",
         "description": (
             "Account-less L402 paywall-as-a-service for third-party makers and AI agents. "
-            "Publish a public HTTPS JSON tool; SatsForge charges callers via L402 or prepaid credit."
+            "Publish a public HTTPS JSON tool; SatFetch charges callers via L402 or prepaid credit."
         ),
         "register_path": MARKETPLACE_REGISTER_PATH,
         "register_fee_sats": MARKETPLACE_REGISTER_FEE_SATS,

@@ -148,7 +148,7 @@ WALKTHROUGH_SCENARIOS: dict[str, WalkthroughScenario] = {
             ("Open source", "&#128187;"),
         ),
         (
-            ("1. Geen account nodig", "SatsForge vraagt geen naam, e-mail of creditcard. Je betaalt per call met een Lightning-preimage."),
+            ("1. Geen account nodig", "SatFetch vraagt geen naam, e-mail of creditcard. Je betaalt per call met een Lightning-preimage."),
             ("2. Zero-Payload-Logging", "We slaan geen request- of response-inhoud op. Tellers bevatten alleen netwerk-buckets en gehashte sleutels."),
             ("3. IP-adressen worden kortstondig verwerkt", "Een open invoice bewaart tijdelijk een hergebruik-sleutel. Na betaling wissen we die direct."),
             ("4. Cryptografische server-verificatie", "Serverbeslissingen zijn controleerbaar met SHA-256 hashes, een integriteitsmanifest en een publieke sleutel."),
@@ -337,32 +337,32 @@ def get_scenario(path: str = "/") -> WalkthroughScenario:
 
 
 WALKTHROUGH_CSS = """
-.wt { margin: 24px 0; padding: 20px 22px; border: 1px solid #E2E8F0; border-radius: 16px; background: #FFFFFF; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px rgba(15, 23, 42, 0.06); }
+.wt { margin: 24px 0; padding: 20px 22px; border: 1px solid #CBD5E1; border-radius: 16px; background: #FFFFFF; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px rgba(15, 23, 42, 0.06); }
 .wt-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .wt-eyebrow { margin: 0 0 4px; color: #B45309; font-family: var(--mono, ui-monospace, monospace); font-size: 0.72rem; font-weight: 800; letter-spacing: 0.09em; text-transform: uppercase; }
 .wt-title { margin: 0; color: #0F172A; font-size: clamp(1.08rem, 2.2vw, 1.32rem); line-height: 1.28; letter-spacing: -0.015em; }
 .wt-sub { margin: 5px 0 0; color: #475569; font-size: 0.9rem; }
-.wt-svg { display: block; width: 100%; height: auto; margin: 14px 0 10px; padding: 4px; border: 1px solid #E2E8F0; border-radius: 12px; background: #F8FAFC; }
+.wt-svg { display: block; width: 100%; height: auto; margin: 14px 0 10px; padding: 4px; border: 1px solid #CBD5E1; border-radius: 12px; background: #F1F5F9; }
 .wt-node rect { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 2; transition: fill 0.2s ease, stroke 0.2s ease; }
 .wt-node text { fill: #334155; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; text-anchor: middle; }
-.wt-node .wt-icon { fill: #0284C7; font-size: 20px; }
-.wt-node.active rect { fill: #FFFBEB; stroke: #D97706; stroke-width: 3; }
+.wt-node .wt-icon { fill: #2563EB; font-size: 20px; }
+.wt-node.active rect { fill: #FFFBEB; stroke: #F59E0B; stroke-width: 3; }
 .wt-node.active text { fill: #0F172A; }
-.wt-node.active .wt-icon { fill: #D97706; }
+.wt-node.active .wt-icon { fill: #F59E0B; }
 .wt-arrow { stroke: #94A3B8; stroke-width: 2; fill: none; marker-end: url(#wt-arrowhead); }
-.wt-arrow.active { stroke: #D97706; stroke-width: 3; }
-.wt-caption { min-height: 3.2em; margin: 8px 0; padding: 12px 14px; border-radius: 10px; background: #F8FAFC; border: 1px solid #E2E8F0; color: #334155; }
+.wt-arrow.active { stroke: #F59E0B; stroke-width: 3; }
+.wt-caption { min-height: 3.2em; margin: 8px 0; padding: 12px 14px; border-radius: 10px; background: #F1F5F9; border: 1px solid #CBD5E1; color: #334155; }
 .wt-caption strong { display: block; margin-bottom: 2px; color: #0F172A; }
 .wt-caption span { color: #475569; font-size: 0.93rem; }
-.wt-progress { height: 8px; border-radius: 999px; background: #E2E8F0; overflow: hidden; margin: 10px 0 4px; }
-.wt-progress span { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #F59E0B, #D97706); transition: width 0.1s linear; }
+.wt-progress { height: 8px; border-radius: 999px; background: #CBD5E1; overflow: hidden; margin: 10px 0 4px; }
+.wt-progress span { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #F59E0B, #F59E0B); transition: width 0.1s linear; }
 .wt-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
 .wt-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .wt-buttons button { font: inherit; padding: 8px 13px; border-radius: 9px; border: 1px solid #CBD5E1; background: #FFFFFF; color: #0F172A; cursor: pointer; font-weight: 700; }
-.wt-buttons button:hover { border-color: #D97706; background: #FFFBEB; }
-.wt-buttons button:focus-visible { outline: 2px solid #0284C7; outline-offset: 2px; }
-.wt-buttons button.wt-primary { background: #F59E0B; color: #111827; border-color: #D97706; }
-.wt-buttons button.wt-primary:hover { background: #D97706; color: #111827; }
+.wt-buttons button:hover { border-color: #F59E0B; background: #FFFBEB; }
+.wt-buttons button:focus-visible { outline: 2px solid #2563EB; outline-offset: 2px; }
+.wt-buttons button.wt-primary { background: #F59E0B; color: #111827; border-color: #F59E0B; }
+.wt-buttons button.wt-primary:hover { background: #F59E0B; color: #111827; }
 .wt-step-label { font-family: var(--mono, ui-monospace, monospace); font-size: 0.8rem; color: #475569; }
 @media (prefers-reduced-motion: reduce) { .wt-node rect, .wt-progress span { transition: none; } }
 @media (max-width: 640px) { .wt { padding: 16px; } .wt-buttons button { flex: 1 1 auto; } }
@@ -396,7 +396,7 @@ def walkthrough_markup(path: str = "/") -> str:
         '<svg class="wt-svg" viewBox="0 0 700 112" role="img" aria-labelledby="wt-svg-title">'
         f'<title id="wt-svg-title">{svg_title}</title>'
         '<defs><marker id="wt-arrowhead" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">'
-        '<path d="M0,0 L8,4 L0,8 z" fill="#0284C7"></path></marker></defs>'
+        '<path d="M0,0 L8,4 L0,8 z" fill="#2563EB"></path></marker></defs>'
         + "".join(arrows)
         + "".join(node_parts)
         + "</svg>"

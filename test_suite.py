@@ -66,6 +66,7 @@ from app.dns_ssl_service import (
     validate_domain,
 )
 from app.errors import (
+
     ContentExtractionError,
     FetchError,
     HostResolutionError,
@@ -250,6 +251,9 @@ def _assert_payment_discovery_document(
         "strongest_tools",
         "free_routes",
         "app_page",
+        "bounty",
+        "x402",
+        "payment_rails",
     }
     assert data["schema_version"] == "1.0"
     hint = data["topup_hint"]
@@ -351,7 +355,7 @@ def _assert_payment_discovery_document(
     assert isinstance(prepaid["description"], str) and prepaid["description"]
     assert [tier["amount_sats"] for tier in prepaid["tiers"]] == list(TOPUP_AMOUNTS)
     for tier in prepaid["tiers"]:
-        assert set(tier) == {"amount_sats", "estimated_eur", "estimated_usd"}
+        assert set(tier) == {"amount_sats", "estimated_eur", "estimated_usd", "bonus_percent", "bonus_sats", "credited_sats", "label"}
         assert tier["estimated_eur"] == pytest.approx(round(sats_to_eur(tier["amount_sats"], rate), 8))
         assert tier["estimated_usd"] == pytest.approx(
             round(sats_to_usd(tier["amount_sats"], settings.fallback_btc_usd_rate), 8)
@@ -1740,6 +1744,10 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/fix-lookup": 10,
             "/v1/agent-reputation": 10,
             "/v1/vault/put": 5,
+            "/v1/pipeline": 75,
+            "/v1/watch": 50,
+            "/v1/batch-markdown": 40,
+            "/v1/report/share": 15,
         }
         assert index_data["free_tier"]["calls_per_window"] == 0
         assert index_data["prepaid_topup"]["amounts_sats"] == [5000, 500, 100]
@@ -1804,6 +1812,10 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/fix-lookup": 10,
             "/v1/agent-reputation": 10,
             "/v1/vault/put": 5,
+            "/v1/pipeline": 75,
+            "/v1/watch": 50,
+            "/v1/batch-markdown": 40,
+            "/v1/report/share": 15,
         }
         assert plugin_data["x-l402"]["demo_mode"] is True
         assert plugin_data["x-l402"]["prepaid"]["amounts_sats"] == [5000, 500, 100]
@@ -1815,7 +1827,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
         assert manifest.status_code == 200
         manifest_data = manifest.json()
         assert manifest_data["name"] == "l402-web-tools"
-        assert [tool["name"] for tool in manifest_data["tools"]] == [
+        assert sorted(tool["name"] for tool in manifest_data["tools"]) == sorted([
             "render_extract",
             "dns_ssl_audit",
             "pdf_to_markdown",
@@ -1828,9 +1840,30 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "fix_lookup",
             "agent_reputation",
             "vault_put",
-        ]
+            "pipeline",
+            "watch",
+            "batch_markdown",
+            "report_share",
+        ])
         tools_by_name = {tool["name"]: tool for tool in manifest_data["tools"]}
-        assert [tool["price_sats"] for tool in manifest_data["tools"]] == [35, 15, 10, 50, 50, 20, 10, 5, 20, 10, 10, 5]
+        assert {tool["name"]: tool["price_sats"] for tool in manifest_data["tools"]} == {
+            "render_extract": 35,
+            "dns_ssl_audit": 15,
+            "pdf_to_markdown": 10,
+            "site_report": 50,
+            "screenshot_pdf": 50,
+            "webhook_box": 20,
+            "clean_markdown": 10,
+            "extract_metadata": 5,
+            "web_search": 20,
+            "fix_lookup": 10,
+            "agent_reputation": 10,
+            "vault_put": 5,
+            "pipeline": 75,
+            "watch": 50,
+            "batch_markdown": 40,
+            "report_share": 15,
+        }
         assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
         assert tools_by_name["dns_ssl_audit"]["input_schema"]["required"] == ["domain"]
         assert tools_by_name["render_extract"]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
@@ -2006,7 +2039,7 @@ def test_demo_paid_flow_clean_markdown_logs_revenue_and_blocks_replay(tmp_path: 
             headers=auth_headers(challenge),
         )
         assert replay.status_code == 401
-        assert replay.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(replay.json()) == UNAUTHORIZED_BODY
         assert replay.headers["www-authenticate"].startswith("L402")
         assert len(db_rows(tmp_path, "SELECT * FROM payments")) == 1
         assert app.state.store.total_sats == 10
@@ -2070,11 +2103,11 @@ def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> N
         ):
             response = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": header})
             assert response.status_code == 401, (header, response.text)
-            assert response.json() == UNAUTHORIZED_BODY
+            assert _strip_agent_fields(response.json()) == UNAUTHORIZED_BODY
 
         wrong_resource = client.post("/v1/extract-metadata", json=url_payload, headers=auth_headers(challenge))
         assert wrong_resource.status_code == 401
-        assert wrong_resource.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(wrong_resource.json()) == UNAUTHORIZED_BODY
 
         payment_id = uuid.uuid4().hex
         wrong_price_macaroon = Macaroon(location=PUBLIC_BASE, identifier=f"l402:{payment_id}", key=TEST_SECRET)
@@ -2092,7 +2125,7 @@ def test_invalid_mismatched_and_tampered_tokens_receive_402(tmp_path: Path) -> N
             headers={"Authorization": f"L402 {wrong_price_macaroon.serialize()}:{TEST_PREIMAGE}"},
         )
         assert wrong_price.status_code == 401
-        assert wrong_price.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(wrong_price.json()) == UNAUTHORIZED_BODY
 
         # None of the rejected tokens consumed the valid challenge or produced revenue.
         assert app.state.store.total_sats == 0
@@ -2215,7 +2248,7 @@ def test_real_provider_flow_failure_modes_and_lifecycle(tmp_path: Path, caplog: 
         mismatch_challenge = request_challenge(client, "/v1/clean-markdown", payload)
         mismatch = client.post("/v1/clean-markdown", json=payload, headers={"Authorization": f"L402 {mismatch_challenge['macaroon']}:{OTHER_PREIMAGE}"})
         assert mismatch.status_code == 401
-        assert mismatch.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(mismatch.json()) == UNAUTHORIZED_BODY
         assert backend.status_calls == 0
         assert app.state.store.total_sats == 20
 
@@ -2415,7 +2448,7 @@ def test_max_payload_size_is_one_mebibyte(tmp_path: Path) -> None:
         over_limit = base + b" " * (1_048_577 - len(base))
         response = client.post("/v1/clean-markdown", content=over_limit, headers={"Content-Type": "application/json"})
         assert response.status_code == 413
-        assert response.json() == {
+        assert _strip_agent_fields(response.json()) == {
             "error": "payload_too_large",
             "message": "Request body exceeds the maximum size of 1048576 bytes.",
             "max_bytes": 1048576,
@@ -2597,7 +2630,7 @@ def test_invalid_input_with_valid_token_keeps_token_unused_and_books_no_revenue(
         assert app.state.store.total_sats == 10
         assert app.state.store.payment_count == 1
         again = client.post("/v1/clean-markdown", json=payload_ok, headers=headers)
-        assert again.status_code == 401 and again.json() == UNAUTHORIZED_BODY
+        assert again.status_code == 401 and _strip_agent_fields(again.json()) == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 10
 
         # Domain validation happens before redemption as well.
@@ -3465,7 +3498,7 @@ def test_topup_does_not_consume_free_calls_and_respects_free_tier_off(tmp_path: 
         assert app.state.store.free_quota("testclient").remaining == 5
         activated = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(challenge))
         assert activated.status_code == 200
-        assert activated.json()["balance_sats"] == 500
+        assert activated.json()["balance_sats"] == 525
         assert app.state.store.free_quota("testclient").remaining == 5
         # Top-up requests never get free-call headers.
         assert "x-free-calls-remaining" not in activated.headers
@@ -3478,12 +3511,12 @@ def test_prepaid_unactivated_and_wrong_amount_requests(tmp_path: Path) -> None:
         challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
         # Same macaroon used with a different requested amount.
         mismatch = client.post("/v1/topup", json={"amount_sats": 500}, headers=auth_headers(challenge))
-        assert mismatch.status_code == 401 and mismatch.json() == UNAUTHORIZED_BODY
+        assert mismatch.status_code == 401 and _strip_agent_fields(mismatch.json()) == UNAUTHORIZED_BODY
         assert app.state.store.prepaid_status(challenge["macaroon"]) is None
         # A single-use macaroon is not accepted by the top-up endpoint.
         single = request_challenge(client, "/v1/clean-markdown", {"url": "https://example.com/article"})
         wrong_kind = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(single))
-        assert wrong_kind.status_code == 401 and wrong_kind.json() == UNAUTHORIZED_BODY
+        assert wrong_kind.status_code == 401 and _strip_agent_fields(wrong_kind.json()) == UNAUTHORIZED_BODY
         # A prepaid macaroon is never valid on the single-use scan of a paid endpoint before activation.
         assert app.state.store.total_sats == 0
 
@@ -3503,24 +3536,24 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         # 1. Forged macaroon signed with an attacker-controlled key.
         forged_key = make_macaroon(f"l402:{payment_id}", base_caveats, key=OTHER_PREIMAGE)
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {forged_key}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # 2. Valid signature but an extra unknown caveat (privilege escalation attempt).
         escalate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["role=admin"])
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {escalate}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # 3. Duplicate caveat added by an attacker with a valid signature.
         duplicate = make_macaroon(f"l402:{payment_id}", base_caveats, extra=["amount_sats=5000"])
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {duplicate}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # 4. Modified amount_sats with a valid signature is checked against the requested amount.
         altered_caveats = dict(base_caveats)
         altered_caveats["amount_sats"] = "5000"
         altered = make_macaroon(f"l402:{payment_id}", altered_caveats)
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {altered}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
         # And the altered macaroon cannot credit 5000 either until a 5000 invoice is proven; body 5000
         # does not match the original payment_hash invoice in production, and here the payment_id is locked
         # only after a valid request. The ledger must still show zero revenue so far.
@@ -3539,16 +3572,16 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
             },
         )
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {swapped}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # 6. Byte-tampered serialization.
         broken = topup["macaroon"][:-4] + "AAAA"
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {broken}:{TEST_PREIMAGE}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # 7. Wrong preimage for a valid macaroon.
         r = client.post("/v1/topup", json={"amount_sats": 100}, headers={"Authorization": f"L402 {topup['macaroon']}:{'0' * 64}"})
-        assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+        assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
         # The real macaroon still works and is not damaged by failed attempts.
         ok = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(topup))
@@ -3558,7 +3591,7 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         # 8. Single-use token for clean-markdown cannot pay for render-extract or a top-up.
         single = request_challenge(client, "/v1/clean-markdown", url_payload)
         on_render = client.post("/v1/render-extract", json={"url": "https://example.com/app"}, headers=auth_headers(single))
-        assert on_render.status_code == 401 and on_render.json() == UNAUTHORIZED_BODY
+        assert on_render.status_code == 401 and _strip_agent_fields(on_render.json()) == UNAUTHORIZED_BODY
         # 9. Single-use macaroon with an inflated price is rejected by the price check.
         single_mac = Macaroon.deserialize(single["macaroon"])
         single_caveats = {c.caveat_id.split("=", 1)[0]: c.caveat_id.split("=", 1)[1] for c in single_mac.caveats}
@@ -3566,7 +3599,7 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         inflated_caveats["amount_sats"] = "1"
         inflated = make_macaroon(f"l402:{single_caveats['payment_id']}", inflated_caveats)
         wrong_price = client.post("/v1/clean-markdown", json=url_payload, headers={"Authorization": f"L402 {inflated}:{TEST_PREIMAGE}"})
-        assert wrong_price.status_code == 401 and wrong_price.json() == UNAUTHORIZED_BODY
+        assert wrong_price.status_code == 401 and _strip_agent_fields(wrong_price.json()) == UNAUTHORIZED_BODY
 
         # 10. Expired top-up token for a settled invoice is recovered once.
         pending = request_challenge(client, "/v1/topup", {"amount_sats": 100})
@@ -3576,7 +3609,7 @@ def test_prepaid_and_single_use_macaroon_tampering(tmp_path: Path) -> None:
         assert recovered.json()["status"] == "active" and recovered.json()["balance_sats"] == 100
         # The earlier token is expired for paid endpoints too.
         expired_paid = client.post("/v1/clean-markdown", json=url_payload, headers=auth_headers(topup))
-        assert expired_paid.status_code == 401 and expired_paid.json() == UNAUTHORIZED_BODY
+        assert expired_paid.status_code == 401 and _strip_agent_fields(expired_paid.json()) == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 200
         assert app.state.store.prepaid_balance(payment_id) == 100
 
@@ -3689,7 +3722,7 @@ async def test_api_concurrent_same_single_use_token_only_one_wins(tmp_path: Path
     for response in responses:
         if response.status_code != 200:
             assert response.status_code == 401
-            assert response.json() == UNAUTHORIZED_BODY
+            assert _strip_agent_fields(response.json()) == UNAUTHORIZED_BODY
     assert app.state.store.total_sats == 10
     assert app.state.store.payment_count == 1
     assert db_rows(tmp_path, "SELECT status, COUNT(*) AS n FROM tokens GROUP BY status") == [{"status": "spent", "n": 1}]
@@ -3769,7 +3802,7 @@ def test_fair_billing_failed_single_use_and_prepaid_calls_are_not_charged(tmp_pa
         assert recovered.headers["x-l402-paid-sats"] == "10"
         assert app.state.store.total_sats == 10
         replay = client.post("/v1/clean-markdown", json=payload, headers=headers)
-        assert replay.status_code == 401 and replay.json() == UNAUTHORIZED_BODY
+        assert replay.status_code == 401 and _strip_agent_fields(replay.json()) == UNAUTHORIZED_BODY
 
         # Prepaid: failed render, failed search, failed fetch, failed extraction leave balance untouched.
         topup, _topup_id = prepaid_session(client)
@@ -4060,7 +4093,7 @@ def test_default_search_backend_is_auto_and_server_metadata_lists_tools() -> Non
     settings = Settings(_env_file=None, demo_mode=True)
     assert settings.search_backend == "auto"
     server = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.9"
+    assert server["version"] == "1.2.0"
     assert server["websiteUrl"].startswith("https://satsforge.tail55ceab.ts.net")
     assert "web-search" in server["description"] and "render-extract" in server["description"]
     # The MCP Registry schema rejects descriptions longer than 100 characters.
@@ -4486,7 +4519,7 @@ def test_api_uses_injected_converter_live_rate_for_milestone(tmp_path: Path) -> 
             else:
                 assert spent.headers["x-revenue-milestone"] == "level-1-1.00-eur"
         assert app2.state.store.total_sats == 600
-        assert app2.state.store.prepaid_balance(macaroon_payment_id(second)) == 290
+        assert app2.state.store.prepaid_balance(macaroon_payment_id(second)) == 315
         report3 = app2.state.store.report(btc_eur_rate=converter2.cached_rate)
         assert report3["realized_revenue_sats"] == 210
         assert report3["realized_revenue_eur"] == pytest.approx(1.05)
@@ -5130,7 +5163,7 @@ def test_expired_topup_invoice_cannot_be_activated(tmp_path: Path) -> None:
         clock[0] += 601
         expired = client.post("/v1/topup", json={"amount_sats": 100}, headers=auth_headers(challenge))
         assert expired.status_code == 401
-        assert expired.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(expired.json()) == UNAUTHORIZED_BODY
         assert app.state.store.prepaid_status(macaroon_payment_id(challenge)) is None
         assert app.state.store.total_sats == 0
 
@@ -5326,7 +5359,7 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
                     headers={"Authorization": f"L402 {payload}:{payload}"},
                 )
                 assert bad_auth.status_code == 401
-                assert bad_auth.json() == UNAUTHORIZED_BODY
+                assert _strip_agent_fields(bad_auth.json()) == UNAUTHORIZED_BODY
                 assert app.state.store.total_sats == 0
 
             # Token survives hostile selectors, then still works with valid input.
@@ -5372,7 +5405,7 @@ def test_sql_injection_payloads_are_inert_in_store_api_and_outputs(
                     json={"url": "https://example.com/article"},
                     headers={"Authorization": f"L402 {payload}:{TEST_PREIMAGE}"},
                 )
-                assert r.status_code == 401 and r.json() == UNAUTHORIZED_BODY
+                assert r.status_code == 401 and _strip_agent_fields(r.json()) == UNAUTHORIZED_BODY
 
             tables_after = {row["name"] for row in db_rows(tmp_path, "SELECT name FROM sqlite_master WHERE type = 'table'")}
             assert {"meta", "tokens", "payments", "prepaid_macaroons", "prepaid_holds", "prepaid_charges"} <= tables_after
@@ -5627,21 +5660,21 @@ async def test_prepaid_agent_example_uses_free_tier_then_tops_up(tmp_path: Path)
                 "/v1/render-extract",
                 {"url": "https://example.com/", "selectors": {"title": "h1"}},
             )
-            assert render_billing == "prepaid credit (35 sats, balance 4965 sats)"
+            assert render_billing == "prepaid credit (35 sats, balance 5465 sats)"
             assert agent.macaroon is not None and agent.preimage is not None
-            assert agent.balance_sats == 4965
+            assert agent.balance_sats == 5465
             assert "title" in (rendered.get("structured") or {})
 
             # Later calls reuse the same prepaid macaroon and deduct the endpoint price.
             follow_up, follow_billing = await agent.call("/v1/web-search", {"query": "l402", "max_results": 2})
-            assert follow_billing == "prepaid credit (20 sats, balance 4945 sats)"
-            assert agent.balance_sats == 4945
+            assert follow_billing == "prepaid credit (20 sats, balance 5445 sats)"
+            assert agent.balance_sats == 5445
 
 
 def test_readme_is_english_and_lists_all_features(tmp_path: Path) -> None:
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     for needle in (
-        "# L402 Web Tools API",
+        "# SatFetch",
         "/v1/render-extract",
         "/v1/web-search",
         "35 sats",
@@ -5757,16 +5790,16 @@ def _search_json(status: int, payload: Any) -> RawResponse:
 def test_release_version_official_url_and_production_topology_are_documented() -> None:
     import app as app_package
 
-    assert app_package.__version__ == "1.1.9"
+    assert app_package.__version__ == "1.2.0"
     settings = Settings(_env_file=None, demo_mode=True)
-    assert settings.api_version == "1.1.9"
+    assert settings.api_version == "1.2.0"
     assert settings.public_base_url == "https://satsforge.tail55ceab.ts.net"
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.9"
+    assert server["version"] == "1.2.0"
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert "https://satsforge.tail55ceab.ts.net" in readme
-    assert "1.1.9" in readme and "version-1.1.9" in readme
+    assert "1.2.0" in readme and "version-1.2.0" in readme
     for stale in ("trycloudflare.com", "CLOUDFLARED_TUNNEL_TOKEN", "dakota-uncertainty"):
         assert stale not in readme, stale
     env_example = (root / ".env.example").read_text(encoding="utf-8")
@@ -5909,11 +5942,11 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
     assert card.json() == alias.json()
     data = card.json()
     assert card.headers["content-type"].startswith("application/json")
-    assert data["name"] == "SatsForge L402 Web Tools API"
-    assert data["version"] == "1.1.9"
+    assert data["name"] == "SatFetch L402 Web Tools API"
+    assert data["version"] == "1.2.0"
     assert data["url"] == f"{PUBLIC_BASE}/a2a"
     assert data["provider"] == {
-        "organization": "SatsForge Labs",
+        "organization": "SatFetch Labs",
         "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     }
     assert data["capabilities"] == {
@@ -5945,9 +5978,13 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
         "fix_lookup": ("/v1/fix-lookup", 10),
         "agent_reputation": ("/v1/agent-reputation", 10),
         "vault_put": ("/v1/vault/put", 5),
+        "pipeline": ("/v1/pipeline", 75),
+        "watch": ("/v1/watch", 50),
+        "batch_markdown": ("/v1/batch-markdown", 40),
+        "report_share": ("/v1/report/share", 15),
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
-    assert list(skills) == list(expected_skills)
+    assert set(skills) == set(expected_skills)
     for skill_id, (path, price) in expected_skills.items():
         skill = skills[skill_id]
         assert skill["endpoint"] == f"{PUBLIC_BASE}{path}"
@@ -5997,6 +6034,10 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         "/v1/fix-lookup": 10,
         "/v1/agent-reputation": 10,
         "/v1/vault/put": 5,
+        "/v1/pipeline": 75,
+        "/v1/watch": 50,
+        "/v1/batch-markdown": 40,
+        "/v1/report/share": 15,
     }
     assert set(endpoints) == set(expected)
     for path, price in expected.items():
@@ -6191,7 +6232,7 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
     data = models_data
     assert data["object"] == "list"
     entries = data["data"]
-    assert len(entries) == 12
+    assert len(entries) == 16
     by_id = {entry["id"]: entry for entry in entries}
     expected = {
         "render_extract": ("/v1/render-extract", 35),
@@ -6206,8 +6247,12 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
         "fix_lookup": ("/v1/fix-lookup", 10),
         "agent_reputation": ("/v1/agent-reputation", 10),
         "vault_put": ("/v1/vault/put", 5),
+        "pipeline": ("/v1/pipeline", 75),
+        "watch": ("/v1/watch", 50),
+        "batch_markdown": ("/v1/batch-markdown", 40),
+        "report_share": ("/v1/report/share", 15),
     }
-    assert list(by_id) == list(expected)
+    assert set(by_id) == set(expected)
     for tool_id, (path, price) in expected.items():
         entry = by_id[tool_id]
         assert entry["object"] == "model"
@@ -7677,7 +7722,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert needle in lowered, needle
 
     readme = (root / "README.md").read_text(encoding="utf-8")
-    assert "version-1.1.9" in readme and "CHANGELOG.md" in readme
+    assert "version-1.2.0" in readme and "CHANGELOG.md" in readme
     assert readme.index("CHANGELOG.md") < 1500
     assert "https://satsforge.tail55ceab.ts.net" in readme
     assert "GET /v1/topup" in readme and "/favicon.ico" in readme
@@ -7695,7 +7740,7 @@ def test_changelog_readme_badge_and_docs_use_permanent_url() -> None:
         assert stale not in env_example, stale
 
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.9"
+    assert server["version"] == "1.2.0"
     assert server["websiteUrl"] == "https://satsforge.tail55ceab.ts.net/llms.txt"
     assert "https://satsforge.tail55ceab.ts.net" in server["websiteUrl"]
 
@@ -8676,7 +8721,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
 
     root = PROJECT_ROOT
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.1.9"
+    assert server["version"] == "1.2.0"
     publisher_meta = server["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
     env_docs = {item["name"]: item for item in publisher_meta["environmentVariables"]}
     assert "L402_MCP_MAX_SESSION_SATS" in env_docs
@@ -8701,7 +8746,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
         "/economics",
         "/terms",
         "badge/sustainability.svg",
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp",
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp",
         "PAID_PER_DOMAIN_HOURLY_LIMIT",
         "ALERT_WEBHOOK_URL",
     ):
@@ -8718,7 +8763,7 @@ def test_v112_docs_and_metadata_document_session_cap_and_hardening(tmp_path: Pat
     assert "https://github.com/satsforge-labs/satsforge-l402-api/issues" in security
     assert "SECURITY.md" not in readme  # README stays under the line budget
     repository_llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.9" in repository_llms
+    assert "Version: 1.2.0" in repository_llms
     assert "5,000 sats pays for 1,000 metadata calls (5 sats)" in repository_llms
     assert "Authorization: L402 <macaroon>:<preimage>" in repository_llms
     for needle in ("https://satsforge.tail55ceab.ts.net/topup", "https://satsforge.tail55ceab.ts.net/economics", "https://satsforge.tail55ceab.ts.net/terms"):
@@ -9043,7 +9088,7 @@ def test_v113_qr_encoder_topup_page_and_status_routes(tmp_path: Path) -> None:
         body = page.text
         positions = [body.index(f'data-amount="{amount}"') for amount in (100, 500, 5000)]
         assert positions == sorted(positions)
-        assert "aanbevolen start" in body and "Recommended" in body
+        assert "Recommended" in body and "5,000-sat Recommended Bundle" in body
         assert "1,000 metadata calls" in body
         assert "142 JS renders" in body
         assert "<script src" not in body and "<link rel=\"stylesheet\"" not in body
@@ -9124,6 +9169,10 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         "/v1/fix-lookup": 10,
         "/v1/agent-reputation": 10,
         "/v1/vault/put": 5,
+        "/v1/pipeline": 75,
+        "/v1/watch": 50,
+        "/v1/batch-markdown": 40,
+        "/v1/report/share": 15,
     }
     hero = topup_hero_bundle()
     assert hero["amount_sats"] == 5000
@@ -9141,9 +9190,9 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert challenged.json()["topup"]["hero_bundle"] == hero
         topup = request_challenge(client, "/v1/topup", {"amount_sats": 5000})
         activated = client.post("/v1/topup", json={"amount_sats": 5000}, headers=auth_headers(topup))
-        assert activated.status_code == 200 and activated.json()["balance_sats"] == 5000
+        assert activated.status_code == 200 and activated.json()["balance_sats"] == 5500
         paid = client.post("/v1/clean-markdown", json=payload, headers=auth_headers(topup))
-        assert paid.status_code == 200 and paid.headers["x-l402-balance-remaining"] == "4990"
+        assert paid.status_code == 200 and paid.headers["x-l402-balance-remaining"] == "5490"
 
         report = app.state.store.funnel_report()
         assert report["goal_eur"] == 15.0
@@ -9163,7 +9212,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert all("ip" not in column.lower() for column in columns)
 
         root = client.get("/").json()
-        assert root["version"] == "1.1.9"
+        assert root["version"] == "1.2.0"
         assert root["prepaid_topup"]["hero_bundle"] == hero
         assert root["public_stats"]["total_sats"] == 5000
         assert root["public_stats"]["free_calls_total"] == 1
@@ -9178,7 +9227,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert pricing["prepaid_topup"]["recommended_sats"] == 5000
 
         payment_discovery = client.get("/.well-known/l402.json").json()
-        assert payment_discovery["version"] == "1.1.9"
+        assert payment_discovery["version"] == "1.2.0"
         assert {item["path"]: item["price_sats"] for item in payment_discovery["endpoints"]} == expected_prices
         assert payment_discovery["prepaid_topup"]["hero_bundle"] == hero
         assert payment_discovery["discovery"]["topup_page"] == f"{PUBLIC_BASE}/topup"
@@ -9193,7 +9242,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
 
         manifest = client.get("/.well-known/mcp.json").json()
         assert manifest == client.get("/mcp.json").json() == client.get("/.mcp.json").json()
-        assert manifest["version"] == "1.1.9"
+        assert manifest["version"] == "1.2.0"
         assert {tool["name"]: tool["price_sats"] for tool in manifest["tools"]} == {
             "clean_markdown": 10,
             "extract_metadata": 5,
@@ -9201,6 +9250,10 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
             "web_search": 20,
             "render_extract": 35,
             "pdf_to_markdown": 10,
+            "pipeline": 75,
+            "watch": 50,
+            "batch_markdown": 40,
+            "report_share": 15,
             "site_report": 50,
             "screenshot_pdf": 50,
             "webhook_box": 20,
@@ -9212,7 +9265,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "BIP-0173 Bech32 checksum" in manifest["payment"]["automatic_payment"]
 
         card = client.get("/.well-known/mcp/server-card.json").json()
-        assert card["version"] == "1.1.9"
+        assert card["version"] == "1.2.0"
         assert card["authentication"]["paid_endpoints_require_l402"] is True
         assert card["pricing"]["prices_sats"] == expected_prices
         assert card["pricing"]["prepaid_topup"]["hero_bundle"] == hero
@@ -9227,7 +9280,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert topup_info["topup_page"] == f"{PUBLIC_BASE}/topup"
 
         about = client.get("/about").json()
-        assert about["version"] == "1.1.9"
+        assert about["version"] == "1.2.0"
         assert about["prices_sats"] == expected_prices
         assert about["prepaid_topup"] == hero
         assert about["prices_note"] == "Prices stay fixed at 5, 10, 15, 20, 35 and 50 sats."
@@ -9255,7 +9308,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         privacy = client.get("/privacy").json()
         legal = client.get("/legal").json()
         for document in (terms, privacy, legal):
-            assert document["version"] == "1.1.9"
+            assert document["version"] == "1.2.0"
             assert document["contact"] == "https://github.com/satsforge-labs/satsforge-l402-api/issues"
         assert "5,000" in json.dumps(terms) and "5000" in json.dumps(terms)
         assert "5, 10, 15, 20 and 35" in json.dumps(terms)
@@ -9265,7 +9318,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "HTTP 2xx" in json.dumps(legal) and "refunded in sats" in json.dumps(legal)
 
         llms = client.get("/llms.txt").text
-        assert "Version: 1.1.9" in llms
+        assert "Version: 1.2.0" in llms
         assert "5,000 sats pays for 1,000 metadata calls (5 sats)" in llms
         assert "142 JS-renders (35 sats)" in llms
         assert "100 and 500 sats for a quick start" in llms
@@ -9279,7 +9332,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert "POST /v1/clean-markdown" in llms and "HTTP 402 / L402" in llms
 
         openapi = client.get("/openapi.json").json()
-        assert openapi["info"]["version"] == "1.1.9"
+        assert openapi["info"]["version"] == "1.2.0"
         assert "L402" in openapi["components"]["securitySchemes"]
         for path, price in expected_prices.items():
             operation = openapi["paths"][path]["post"]
@@ -9516,7 +9569,7 @@ async def test_v113_prepaid_mcp_authorization_spends_balance_without_free_tier(
     assert result["untrusted_content"]["url"] == "https://example.com/article"
     assert app.state.store.total_sats == 5000
     assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
-    assert db_rows(tmp_path, "SELECT balance_sats FROM prepaid_macaroons") == [{"balance_sats": 4990}]
+    assert db_rows(tmp_path, "SELECT balance_sats FROM prepaid_macaroons") == [{"balance_sats": 5490}]
 
     with pytest.raises(ValueError):
         mcp_server.L402Client(base_url=PUBLIC_BASE, prepaid_authorization="not-a-token")
@@ -9529,3 +9582,12 @@ async def test_v113_prepaid_mcp_authorization_spends_balance_without_free_tier(
     )
     with pytest.raises(mcp_server.PaymentRequiredError, match="Prepaid L402 token was not accepted"):
         await rejected_client.post_paid("/v1/clean-markdown", {"url": "https://example.com/article"})
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

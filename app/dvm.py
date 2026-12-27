@@ -356,7 +356,7 @@ class NostrDvmWorker:
         self._seen_jobs.add(job_id)
         self._stats["jobs_seen"] += 1
         try:
-            invoice = await self._invoice_creator(job["price_sats"], f"SatsForge DVM {job['tool']}")
+            invoice = await self._invoice_creator(job["price_sats"], f"SatFetch DVM {job['tool']}")
         except Exception as exc:
             logger.warning("DVM invoice creation failed: %s", type(exc).__name__)
             return None

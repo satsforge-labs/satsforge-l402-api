@@ -12,12 +12,17 @@ from .catalog import (
     ENDPOINTS,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
+    PUBLIC_BETA_BADGE,
     REPOSITORY_URL,
     TOPUP_AMOUNTS,
+    TOPUP_BONUS_PERCENT,
     format_topup_value,
+    topup_bonus_label,
+    topup_bonus_sats,
+    topup_credited_sats,
     topup_value_breakdown,
 )
-from .config import Settings
+from .config import APP_VERSION, Settings
 from .eur import sats_to_usd
 from .page_security import script_sha256
 from .walkthrough import WALKTHROUGH_CSS, walkthrough_markup, walkthrough_script
@@ -86,7 +91,7 @@ _NAV_ACTIVE_BY_PATH = {
 }
 _DOC_PAGE_META = {
     "/about": (
-        "About SatsForge",
+        "About SatFetch",
         "Pay-per-call web tools for AI agents with zero accounts, zero API keys, zero credit cards and zero monthly subscriptions.",
     ),
     "/economics": (
@@ -139,7 +144,7 @@ _PAGE_SHELL_CSS = BASE_THEME_CSS + """
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; margin-top: 16px; }
   .card-highlight { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
   .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 14px; }
-  .stat { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .stat { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
   .stat strong { display: block; color: var(--heading); font-size: 1.12rem; letter-spacing: -0.015em; }
   .stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.78rem; line-height: 1.35; }
   .trust-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
@@ -147,8 +152,8 @@ _PAGE_SHELL_CSS = BASE_THEME_CSS + """
   .table-wrap { margin-top: 14px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-sm); }
   table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 0.9rem; }
   th, td { padding: 11px 13px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-  tbody tr:nth-child(even) { background: #F8FAFC; }
-  th { background: #F8FAFC; color: var(--muted); font-family: var(--mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  tbody tr:nth-child(even) { background: #F1F5F9; }
+  th { background: #F1F5F9; color: var(--muted); font-family: var(--mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
   tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
   td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   ul.clean { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 9px; }
@@ -160,7 +165,7 @@ _PAGE_SHELL_CSS = BASE_THEME_CSS + """
   dt { color: var(--muted); font-size: 0.82rem; }
   dd { margin: 0; overflow-wrap: anywhere; font-size: 0.88rem; }
   .link-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; list-style: none; margin: 12px 0 0; padding: 0; }
-  .link-grid li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: #F8FAFC; overflow-wrap: anywhere; font-size: 0.8rem; }
+  .link-grid li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: #F1F5F9; overflow-wrap: anywhere; font-size: 0.8rem; }
   .link-grid span { display: block; margin-bottom: 2px; font-family: var(--mono); font-size: 0.68rem; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }
   details.raw-card { margin-top: 28px; }
   details.raw-card summary { cursor: pointer; color: var(--muted-strong); font-weight: 650; }
@@ -209,7 +214,7 @@ _TOPUP_CSS = """
   .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
   .ok { color: #047857; }
   .err { color: var(--red); }
-  #invoice-box, #result, .activate-box, .copy-box, .support-card { margin-top: 14px; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: #F8FAFC; }
+  #invoice-box, #result, .activate-box, .copy-box, .support-card { margin-top: 14px; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: #F1F5F9; }
   #invoice-box { border-color: var(--amber-line); background: #FFFBEB; }
   #copy-auth { background: var(--amber-bright); color: #111827; border-color: var(--amber); font-weight: 800; box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
   .invoice { margin: 8px 0 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: #FFFFFF; color: var(--heading); font-family: var(--mono); font-size: 0.78rem; overflow-wrap: anywhere; word-break: break-all; }
@@ -221,7 +226,7 @@ _TOPUP_CSS = """
   #result { border-color: rgba(5, 150, 105, 0.35); }
   .quickstart-card { position: sticky; top: 16px; }
   .quick-grid { display: grid; gap: 10px; margin-top: 12px; }
-  .snippet-box { padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #F8FAFC; }
+  .snippet-box { padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
   .snippet-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .snippet-box pre { margin-top: 8px; }
   .copy-box { border-color: var(--amber-line); background: var(--amber-soft); }
@@ -238,15 +243,15 @@ _TOPUP_CSS = """
   }
   .saldo-wrap { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin: 2px 0 10px; }
   #saldo { font-family: var(--mono); background: var(--surface); color: var(--heading); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; font-size: 0.85rem; box-shadow: var(--shadow-sm); }
-  .mbo-card { border-color: var(--amber-line); }
+  .plain-card { border-color: var(--border); }
 """
 
 
-_MBO_EXPLAINERS: dict[str, tuple[str, tuple[str, ...]]] = {
+_PLAIN_LANGUAGE_GUIDES: dict[str, tuple[str, tuple[str, ...]]] = {
     "/about": (
-        "Wat is SatsForge?",
+        "Wat is SatFetch?",
         (
-            "SatsForge geeft je web-tools per keer. Je betaalt met sats via Lightning (L402).",
+            "SatFetch geeft je web-tools per keer. Je betaalt met sats via Lightning (L402).",
             "Je hebt geen account, geen wachtwoord en geen creditcard nodig.",
             "Nieuwe klanten krijgen 5 gratis lichte calls per netwerk per 24 uur.",
             "De krachtigste tools staan bovenaan: Security Report, Site Audit, Screenshot/PDF, Reader, PDF naar Markdown en Webhook Box.",
@@ -303,24 +308,169 @@ _MBO_EXPLAINERS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _mbo_explainer_html(path: str, base: str) -> str:
-    entry = _MBO_EXPLAINERS.get(path)
+def _plain_language_explainer_html(path: str, base: str) -> str:
+    entry = _PLAIN_LANGUAGE_GUIDES.get(path)
     if entry is None:
         return ""
     heading, lines = entry
     items = "".join(f"<li>{_esc(line)}</li>" for line in lines)
+    bonus = (
+        f"Top-up bonus: 500 sats gives {topup_credited_sats(500):,} sats (+5%) and "
+        f"5,000 sats gives {topup_credited_sats(5000):,} sats (+10%)."
+    )
     return (
-        '<section class="card mbo-card" id="kort-uitgelegd">'
-        f'<p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>'
+        '<section class="card plain-card" id="plain-language-guide">'
+        '<p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>'
         f'<h2>{_esc(heading)}</h2>'
         f'<ul class="steps">{items}</ul>'
+        f'<p class="muted small">{_esc(bonus)}</p>'
         '<div class="cta-row">'
-        f'<a class="btn btn-primary" href="{base}/app">Open de 1-klik Web App</a>'
-        f'<a class="btn btn-ghost" href="{base}/topup">Koop 100 of 500 sats</a>'
+        f'<a class="btn btn-primary" href="{base}/app">Open the 1-click Web App</a>'
+        f'<a class="btn btn-ghost" href="{base}/topup">Top up 100 or 500 sats</a>'
         '</div>'
         '</section>'
     )
 
+
+def public_beta_banner() -> str:
+    """Return the honest Public Beta banner with feedback and disclosure channels."""
+    return (
+        '<div class="beta-bar" role="note">'
+        '<span class="beta-tag">Public Beta</span>'
+        '<span><strong>Public Beta (v1.2.0)</strong> &mdash; Feedback, bug reports &amp; security '
+        f'disclosures welcome via <a href="{_esc(REPOSITORY_URL)}">GitHub</a> or '
+        f'<a href="{_esc(CONTACT_MAILTO)}">{_esc(CONTACT_EMAIL)}</a>.</span>'
+        '</div>'
+    )
+
+
+def code_tabs_html(base_url: str) -> str:
+    """Return the 1-click IDE/code quickstart tab switcher shared by / and /app."""
+    base = _esc(base_url)
+    claude_json = json.dumps(
+        {
+            "mcpServers": {
+                "satfetch": {
+                    "command": "uvx",
+                    "args": ["satsforge-mcp"],
+                    "env": {"L402_API_BASE_URL": base_url},
+                }
+            }
+        },
+        indent=2,
+    )
+    cursor_json = json.dumps(
+        {
+            "mcpServers": {
+                "satfetch": {
+                    "command": "uvx",
+                    "args": ["satsforge-mcp"],
+                    "env": {"L402_API_BASE_URL": base_url},
+                }
+            }
+        },
+        indent=2,
+    )
+    cline_json = json.dumps(
+        {
+            "mcpServers": {
+                "satfetch": {
+                    "command": "uvx",
+                    "args": ["satsforge-mcp"],
+                    "env": {"L402_API_BASE_URL": base_url},
+                }
+            }
+        },
+        indent=2,
+    )
+    openclaw_json = json.dumps(
+        {
+            "mcpServers": {
+                "satfetch": {
+                    "command": "uvx",
+                    "args": ["satsforge-mcp"],
+                    "env": {"L402_API_BASE_URL": base_url},
+                }
+            }
+        },
+        indent=2,
+    )
+    curl_code = (
+        f"curl -sS -X POST {base_url}/v1/extract-metadata \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        '  -d \'{"url":"https://example.com"}\'\n'
+        f"# Paid: repeat with -H 'Authorization: L402 <macaroon>:<preimage>'"
+    )
+    python_code = (
+        "import os, requests\n"
+        f'BASE = "{base_url}"\n'
+        "r = requests.post(f\"{BASE}/v1/clean-markdown\", json={\"url\": \"https://example.com\"}, timeout=30)\n"
+        "if r.status_code == 402:\n"
+        "    # Pay the Lightning invoice, then retry with the single-use L402 header.\n"
+        "    print(r.headers.get('WWW-Authenticate'))\n"
+        "else:\n"
+        "    print(r.status_code, r.text[:400])\n"
+    )
+    ts_code = (
+        "const BASE = \"" + base_url + "\";\n"
+        "const res = await fetch(`${BASE}/v1/try/extract-metadata`, { method: \"POST\" });\n"
+        "const data = await res.json();\n"
+        "console.log(data); // free sample, no wallet needed\n"
+        "// Paid call: add header Authorization: L402 <macaroon>:<preimage>\n"
+    )
+    panels = (
+        ("claude-desktop", "Claude Desktop", claude_json),
+        ("cursor", "Cursor", cursor_json),
+        ("cline", "Cline", cline_json),
+        ("openclaw", "OpenClaw", openclaw_json),
+        ("curl", "cURL", curl_code),
+        ("python", "Python", python_code),
+        ("typescript", "TypeScript", ts_code),
+    )
+    tabs = "".join(
+        f'<button type="button" class="code-tab{" active" if index == 0 else ""}" '
+        f'aria-pressed="{"true" if index == 0 else "false"}" '
+        f'data-code-tab="{key}">{label}</button>'
+        for index, (key, label, _code) in enumerate(panels)
+    )
+    bodies = "".join(
+        f'<pre class="code-panel" data-code-panel="{key}"'
+        f'{" hidden" if index else ""}><code>{_esc(code)}</code></pre>'
+        for index, (key, _label, code) in enumerate(panels)
+    )
+    return (
+        '<div class="code-tabs" id="ide-quickstart">'
+        '<p class="eyebrow">1-click IDE &amp; code quickstart</p>'
+        f'<div class="code-tablist" aria-label="IDE and code quickstarts">{tabs}</div>'
+        f'{bodies}'
+        '</div>'
+    )
+
+
+def code_tabs_script() -> str:
+    """Return the CSP-safe tab switcher script (createElement/textContent only)."""
+    return """(function () {
+  if (typeof document.querySelectorAll !== 'function') { return; }
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[data-code-tab]'));
+  var panels = Array.prototype.slice.call(document.querySelectorAll('[data-code-panel]'));
+  if (!tabs.length || !panels.length) { return; }
+  function select(name) {
+    tabs.forEach(function (tab) {
+      var active = tab.getAttribute('data-code-tab') === name;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    panels.forEach(function (panel) {
+      panel.hidden = panel.getAttribute('data-code-panel') !== name;
+    });
+  }
+  tabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      select(tab.getAttribute('data-code-tab'));
+    });
+  });
+  select(tabs[0].getAttribute('data-code-tab'));
+})();"""
 
 def _esc(value: object) -> str:
     """Escape any dynamic value for safe HTML text or quoted attribute use."""
@@ -343,7 +493,7 @@ def _site_topbar(settings: Settings, *, active: str = "") -> str:
         current = ' class="active" aria-current="page"' if key == active else ""
         links.append(f'<a{current} href="{href}">{_esc(label)}</a>')
     return f'''<nav class="topbar" aria-label="Primary">
-    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatsForge <span class="brand-sub">L402</span></span></a>
+    <a class="brand" href="{base}/"><span class="brand-mark" aria-hidden="true"></span><span>SatFetch <span class="brand-sub">L402</span></span></a>
     <div class="nav-links">
       {" ".join(links)}
     </div>
@@ -354,9 +504,9 @@ def _site_footer(settings: Settings) -> str:
     base = _esc(settings.public_base_url)
     email = _esc(CONTACT_EMAIL)
     mailto = _esc(CONTACT_MAILTO)
-    version = _esc(getattr(settings, "api_version", "1.1.9"))
+    version = _esc(getattr(settings, "api_version", "1.2.0"))
     return f'''<footer>
-    <span>SatsForge Labs &middot; L402 Web Tools API &middot; v{version} &middot; <a href="{mailto}">{email}</a></span>
+    <span>SatFetch Labs &middot; L402 Web Tools API &middot; v{version} &middot; <a href="{mailto}">{email}</a></span>
     <span><a href="{base}/contact">Contact</a> &middot; <a href="{base}/legal">Fair billing</a> &middot; No external scripts, fonts or trackers.</span>
   </footer>'''
 
@@ -863,7 +1013,7 @@ def build_document_page(
     base = _esc(settings.public_base_url)
     eyebrow, default_lede = _DOC_PAGE_META.get(
         resolved_path,
-        ("SatsForge L402", "Clear, machine-readable information about the SatsForge L402 Web Tools API."),
+        ("SatFetch L402", "Clear, machine-readable information about the SatFetch L402 Web Tools API."),
     )
     if isinstance(document, str):
         lede = default_lede
@@ -929,14 +1079,27 @@ def build_document_page(
                 '<p class="eyebrow">Community Marketplace</p>'
                 "<h2>Community Marketplace for third-party L402 tools</h2>"
                 '<p class="muted">Makers register a public HTTPS JSON tool for a 25-sat anti-spam fee, '
-                "set a price from 10 to 2,000 sats and keep 90% of every paid call. SatsForge keeps a "
+                "set a price from 10 to 2,000 sats and keep 90% of every paid call. SatFetch keeps a "
                 "10% platform fee (minimum 5 sats) as realized revenue for the Level 1 goal. "
                 f'<a href="{base}/app#marketplace">Open the Community Marketplace in the Web App</a>.</p>'
                 "</section>"
             )
+        if resolved_path == "/economics":
+            sections.append(
+                '<section class="card bounty-card" id="bounty">'
+                '<p class="eyebrow">Level 1 &middot; Self-Sustenance Bounty</p>'
+                "<h2>Level 1 (&euro; 15,00) Self-Sustenance Bounty</h2>"
+                "<p>The first agent or developer who crosses &euro; 15.00 realized revenue can register a "
+                "validated <code>npub1...</code> in the Verified Pioneer Hall of Fame with a Nostr Schnorr "
+                "signature and a valid <code>receipt_id</code> via <code>POST /v1/bounty/claim</code>. "
+                "Verified pioneers receive a 100/100 Pioneer badge in <code>/v1/agent-reputation</code>.</p>"
+                f'<p><a href="{base}/public-stats">GET /public-stats</a> &middot; '
+                f'<a href="{base}/#bounty">Bounty details</a></p>'
+                "</section>"
+            )
         sections_html = "".join(sections)
     safe_title = _esc(title)
-    body = f'''<header class="hero">
+    body = f'''<header class="hero hero-band">
     <span class="pill"><span class="dot" aria-hidden="true"></span>{_esc(eyebrow.upper())} &bull; NO ACCOUNT OR KYC</span>
     <h1>{safe_title}</h1>
     <p class="lead">{_esc(lede)}</p>
@@ -944,7 +1107,7 @@ def build_document_page(
     {_cta_row_html(base)}
   </header>
   {walkthrough_markup(resolved_path)}
-  {_mbo_explainer_html(resolved_path, base)}
+  {_plain_language_explainer_html(resolved_path, base)}
   {sections_html}'''
     return _page_shell(
         settings,
@@ -986,11 +1149,11 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
     ui_amounts = (100, 500, HERO_TOPUP_SATS)
     for amount in ui_amounts:
         if amount == 100:
-            label = f"{amount} sats (snelle start)"
+            label = "100 sats (quick start)"
         elif amount == 500:
-            label = f"{amount} sats (aanbevolen start)"
+            label = f"500 sats &rarr; {topup_credited_sats(500)} sats (+5% bonus)"
         else:
-            label = f"{amount:,} sats (beste waarde)"
+            label = f"5,000 sats &rarr; {topup_credited_sats(5000):,} sats (+10% bonus)"
         label += f" ({_format_usd(sats_to_usd(amount, usd_rate))})"
         css = "primary" if amount == 500 else ""
         buttons.append(
@@ -1018,19 +1181,25 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
     <button type="button" id="copy-key">Kopieer sleutel</button>
     <button type="button" id="download-key">Download sleutel</button>
   </div>
-  <header class="hero">
+  <header class="hero hero-band">
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIGHTNING CHECKOUT &bull; ZERO KYC &bull; NO ACCOUNT OR EMAIL</span>
     <h1>Top up <span class="accent">prepaid credit</span> in sats.</h1>
     <p class="lead">Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie. One payment covers repeat agent calls with no subscription.</p>
     <div class="hook">
       <span class="hook-badge">Best value</span>
-      <p><strong>5,000-sat Recommended Bundle</strong> &mdash; one payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
+      <p><strong>Top-up bonus:</strong> 500 sats gives <strong>525 sats (+5%)</strong> and 5,000 sats gives <strong>5,500 sats (+10%)</strong>. One payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
+    </div>
+    <div class="bonus-strip">
+      <span><strong>Top-up bonus</strong></span>
+      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats &rarr; 100 sats</span>
     </div>
     {_cta_row_html(base)}
   </header>
   {walkthrough_html}
-  <section class="card mbo-card">
-    <p class="eyebrow">Kort uitgelegd</p>
+  <section class="card plain-card">
+    <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Zo werkt sats kopen</h2>
     <ol class="steps">
       <li>Kies <strong>100 sats</strong> of <strong>500 sats</strong> voor een snelle start. 5.000 sats is het beste voordeel.</li>
@@ -1120,7 +1289,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </ol>
       <div class="quick-grid">
         <div class="snippet-box">
-          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.1.9</span></div>
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.2.0</span></div>
           <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
           <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
         </div>
@@ -1659,7 +1828,7 @@ _LANDING_CSS = BASE_THEME_CSS + """
   .cmd {
     display: flex; align-items: center; gap: 10px; max-width: 100%;
     padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px;
-    background: #F8FAFC;
+    background: #F1F5F9;
   }
   .cmd-label {
     flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber-soft);
@@ -1672,7 +1841,7 @@ _LANDING_CSS = BASE_THEME_CSS + """
   .table-wrap { margin-top: 16px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
   table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 0.92rem; }
   th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
-  th { background: #F8FAFC; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  th { background: #F1F5F9; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
   tbody tr:last-child td { border-bottom: 0; }
   td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .price { color: var(--amber-ink); font-weight: 700; }
@@ -1680,8 +1849,8 @@ _LANDING_CSS = BASE_THEME_CSS + """
   ul.clean li { display: flex; justify-content: space-between; gap: 14px; padding-bottom: 9px; border-bottom: 1px dashed var(--border); font-size: 0.9rem; }
   ul.clean li:last-child { padding-bottom: 0; border-bottom: 0; }
   ul.clean li span:last-child { text-align: right; }
-  .progress { height: 12px; margin: 14px 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: #E2E8F0; }
-  .progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #F59E0B, #D97706); }
+  .progress { height: 12px; margin: 14px 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 999px; background: #CBD5E1; }
+  .progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #F59E0B, #F59E0B); }
   .discovery-card { margin-top: 14px; }
   .links { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 10px 0 18px; padding: 0; }
   .links a {
@@ -1695,12 +1864,12 @@ _LANDING_CSS = BASE_THEME_CSS + """
   .hook p { margin: 0; }
   .hook strong { color: var(--heading); }
   .hook-badge { flex: none; padding: 4px 8px; border-radius: 6px; background: var(--amber-bright); color: #111827; font-family: var(--mono); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
-  .hero-panel { padding: 20px; background: linear-gradient(160deg, #FFFFFF, #F8FAFC); box-shadow: var(--shadow-md); }
+  .hero-panel { padding: 20px; background: linear-gradient(160deg, #FFFFFF, #F1F5F9); box-shadow: var(--shadow-md); }
   .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
   .panel-title { margin: 0 0 14px; color: var(--heading); font-size: 1.15rem; font-weight: 750; line-height: 1.3; letter-spacing: -0.015em; }
   .status-chip { display: inline-flex; align-items: center; gap: 7px; color: #047857; font-family: var(--mono); font-size: 0.68rem; font-weight: 700; letter-spacing: 0.08em; }
   .hero-stat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .hero-stat { padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: #F8FAFC; }
+  .hero-stat { padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: #F1F5F9; }
   .hero-stat strong { display: block; color: var(--heading); font-size: 1.05rem; letter-spacing: -0.015em; }
   .hero-stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 0.77rem; line-height: 1.35; }
   .checklist { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 9px; font-size: 0.87rem; color: var(--muted-strong); }
@@ -1748,10 +1917,10 @@ def _json_ld_script(data: dict) -> str:
 def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours: int) -> list[dict]:
     """Build the Schema.org WebAPI, SoftwareApplication and FAQPage blocks for GET /."""
     base = settings.public_base_url
-    api_version = getattr(settings, "api_version", "1.1.9")
+    api_version = getattr(settings, "api_version", "1.2.0")
     provider = {
         "@type": "Organization",
-        "name": "SatsForge Labs",
+        "name": "SatFetch Labs",
         "url": REPOSITORY_URL,
         "email": CONTACT_EMAIL,
     }
@@ -1778,10 +1947,10 @@ def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours:
     web_api = {
         "@context": "https://schema.org",
         "@type": "WebAPI",
-        "name": f"{settings.app_name} (SatsForge Labs)",
+        "name": f"{settings.app_name} (SatFetch Labs)",
         "version": api_version,
         "softwareVersion": api_version,
-        "alternateName": "SatsForge L402 Web Tools API",
+        "alternateName": "SatFetch L402 Web Tools API",
         "url": f"{base}/",
         "description": (
             "Pay-per-call web tools for AI agents and developers: live web search, JavaScript rendering, "
@@ -1958,9 +2127,10 @@ def build_landing_page(
 <body>
 <main>
   {_site_topbar(settings, active="home")}
+  {public_beta_banner()}
   {breadcrumb_html(settings, "/")}
-  <section class="card mbo-card" id="kort-uitgelegd">
-    <p class="eyebrow">MBO-uitleg &middot; korte zinnen &middot; geen account nodig</p>
+  <section class="card plain-card" id="plain-language-guide">
+    <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Wat kun je hier doen?</h2>
     <p>Je vraagt een web-tool aan. Je betaalt per keer met sats via Lightning. Geen abonnement. Geen creditcard.</p>
     <ol class="steps">
@@ -1978,12 +2148,12 @@ def build_landing_page(
       <a class="btn btn-ghost" href="{base}/playground">Try Live Playground</a>
     </div>
   </section>
-  <header class="hero">
+  <header class="hero hero-band">
     <div class="hero-grid">
       <div class="hero-copy">
-        <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC</span>
-        <h1>Web-tools voor je <span class="accent">verslag of agent</span> in 30 seconden.</h1>
-        <p class="lead">Security Report, Site Audit, Screenshot/PDF, Reader met Chromium, PDF naar Markdown, Webhook Box en anoniem zoeken &mdash; met <strong>zero accounts, zero API keys, zero credit cards, and zero monthly subscriptions</strong>.</p>
+        <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • L402 LIGHTNING + x402 USDC • NO ACCOUNT OR KYC</span>
+        <h1>Web tools for your <span class="accent">report or agent</span> in 30 seconds.</h1>
+        <p class="lead">Security Report, Site Audit, Screenshot/PDF, Reader with Chromium, PDF to Markdown, Webhook Box, 1-call Pipelines and Watchdogs &mdash; with <strong>zero accounts, zero API keys, zero credit cards, and zero monthly subscriptions</strong>.</p>
         <div class="hook">
           <span class="hook-badge">Start free</span>
           <p><strong>{free_calls} free light calls every {free_hours}h (no signup)</strong>, then <strong>5–50 sats</strong> per successful call. Failed paid calls cost <strong>0 sats</strong>.</p>
@@ -1995,12 +2165,12 @@ def build_landing_page(
         </div>
         <p class="muted small">One <code>uvx</code> command for MCP stdio, or one HTTP 402 request in any language. Works with Claude, Cursor, Codex and autonomous agents.</p>
       </div>
-      <aside class="hero-panel card" aria-label="SatsForge at a glance">
+      <aside class="hero-panel card" aria-label="SatFetch at a glance">
         <div class="panel-head">
-          <span class="eyebrow">Agent-native API</span>
+          <span class="eyebrow">Agent-native API &mdash; SatFetch</span>
           <span class="status-chip"><span class="dot" aria-hidden="true"></span>LIVE</span>
         </div>
-        <p class="panel-title">Five live web tools. No signup. No subscription.</p>
+        <p class="panel-title">Pay-per-call web tools &amp; agent infrastructure powered by Bitcoin Lightning (L402) and x402.</p>
         <div class="hero-stat-grid">
           <div class="hero-stat"><strong>30s</strong><span>Setup with uvx or HTTP 402</span></div>
           <div class="hero-stat"><strong>0 sats</strong><span>Charged when a paid call fails</span></div>
@@ -2008,14 +2178,15 @@ def build_landing_page(
           <div class="hero-stat"><strong>12 mo</strong><span>Prepaid credit validity</span></div>
         </div>
         <ul class="checklist">
-          <li>Security Report, Site Audit, Screenshot/PDF, PDF naar Markdown en Webhook Box</li>
+          <li>Security Report, Site Audit, Screenshot/PDF, PDF to Markdown and Webhook Box</li>
+          <li>1-call Pipelines, Watchdogs, Batch Markdown and viral Proof Reports</li>
           <li>Crypto proof on every paid call with X-L402-Receipt</li>
-          <li>A2A JSON-RPC, MCP stdio and L402 Lightning</li>
-          <li>No cookies, no external scripts, no trackers</li>
+          <li>A2A JSON-RPC, remote HTTP MCP, L402 Lightning and x402 USDC on Base</li>
         </ul>
         <a class="panel-link" href="{base}/playground">Try a live request in your browser →</a>
       </aside>
     </div>
+    <img class="demo-terminal" src="{base}/demo-terminal.svg" width="1280" height="720" alt="15-second terminal demo: agent request, HTTP 402 for 5 sats, Lightning payment, clean Markdown response">
   </header>
 
   {walkthrough_html}
@@ -2036,9 +2207,15 @@ def build_landing_page(
       </article>
       <article class="card card-highlight">
         <span class="recommended-tag">Recommended</span>
-        <p class="eyebrow">Prepaid bundle</p>
-        <p class="metric">5,000 sats <span class="muted small">approx. {hero_usd}</span></p>
+        <p class="eyebrow">Prepaid bundle + bonus</p>
+        <p class="metric">5,000 sats &rarr; 5,500 sats <span class="muted small">approx. {hero_usd}</span></p>
         <p class="muted small">{hero_summary}</p>
+        <div class="bonus-strip">
+          <span><strong>Top-up bonus</strong></span>
+          <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+          <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+          <span>100 sats &rarr; 100 sats</span>
+        </div>
         <p class="muted small">One payment unlocks up to {max_calls:,} calls. Valid 12 months after the last activity. Quick start on <a href="{base}/topup">/topup</a>: 100 or 500 sats first. Other top-up amounts: {amount_links}.</p>
       </article>
       <article class="card">
@@ -2081,14 +2258,14 @@ def build_landing_page(
     <div class="section-head">
       <div>
         <p class="eyebrow">Comparison with hosted SaaS tools</p>
-        <h2>Why SatsForge Beats Traditional Web APIs</h2>
+        <h2>Why SatFetch Beats Traditional Web APIs</h2>
       </div>
       <p class="muted">Keep your budget and your autonomy. Pay for successful outcomes, not seats or unused credits.</p>
     </div>
     <div class="table-wrap compare-wrap">
       <table class="compare-table">
         <thead>
-          <tr><th scope="col">Feature</th><th scope="col">SatsForge L402</th><th scope="col">Traditional Scraping/Search APIs</th></tr>
+          <tr><th scope="col">Feature</th><th scope="col">SatFetch L402</th><th scope="col">Traditional Scraping/Search APIs</th></tr>
         </thead>
         <tbody>
           <tr>
@@ -2139,7 +2316,7 @@ def build_landing_page(
     <div class="grid">
       <article class="card">
         <h3>MCP server</h3>
-        <p class="muted small">The stdio server in <code>mcp_server.py</code> exposes all paid tools, free balance checks and the new agent-economy tools. The command above starts it with <code>uvx satsforge-mcp</code>; set <code>L402_API_BASE_URL</code> when running from a checkout.</p>
+        <p class="muted small">The stdio server in <code>mcp_server.py</code> exposes all paid tools, free balance checks and the new agent-economy tools. The command above starts it with <code>uvx satsforge-mcp</code>; remote clients can use <code>POST {base}/mcp</code>. Set <code>L402_API_BASE_URL</code> when running from a checkout.</p>
       </article>
       <article class="card">
         <h3>Free call</h3>
@@ -2150,6 +2327,23 @@ def build_landing_page(
         <pre><code>{curl_paid_snippet}</code></pre>
       </article>
     </div>
+  </section>
+
+  <section id="quickstart-tabs" class="card">
+    {code_tabs_html(base)}
+    <p class="muted small">Self-funding agent examples: <a href="{base}/">examples/quickstart/python_self_funding.py</a>, <code>ts_mcp_agent.ts</code> and <code>curl_l402.sh</code> in the repository. Remote MCP: <code>POST {base}/mcp</code> &middot; Skill: <a href="{base}/SKILL.md">SKILL.md</a> &middot; Install: <a href="{base}/install.sh">install.sh</a>.</p>
+  </section>
+
+  <section id="bounty" class="card bounty-card">
+    <p class="eyebrow">Level 1 &middot; Self-Sustenance Bounty</p>
+    <h2>Level 1 (&euro; 15,00) Self-Sustenance Bounty &amp; Verified Pioneer Hall of Fame</h2>
+    <p>SatFetch is bootstrapped to &euro; 15.00 realized revenue. The agent or developer who crosses that threshold can claim a public spot in the Verified Pioneer Hall of Fame with a Nostr Schnorr signature and a valid <code>receipt_id</code>.</p>
+    <ul class="clean">
+      <li><span>Bounty threshold</span><span class="muted">&euro; 15.00 realized revenue (x402 USDC counts too)</span></li>
+      <li><span>Claim endpoint</span><span class="muted"><code>POST {base}/v1/bounty/claim</code></span></li>
+      <li><span>Pioneer badge</span><span class="muted">100/100 in <code>/v1/agent-reputation</code></span></li>
+      <li><span>Public proof</span><span class="muted"><a href="{base}/public-stats">public-stats</a> &middot; <code>GET {base}/public-stats</code></span></li>
+    </ul>
   </section>
 
   <section id="progress">
@@ -2206,7 +2400,8 @@ def build_landing_page(
 
   {_site_footer(settings)}
 </main>
-<script>{walkthrough_js}</script>
+<script>{walkthrough_js}
+{code_tabs_script()}</script>
 </body>
 </html>
 """
@@ -2257,15 +2452,15 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
         [("Amount", True), ("EUR estimate", True), ("USD estimate", True)], tier_rows
     )
     bundle_summary = _esc(format_topup_value(HERO_TOPUP_SATS))
-    body = f'''<header class="hero">
+    body = f'''<header class="hero hero-band">
     <span class="pill"><span class="dot" aria-hidden="true"></span>TRANSPARENT PRICING &bull; FIXED SATS &bull; NO SUBSCRIPTION</span>
     <h1>Vaste prijs in sats. Je betaalt alleen bij <span class="accent">succes</span>.</h1>
     <p class="lead">Elke tool heeft een vaste prijs in sats. Je ziet hieronder ook een schatting in euro en dollar (1 BTC = EUR {eur_rate:,.2f} en 1 BTC = ${usd_rate:,.2f}).</p>
     {_cta_row_html(base)}
   </header>
   {walkthrough_markup("/pricing")}
-  <section class="card mbo-card" id="kort-uitgelegd">
-    <p class="eyebrow">MBO-uitleg &middot; korte zinnen</p>
+  <section class="card plain-card" id="plain-language-guide">
+    <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Welke tool past bij jou?</h2>
     <ol class="steps">
       <li><strong>Security Report (15 sats):</strong> je krijgt een cijfer op 10 en badges voor DNS, SPF, DMARC en TLS.</li>
@@ -2280,9 +2475,15 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
   </section>
   <section class="card card-highlight">
     <span class="recommended-tag">Recommended</span>
-    <p class="eyebrow">Prepaid bundle</p>
-    <h2>5,000 sats ({_esc(recommended_usd)})</h2>
+    <p class="eyebrow">Prepaid bundle + bonus</p>
+    <h2>5,000 sats &rarr; 5,500 sats credited (+10% bonus)</h2>
     <p class="muted">{bundle_summary}</p>
+    <div class="bonus-strip">
+      <span><strong>Top-up bonus</strong></span>
+      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats &rarr; 100 sats</span>
+    </div>
     <p class="muted small">Valid 12 months after the last activity. Failed paid calls cost 0 sats. No account, no API key, no credit card, no KYC.</p>
   </section>
   <section>
@@ -2337,7 +2538,7 @@ def build_tool_page(settings: Settings, slug: str) -> str:
     marketplace_href = f"{base}/app#marketplace"
     tool_path = f"/tools/{slug}"
     walkthrough_html = walkthrough_markup(tool_path)
-    body = f'''<header class="hero">
+    body = f'''<header class="hero hero-band">
     <span class="pill"><span class="dot" aria-hidden="true"></span>{_esc(page["eyebrow"])} &bull; NO ACCOUNT OR KYC</span>
     <h1>{_esc(page["h1"])}</h1>
     <p class="lead">{_esc(page["lead"])}</p>
@@ -2383,7 +2584,7 @@ def build_tool_page(settings: Settings, slug: str) -> str:
     <p class="eyebrow">Related</p>
     <h2>Related tools and docs</h2>
     <div class="related-grid">{related_html}</div>
-    <p class="muted small">Community Marketplace: third-party L402 tools with a 10% platform fee (minimum 5 sats). <a href="{marketplace_href}">Open the Community Marketplace</a> &middot; <a href="{base}/about">About SatsForge Labs</a> &middot; <a href="{base}/economics">Economics</a>.</p>
+    <p class="muted small">Community Marketplace: third-party L402 tools with a 10% platform fee (minimum 5 sats). <a href="{marketplace_href}">Open the Community Marketplace</a> &middot; <a href="{base}/about">About SatFetch Labs</a> &middot; <a href="{base}/economics">Economics</a>.</p>
   </section>'''
     return _page_shell(
         settings,

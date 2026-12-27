@@ -1,4 +1,4 @@
-"""v1.1.9 release polish: host checks, search POST, cooldowns, keys and discovery."""
+"""v1.2.0 release polish: host checks, search POST, cooldowns, keys and discovery."""
 
 from __future__ import annotations
 
@@ -433,14 +433,16 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     assert re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE) is None
     assert "javascript:" not in body.lower()
     assert "<iframe" not in body.lower() and "<embed" not in body.lower() and "<object" not in body.lower()
-    assert "<img" not in body.lower() and "<form" not in body.lower()
+    assert body.lower().count("<img") == 1
+    assert f'<img class="demo-terminal" src="{PUBLIC_BASE}/demo-terminal.svg"' in body
+    assert "<form" not in body.lower()
     link_tags = re.findall(r"<link\b[^>]*>", body, re.IGNORECASE)
     assert link_tags == [f'<link rel="canonical" href="{PUBLIC_BASE}/">']
     assert "<base" not in body.lower()
-    assert "src=" not in body.lower()
+    assert body.lower().count("src=") == 1
     assert "url(http" not in body.lower() and "@import" not in body.lower() and "<style>" in body.lower()
     for href in re.findall(r'href="([^"]+)"', body):
-        assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}")), href
+        assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}", "https://github.com/satsforge-labs/satsforge-l402-api")), href
 
     payloads = [payload for _attrs, payload in scripts]
     parsed = [json.loads(payload) for payload in payloads[:3]]
@@ -493,7 +495,7 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     ):
         assert meta in body
     assert f'<meta property="og:url" content="{PUBLIC_BASE}/">' in body
-    assert "LIVE • L402 LIGHTNING • NO ACCOUNT OR KYC" in body
+    assert "LIVE • L402 LIGHTNING + x402 USDC • NO ACCOUNT OR KYC" in body
     assert f'href="{PUBLIC_BASE}/topup">Koop 100 of 500 sats</a>' in body
     assert f'href="{PUBLIC_BASE}/app"' in body
     assert f'href="{PUBLIC_BASE}/playground">Try Live Playground</a>' in body
@@ -523,9 +525,9 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     ):
         assert f'href="{PUBLIC_BASE}{path}"' in body
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
-    assert "color-scheme: light" in body and "--bg: #F8FAFC" in body
-    assert "--amber: #D97706" in body and "--amber-bright: #F59E0B" in body
-    assert "--blue: #0284C7" in body and "--green: #059669" in body
+    assert "--hero-start: #0B1120" in body and "--amber: #F59E0B" in body
+    assert "--emerald: #10B981" in body and "--cyan: #38BDF8" in body
+    assert "--cobalt: #2563EB" in body and "--pearl: #F1F5F9" in body
     assert "background:" in body and "grid-template-columns" in body
 
 

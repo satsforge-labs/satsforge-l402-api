@@ -460,16 +460,22 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         raise AppError("Request body must be a JSON object.")
     field = str(getattr(spec, "input_field", ""))
     if field == "url":
-        if set(payload) != {"url"}:
-            raise AppError("The request must contain only the url field.")
+        extra_keys = set(payload) - {"url", "share"}
+        if "url" not in payload or extra_keys:
+            raise AppError("The request needs url and may contain share.")
+        if "share" in payload and not isinstance(payload.get("share"), bool):
+            raise AppError("share must be a boolean.")
         url = payload.get("url")
         if not isinstance(url, str):
             raise AppError("url must be a string.")
         _require_clean_text(url, "The URL")
         validate_url_target(url.strip())
     elif field == "domain":
-        if set(payload) != {"domain"}:
-            raise AppError("The request must contain only the domain field.")
+        extra_keys = set(payload) - {"domain", "share"}
+        if "domain" not in payload or extra_keys:
+            raise AppError("The request needs domain and may contain share.")
+        if "share" in payload and not isinstance(payload.get("share"), bool):
+            raise AppError("share must be a boolean.")
         domain = payload.get("domain")
         if not isinstance(domain, str):
             raise AppError("domain must be a string.")
@@ -506,8 +512,10 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         ):
             raise AppError("max_results must be an integer from 1 to 10.")
     elif field == "amount_sats":
-        if set(payload) != {"amount_sats"}:
-            raise AppError("The request must contain only the amount_sats field.")
+        if not set(payload) <= {"amount_sats", "rail"} or "amount_sats" not in payload:
+            raise AppError("The request needs amount_sats and may contain rail.")
+        if payload.get("rail", "lightning") not in ("lightning", "x402"):
+            raise AppError("rail must be lightning or x402.")
         amount_sats = payload.get("amount_sats")
         if (
             isinstance(amount_sats, bool)
@@ -568,6 +576,79 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         for key in ("pubkey", "note_id", "signature"):
             if not isinstance(payload.get(key), str) or not payload[key]:
                 raise AppError(f"{key} is required.")
+    elif field == "report_share":
+        extra_keys = set(payload) - {"url"}
+        if "url" not in payload or extra_keys:
+            raise AppError("The request must contain only the url field.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+    elif field == "pipeline":
+        mode = payload.get("mode")
+        if mode not in ("domain_deep_dive", "research_brief"):
+            raise AppError("mode must be domain_deep_dive or research_brief.")
+        allowed = {"mode"} | ({"domain", "url"} if mode == "domain_deep_dive" else {"query"})
+        if not set(payload) <= allowed:
+            raise AppError("The request contains an unknown field.")
+        if mode == "domain_deep_dive":
+            if ("domain" in payload) == ("url" in payload):
+                raise AppError("domain_deep_dive needs exactly one of domain or url.")
+            if "domain" in payload:
+                value = payload.get("domain")
+                if not isinstance(value, str):
+                    raise AppError("domain must be a string.")
+                _require_clean_text(value, "The domain")
+                validate_domain_target(value.strip())
+            else:
+                value = payload.get("url")
+                if not isinstance(value, str):
+                    raise AppError("url must be a string.")
+                _require_clean_text(value, "The URL")
+                validate_url_target(value.strip())
+        else:
+            value = payload.get("query")
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 200:
+                raise AppError("query must be a string of 1-200 characters.")
+            _require_clean_text(value.strip(), "The query")
+    elif field == "watch":
+        if not set(payload) <= {"url", "duration", "notify", "webhook_url", "nostr_npub"} or "url" not in payload:
+            raise AppError("The request needs url and may contain duration, notify, webhook_url and nostr_npub.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        if not url.strip().lower().startswith("https://"):
+            raise AppError("Watch URLs must use https://.")
+        if payload.get("duration", "7d") not in ("7d", "30d"):
+            raise AppError("duration must be 7d or 30d.")
+        notify = payload.get("notify", "none")
+        if notify not in ("none", "webhook", "nostr_dm"):
+            raise AppError("notify must be none, webhook or nostr_dm.")
+        if notify == "webhook":
+            hook = payload.get("webhook_url")
+            if not isinstance(hook, str):
+                raise AppError("notify=webhook requires webhook_url.")
+            validate_url_target(hook.strip())
+            if not hook.strip().lower().startswith("https://"):
+                raise AppError("webhook_url must use https://.")
+        if notify == "nostr_dm":
+            npub = payload.get("nostr_npub")
+            if not isinstance(npub, str) or not (len(npub.strip()) == 63 and npub.strip().startswith("npub1")):
+                raise AppError("notify=nostr_dm requires a valid nostr_npub.")
+    elif field == "batch":
+        if set(payload) != {"urls"} or not isinstance(payload.get("urls"), list):
+            raise AppError("The request needs urls as a list of up to 5 URLs.")
+        urls = payload["urls"]
+        if not 1 <= len(urls) <= 5:
+            raise AppError("urls must contain 1-5 public URLs.")
+        for item in urls:
+            if not isinstance(item, str):
+                raise AppError("Each URL must be a string.")
+            _require_clean_text(item, "Each URL")
+            validate_url_target(item.strip())
 
 
 # --- Bounded JSON parser shared with every trust boundary ---

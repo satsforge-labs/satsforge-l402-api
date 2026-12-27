@@ -27,6 +27,7 @@ from app.receipts import (
     normalized_request_target,
 )
 from test_suite import (
+
     PUBLIC_BASE,
     FakeAuditor,
     FakeFetcher,
@@ -43,6 +44,12 @@ from test_suite import (
 )
 
 INVALID_BODY = {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _base_error(body: dict) -> dict:
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}
 A2A_HEADERS = {"User-Agent": "a2a-receipt-agent/1.0"}
 PAID_ENDPOINT = "/v1/extract-metadata"
 PAID_PAYLOAD = {"url": "https://example.com/article"}
@@ -126,7 +133,7 @@ def test_single_use_paid_call_emits_anchored_verifiable_receipt(tmp_path: Path) 
         assert verified.headers["cache-control"] == "no-store"
 
         mismatch = _verify(client, token, response_sha256="0" * 64)
-        assert mismatch.status_code == 400 and mismatch.json() == INVALID_BODY
+        assert mismatch.status_code == 400 and _base_error(mismatch.json()) == INVALID_BODY
 
     ledger_rows = db_rows(
         tmp_path, "SELECT receipt_id FROM ledger_events WHERE receipt_id = ?", (payload["receipt_id"],)
@@ -151,7 +158,7 @@ def test_receipt_header_absent_on_free_tier_and_tampered_calls(tmp_path: Path) -
         free = client.post(
             PAID_ENDPOINT,
             json=PAID_PAYLOAD,
-            headers={"User-Agent": "Mozilla/5.0 SatsForgeReceiptTest/1.1.5"},
+            headers={"User-Agent": "Mozilla/5.0 SatFetchReceiptTest/1.1.5"},
         )
         assert free.status_code == 200, free.text
         assert RECEIPT_HEADER.lower() not in free.headers
@@ -210,7 +217,7 @@ def test_prepaid_call_and_topup_activation_emit_receipts(tmp_path: Path) -> None
 
         paid = client.post("/v1/dns-ssl-audit", json={"domain": "example.com"}, headers=auth_headers(topup))
         assert paid.status_code == 200, paid.text
-        assert paid.headers["x-l402-balance-remaining"] == "4985"
+        assert paid.headers["x-l402-balance-remaining"] == "5485"
         paid_token = paid.headers[RECEIPT_HEADER.lower()]
         paid_payload = _decode_payload(paid_token)
         assert paid_payload["endpoint"] == "/v1/dns-ssl-audit"
@@ -228,7 +235,7 @@ def test_prepaid_call_and_topup_activation_emit_receipts(tmp_path: Path) -> None
         again = client.post("/v1/topup", json={"amount_sats": 5000}, headers=auth_headers(topup))
         assert again.status_code == 200, again.text
         assert RECEIPT_HEADER.lower() not in again.headers
-        assert again.json()["balance_sats"] == 4985
+        assert again.json()["balance_sats"] == 5485
 
     assert len(db_rows(tmp_path, "SELECT receipt_id FROM receipts")) == 2
     anchored = db_rows(tmp_path, "SELECT receipt_id FROM ledger_events WHERE receipt_id IS NOT NULL")
@@ -307,17 +314,17 @@ def test_verify_receipt_rejects_tampering_unknown_and_malformed(tmp_path: Path) 
             ts=1_800_000_000,
         )
         unknown = _verify(client, forged)
-        assert unknown.status_code == 400 and unknown.json() == INVALID_BODY
+        assert unknown.status_code == 400 and _base_error(unknown.json()) == INVALID_BODY
 
         payload = _decode_payload(token)
         payload["sats_charged"] = 50
         tampered_head = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         tampered = _verify(client, f"{tampered_head}.{signature}")
-        assert tampered.status_code == 400 and tampered.json() == INVALID_BODY
+        assert tampered.status_code == 400 and _base_error(tampered.json()) == INVALID_BODY
 
         flipped = ("A" if signature[0] != "A" else "B") + signature[1:]
         bad_signature = _verify(client, f"{head}.{flipped}")
-        assert bad_signature.status_code == 400 and bad_signature.json() == INVALID_BODY
+        assert bad_signature.status_code == 400 and _base_error(bad_signature.json()) == INVALID_BODY
 
         for bad_token in (
             "not-a-token",
@@ -392,7 +399,7 @@ def test_receipt_key_rotation_and_kid_revocation(tmp_path: Path) -> None:
     revoked_app = make_app(revoked_settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(revoked_app) as client:
         revoked = _verify(client, old_token)
-        assert revoked.status_code == 400 and revoked.json() == INVALID_BODY
+        assert revoked.status_code == 400 and _base_error(revoked.json()) == INVALID_BODY
         assert _verify(client, new_token).status_code == 200
 
 

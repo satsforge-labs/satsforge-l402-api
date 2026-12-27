@@ -10,7 +10,7 @@ import math
 import uuid
 from datetime import datetime, timezone
 from .accounting import compute_accounting, goal_progress
-from .catalog import TOPUP_PATH
+from .catalog import TOPUP_PATH, topup_credited_sats
 from .errors import StateStoreError
 from .eur import sats_to_eur
 from .http_guards import normalize_network_ip
@@ -456,10 +456,11 @@ class PaymentsMixin:
                     if challenge is not None and str(challenge["provider"] or "").strip()
                     else provider
                 )
+                credited_sats = topup_credited_sats(int(amount_sats))
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
                     "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), int(amount_sats), actual_provider, now, now, stored_expiry),
+                    (payment_id, payment_hash, int(amount_sats), int(credited_sats), actual_provider, now, now, stored_expiry),
                 )
                 amount_eur = sats_to_eur(int(amount_sats), rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
@@ -502,7 +503,7 @@ class PaymentsMixin:
                 total = self._total_sats_in_tx(conn)
                 return PrepaidActivation(
                     activated_now=True,
-                    balance_sats=int(amount_sats),
+                    balance_sats=int(credited_sats),
                     total_sats=total,
                     total_eur=sats_to_eur(total, rate),
                     milestone_reached_now=False,

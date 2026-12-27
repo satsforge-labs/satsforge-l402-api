@@ -27,20 +27,20 @@ from .eur import SATS_PER_BTC
 DNS_SSL_AUDIT_PATH = "/v1/dns-ssl-audit"
 RENDER_EXTRACT_PATH = "/v1/render-extract"
 OG_CARD_PATH = "/og-card.svg"
-OG_IMAGE_ALT = "SatsForge L402 Web Tools API social preview card"
+OG_IMAGE_ALT = "SatFetch L402 Web Tools API social preview card"
 
 SEO_CSS = """
 .breadcrumb { margin: 0 0 14px; font-size: .84rem; color: #475569; }
 .breadcrumb ol { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; }
 .breadcrumb li + li::before { content: "/"; margin-right: 8px; color: #94A3B8; }
-.breadcrumb a { color: #0369A1; font-weight: 600; }
+.breadcrumb a { color: #1D4ED8; font-weight: 600; }
 .faq-list { display: grid; gap: 10px; margin-top: 12px; }
-.faq-item { border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; background: #F8FAFC; }
+.faq-item { border: 1px solid #CBD5E1; border-radius: 12px; padding: 12px 14px; background: #F1F5F9; }
 .faq-item h3 { margin: 0 0 6px; font-size: 1rem; color: #0F172A; }
 .faq-item p { margin: 0; color: #334155; }
 .tool-example { white-space: pre-wrap; word-break: break-word; }
 .related-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-top: 12px; }
-.related-card { border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; background: #F8FAFC; }
+.related-card { border: 1px solid #CBD5E1; border-radius: 12px; padding: 12px 14px; background: #F1F5F9; }
 .related-card h3 a { color: #0F172A; }
 """
 
@@ -58,7 +58,7 @@ CHANGELOG_LASTMOD = "2026-12-26T00:00:00Z"
 
 SEO_ROUTES: dict[str, SeoMeta] = {
     "/": SeoMeta(
-        title="SatsForge L402 Web Tools API for AI Agents & Humans",
+        title="SatFetch L402 Web Tools API for AI Agents & Humans",
         description=(
             "Pay-per-call web tools for AI agents and humans: JS scraping, DNS/SSL audit, "
             "PDF to Markdown, screenshots, webhooks and escrow. Pay with Lightning L402."
@@ -70,7 +70,7 @@ SEO_ROUTES: dict[str, SeoMeta] = {
     "/app": SeoMeta(
         title="1-Click L402 Web App: Pay per Call via Bitcoin Lightning",
         description=(
-            "Use the 1-click SatsForge Web App: security report, reader, search, PDF to "
+            "Use the 1-click SatFetch Web App: security report, reader, search, PDF to "
             "Markdown, screenshot and webhook box. No account; pay per call via L402 Lightning."
         ),
         label="1-Click Web App",
@@ -80,7 +80,7 @@ SEO_ROUTES: dict[str, SeoMeta] = {
     "/playground": SeoMeta(
         title="Live L402 API Playground: Test Lightning Web Tools",
         description=(
-            "Test the live SatsForge L402 API in your browser. Run metadata and DNS/SSL calls, "
+            "Test the live SatFetch L402 API in your browser. Run metadata and DNS/SSL calls, "
             "get a Lightning invoice on HTTP 402 and see JSON. No account or key needed."
         ),
         label="API Playground",
@@ -108,19 +108,19 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         priority="0.9",
     ),
     "/about": SeoMeta(
-        title="About SatsForge Labs: The Zero-KYC L402 Web Tools API",
+        title="About SatFetch Labs: The Zero-KYC L402 Web Tools API",
         description=(
-            "Learn about SatsForge Labs: accountless L402 web tools API for AI agents and "
+            "Learn about SatFetch Labs: accountless L402 web tools API for AI agents and "
             "humans, the 10% Community Marketplace fee and public revenue counters for Level 1."
         ),
-        label="About SatsForge Labs",
+        label="About SatFetch Labs",
         changefreq="monthly",
         priority="0.6",
     ),
     "/economics": SeoMeta(
         title="L402 API Economics: 10% Marketplace Fee & Transparent Costs",
         description=(
-            "Transparent SatsForge economics: fixed sat prices, fair billing, hosting costs, "
+            "Transparent SatFetch economics: fixed sat prices, fair billing, hosting costs, "
             "realized revenue and how the 10% Marketplace fee funds the Level 1 goal."
         ),
         label="Economics",
@@ -128,9 +128,9 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         priority="0.6",
     ),
     "/terms": SeoMeta(
-        title="Terms of Service: SatsForge L402 Web Tools API for Agents",
+        title="Terms of Service: SatFetch L402 Web Tools API for Agents",
         description=(
-            "Read SatsForge L402 Web Tools API terms: fair use, fair billing, prepaid credit, "
+            "Read SatFetch L402 Web Tools API terms: fair use, fair billing, prepaid credit, "
             "Community Marketplace rules, liability limits and no-account access rules."
         ),
         label="Terms of Service",
@@ -150,7 +150,7 @@ SEO_ROUTES: dict[str, SeoMeta] = {
     "/legal": SeoMeta(
         title="Fair Billing & Refund Policy: Pay Only on Success for L402",
         description=(
-            "SatsForge fair billing policy: only HTTP 2xx paid calls settle; failed calls cost "
+            "SatFetch fair billing policy: only HTTP 2xx paid calls settle; failed calls cost "
             "0 sats. Refund rules for L402 payments, prepaid credit and maker payouts."
         ),
         label="Fair Billing & Refund Policy",
@@ -158,9 +158,9 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         priority="0.4",
     ),
     "/contact": SeoMeta(
-        title="Contact SatsForge Labs: Support & Security Reports",
+        title="Contact SatFetch Labs: Support & Security Disclosures",
         description=(
-            "Contact SatsForge Labs for API support, bug reports, security disclosures and "
+            "Contact SatFetch Labs for API support, bug reports, security disclosures and "
             "Community Marketplace questions. Email, GitHub issues and security.txt links."
         ),
         label="Contact",
@@ -420,7 +420,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             (
                 "Can I convert a local PDF?",
                 "The API fetches public HTTP or HTTPS URLs only. Upload the PDF to your own "
-                "public storage first, then send that URL. No file is uploaded to SatsForge.",
+                "public storage first, then send that URL. No file is uploaded to SatFetch.",
             ),
             (
                 "What are the PDF limits?",
@@ -470,7 +470,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
             (
                 "No account and no tracking pixels",
-                "SatsForge serves no ads, external fonts or analytics. The capture only visits "
+                "SatFetch serves no ads, external fonts or analytics. The capture only visits "
                 "the public URL you submit, and the result comes with a SHA-256 hash.",
             ),
         ],
@@ -627,7 +627,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "faq": [
             (
                 "What does zero-knowledge mean for the vault?",
-                "Encryption happens on the client. SatsForge only stores ciphertext, a note id, "
+                "Encryption happens on the client. SatFetch only stores ciphertext, a note id, "
                 "sizes and hashes, so the service cannot read your agent memory.",
             ),
             (
@@ -673,7 +673,7 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         (
             "Do I need an account, API key or credit card?",
-            "No. SatsForge has zero-KYC access: no account, no API key, no credit card and no "
+            "No. SatFetch has zero-KYC access: no account, no API key, no credit card and no "
             "subscription. Pay per successful call with Lightning or prepaid sats.",
         ),
         (
@@ -706,8 +706,8 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         (
             "What is the Community Marketplace tab?",
-            "It lists third-party JSON tools behind the SatsForge L402 paywall. Makers receive "
-            "90% of each paid call; SatsForge keeps a 10% platform fee with a 5-sat minimum.",
+            "It lists third-party JSON tools behind the SatFetch L402 paywall. Makers receive "
+            "90% of each paid call; SatFetch keeps a 10% platform fee with a 5-sat minimum.",
         ),
         (
             "How do I top up prepaid sats?",
@@ -741,7 +741,7 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         (
             "How does Community Marketplace pricing work?",
-            "Makers set a price between 10 and 2,000 sats per call. SatsForge keeps 10% (minimum "
+            "Makers set a price between 10 and 2,000 sats per call. SatFetch keeps 10% (minimum "
             "5 sats) and credits the remaining 90% to the maker's withdrawable balance.",
         ),
     ),
@@ -813,7 +813,7 @@ def breadcrumb_items(path: str) -> list[tuple[str, str | None]]:
         meta = SEO_ROUTES.get(path)
         return [("Home", "/"), (meta.label if meta else "Tool", None)]
     meta = SEO_ROUTES.get(path)
-    return [("Home", "/"), (meta.label if meta else "SatsForge", None)]
+    return [("Home", "/"), (meta.label if meta else "SatFetch", None)]
 
 
 def breadcrumb_html(settings: Settings, path: str) -> str:
@@ -854,7 +854,7 @@ def seo_meta_html(
         f'<meta property="og:description" content="{_esc(page_description)}">',
         f'<meta property="og:type" content="{_esc(og_type)}">',
         f'<meta property="og:url" content="{_esc(canonical)}">',
-        '<meta property="og:site_name" content="SatsForge Labs">',
+        '<meta property="og:site_name" content="SatFetch Labs">',
         '<meta property="og:locale" content="en_US">',
         f'<meta property="og:image" content="{_esc(image)}">',
         '<meta property="og:image:type" content="image/svg+xml">',
@@ -889,11 +889,11 @@ def organization_ld(settings: Settings) -> dict[str, Any]:
         "@context": "https://schema.org",
         "@type": "Organization",
         "@id": f"{base}/#organization",
-        "name": "SatsForge Labs",
+        "name": "SatFetch Labs",
         "url": f"{base}/",
         "email": CONTACT_EMAIL,
         "description": (
-            "SatsForge Labs builds the SatsForge L402 Web Tools API: accountless pay-per-call "
+            "SatFetch Labs builds the SatFetch L402 Web Tools API: accountless pay-per-call "
             "web tools for AI agents and humans with Bitcoin Lightning micropayments."
         ),
         "sameAs": [REPOSITORY_URL],
@@ -913,7 +913,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.1.9")
+    api_version = getattr(settings, "api_version", "1.2.0")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -921,10 +921,10 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
         "@context": "https://schema.org",
         "@type": "WebAPI",
         "@id": f"{canonical}#webapi",
-        "name": "SatsForge L402 Web Tools API",
+        "name": "SatFetch L402 Web Tools API",
         "version": api_version,
         "softwareVersion": api_version,
-        "alternateName": "SatsForge L402 API",
+        "alternateName": "SatFetch L402 API",
         "url": canonical,
         "documentation": f"{base}/llms.txt",
         "termsOfService": f"{base}/terms",
@@ -967,7 +967,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.1.9")
+    api_version = getattr(settings, "api_version", "1.2.0")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {
@@ -1017,7 +1017,7 @@ def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
                 "name": "Community Marketplace call (USD)",
                 "price": f"{(10 / SATS_PER_BTC) * usd_rate:.4f}",
                 "priceCurrency": "USD",
-                "description": "Third-party marketplace tools start at 10 sats per call; SatsForge keeps 10% (min 5 sats).",
+                "description": "Third-party marketplace tools start at 10 sats per call; SatFetch keeps 10% (min 5 sats).",
                 "url": f"{base}/app#marketplace",
             },
             {
@@ -1025,7 +1025,7 @@ def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
                 "name": "Community Marketplace call (BTC)",
                 "price": f"{10 / SATS_PER_BTC:.8f}",
                 "priceCurrency": "BTC",
-                "description": "Third-party marketplace tools start at 10 sats per call; SatsForge keeps 10% (min 5 sats).",
+                "description": "Third-party marketplace tools start at 10 sats per call; SatFetch keeps 10% (min 5 sats).",
                 "url": f"{base}/app#marketplace",
             },
         ]
@@ -1034,7 +1034,7 @@ def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "@id": f"{canonical}#software",
-        "name": "SatsForge L402 Web Tools API",
+        "name": "SatFetch L402 Web Tools API",
         "version": api_version,
         "softwareVersion": api_version,
         "applicationCategory": "DeveloperApplication",

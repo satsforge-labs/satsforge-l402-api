@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 
 from .errors import ContentExtractionError, UpstreamTooLargeError
 from .extractor import is_hidden_element, sanitize_extracted_text
+from .prompt_guard import detect_prompt_injection
 from .html_utils import extract_title, make_soup
 
 MAX_PARSE_HTML_BYTES = 1_500_000
@@ -309,6 +310,7 @@ def extract_clean_markdown(html: str, url: str) -> dict[str, object]:
         markdown = _fallback_markdown(soup)
     if not markdown:
         raise ContentExtractionError("No readable content could be extracted from the page.")
+    findings = detect_prompt_injection(f"{title or ''}\n{markdown}")
     markdown = sanitize_extracted_text(markdown)
     markdown = _truncate_markdown(markdown)
     if not markdown.strip():
@@ -319,4 +321,5 @@ def extract_clean_markdown(html: str, url: str) -> dict[str, object]:
         "title": clean_title,
         "markdown": markdown,
         "word_count": count_words(markdown),
+        "prompt_injection_findings": findings,
     }

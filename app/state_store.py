@@ -28,6 +28,7 @@ from .state_store_marketplace import MarketplaceMixin
 from .state_store_payments import PaymentsMixin
 from .state_store_reports import ReportsMixin
 from .state_store_v119 import V119Mixin
+from .state_store_v12 import V12Mixin
 
 
 class StateStore(
@@ -37,6 +38,7 @@ class StateStore(
     IntegrityMixin,
     ReportsMixin,
     V119Mixin,
+    V12Mixin,
     MarketplaceMixin,
 ):
     """Durable SQLite state for tokens, prepaid balances, free tier and revenue."""

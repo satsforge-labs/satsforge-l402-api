@@ -1,4 +1,4 @@
-"""Regression tests for v1.1.9 security hardening (Fase 5A/5B)."""
+"""Regression tests for v1.2.0 security hardening (Fase 5A/5B)."""
 
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a live or local SatsForge L402 deployment after release 1.1.9.
+"""Verify a live or local SatFetch L402 deployment after release 1.2.0.
 
 Usage:
     python scripts/verify_live.py --base-url https://satsforge.tail55ceab.ts.net
@@ -19,14 +19,14 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-EXPECTED_VERSION = "1.1.9"
+EXPECTED_VERSION = "1.2.0"
 WEAPON_ORDER = (
     "/v1/render-extract",
     "/v1/dns-ssl-audit",
-    "/v1/pdf-to-markdown",
-    "/v1/site-report",
-    "/v1/screenshot-pdf",
-    "/v1/webhook-box",
+    "/v1/pipeline",
+    "/v1/watch",
+    "/v1/batch-markdown",
+    "/v1/report/share",
 )
 NEW_PATHS = (
     "/v1/pdf-to-markdown",
@@ -56,7 +56,7 @@ class Client:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.opener = urllib.request.build_opener()
-        self.opener.addheaders = [("User-Agent", "SatsForge-VerifyLive/1.1.9")]
+        self.opener.addheaders = [("User-Agent", "SatFetch-VerifyLive/1.2.0")]
 
     def request(
         self, path: str, *, method: str = "GET", accept: str = "application/json"
@@ -175,8 +175,10 @@ def check_pages(client: Client) -> None:
     if app_status != 200:
         raise CheckFailure(f"GET /app returned HTTP {app_status}")
     page = app_body.decode("utf-8", errors="replace")
-    if page.lower().count("<script") != 1:
-        raise CheckFailure("/app must contain exactly one script tag")
+    script_tags = re.findall(r"<script\b([^>]*)>", page, re.IGNORECASE)
+    executable_scripts = [attrs for attrs in script_tags if "application/ld+json" not in attrs.lower()]
+    if len(executable_scripts) != 1:
+        raise CheckFailure("/app must contain exactly one executable script tag plus its JSON-LD blocks")
     csp = app_headers.get("content-security-policy", "")
     if "default-src 'none'" not in csp or "script-src 'sha256-" not in csp:
         raise CheckFailure("/app CSP must have default-src 'none' and a sha256 script-src")
@@ -244,7 +246,7 @@ def check_honeypot(client: Client) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify a live SatsForge L402 deployment.")
+    parser = argparse.ArgumentParser(description="Verify a live SatFetch L402 deployment.")
     parser.add_argument("--base-url", default="https://satsforge.tail55ceab.ts.net", help="Public base URL.")
     parser.add_argument("--timeout", type=float, default=20.0, help="Per-request timeout in seconds.")
     parser.add_argument("--skip-honeypot", action="store_true", help="Skip the honeypot probe.")

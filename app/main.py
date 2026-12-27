@@ -19,8 +19,10 @@ import uuid
 import warnings
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
@@ -39,8 +41,26 @@ from .a2a import (
 from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import (
     AGENT_REPUTATION_PATH,
+    BATCH_MARKDOWN_MAX_URLS,
+    BATCH_MARKDOWN_PATH,
+    BOUNTY_CLAIM_PATH,
+    BRAND_NAME,
+    BRAND_TAGLINE,
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
+    MCP_REMOTE_PATH,
+    PIPELINE_PATH,
+    PIPELINE_PRICES,
+    PUBLIC_STATS_PATH,
+    REPORT_SHARE_PATH,
+    REPORT_SHARE_PRICE_SATS,
+    REPORT_TTL_SECONDS,
+    TRY_PREFIX,
+    URL_SAFETY_PATH,
+    WATCH_DURATIONS,
+    WATCH_PATH,
+    WATCH_PRICES,
+    WATCH_TLS_EXPIRY_WARN_DAYS,
     ESCROW_CREATE_PATH,
     ESCROW_SUBMIT_PATH,
     ESCROW_VERIFY_PATH,
@@ -151,10 +171,13 @@ from .marketplace import (
 )
 from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
+from .prompt_guard import injection_summary
 from .provenance import sha256_bytes, sha256_text, utc_now_iso
 from .reputation import (
     build_attestation,
+    compute_pioneer_trust_score,
     compute_trust_score,
+    decode_nostr_npub,
     verify_challenge_signature,
     verify_nip98_event,
     verify_vault_signature,
@@ -184,8 +207,25 @@ from .http_guards import (
     SqliteRateLimiter,
     get_client_ip,
     normalize_network_ip,
+    ApiCorsMiddleware,
 )
+from .agent_errors import AgentErrorFieldsMiddleware
 from .app_page import build_app_page
+from .developer_assets import (
+    build_claude_desktop_json,
+    build_cursor_json,
+    build_install_sh,
+    build_skill_md,
+)
+from .report_page import build_report_page, report_page_csp
+from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
+from .v12_service import (
+    perform_watch_check,
+    run_batch_markdown,
+    run_pipeline,
+    run_url_safety,
+)
+from .x402 import build_x402_accepts, usdc_micro_for_sats, x402_enabled
 from .page_security import (
     app_page_csp,
     document_page_csp,
@@ -233,6 +273,8 @@ VERIFY_RECEIPT_RATE_WINDOW_SECONDS = 60.0
 from .middleware import L402Middleware
 from .models import (
     AgentReputationRequest,
+    BatchMarkdownRequest,
+    BountyClaimRequest,
     CleanMarkdownResponse,
     DnsSslReport,
     DomainRequest,
@@ -244,7 +286,9 @@ from .models import (
     FixLookupRequest,
     MarketplaceEarningsRequest,
     MarketplaceRegisterRequest,
+    EmptyRequest,
     PageMetadata,
+    PipelineRequest,
     RenderExtractRequest,
     RenderExtractResponse,
     ScreenshotPdfRequest,
@@ -252,6 +296,8 @@ from .models import (
     TopupRequest,
     TopupResponse,
     UrlRequest,
+    UrlSafetyRequest,
+    WatchRequest,
     VaultAccessRequest,
     VaultPutRequest,
     WebSearchRequest,
@@ -265,7 +311,7 @@ from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
 from .search_service import WebSearchService
 from .state_store import StateStore, StateStoreError
-from .security import SafeFetcher, SafeResolver
+from .security import SafeFetcher, SafeResolver, parse_and_validate_url
 from .topup_status import (
     TopupStatusRateLimitedError,
     TopupStatusService,
@@ -641,11 +687,73 @@ def create_app(
         else:
             logger.info("Nostr DVM worker is disabled (dry-run only): set NOSTR_DVM_NSEC to enable.")
 
+        async def _notify_watch_change(watch: dict[str, Any], result: dict[str, Any]) -> None:
+            notify = str(watch.get("notify") or "none")
+            payload = {
+                "event": "satfetch_watch_changed",
+                "watch_id": watch.get("watch_id"),
+                "url": watch.get("url"),
+                "reasons": result.get("reasons") or [],
+                "http_status": result.get("http_status"),
+                "content_sha256": result.get("content_sha256"),
+                "tls_days_remaining": result.get("tls_days_remaining"),
+                "checked_at": result.get("checked_at"),
+            }
+            if notify == "webhook" and watch.get("webhook_url"):
+                try:
+                    await fetcher.request_json(
+                        "POST",
+                        str(watch["webhook_url"]),
+                        headers={"Content-Type": "application/json"},
+                        payload=payload,
+                    )
+                except Exception as exc:
+                    logger.warning("Watch webhook notification failed for %s: %s", watch.get("watch_id"), type(exc).__name__)
+            elif notify == "nostr_dm":
+                logger.info(
+                    "Watch %s change queued for Nostr DM %s",
+                    watch.get("watch_id"),
+                    str(watch.get("nostr_npub") or "")[:16],
+                )
+
+        async def _watch_loop() -> None:
+            sleep_seconds = min(300.0, max(30.0, float(settings.watch_interval_seconds)))
+            while True:
+                await asyncio.sleep(sleep_seconds)
+                if not lease_state["active"]:
+                    continue
+                try:
+                    await asyncio.to_thread(store.expire_watches)
+                    due = await asyncio.to_thread(store.due_watches, limit=20)
+                    for watch in due:
+                        result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
+                        updated = await asyncio.to_thread(
+                            store.record_watch_check,
+                            watch_id=str(watch["watch_id"]),
+                            checked_at=float(result["checked_at"]),
+                            next_check_at=float(result["checked_at"]) + float(settings.watch_interval_seconds),
+                            http_status=result.get("http_status"),
+                            content_sha256=result.get("content_sha256"),
+                            tls_days_remaining=result.get("tls_days_remaining"),
+                            changed=bool(result.get("changed")),
+                            error=str(result.get("error") or ""),
+                            expected_content_sha256=watch.get("last_content_sha256"),
+                            expected_http_status=watch.get("last_status"),
+                            expected_tls_days=watch.get("last_tls_days"),
+                        )
+                        if result.get("changed") and updated.get("updated"):
+                            await _notify_watch_change(watch, result)
+                except StateStoreError as exc:
+                    logger.warning("Watchdog cycle failed: %s", exc)
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Watchdog cycle error: %s", type(exc).__name__)
+
         background_tasks = [
             asyncio.create_task(_leader_heartbeat()),
             asyncio.create_task(_integrity_loop()),
             asyncio.create_task(_maintenance_loop()),
             asyncio.create_task(_backup_loop()),
+            asyncio.create_task(_watch_loop()),
         ]
         try:
             yield
@@ -976,6 +1084,7 @@ def create_app(
         payload = {
             "status": "ok" if healthy else "error",
             "service": settings.app_name,
+            "brand_name": BRAND_NAME,
             "version": settings.api_version,
             "demo_mode": settings.demo_mode,
             "manifest_sha256": manifest_sha256(),
@@ -1293,9 +1402,9 @@ def create_app(
     @app.get(
         "/tools/{slug}",
         tags=["discovery"],
-        summary="Static L402 SEO landing page for a main SatsForge web tool",
+        summary="Static L402 SEO landing page for a main SatFetch web tool",
         description=(
-            "Indexable HTML landing page for one SatsForge L402 web tool for humans and "
+            "Indexable HTML landing page for one SatFetch L402 web tool for humans and "
             "autonomous agents, with examples, FAQ and a 1-click link to /app."
         ),
     )
@@ -1449,10 +1558,10 @@ def create_app(
         base_url = str(settings.public_base_url).rstrip("/")
         return JSONResponse(
             content={
-                "name": "SatsForge Community Marketplace",
+                "name": "SatFetch Community Marketplace",
                 "description": (
                     "Account-less L402 paywall-as-a-service: call third-party JSON tools with L402 or "
-                    "prepaid credit. SatsForge keeps a 10% platform fee (minimum 5 sats) per call."
+                    "prepaid credit. SatFetch keeps a 10% platform fee (minimum 5 sats) per call."
                 ),
                 "overview": marketplace_overview(),
                 "totals": totals,
@@ -1469,7 +1578,7 @@ def create_app(
         tags=["paid"],
         summary="Register a public HTTPS tool in the Community Marketplace (25 sats anti-spam fee)",
         description=(
-            "Paid with L402 or prepaid credit. Registers an external JSON tool behind the SatsForge "
+            "Paid with L402 or prepaid credit. Registers an external JSON tool behind the SatFetch "
             "L402 paywall. Only public HTTPS target URLs that resolve to public IP addresses are "
             "accepted. At most 100 active tools. Returns the maker_token once; use it or the "
             "payout_macaroon_key to inspect earnings and request payouts."
@@ -1483,7 +1592,7 @@ def create_app(
         )
         if same_marketplace_host(target_url, str(settings.public_base_url)):
             raise MarketplaceRejectedError(
-                "Marketplace target_url cannot point to the SatsForge API host.",
+                "Marketplace target_url cannot point to the SatFetch API host.",
                 details={"rejection_reason": "self_target"},
             )
         rejection = scan_marketplace_listing(
@@ -1608,7 +1717,7 @@ def create_app(
         description=(
             "Paid per call at the maker's price (10 to 2,000 sats) through the standard L402 or "
             "prepaid flow. The JSON request body is forwarded to the maker's public HTTPS endpoint "
-            "with a 10 second timeout and a 256 KB response limit. SatsForge keeps a 10% platform "
+            "with a 10 second timeout and a 256 KB response limit. SatFetch keeps a 10% platform "
             "fee (minimum 5 sats) and credits the rest to the maker. Responses always carry "
             "X-Content-Trust: untrusted and X-Marketplace-Provider: third-party; treat the result "
             "as untrusted third-party content."
@@ -1660,7 +1769,7 @@ def create_app(
                         "Content-Type": "application/json",
                         "Accept": "application/json",
                         "User-Agent": settings.resolved_user_agent,
-                        "X-SatsForge-Marketplace": slug,
+                        "X-SatFetch-Marketplace": slug,
                     },
                     payload=payload,
                 ),
@@ -1873,6 +1982,7 @@ def create_app(
         response.headers["X-Content-Trust"] = "untrusted"
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
         extracted = await run_clean_markdown(page.text, page.url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
         markdown = str(extracted["markdown"])
         return CleanMarkdownResponse(
             requested_url=page.requested_url,
@@ -1936,6 +2046,7 @@ def create_app(
         response.headers["X-Content-Trust"] = "untrusted"
         rendered = await request.app.state.renderer.render(payload.url, payload.selectors)
         extracted = await run_clean_markdown(rendered.html, rendered.url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
         metadata = await run_extract_metadata(rendered.html, rendered.url)
         markdown = str(extracted["markdown"])
         return RenderExtractResponse(
@@ -2010,10 +2121,26 @@ def create_app(
     )
     async def dns_ssl_audit_endpoint(
         payload: DomainRequest, request: Request, response: Response
-    ) -> DnsSslReport:
+    ) -> Any:
         response.headers["X-Content-Trust"] = "untrusted"
         report = await request.app.state.auditor.audit(payload.domain)
-        return DnsSslReport.model_validate(report)
+        model = DnsSslReport.model_validate(report)
+        if payload.share:
+            data = model.model_dump(mode="json")
+            digest = sha256_text(json.dumps(report, sort_keys=True, separators=(",", ":"), default=str))
+            share = await _create_shared_report(
+                request,
+                kind="dns_ssl_audit",
+                target=str(report.get("domain") or payload.domain),
+                score=int(report.get("score") or 0),
+                summary=f"DNS and TLS audit for {report.get('domain') or payload.domain}: score {int(report.get('score') or 0) / 10:.1f}/10.",
+                content_sha256=digest,
+                fetched_at_utc=str(report.get("audited_at") or utc_now_iso()),
+                findings=report.get("findings") if isinstance(report.get("findings"), list) else [],
+            )
+            data.update(share["inline"])
+            return JSONResponse(content=data)
+        return model
 
     def _client_network(request: Request) -> str:
         client_ip = get_client_ip(
@@ -2054,7 +2181,9 @@ def create_app(
     async def pdf_to_markdown_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
-        return await convert_pdf_to_markdown(request.app.state.fetcher, payload.url)
+        result = await convert_pdf_to_markdown(request.app.state.fetcher, payload.url)
+        response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        return result
 
     site_report_spec = ENDPOINTS_BY_PATH[SITE_REPORT_PATH]
 
@@ -2069,7 +2198,25 @@ def create_app(
     async def site_report_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
-        return await build_site_report(request.app.state.fetcher, request.app.state.auditor, payload.url)
+        report = await build_site_report(request.app.state.fetcher, request.app.state.auditor, payload.url)
+        if payload.share:
+            findings: list[Any] = []
+            dns_ssl = report.get("dns_ssl")
+            if isinstance(dns_ssl, dict) and isinstance(dns_ssl.get("findings"), list):
+                findings = dns_ssl["findings"]
+            share = await _create_shared_report(
+                request,
+                kind="site_report",
+                target=str(report.get("source_url") or payload.url),
+                score=int(report.get("score") or 0),
+                summary=str(report.get("summary") or ""),
+                content_sha256=str(report.get("content_sha256") or ""),
+                fetched_at_utc=str(report.get("fetched_at_utc") or utc_now_iso()),
+                findings=findings,
+                security_headers=report.get("security_headers") if isinstance(report.get("security_headers"), dict) else None,
+            )
+            report.update(share["inline"])
+        return report
 
     screenshot_spec = ENDPOINTS_BY_PATH[SCREENSHOT_PDF_PATH]
 
@@ -2223,7 +2370,7 @@ def create_app(
     @app.post(
         FIX_CONTRIBUTE_PATH,
         tags=["paid"],
-        summary="Contribute a fix to the SatsForge Agent Fix Registry (free) for autonomous agent tools",
+        summary="Contribute a fix to the SatFetch Agent Fix Registry (free) for autonomous agent tools",
         description="Free L402-ecosystem contribution route for autonomous agent tools. New fixes enter pending moderation, are scanned for forbidden patterns and earn a one-time fix_voucher.",
     )
     async def fix_contribute_endpoint(payload: FixContributeRequest, request: Request) -> JSONResponse:
@@ -2296,10 +2443,12 @@ def create_app(
         elif payload.signature is not None:
             proof_reason = "challenge_required"
         snapshot = await asyncio.to_thread(store.agent_reputation_get, payload.pubkey)
-        trust_score, tier, multiplier = compute_trust_score(
+        pioneer = bool(snapshot.get("pioneer"))
+        trust_score, tier, multiplier = compute_pioneer_trust_score(
             proven=proven,
             paid_calls=snapshot["paid_calls"],
             accepted_fixes=snapshot["accepted_fixes"],
+            pioneer=pioneer,
         )
         issued_at = int(time.time())
         attestation_secret = settings_local.l402_secret_key.get_secret_value() or settings_local.resolved_integrity_secret
@@ -2338,6 +2487,8 @@ def create_app(
             "tier": tier,
             "paid_calls": snapshot["paid_calls"],
             "accepted_fixes": snapshot["accepted_fixes"],
+            "pioneer": pioneer,
+            "pioneer_badge": "100/100 Verified Pioneer" if pioneer else None,
             "self_query": bool(proven),
             "rate_limit": {
                 "tier": tier,
@@ -2571,6 +2722,806 @@ def create_app(
         # Every POST /v1/topup request is answered by L402Middleware before it reaches this
         # route. The route exists so the endpoint and its models appear in the OpenAPI schema.
         raise HTTPException(status_code=500, detail="Top-up requests are handled by the payment layer.")
+
+    # ------------------------------------------------------------------
+    # SatFetch v1.2.0 routes: pipelines, watchdogs, batch, proof reports,
+    # instant tools, URL safety, bounty, developer assets and remote MCP
+    # ------------------------------------------------------------------
+
+    async def _create_shared_report(
+        request: Request,
+        *,
+        kind: str,
+        target: str,
+        score: int,
+        summary: str,
+        content_sha256: str,
+        fetched_at_utc: str,
+        findings: list[Any] | None = None,
+        security_headers: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now_epoch = time.time()
+        expires_dt = datetime.fromtimestamp(now_epoch + REPORT_TTL_SECONDS, tz=timezone.utc)
+        expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        report_id = "rpt_" + secrets.token_hex(8)
+        report_url = f"{settings.public_base_url}/report/{report_id}"
+        score_int = max(0, min(100, int(score or 0)))
+        report_payload: dict[str, Any] = {
+            "report_id": report_id,
+            "kind": kind,
+            "target": target,
+            "score": score_int,
+            "score_out_of_10": round(score_int / 10.0, 1),
+            "summary": summary,
+            "content_sha256": content_sha256,
+            "fetched_at_utc": fetched_at_utc,
+            "findings": findings or [],
+            "security_headers": security_headers or {},
+            "report_url": report_url,
+            "created_at": datetime.fromtimestamp(now_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expires_at": expires_at,
+            "verified_by": f"{BRAND_NAME} L402",
+        }
+        stored = await asyncio.to_thread(request.app.state.store.store_public_report, report_payload)
+        if not stored:
+            raise AppError(
+                "The public report store is full (2,000 active reports). Try again after older reports expire.",
+                details={"error": "report_storage_limit_reached"},
+            )
+        inline = {
+            "report_id": report_id,
+            "report_url": report_url,
+            "expires_at": expires_at,
+            "verified_badge": f"Verified by {BRAND_NAME} L402 — Score {score_int / 10.0:.1f}/10",
+            "share": {"report_id": report_id, "report_url": report_url, "expires_at": expires_at},
+        }
+        return {"report_payload": report_payload, "inline": inline}
+
+    @app.post(
+        REPORT_SHARE_PATH,
+        tags=["paid"],
+        summary="Shareable public proof report (15 sats)",
+        description="Runs a site report and stores a public read-only proof report. Paid with L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def report_share_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        report = await build_site_report(request.app.state.fetcher, request.app.state.auditor, payload.url)
+        findings: list[Any] = []
+        dns_ssl = report.get("dns_ssl")
+        if isinstance(dns_ssl, dict) and isinstance(dns_ssl.get("findings"), list):
+            findings = dns_ssl["findings"]
+        created = await _create_shared_report(
+            request,
+            kind="site_report",
+            target=str(report.get("source_url") or payload.url.strip()),
+            score=int(report.get("score") or 0),
+            summary=str(report.get("summary") or ""),
+            content_sha256=str(report.get("content_sha256") or ""),
+            fetched_at_utc=str(report.get("fetched_at_utc") or utc_now_iso()),
+            findings=findings,
+            security_headers=report.get("security_headers") if isinstance(report.get("security_headers"), dict) else None,
+        )
+        inline = created["inline"]
+        return {
+            "report_id": inline["report_id"],
+            "report_url": inline["report_url"],
+            "expires_at": inline["expires_at"],
+            "verified_badge": inline["verified_badge"],
+            "kind": "site_report",
+            "target": report.get("source_url") or payload.url.strip(),
+            "score": int(report.get("score") or 0),
+            "score_out_of_10": round(int(report.get("score") or 0) / 10.0, 1),
+            "content_sha256": report.get("content_sha256"),
+            "fetched_at_utc": report.get("fetched_at_utc"),
+            "summary": report.get("summary"),
+            "share": inline["share"],
+        }
+
+    @app.get(
+        "/report/{report_id}",
+        tags=["discovery"],
+        summary="Public read-only proof report (valid 7 days)",
+        description="Public proof report created through L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def public_report_page(report_id: str) -> Response:
+        valid = bool(re.fullmatch(r"rpt_[0-9a-f]{16}", report_id))
+        report = await asyncio.to_thread(store.get_public_report, report_id) if valid else None
+        if report is None:
+            not_found = (
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                "<title>Report not found — SatFetch</title></head>"
+                "<body style=\"font-family:system-ui,sans-serif;background:#F1F5F9;color:#0F172A;padding:48px\">"
+                "<h1>Report not found or expired</h1>"
+                "<p>This proof report does not exist or was valid for 7 days and has expired.</p>"
+                "<p><a href=\"/app\">Scan your own website in 10 seconds (15 sats)</a></p></body></html>"
+            )
+            return Response(
+                content=not_found.encode("utf-8"),
+                status_code=404,
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+            )
+        page = build_report_page(report)
+        body = page.encode("utf-8")
+        return Response(
+            content=body,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=60",
+                "Content-Security-Policy": report_page_csp(page),
+            },
+        )
+
+    @app.post(
+        PIPELINE_PATH,
+        tags=["paid"],
+        summary="SatFetch 1-Call Pipeline (75 or 110 sats)",
+        description="One-call workflows (domain_deep_dive and research_brief) paid with L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def pipeline_endpoint(payload: PipelineRequest, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        state = request.app.state
+        result = await run_pipeline(
+            mode=payload.mode,
+            auditor=state.auditor,
+            fetcher=state.fetcher,
+            renderer=state.renderer,
+            search_service=state.search,
+            domain=payload.domain,
+            url=payload.url,
+            query=payload.query,
+            max_concurrency=settings.fetch_max_concurrency,
+        )
+        response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        return result
+
+    def _watch_iso(value: Any) -> str | None:
+        if not isinstance(value, (int, float)):
+            return None
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _watch_public(row: dict[str, Any]) -> dict[str, Any]:
+        checks = []
+        for item in row.get("recent_checks") or []:
+            if isinstance(item, dict):
+                checks.append(
+                    {
+                        "checked_at": _watch_iso(item.get("checked_at")),
+                        "http_status": item.get("http_status"),
+                        "content_sha256": item.get("content_sha256"),
+                        "tls_days_remaining": item.get("tls_days_remaining"),
+                        "changed": bool(item.get("changed")),
+                        "error": item.get("error") or None,
+                    }
+                )
+        return {
+            "watch_id": row.get("watch_id"),
+            "status": row.get("status"),
+            "active": bool(row.get("active")),
+            "url": row.get("url"),
+            "domain": row.get("domain"),
+            "duration_days": row.get("duration_days"),
+            "price_sats": row.get("price_sats"),
+            "notify": row.get("notify"),
+            "created_at": _watch_iso(row.get("created_at")),
+            "expires_at": _watch_iso(row.get("expires_at")),
+            "next_check_at": _watch_iso(row.get("next_check_at")),
+            "last_checked_at": _watch_iso(row.get("last_checked_at")),
+            "last_status": row.get("last_status"),
+            "last_content_sha256": row.get("last_content_sha256"),
+            "last_tls_days_remaining": row.get("last_tls_days"),
+            "last_change_at": _watch_iso(row.get("last_change_at")),
+            "last_error": row.get("last_error") or None,
+            "check_count": int(row.get("check_count") or 0),
+            "check_interval_hours": round(settings.watch_interval_seconds / 3600.0, 2),
+            "tls_expiry_warning_days": WATCH_TLS_EXPIRY_WARN_DAYS,
+            "recent_checks": checks,
+        }
+
+    @app.post(
+        WATCH_PATH,
+        tags=["paid"],
+        summary="Site & SSL watchdog (50 sats/7d or 150 sats/30d)",
+        description="Scheduled site and TLS watchdog paid with L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def watch_create_endpoint(payload: WatchRequest, request: Request, response: Response) -> Any:
+        response.headers["Cache-Control"] = "no-store"
+        read_token = secrets.token_urlsafe(24)
+        watch_id = "w_" + secrets.token_hex(8)
+        now_epoch = time.time()
+        duration_seconds = int(WATCH_DURATIONS[payload.duration])
+        expires_at = now_epoch + duration_seconds
+        target = parse_and_validate_url(payload.url)
+        scope_override = request.scope.get("l402_auth")
+        payment_rail = "prepaid_l402" if scope_override == "prepaid" else (
+            "single_l402" if scope_override == "single" else "x402_base_usdc" if request.headers.get("x-payment") or request.headers.get("payment-signature") else "free"
+        )
+        watch = {
+            "watch_id": watch_id,
+            "read_token_hash": hashlib.sha256(read_token.encode("utf-8")).hexdigest(),
+            "url": target.normalized,
+            "domain": (target.host or "").lower(),
+            "duration_days": 30 if payload.duration == "30d" else 7,
+            "price_sats": int(WATCH_PRICES[payload.duration]),
+            "notify": payload.notify,
+            "webhook_url": payload.webhook_url or "",
+            "nostr_npub": payload.nostr_npub or "",
+            "expires_at": expires_at,
+            "payment_rail": payment_rail,
+        }
+        try:
+            await asyncio.to_thread(store.create_watch, watch)
+        except StateStoreError as exc:
+            if "watch_limit_reached" in str(exc):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "watch_limit_reached",
+                        "message": "The global limit of 250 active watches is reached. Try again later.",
+                        "retryable": True,
+                    },
+                    headers={"Retry-After": "3600"},
+                )
+            raise
+        return {
+            "watch_id": watch_id,
+            "read_token": read_token,
+            "read_url": f"{settings.public_base_url}/v1/watch/{watch_id}?read_token={read_token}",
+            "status": "active",
+            "url": target.normalized,
+            "domain": watch["domain"],
+            "duration": payload.duration,
+            "duration_days": watch["duration_days"],
+            "price_sats": watch["price_sats"],
+            "notify": payload.notify,
+            "created_at": _watch_iso(now_epoch),
+            "expires_at": _watch_iso(expires_at),
+            "next_check_at": _watch_iso(now_epoch),
+            "check_interval_hours": 6,
+            "message": "Watch is active. Keep read_token private: it is the only credential to read this watch.",
+        }
+
+    @app.get(
+        "/v1/watch/{watch_id}",
+        tags=["discovery"],
+        summary="Read watchdog status and recent checks (free with read_token)",
+        description="Free status read for a watchdog created with L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def watch_get_endpoint(watch_id: str, request: Request, read_token: str = "") -> Any:
+        if not re.fullmatch(r"w_[0-9a-f]{16}", watch_id) or not read_token:
+            return JSONResponse(status_code=404, content={"error": "watch_not_found", "message": "Watch not found or read_token is invalid."})
+        row = await asyncio.to_thread(store.get_watch, watch_id, read_token)
+        if row is None:
+            return JSONResponse(status_code=404, content={"error": "watch_not_found", "message": "Watch not found or read_token is invalid."})
+        return _watch_public(row)
+
+    @app.post(
+        BATCH_MARKDOWN_PATH,
+        tags=["paid"],
+        summary="Multi-page Batch Markdown (40 sats, max 5 URLs)",
+        description="Clean markdown scraping for up to 5 URLs in parallel with L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def batch_markdown_endpoint(
+        payload: BatchMarkdownRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        result = await run_batch_markdown(
+            fetcher=request.app.state.fetcher,
+            urls=list(payload.urls),
+            max_concurrency=settings.fetch_max_concurrency,
+            max_urls=BATCH_MARKDOWN_MAX_URLS,
+        )
+        response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        return result
+
+    _TRY_TOOLS: dict[str, tuple[str, dict[str, Any]]] = {
+        "clean-markdown": ("/v1/clean-markdown", {"url": "https://example.com"}),
+        "extract-metadata": ("/v1/extract-metadata", {"url": "https://example.com"}),
+        "dns-ssl-audit": ("/v1/dns-ssl-audit", {"domain": "example.com"}),
+        "site-report": ("/v1/site-report", {"url": "https://example.com"}),
+        "render-extract": ("/v1/render-extract", {"url": "https://example.com"}),
+        "screenshot-pdf": ("/v1/screenshot-pdf", {"url": "https://example.com", "format": "png", "full_page": False}),
+        "web-search": ("/v1/web-search", {"query": "example domain"}),
+    }
+
+    async def _execute_try_tool(tool: str, request: Request) -> dict[str, Any]:
+        state = request.app.state
+        if tool == "clean-markdown":
+            page = await state.fetcher.fetch("https://example.com", require_html=True)
+            extracted = await run_clean_markdown(page.text, page.url)
+            return {
+                "requested_url": page.requested_url,
+                "url": page.url,
+                "title": extracted["title"] if isinstance(extracted["title"], str) else None,
+                "markdown": str(extracted["markdown"]),
+                "word_count": int(extracted["word_count"]),
+            }
+        if tool == "extract-metadata":
+            page = await state.fetcher.fetch("https://example.com", require_html=True)
+            extracted = await run_extract_metadata(page.text, page.url)
+            return {
+                "requested_url": page.requested_url,
+                "url": page.url,
+                "title": extracted["title"],
+                "language": extracted["language"],
+                "canonical_url": extracted["canonical_url"],
+                "open_graph": extracted["open_graph"],
+                "json_ld": extracted["json_ld"],
+                "external_links": extracted["external_links"],
+            }
+        if tool == "dns-ssl-audit":
+            return await state.auditor.audit("example.com")
+        if tool == "site-report":
+            return await build_site_report(state.fetcher, state.auditor, "https://example.com")
+        if tool == "render-extract":
+            rendered = await state.renderer.render("https://example.com", {})
+            extracted = await run_clean_markdown(rendered.html, rendered.url)
+            return {
+                "requested_url": rendered.requested_url,
+                "url": rendered.url,
+                "title": extracted["title"] if isinstance(extracted["title"], str) else None,
+                "markdown": str(extracted["markdown"]),
+                "word_count": int(extracted["word_count"]),
+                "render_time_ms": int(rendered.render_time_ms),
+            }
+        if tool == "screenshot-pdf":
+            shot = await state.renderer.screenshot("https://example.com", "png", False)
+            digest = sha256_bytes(shot.content)
+            return {
+                "source_url": "https://example.com",
+                "final_url": shot.url,
+                "fetched_at_utc": utc_now_iso(),
+                "content_sha256": digest,
+                "format": "png",
+                "size_bytes": len(shot.content),
+                "height_px": int(shot.height_px),
+                "render_time_ms": int(shot.render_time_ms),
+                "content_base64": base64.b64encode(shot.content).decode("ascii"),
+            }
+        if tool == "web-search":
+            hits, backend = await state.search.search_with_backend("example domain", 3, allow_paid_providers=True)
+            return {
+                "query": "example domain",
+                "backend": backend,
+                "results": [
+                    {"title": hit.title, "url": hit.url, "snippet": hit.snippet, "rank": hit.rank}
+                    for hit in hits
+                ],
+                "result_count": len(hits),
+            }
+        raise AppError("Unsupported tool for instant sample.")
+
+    @app.get(
+        TRY_PREFIX + "{tool}",
+        tags=["discovery"],
+        summary="Free zero-wallet instant tool sample (GET)",
+        description="Free cached sample output for SatFetch L402 autonomous agent tools.",
+    )
+    @app.post(
+        TRY_PREFIX + "{tool}",
+        tags=["discovery"],
+        summary="Free zero-wallet instant tool sample (POST)",
+        description="Free cached sample output for SatFetch L402 autonomous agent tools.",
+    )
+    async def try_tool_endpoint(tool: str, request: Request, response: Response) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        entry = _TRY_TOOLS.get(tool)
+        if entry is None:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "try_tool_not_found",
+                    "message": "No instant sample exists for this tool.",
+                    "available_tools": sorted(_TRY_TOOLS),
+                },
+            )
+        path, sample_input = entry
+        spec = ENDPOINTS_BY_PATH.get(path)
+        cached_payload: dict[str, Any] | None = None
+        try:
+            cached_payload = await asyncio.to_thread(store.get_try_cache, tool)
+        except StateStoreError:
+            cached_payload = None
+        cached = isinstance(cached_payload, dict) and isinstance(cached_payload.get("result"), dict)
+        if cached:
+            result = dict(cached_payload["result"])
+        else:
+            result = await _execute_try_tool(tool, request)
+            try:
+                await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
+            except StateStoreError:
+                pass
+        payload = dict(result)
+        payload.update(
+            {
+                "tool": tool,
+                "endpoint": path,
+                "sample": True,
+                "cached": bool(cached),
+                "free": True,
+                "price_if_paid_sats": int(spec.price_sats) if spec is not None else 0,
+                "input": sample_input,
+                "content_trust": "untrusted",
+                "note": "Fixed cached example.com sample; 0 sats and no free-tier quota used.",
+            }
+        )
+        return payload
+
+    def _pow_sign(challenge_seed: str) -> str:
+        key = hashlib.sha256(b"satfetch-url-safety-pow-v1:" + settings.l402_secret_key.get_secret_value().encode("utf-8")).digest()
+        return hmac.new(key, challenge_seed.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+
+    @app.get(
+        URL_SAFETY_PATH,
+        tags=["discovery"],
+        summary="Free URL safety pre-check: PoW challenge",
+        description="Free URL safety pre-check for autonomous agent tools; paid endpoints use L402 Lightning micropayments.",
+    )
+    async def url_safety_challenge_endpoint() -> dict[str, Any]:
+        issued_at = int(time.time())
+        seed = f"{issued_at}.{secrets.token_hex(8)}"
+        challenge = f"v1.{seed}.{_pow_sign(seed)}"
+        difficulty_hex = 4
+        return {
+            "pow_challenge": challenge,
+            "pow_algorithm": "sha256",
+            "pow_difficulty_hex_zeros": difficulty_hex,
+            "pow_input_format": "pow_challenge + ':' + pow_nonce",
+            "expires_in_seconds": 300,
+            "how_to_solve": (
+                "Find any string pow_nonce such that sha256('<pow_challenge>:<pow_nonce>') in hex "
+                f"starts with {'0' * difficulty_hex}. Then POST /v1/url-safety with url, "
+                "pow_challenge and pow_nonce."
+            ),
+            "post_example": {
+                "url": "https://example.com",
+                "pow_challenge": challenge,
+                "pow_nonce": "<solved nonce>",
+            },
+            "price_sats": 0,
+            "rate_limit": "30 requests per minute per network; each challenge is single-use",
+        }
+
+    @app.post(
+        URL_SAFETY_PATH,
+        tags=["discovery"],
+        summary="Free URL safety pre-check with PoW and rate limit",
+        description="Free URL safety pre-check for autonomous agent tools; paid endpoints use L402 Lightning micropayments.",
+    )
+    async def url_safety_check_endpoint(payload: UrlSafetyRequest, request: Request, response: Response) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        challenge = payload.pow_challenge
+        parts = challenge.split(".")
+        if len(parts) != 4 or parts[0] != "v1":
+            raise AppError("Invalid proof-of-work challenge. Request a fresh one from GET /v1/url-safety.", details={"error": "invalid_pow_challenge"})
+        try:
+            issued_at = int(parts[1])
+        except ValueError as exc:
+            raise AppError("Invalid proof-of-work challenge timestamp.", details={"error": "invalid_pow_challenge"}) from exc
+        seed = f"{parts[1]}.{parts[2]}"
+        if not hmac.compare_digest(parts[3], _pow_sign(seed)):
+            raise AppError("Invalid proof-of-work challenge signature.", details={"error": "invalid_pow_challenge"})
+        now_epoch = time.time()
+        if abs(now_epoch - issued_at) > 300:
+            raise AppError("The proof-of-work challenge expired. Request a fresh one from GET /v1/url-safety.", details={"error": "pow_challenge_expired"})
+        computed = hashlib.sha256(f"{challenge}:{payload.pow_nonce}".encode("utf-8")).hexdigest()
+        if not computed.startswith("0000"):
+            raise AppError("Proof-of-work nonce is invalid. sha256(challenge + ':' + nonce) must start with 0000.", details={"error": "invalid_pow_nonce"})
+        client_ip = get_client_ip(
+            request.scope, settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
+        )
+        network = normalize_network_ip(client_ip) or client_ip or "unknown"
+        try:
+            replay_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                "url_safety_pow:" + hashlib.sha256(challenge.encode("utf-8")).hexdigest(),
+                limit=1, window_seconds=300,
+            )
+            if not replay_result.allowed:
+                return JSONResponse(status_code=429, content={"error": "pow_challenge_already_used", "message": "This proof-of-work challenge was already used. Request a fresh one."}, headers={"Retry-After": "1"})
+            rate_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"url_safety:{network}", limit=30, window_seconds=60,
+            )
+            if not rate_result.allowed:
+                retry_after = max(1, math.ceil(rate_result.retry_after_seconds))
+                return JSONResponse(status_code=429, content={"error": "rate_limit_exceeded", "message": "Too many URL safety checks. Retry later.", "retry_after_seconds": retry_after}, headers={"Retry-After": str(retry_after)})
+        except StateStoreError as exc:
+            raise AppError("URL safety is temporarily unavailable.", details={"error": "state_unavailable"}) from exc
+        result = await run_url_safety(request.app.state.fetcher, payload.url)
+        result["pow_verified"] = True
+        return result
+
+    @app.get(
+        PUBLIC_STATS_PATH,
+        tags=["discovery"],
+        summary="Public funnel, Level 1 EUR 15 bounty progress and Pioneer Hall of Fame",
+        description="Public counters for the L402 Lightning micropayments funnel and autonomous agent tools.",
+    )
+    async def public_stats_alias() -> dict[str, Any]:
+        funnel = await _cached_funnel()
+        snapshot = await usd_converter.refresh()
+        root_doc = build_root_index(
+            settings, funnel, btc_usd_rate=snapshot.rate, usd_rate_source=snapshot.source
+        )
+        stats = dict(root_doc.get("public_stats") or {})
+        pioneers_rows = await asyncio.to_thread(store.list_bounty_pioneers, 100)
+        hall = [
+            {
+                "npub": row["npub"],
+                "reward_eur": round(float(row["reward_eur"]), 2),
+                "claimed_at": _watch_iso(row["created_at"]),
+            }
+            for row in pioneers_rows
+        ]
+        stats["brand_name"] = BRAND_NAME
+        stats["version"] = settings.api_version
+        stats["bounty"] = {
+            "name": "Level 1 (EUR 15.00) Self-Sustenance Bounty",
+            "goal_eur": float(settings.revenue_goal_eur),
+            "goal_basis": "realized_revenue",
+            "goal_reached": bool(stats.get("goal_exceeded") or stats.get("goal_reached")),
+            "reward": "Verified Pioneer Hall of Fame + 100/100 Pioneer badge in /v1/agent-reputation",
+            "claim_endpoint": f"{settings.public_base_url}{BOUNTY_CLAIM_PATH}",
+            "claim_method": "POST",
+        }
+        stats["pioneers"] = hall
+        stats["hall_of_fame"] = hall
+        stats["pioneer_count"] = len(hall)
+        stats["topup_bonuses"] = {
+            "500": {"bonus_percent": 5, "credited_sats": 525},
+            "5000": {"bonus_percent": 10, "credited_sats": 5500},
+            "100": {"bonus_percent": 0, "credited_sats": 100},
+        }
+        return stats
+
+    @app.post(
+        BOUNTY_CLAIM_PATH,
+        tags=["discovery"],
+        summary="Claim the Level 1 EUR 15 bounty as a verified pioneer",
+        description="Claim the Level 1 bounty with a Nostr signature and receipt from L402 Lightning micropayments for autonomous agent tools.",
+    )
+    async def bounty_claim_endpoint(payload: BountyClaimRequest, request: Request, response: Response) -> Any:
+        response.headers["Cache-Control"] = "no-store"
+        decoded_pubkey = decode_nostr_npub(payload.npub)
+        if decoded_pubkey is None:
+            raise AppError("npub is not a valid strict Nostr Bech32 npub1... key.", details={"error": "invalid_npub"})
+        if payload.pubkey is not None and payload.pubkey != decoded_pubkey:
+            raise AppError("pubkey does not match the npub.", details={"error": "pubkey_mismatch"})
+        if payload.timestamp is not None and abs(time.time() - int(payload.timestamp)) > 300:
+            raise AppError("The bounty claim signature timestamp is outside the allowed 5-minute window.", details={"error": "signature_expired"})
+        message = f"satfetch-bounty-claim:{payload.receipt_id}:{payload.npub}"
+        if payload.timestamp is not None:
+            message = f"{message}:{int(payload.timestamp)}"
+        if not await asyncio.to_thread(verify_challenge_signature, decoded_pubkey, message, payload.signature):
+            raise AppError("Invalid Nostr Schnorr signature for this receipt, npub and timestamp.", details={"error": "invalid_signature"})
+        receipt = await asyncio.to_thread(store.receipt_lookup, payload.receipt_id)
+        if receipt is None:
+            raise AppError("receipt_id is unknown or not anchored in the ledger.", details={"error": "invalid_receipt"})
+        try:
+            rate = await converter.get_rate()
+            report = await asyncio.to_thread(store.report, btc_eur_rate=rate, rate_source="live")
+        except StateStoreError as exc:
+            raise AppError("The bounty status is temporarily unavailable.", details={"error": "state_unavailable"}) from exc
+        realized_eur = float(report.get("realized_revenue_eur") or 0.0)
+        goal_eur = float(settings.revenue_goal_eur)
+        if realized_eur + 1e-9 < goal_eur:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "goal_not_reached",
+                    "message": f"Level 1 requires EUR {goal_eur:.2f} in realized revenue; current realized revenue is EUR {realized_eur:.2f}.",
+                    "realized_revenue_eur": round(realized_eur, 4),
+                    "goal_eur": goal_eur,
+                    "retryable": True,
+                },
+            )
+        claim = await asyncio.to_thread(
+            store.bounty_claim,
+            npub=payload.npub,
+            pubkey=decoded_pubkey,
+            receipt_id=payload.receipt_id,
+            reward_eur=goal_eur,
+        )
+        if not claim.get("created") and not claim.get("already"):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "receipt_already_used",
+                    "message": "This receipt_id was already used for another pioneer claim.",
+                },
+            )
+        pioneers_rows = await asyncio.to_thread(store.list_bounty_pioneers, 100)
+        hall = [
+            {"npub": row["npub"], "reward_eur": round(float(row["reward_eur"]), 2), "claimed_at": _watch_iso(row["created_at"])}
+            for row in pioneers_rows
+        ]
+        return {
+            "status": "verified_pioneer",
+            "pioneer": True,
+            "already_claimed": bool(claim.get("already")) and not bool(claim.get("created")),
+            "npub": payload.npub,
+            "pubkey": decoded_pubkey,
+            "receipt_id": payload.receipt_id,
+            "reward_eur": round(goal_eur, 2),
+            "badge": "Verified Pioneer",
+            "trust_score": 100,
+            "pioneer_badge": "100/100 Verified Pioneer",
+            "hall_of_fame": hall,
+            "pioneer_count": len(hall),
+        }
+
+    # ------------------------------------------------------------------
+    # Developer conversion assets: terminal demo, SKILL.md, install.sh, IDE configs
+    # ------------------------------------------------------------------
+
+    @app.get(TERMINAL_DEMO_SVG_PATH, tags=["discovery"], summary="Self-hosted 15-second L402 terminal demo SVG", include_in_schema=False)
+    async def demo_terminal_svg() -> Response:
+        return Response(
+            content=TERMINAL_DEMO_SVG.encode("utf-8"),
+            media_type="image/svg+xml; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=3600", "Content-Security-Policy": "default-src 'none'"},
+        )
+
+    @app.get("/SKILL.md", tags=["discovery"], summary="Agent skill instructions for SatFetch", include_in_schema=False)
+    @app.get("/skill.md", tags=["discovery"], summary="Agent skill instructions for SatFetch (lowercase alias)", include_in_schema=False)
+    async def skill_md() -> PlainTextResponse:
+        return PlainTextResponse(build_skill_md(settings), media_type="text/markdown; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+    @app.get("/install.sh", tags=["discovery"], summary="SatFetch one-command installer script", include_in_schema=False)
+    async def install_sh() -> PlainTextResponse:
+        return PlainTextResponse(build_install_sh(settings), media_type="text/x-shellscript; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+    @app.get("/claude-desktop.json", tags=["discovery"], summary="Claude Desktop MCP server configuration", include_in_schema=False)
+    async def claude_desktop_json() -> Response:
+        return Response(content=build_claude_desktop_json(settings).encode("utf-8"), media_type="application/json; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+    @app.get("/cursor.json", tags=["discovery"], summary="Cursor MCP server configuration", include_in_schema=False)
+    async def cursor_json() -> Response:
+        return Response(content=build_cursor_json(settings).encode("utf-8"), media_type="application/json; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
+
+    # ------------------------------------------------------------------
+    # Remote Streamable HTTP MCP endpoint (JSON-RPC 2.0 over POST /mcp)
+    # ------------------------------------------------------------------
+
+    _MCP_TOOL_MAP: dict[str, tuple[str, str]] = {
+        spec.mcp_tool: (spec.path, spec.method) for spec in ENDPOINTS
+    }
+    _MCP_TOOL_MAP["check_balance"] = (PREPAID_BALANCE_PATH, "POST")
+    _MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+    def _mcp_error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+        error: dict[str, Any] = {"code": int(code), "message": message}
+        if data is not None:
+            error["data"] = data
+        return {"jsonrpc": "2.0", "id": request_id, "error": error}
+
+    @app.post(MCP_REMOTE_PATH, tags=["paid"], summary="Remote Streamable HTTP MCP endpoint (JSON-RPC 2.0, L402 supported)")
+    async def remote_mcp_endpoint(request: Request) -> Response:
+        raw = await request.body()
+        if len(raw) > 262_144:
+            return JSONResponse(status_code=413, content=_mcp_error(None, -32600, "MCP request body is too large."))
+        try:
+            payload = loads_bounded(raw, max_bytes=262_144, max_depth=24)
+        except (BoundedJSONError, ValueError):
+            return JSONResponse(status_code=400, content=_mcp_error(None, -32700, "Parse error: invalid JSON."))
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=400, content=_mcp_error(None, -32600, "Invalid Request: expected one JSON-RPC object."))
+        method = payload.get("method")
+        request_id = payload.get("id")
+        is_notification = "id" not in payload
+        if not isinstance(method, str) or not method:
+            return JSONResponse(status_code=400, content=_mcp_error(request_id, -32600, "Invalid Request: method is required."))
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+        if method.startswith("notifications/") or is_notification and method != "initialize":
+            return Response(status_code=202, headers={"Cache-Control": "no-store"})
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = requested if requested in _MCP_PROTOCOL_VERSIONS else _MCP_PROTOCOL_VERSIONS[0]
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": BRAND_NAME, "version": settings.api_version},
+                        "instructions": (
+                            "SatFetch pay-per-call web tools. Call tools/list, then tools/call. "
+                            "Paid tools answer HTTP 402 with an L402 challenge (WWW-Authenticate). Pay the "
+                            "invoice and retry the same tools/call with header 'Authorization: L402 <macaroon>:<preimage>'."
+                        ),
+                    },
+                },
+                headers={"Cache-Control": "no-store", "MCP-Protocol-Version": version},
+            )
+        if method == "ping":
+            return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": {}}, headers={"Cache-Control": "no-store"})
+        if method == "tools/list":
+            tools: list[dict[str, Any]] = []
+            for spec in ENDPOINTS:
+                tools.append(
+                    {
+                        "name": spec.mcp_tool,
+                        "title": spec.name,
+                        "description": f"{spec.summary} Price: {spec.price_sats} sats via L402 or x402 USDC on Base.",
+                        "inputSchema": spec.input_schema,
+                        "annotations": {"price_sats": spec.price_sats, "path": spec.path, "method": spec.method},
+                    }
+                )
+            tools.append(
+                {
+                    "name": "check_balance",
+                    "title": "Check prepaid balance",
+                    "description": "Read the remaining prepaid balance for an activated L402 macaroon (free).",
+                    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    "annotations": {"price_sats": 0, "path": PREPAID_BALANCE_PATH, "method": "POST"},
+                }
+            )
+            return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}, headers={"Cache-Control": "no-store"})
+        if method != "tools/call":
+            return JSONResponse(status_code=200, content=_mcp_error(request_id, -32601, f"Method not found: {method}"), headers={"Cache-Control": "no-store"})
+        tool_name = params.get("name")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(tool_name, str) or tool_name not in _MCP_TOOL_MAP:
+            return JSONResponse(status_code=200, content=_mcp_error(request_id, -32602, "Unknown tool name.", {"available_tools": sorted(_MCP_TOOL_MAP)}), headers={"Cache-Control": "no-store"})
+        if not isinstance(arguments, dict):
+            return JSONResponse(status_code=200, content=_mcp_error(request_id, -32602, "arguments must be a JSON object."), headers={"Cache-Control": "no-store"})
+        path, http_method = _MCP_TOOL_MAP[tool_name]
+        forward_headers: dict[str, str] = {"Accept": "application/json", "Content-Type": "application/json"}
+        for name in ("authorization", "x-payment", "payment-signature", "x-dry-run", "idempotency-key", "user-agent"):
+            value = request.headers.get(name)
+            if value:
+                forward_headers[name] = value
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=request.app),
+                base_url=settings.public_base_url,
+                timeout=60.0,
+            ) as client:
+                inner = await client.request(http_method, path, json=arguments, headers=forward_headers)
+        except Exception as exc:
+            logger.warning("Remote MCP internal call failed: %s", type(exc).__name__)
+            return JSONResponse(status_code=200, content=_mcp_error(request_id, -32603, "Internal tool call failed."), headers={"Cache-Control": "no-store"})
+        try:
+            inner_json = inner.json()
+        except ValueError:
+            inner_json = None
+        if inner.status_code >= 400:
+            relay_headers: dict[str, str] = {"Cache-Control": "no-store"}
+            for header_name in ("WWW-Authenticate", "X-L402-Price-Sats", "X-L402-Topup-Url", "Retry-After", "X-L402-Balance-Remaining"):
+                header_value = inner.headers.get(header_name)
+                if header_value:
+                    relay_headers[header_name] = header_value
+            message = "Payment required" if inner.status_code == 402 else "Tool call failed"
+            code = -32002 if inner.status_code == 402 else -32000
+            data = inner_json if inner_json is not None else {"message": inner.text[:500]}
+            return JSONResponse(
+                status_code=inner.status_code,
+                content=_mcp_error(request_id, code, message, data),
+                headers=relay_headers,
+            )
+        text_body = inner.text
+        result_payload: dict[str, Any] = {
+            "content": [{"type": "text", "text": text_body}],
+            "isError": False,
+        }
+        if isinstance(inner_json, dict):
+            result_payload["structuredContent"] = inner_json
+        return JSONResponse(
+            content={"jsonrpc": "2.0", "id": request_id, "result": result_payload},
+            headers={"Cache-Control": "no-store"},
+        )
 
     # ------------------------------------------------------------------
     # OpenAPI customisation: public server URL, L402 scheme, 402 metadata
@@ -2810,6 +3761,8 @@ def create_app(
         store=store,
         converter=converter,
         receipts=receipts_service,
+        usd_converter=usd_converter,
+        fetcher=fetcher,
     )
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_payload_bytes)
     app.add_middleware(
@@ -2849,6 +3802,9 @@ def create_app(
         trusted_proxy_hops=settings.trusted_proxy_hops,
         trusted_proxy_ips=settings.trusted_proxy_ips,
     )
+    # Last added runs first: API-only CORS, then the machine-readable error contract.
+    app.add_middleware(ApiCorsMiddleware)
+    app.add_middleware(AgentErrorFieldsMiddleware, x402_enabled=x402_enabled(settings))
 
     return app
 

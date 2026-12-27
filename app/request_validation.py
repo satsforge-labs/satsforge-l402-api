@@ -15,14 +15,25 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from .bounded_json import MAX_JSON_BYTES, MAX_JSON_DEPTH, BoundedJSONError, loads_bounded
-from .catalog import EndpointSpec
+from dataclasses import replace
+
+from .catalog import (
+    PIPELINE_PATH,
+    PIPELINE_PRICES,
+    WATCH_PATH,
+    WATCH_PRICES,
+    EndpointSpec,
+)
 from .dns_ssl_service import validate_domain
 from .errors import InvalidURLError, PayloadTooLargeError
 from .marketplace import MARKETPLACE_MAX_REQUEST_BYTES
 from .security import validate_target
 from .models import (
     AgentReputationRequest,
+    BatchMarkdownRequest,
     DomainRequest,
+    PipelineRequest,
+    WatchRequest,
     FixLookupRequest,
     MarketplaceCallRequest,
     MarketplaceRegisterRequest,
@@ -187,4 +198,47 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
             raise PayloadTooLargeError("Marketplace call payloads are limited to 65536 bytes.")
         MarketplaceCallRequest.model_validate_json(body)
         return
+    if spec.input_field == "report_share":
+        _check_semantics(_ReportShareSpecProxy, UrlRequest.model_validate_json(body))
+        return
+    if spec.input_field == "pipeline":
+        parsed_pipeline = PipelineRequest.model_validate_json(body)
+        if parsed_pipeline.mode == "domain_deep_dive":
+            if parsed_pipeline.domain:
+                validate_domain(parsed_pipeline.domain)
+            else:
+                parse_and_validate_url(parsed_pipeline.url or "")
+        return
+    if spec.input_field == "watch":
+        parsed_watch = WatchRequest.model_validate_json(body)
+        target = parse_and_validate_url(parsed_watch.url)
+        if target.scheme != "https":
+            raise InvalidURLError("Watch URLs must use https://.")
+        if parsed_watch.notify == "webhook":
+            hook = parse_and_validate_url(parsed_watch.webhook_url or "")
+            if hook.scheme != "https":
+                raise InvalidURLError("webhook_url must use https://.")
+        return
+    if spec.input_field == "batch":
+        parsed_batch = BatchMarkdownRequest.model_validate_json(body)
+        for item in parsed_batch.urls:
+            parse_and_validate_url(item)
+        return
     raise ValueError(f"Endpoint {spec.path} has no request validator.")
+
+
+class _ReportShareSpecProxy:
+    input_field = "url"
+
+
+def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
+    """Clone a dynamic-price endpoint spec with the price selected by the request body."""
+    if spec.path == PIPELINE_PATH:
+        parsed = PipelineRequest.model_validate_json(body)
+        price = PIPELINE_PRICES[parsed.mode]
+        return replace(spec, price_sats=price, name=f"{spec.name} ({parsed.mode})")
+    if spec.path == WATCH_PATH:
+        parsed_watch = WatchRequest.model_validate_json(body)
+        price = WATCH_PRICES[parsed_watch.duration]
+        return replace(spec, price_sats=price, name=f"{spec.name} ({parsed_watch.duration})")
+    return spec

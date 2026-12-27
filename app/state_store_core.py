@@ -341,6 +341,7 @@ class CoreMixin:
         created_at: float,
         eur_amount: float | None = None,
         receipt: dict[str, Any] | None = None,
+        payment_rail: str = "lightning_l402",
     ) -> tuple[str, str]:
         """Append one hash-chained financial event inside the caller's write transaction.
 
@@ -364,7 +365,8 @@ class CoreMixin:
         receipt_id = str(receipt["receipt_id"]) if receipt is not None else None
         cursor = conn.execute(
             "INSERT INTO ledger_events(created_at, event_type, endpoint, sats, btc_eur_rate, "
-            "eur_amount, payment_id, prev_hash, row_hash, receipt_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "eur_amount, payment_id, prev_hash, row_hash, receipt_id, payment_rail) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 float(created_at),
                 event_type,
@@ -376,6 +378,7 @@ class CoreMixin:
                 prev_hash,
                 row_hash,
                 receipt_id,
+                str(payment_rail or "lightning_l402"),
             ),
         )
         if receipt is not None:
@@ -681,6 +684,10 @@ class CoreMixin:
                         }
                         if "receipt_id" not in ledger_columns:
                             conn.execute("ALTER TABLE ledger_events ADD COLUMN receipt_id TEXT")
+                        if "payment_rail" not in ledger_columns:
+                            conn.execute(
+                                "ALTER TABLE ledger_events ADD COLUMN payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'"
+                            )
                         payment_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(payments)").fetchall()
@@ -693,6 +700,10 @@ class CoreMixin:
                             conn.execute("ALTER TABLE payments ADD COLUMN prev_hash TEXT")
                         if "row_hash" not in payment_columns:
                             conn.execute("ALTER TABLE payments ADD COLUMN row_hash TEXT")
+                        if "payment_rail" not in payment_columns:
+                            conn.execute(
+                                "ALTER TABLE payments ADD COLUMN payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'"
+                            )
                         charge_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(prepaid_charges)").fetchall()

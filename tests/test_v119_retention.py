@@ -1,4 +1,4 @@
-"""Regression tests for v1.1.9 retention, privacy, wheel and prepaid/drill follow-ups."""
+"""Regression tests for v1.2.0 retention, privacy, wheel and prepaid/drill follow-ups."""
 
 from __future__ import annotations
 
@@ -506,7 +506,7 @@ def test_wheel_installs_in_clean_venv_with_base_deps_and_entrypoint_help(tmp_pat
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    wheels = list(dist.glob("satsforge_mcp-1.1.9-*.whl"))
+    wheels = list(dist.glob("satsforge_mcp-1.2.0-*.whl"))
     assert len(wheels) == 1
     env_dir = tmp_path / "clean_venv"
     venv.EnvBuilder(with_pip=True, system_site_packages=False, clear=True).create(env_dir)
@@ -566,6 +566,6 @@ def test_wheel_installs_in_clean_venv_with_base_deps_and_entrypoint_help(tmp_pat
         [str(entry), "--version"], capture_output=True, text=True, timeout=60, cwd=str(tmp_path)
     )
     assert version_result.returncode == 0, version_result.stdout + version_result.stderr
-    assert version_result.stdout.strip() == "1.1.9"
+    assert version_result.stdout.strip() == "1.2.0"
     del mcp_dir, site_packages
     _ = Settings  # keep config import explicit for version sync checks

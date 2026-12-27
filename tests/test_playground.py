@@ -26,7 +26,7 @@ from test_suite import (
 
 ROOT = Path(__file__).resolve().parent.parent
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 SatsForgePlaygroundTest/1.1.5",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 SatFetchPlaygroundTest/1.1.5",
     "X-Playground-Client": "browser",
 }
 
@@ -126,7 +126,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "satsforge-mcp",
         "uvx satsforge-mcp",
         "curl -sS -X POST",
-        "SatsForge-Playground/1.1.9",
+        "SatFetch-Playground/1.2.0",
         '"X-Playground-Client": "browser"',
         "X-Playground-Client: browser",
         "browser's standard User-Agent",
@@ -146,7 +146,7 @@ def test_playground_hostile_base_url_cannot_break_out_of_script_or_links() -> No
         public_base_url='https://api.example.test</script><script>alert(1)</script>"',
         free_calls_per_window=5,
         free_tier_window_seconds=86_400,
-        api_version="1.1.9",
+        api_version="1.2.0",
     )
     page = build_playground_page(hostile)  # type: ignore[arg-type]
     assert page.count("<script") == 6

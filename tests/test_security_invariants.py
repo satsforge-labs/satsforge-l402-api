@@ -101,7 +101,7 @@ def test_ledger_tamper_fails_closed_for_audit_and_receipt_lookup(tmp_path: Path)
     with TestClient(app) as client:
         result = client.post("/v1/verify-receipt", json={"receipt": token})
         assert result.status_code == 400
-        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+        assert _strip_agent_fields(result.json()) == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
     assert app.state.store.verify_audit_chain() is False
 
 
@@ -118,7 +118,7 @@ def test_verify_receipt_fails_closed_on_row_hash_and_corrupt_rows(tmp_path: Path
     with TestClient(app) as client:
         result = client.post("/v1/verify-receipt", json={"receipt": token})
         assert result.status_code == 400
-        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+        assert _strip_agent_fields(result.json()) == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
     assert app.state.store.verify_audit_chain() is False
 
     # Non-ASCII or malformed stored receipt fields must return the uniform 400, never a 500.
@@ -134,7 +134,7 @@ def test_verify_receipt_fails_closed_on_row_hash_and_corrupt_rows(tmp_path: Path
     with TestClient(corrupt_app, raise_server_exceptions=False) as client:
         result = client.post("/v1/verify-receipt", json={"receipt": corrupt_token})
         assert result.status_code == 400
-        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+        assert _strip_agent_fields(result.json()) == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
 
     typed_token = _paid_receipt_token(tmp_path / "bad-sats")
     conn = sqlite3.connect(str(tmp_path / "bad-sats" / "api_state.db"))
@@ -148,7 +148,7 @@ def test_verify_receipt_fails_closed_on_row_hash_and_corrupt_rows(tmp_path: Path
     with TestClient(typed_app, raise_server_exceptions=False) as client:
         result = client.post("/v1/verify-receipt", json={"receipt": typed_token})
         assert result.status_code == 400
-        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+        assert _strip_agent_fields(result.json()) == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
 
 
 def test_verify_receipt_returns_503_when_state_store_fails(
@@ -233,7 +233,7 @@ def test_malicious_inputs_never_trigger_500(tmp_path: Path) -> None:
         weird_headers = {
             "Authorization": "L402 " + "A" * 8000 + ":" + "B" * 8000,
             "X-Forwarded-For": "127.0.0.1, not-an-ip, " + "999.999.999.999" * 50,
-            "User-Agent": "SatsForge/1.0 (" + ";" * 300,
+            "User-Agent": "SatFetch/1.0 (" + ";" * 300,
             "Accept": "application/json" + ";q=" + "9" * 200,
             RECEIPT_HEADER: "x." * 500,
         }
@@ -398,4 +398,13 @@ def test_verify_receipt_rejects_row_hash_tampering_without_waiting_for_integrity
             conn.close()
         result = client.post("/v1/verify-receipt", json={"receipt": token})
         assert result.status_code == 400
-        assert result.json() == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+        assert _strip_agent_fields(result.json()) == {"error": "invalid_receipt", "message": "The receipt is invalid or unknown."}
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

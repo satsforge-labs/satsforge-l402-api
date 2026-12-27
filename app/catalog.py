@@ -23,12 +23,20 @@ class EndpointSpec:
     kind: str = "single"  # "single" = one endpoint and one price; "prepaid" = top-up credit
 
 
+BRAND_NAME = "SatFetch"
+BRAND_TAGLINE = (
+    "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
+)
+PUBLIC_BETA_BADGE = (
+    "Public Beta (v1.2.0) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
+    "satsforge-labs@proton.me"
+)
 CONTACT_EMAIL = "satsforge-labs@proton.me"
 CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
-MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 RENDERER_RENDER_PATH = "/internal/render"
 RENDERER_SCREENSHOT_PATH = "/internal/screenshot"
@@ -236,6 +244,26 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
     ),
 )
 
+PIPELINE_PATH = "/v1/pipeline"
+WATCH_PATH = "/v1/watch"
+BATCH_MARKDOWN_PATH = "/v1/batch-markdown"
+REPORT_SHARE_PATH = "/v1/report/share"
+URL_SAFETY_PATH = "/v1/url-safety"
+TRY_PREFIX = "/v1/try/"
+BOUNTY_CLAIM_PATH = "/v1/bounty/claim"
+PUBLIC_STATS_PATH = "/public-stats"
+MCP_REMOTE_PATH = "/mcp"
+PIPELINE_PRICES = {"domain_deep_dive": 75, "research_brief": 110}
+WATCH_PRICES = {"7d": 50, "30d": 150}
+WATCH_DURATIONS = {"7d": 7 * 86_400, "30d": 30 * 86_400}
+BATCH_MARKDOWN_PRICE_SATS = 40
+BATCH_MARKDOWN_MAX_URLS = 5
+REPORT_SHARE_PRICE_SATS = 15
+REPORT_MAX_STORED = 2000
+REPORT_TTL_SECONDS = 7 * 86_400
+WATCH_MAX_ACTIVE = 250
+WATCH_CHECK_INTERVAL_SECONDS = 6 * 3600
+WATCH_TLS_EXPIRY_WARN_DAYS = 14
 PDF_TO_MARKDOWN_PATH = "/v1/pdf-to-markdown"
 SITE_REPORT_PATH = "/v1/site-report"
 SCREENSHOT_PDF_PATH = "/v1/screenshot-pdf"
@@ -390,7 +418,7 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         price_sats=10,
         summary="Look up verified developer fixes for an error message; free when nothing matches.",
         description=(
-            "Searches the SatsForge Agent Fix Registry for verified fixes matching error_text and optional "
+            "Searches the SatFetch Agent Fix Registry for verified fixes matching error_text and optional "
             "ecosystem. Personal paths and IP addresses are stripped from the query before lookup. Fair billing: "
             "when nothing matches, prepaid credit is not deducted. A fix_voucher from a valid contribution makes "
             "the lookup free. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
@@ -420,7 +448,7 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Verifies a Nostr Schnorr signature (NIP-98 authorization event or challenge signature) or L402 "
             "payment history, computes a 0-100 trust score from paid calls and accepted fixes, grants higher "
-            "rate limits to proven agents, and returns a SatsForge-signed JSON reputation attestation with an "
+            "rate limits to proven agents, and returns a SatFetch-signed JSON reputation attestation with an "
             "HMAC-SHA256 signature and ML-DSA-65 hybrid-ready structure. Free for proven self-queries. "
             "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
         ),
@@ -449,6 +477,115 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "attestation",
         ),
         mcp_tool="agent_reputation",
+    ),
+    EndpointSpec(
+        id="pipeline",
+        path=PIPELINE_PATH,
+        method="POST",
+        name="SatFetch 1-Call Pipeline",
+        price_sats=75,
+        summary="Run domain_deep_dive (75 sats) or research_brief (110 sats) as one paid call.",
+        description=(
+            "One paid call runs a full workflow. domain_deep_dive (75 sats) combines dns-ssl-audit, "
+            "site-report and a full-page screenshot proof hash for one public domain. research_brief "
+            "(110 sats) searches the top 3 results, extracts clean Markdown for every URL and returns "
+            "a research dossier with a content_sha256 per source. Always paid from call #1; the "
+            "charge settles only after the pipeline succeeds."
+        ),
+        input_field="pipeline",
+        input_example={"mode": "domain_deep_dive", "domain": "example.com"},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["domain_deep_dive", "research_brief"]},
+                "domain": {"type": "string", "maxLength": 253},
+                "url": {"type": "string", "format": "uri", "maxLength": 2048},
+                "query": {"type": "string", "minLength": 1, "maxLength": 200},
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+        output_fields=("mode", "price_sats", "results"),
+        mcp_tool="pipeline",
+    ),
+    EndpointSpec(
+        id="watch",
+        path=WATCH_PATH,
+        method="POST",
+        name="Site & SSL Watchdog",
+        price_sats=50,
+        summary="Watch a public https:// URL every 6 hours for HTTP, content or TLS certificate changes.",
+        description=(
+            "Registers a scheduled monitor for a public https:// URL (50 sats for 7 days or 150 sats "
+            "for 30 days). Every 6 hours a background worker checks HTTP status, a SHA-256 content "
+            "hash and TLS certificate expiry (< 14 days). Optional webhook or Nostr DM notification "
+            "is sent when something changes. Read status with GET /v1/watch/{watch_id} and read_token."
+        ),
+        input_field="watch",
+        input_example={"url": "https://example.com", "duration": "7d", "notify": "none"},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "format": "uri", "maxLength": 2048},
+                "duration": {"type": "string", "enum": ["7d", "30d"]},
+                "notify": {"type": "string", "enum": ["none", "webhook", "nostr_dm"]},
+                "webhook_url": {"type": "string", "format": "uri", "maxLength": 2048},
+                "nostr_npub": {"type": "string", "maxLength": 80},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=("watch_id", "read_token", "duration", "price_sats", "next_check_at"),
+        mcp_tool="watch",
+    ),
+    EndpointSpec(
+        id="batch-markdown",
+        path=BATCH_MARKDOWN_PATH,
+        method="POST",
+        name="Batch Markdown",
+        price_sats=40,
+        summary="Extract clean Markdown and content_sha256 for up to 5 public URLs in parallel.",
+        description=(
+            "Fetches up to 5 public URLs concurrently (bounded by FETCH_MAX_CONCURRENCY), extracts "
+            "clean Markdown for each and returns content_sha256 per URL. Results are untrusted "
+            "source content. Charges 0 sats when every URL fails."
+        ),
+        input_field="batch",
+        input_example={"urls": ["https://example.com", "https://example.org"]},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string", "format": "uri", "maxLength": 2048},
+                    "minItems": 1,
+                    "maxItems": 5,
+                }
+            },
+            "required": ["urls"],
+            "additionalProperties": False,
+        },
+        output_fields=("results", "succeeded", "failed", "charged_sats"),
+        mcp_tool="batch_markdown",
+    ),
+    EndpointSpec(
+        id="report-share",
+        path=REPORT_SHARE_PATH,
+        method="POST",
+        name="Shareable Proof Report",
+        price_sats=REPORT_SHARE_PRICE_SATS,
+        summary="Create a public read-only proof report for a URL with a verified SatFetch badge.",
+        description=(
+            "Runs a full site report for a public URL and stores a read-only, shareable proof report "
+            "at GET /report/{report_id}. Reports stay valid for 7 days and are capped at 2,000 "
+            "stored reports. The page shows the verified SatFetch L402 score, content_sha256 and "
+            "fetched_at_utc."
+        ),
+        input_field="report_share",
+        input_example={"url": "https://example.com"},
+        input_schema=_url_schema(),
+        output_fields=("report_id", "report_url", "score", "content_sha256", "fetched_at_utc", "expires_at"),
+        mcp_tool="report_share",
     ),
     EndpointSpec(
         id="vault-put",
@@ -492,6 +629,10 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
 _WEAPON_ORDER = (
     "/v1/render-extract",
     "/v1/dns-ssl-audit",
+    PIPELINE_PATH,
+    WATCH_PATH,
+    BATCH_MARKDOWN_PATH,
+    REPORT_SHARE_PATH,
     PDF_TO_MARKDOWN_PATH,
     SITE_REPORT_PATH,
     SCREENSHOT_PDF_PATH,
@@ -586,6 +727,29 @@ TOPUP_QR_PATH = "/topup/qr.svg"
 TOPUP_STATUS_PATH = "/topup/status"
 HERO_TOPUP_SATS = 5000
 TOPUP_AMOUNTS: tuple[int, ...] = (5000, 500, 100)
+TOPUP_BONUS_PERCENT: dict[int, int] = {5000: 10, 500: 5, 100: 0}
+
+
+def topup_bonus_sats(amount_sats: int) -> int:
+    """Return the extra spendable bonus sats granted for a top-up amount."""
+    amount = int(amount_sats)
+    percent = TOPUP_BONUS_PERCENT.get(amount, 0)
+    return amount * percent // 100
+
+
+def topup_credited_sats(amount_sats: int) -> int:
+    """Return the total spendable sats credited after paying a top-up amount."""
+    amount = int(amount_sats)
+    return amount + topup_bonus_sats(amount)
+
+
+def topup_bonus_label(amount_sats: int) -> str:
+    """Return a short human label such as '525 sats (+5% bonus)'."""
+    amount = int(amount_sats)
+    bonus = topup_bonus_sats(amount)
+    if bonus <= 0:
+        return f"{amount:,} sats"
+    return f"{amount + bonus:,} sats (+{TOPUP_BONUS_PERCENT.get(amount, 0)}% bonus)"
 # Top-up routes stay reachable for paying clients even during a failure cooldown.
 TOPUP_FAILURE_COOLDOWN_PATHS = frozenset({TOPUP_PAGE_PATH, TOPUP_PATH, TOPUP_STATUS_PATH})
 
@@ -673,6 +837,10 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "render_extract": "JS-renders (35 sats)",
         "site_report": "site reports (50 sats)",
         "screenshot_pdf": "screenshots or PDFs (50 sats)",
+        "pipeline": "1-call pipelines (75 sats)",
+        "watch": "watchdogs (50 sats)",
+        "batch_markdown": "batch markdown calls (40 sats)",
+        "report_share": "shareable proof reports (15 sats)",
     }
     calls = topup_value_breakdown(amount_sats)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
@@ -702,12 +870,18 @@ TOPUP_SPEC = EndpointSpec(
                 "type": "integer",
                 "enum": list(TOPUP_AMOUNTS),
                 "description": f"Top-up amount in satoshis: {format_topup_amounts()}.",
-            }
+            },
+            "rail": {
+                "type": "string",
+                "enum": ["lightning", "x402"],
+                "default": "lightning",
+                "description": "Payment rail: Lightning L402 (default) or opt-in x402 USDC on Base.",
+            },
         },
         "required": ["amount_sats"],
         "additionalProperties": False,
     },
-    output_fields=("status", "amount_sats", "balance_sats", "payment_id", "expires_at", "message"),
+    output_fields=("status", "amount_sats", "balance_sats", "payment_id", "expires_at", "message", "rail", "bonus_sats", "credited_sats"),
     mcp_tool="",
     kind="prepaid",
 )

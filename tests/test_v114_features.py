@@ -26,6 +26,7 @@ from app.l402 import _key_id
 from app.state_store import StateStore
 from mcp_server import L402Client
 from test_suite import (
+
     PUBLIC_BASE,
     TEST_SECRET,
     FakeAuditor,
@@ -263,7 +264,7 @@ def test_v114_topup_quickstart_header_copy_and_sha256_csp(tmp_path: Path) -> Non
         L402Client._parse_prepaid_authorization("Authorization: L402 mac:" + "a" * 64)
     assert "disabled>Copy Authorization header" in html
     assert 'data-amount="100"' in html and 'data-amount="500"' in html and 'data-amount="5000"' in html
-    assert "aanbevolen start" in html and "Recommended" in html
+    assert "Recommended" in html and "5,000-sat Recommended Bundle" in html
     assert html.index('data-amount="100"') < html.index('data-amount="500"') < html.index('data-amount="5000"')
     assert "<script src=" not in html and "onclick=" not in html
     assert html.count("<link ") == 1 and 'rel="canonical"' in html
@@ -372,7 +373,7 @@ def test_v114_revenue_digest_cli_last_24h_totals_goal_shares_and_concentration(
     assert digest["goal"]["goal_exceeded"] is False
     assert digest["goal"]["distance_to_goal_eur"] == report["eur_remaining_to_goal"]
     assert digest["prepaid_concentration"]["active_macaroons"] == 2
-    assert digest["prepaid_concentration"]["largest_share_pct"] == pytest.approx(90.91)
+    assert digest["prepaid_concentration"]["largest_share_pct"] == pytest.approx(91.29)
 
     assert revenue._print_digest is cli._print_digest
     settings = make_settings(
@@ -397,7 +398,7 @@ def test_v114_revenue_digest_cli_last_24h_totals_goal_shares_and_concentration(
     assert f"distance EUR {report['eur_remaining_to_goal']:.4f} to EUR 15.00 self-sustenance goal" in output
     assert f"last 24h /v1/topup {last['revenue_share_by_endpoint']['/v1/topup']:.2f}% (5000 sats)" in output
     assert f"total /v1/topup {total['revenue_share_by_endpoint']['/v1/topup']:.2f}% (5500 sats)" in output
-    assert "2 active macaroons, largest share 90.91%, 5500 sats outstanding" in output
+    assert "2 active macaroons, largest share 91.29%, 6025 sats outstanding" in output
 
 
 def test_v114_no_public_metrics_endpoint(tmp_path: Path) -> None:
@@ -454,7 +455,7 @@ def test_v114_integrated_a2a_prepaid_macaroon_and_key_rotation(tmp_path: Path) -
         paid = client.post("/a2a", json=envelope, headers={**A2A_HEADERS, **old_auth})
         assert paid.status_code == 200, paid.text
         assert paid.headers["x-l402-paid-sats"] == "5"
-        assert paid.headers["x-l402-balance-remaining"] == "4995"
+        assert paid.headers["x-l402-balance-remaining"] == "5495"
         result = paid.json()["result"]["artifacts"][0]["parts"][0]["data"]
         assert result["tool"] == "extract_metadata" and result["title"] == "Paginatitel - Voorbeeldsite"
 
@@ -490,7 +491,7 @@ def test_v114_integrated_a2a_prepaid_macaroon_and_key_rotation(tmp_path: Path) -
     with TestClient(revoked_app) as client:
         rejected = client.post("/a2a", json=envelope, headers={**A2A_HEADERS, **old_auth})
         assert rejected.status_code == 401
-        assert rejected.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(rejected.json()) == UNAUTHORIZED_BODY
         assert rejected.headers["www-authenticate"] == "L402"
         still_valid = client.post(
             "/a2a",
@@ -527,13 +528,22 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert GLAMA_URL in readme
-    assert "Version 1.1.9" in readme and "version-1.1.9" in readme
+    assert "Version 1.2.0" in readme and "version-1.2.0" in readme
     assert 160 <= len(readme.splitlines()) <= 280
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert "v1.1.9" in security and 45 <= len(security.splitlines()) <= 75
+    assert "v1.2.0" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.1.9" in llms and "/contact" in llms and "/sitemap.xml" in llms
+    assert "Version: 1.2.0" in llms and "/contact" in llms and "/sitemap.xml" in llms
     assert "no public `/metrics` endpoint" in readme
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

@@ -16,6 +16,7 @@ from app.config import Settings
 from app.security import SafeResolver, is_ip_blocked
 from app.state_store import StateStore
 from test_suite import (
+
     PUBLIC_BASE,
     FakeAuditor,
     FakeFetcher,
@@ -568,7 +569,7 @@ async def test_fifty_request_single_use_burst_has_one_winner(tmp_path: Path) -> 
     assert statuses.count(401) == 49
     for response in responses:
         if response.status_code == 401:
-            assert response.json() == UNAUTHORIZED_BODY
+            assert _strip_agent_fields(response.json()) == UNAUTHORIZED_BODY
     assert app.state.store.total_sats == 10
     assert app.state.store.payment_count == 1
 
@@ -776,3 +777,12 @@ def test_late_save_challenge_does_not_exceed_open_invoice_quota(tmp_path: Path) 
         assert pending_rows == 1
     finally:
         store.close()
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}

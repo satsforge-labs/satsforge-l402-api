@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -288,6 +289,49 @@ class L402Service:
             invoice_expires_in_seconds=max(1, invoice_expires_at - now),
             provider=provider,
         )
+
+    def create_prepaid_token(
+        self,
+        *,
+        caveat_amount_sats: int = 100,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Mint a reusable prepaid macaroon for the x402 rail.
+
+        ``caveat_amount_sats`` must be a supported top-up denomination because the
+        macaroon parser enforces that bound; the real credited balance lives in the
+        database and may include top-up bonuses or overpayment remainder.
+        """
+        if caveat_amount_sats not in TOPUP_AMOUNTS:
+            raise ValueError("Unsupported top-up denomination for the prepaid caveat.")
+        now_s = time.time() if now is None else float(now)
+        now_i = int(now_s)
+        expires_at = now_i + int(self._settings.prepaid_macaroon_expiry_seconds)
+        payment_id = uuid.uuid4().hex
+        preimage = secrets.token_hex(32)
+        payment_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
+        macaroon = self._create_macaroon(
+            payment_id,
+            {
+                "kind": "prepaid",
+                "payment_id": payment_id,
+                "payment_hash": payment_hash,
+                "amount_sats": str(caveat_amount_sats),
+                "resource": PREPAID_RESOURCE,
+                "expires_at": str(expires_at),
+                "invoice_expires_at": str(expires_at),
+                "kid": self._primary_kid,
+            },
+        )
+        return {
+            "payment_id": payment_id,
+            "payment_hash": payment_hash,
+            "preimage": preimage,
+            "macaroon": macaroon,
+            "token": f"{macaroon}:{preimage}",
+            "expires_at": expires_at,
+            "created_at": now_s,
+        }
 
     def parse_authorization(self, authorization: str | None, *, for_activation: bool = False) -> ParsedToken:
         """Verify the macaroon signature, caveats, expiry and preimage hash locally.

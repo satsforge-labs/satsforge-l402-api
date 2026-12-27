@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import random
 from typing import Any
+from urllib.parse import parse_qs
 from starlette.datastructures import Headers
 from .billing import BillingState, build_billing_send_wrapper
 from .bounded_json import MAX_JSON_BYTES, loads_bounded
-from .catalog import AGENT_REPUTATION_PATH, FIX_LOOKUP_PATH, TOPUP_PATH
+from .catalog import (
+    AGENT_REPUTATION_PATH,
+    BATCH_MARKDOWN_PATH,
+    FIX_LOOKUP_PATH,
+    PIPELINE_PATH,
+    REPORT_SHARE_PATH,
+    TOPUP_PATH,
+    WATCH_PATH,
+)
 from .marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH
-from .errors import StateStoreError
-from .http_guards import get_client_ip, normalize_network_ip
+from .errors import AppError, StateStoreError
+from .eur import sats_to_eur
+from .http_guards import _send_json, get_client_ip, normalize_network_ip
+from .request_validation import resolve_priced_spec
 from .middleware_helpers import (
     _is_scripting_user_agent,
     _prevalidation_error,
@@ -27,11 +39,51 @@ from .receipts import (
     normalized_request_target,
     receipt_store_fields,
 )
+from .x402 import (
+    X402_HEADER_NAMES,
+    build_x402_accepts,
+    extract_x402_payment,
+    sats_equivalent_for_micro,
+    usdc_micro_for_sats,
+    verify_usdc_transfer,
+    x402_enabled,
+)
+
+# New v1.2.0 workflow endpoints never use the free tier: paid from call #1.
+_ALWAYS_PAID_PATHS = frozenset(
+    {PIPELINE_PATH, WATCH_PATH, BATCH_MARKDOWN_PATH, REPORT_SHARE_PATH}
+)
+_DRY_RUN_CHROMIUM_PATHS = frozenset({"/v1/render-extract", "/v1/screenshot-pdf", PIPELINE_PATH})
+_DRY_RUN_MAX_OUTPUT_BYTES = {
+    "/v1/render-extract": 2_097_152,
+    "/v1/screenshot-pdf": 5_242_880,
+    "/v1/pdf-to-markdown": 1_048_576,
+    "/v1/batch-markdown": 2_000_000,
+    "/v1/pipeline": 5_242_880,
+    "/v1/watch": 4_096,
+    "/v1/report/share": 1_000_000,
+    "/v1/clean-markdown": 1_000_000,
+    "/v1/site-report": 1_048_576,
+    "/v1/dns-ssl-audit": 262_144,
+    "/v1/web-search": 262_144,
+}
+
+
+def _is_dry_run(scope: dict[str, Any], headers: Headers) -> bool:
+    value = (headers.get("x-dry-run") or "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raw_query = scope.get("query_string", b"") or b""
+    try:
+        params = parse_qs(raw_query.decode("latin-1"), keep_blank_values=True)
+    except Exception:  # pragma: no cover - defensive
+        return False
+    return any(item.strip().lower() == "true" for item in params.get("dry_run", []))
 
 
 def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
     """Return the Fair Billing waiver reason for a JSON response, if any."""
-    if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH):
+    if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH, BATCH_MARKDOWN_PATH):
         return None
     try:
         data = loads_bounded(response_body, max_bytes=min(len(response_body), 262_144), max_depth=24)
@@ -55,6 +107,10 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
             return "fix_voucher" if candidate.get("voucher_applied") is True else "no_fix_match"
         if spec.path == AGENT_REPUTATION_PATH and candidate.get("self_query") is True:
             return "own_reputation"
+        if spec.path == BATCH_MARKDOWN_PATH and (
+            candidate.get("all_failed") is True or candidate.get("succeeded") == 0
+        ):
+            return "all_urls_failed"
     return None
 
 
@@ -85,11 +141,307 @@ class PaidMixin:
     # Paid endpoints
     # ------------------------------------------------------------------
 
+    async def _send_dry_run(
+        self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec
+    ) -> None:
+        settings = self._service.settings
+        btc_eur_rate = await self._converter.get_rate()
+        btc_usd_rate = await self._usd_rate()
+        requires_chromium = spec.path in _DRY_RUN_CHROMIUM_PATHS or (
+            spec.path == PIPELINE_PATH
+            and b"domain_deep_dive" in (scope.get("l402_dry_run_body") or b"")
+        )
+        payload = {
+            "dry_run": True,
+            "endpoint": spec.path,
+            "valid": True,
+            "price_sats": int(spec.price_sats),
+            "estimated_cost_sats": int(spec.price_sats),
+            "estimated_cost_eur": round(sats_to_eur(int(spec.price_sats), btc_eur_rate), 6),
+            "estimated_cost_usd_micro": usdc_micro_for_sats(int(spec.price_sats), btc_usd_rate),
+            "requires_chromium": bool(requires_chromium),
+            "max_output_bytes": int(_DRY_RUN_MAX_OUTPUT_BYTES.get(spec.path, 1_048_576)),
+            "charged_sats": 0,
+            "quota_consumed": False,
+            "agent_instruction": (
+                "Input is valid. To run the real call, send it again without X-Dry-Run and pay the "
+                "HTTP 402 challenge via L402 or, when enabled, x402 USDC on Base."
+            ),
+        }
+        logger.info("Dry-run validated: endpoint=%s price_sats=%d", spec.path, spec.price_sats)
+        await _send_json(
+            scope,
+            receive,
+            send,
+            200,
+            payload,
+            headers={"Cache-Control": "no-store", "X-Dry-Run": "true"},
+        )
+
+    async def _send_x402_rejected(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        error: str,
+        message: str,
+        *,
+        status_code: int = 402,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        settings = self._service.settings
+        usd_rate = await self._usd_rate()
+        accepts = build_x402_accepts(
+            settings,
+            resource=TOPUP_PATH if spec.kind == "prepaid" else spec.path,
+            price_sats=int(spec.price_sats),
+            btc_usd_rate=usd_rate,
+            description=f"{spec.name} via USDC on Base",
+        )
+        payload: dict[str, Any] = {
+            "error": error,
+            "message": message,
+            "payment_rail": "x402_base_usdc",
+            "accepts": accepts,
+            "x402": {"x402Version": 1, "accepts": accepts},
+        }
+        if extra:
+            payload.update(extra)
+        headers = {"Cache-Control": "no-store"}
+        if status_code == 402:
+            headers["X-L402-Price-Sats"] = str(spec.price_sats)
+        await _send_json(scope, receive, send, int(status_code), payload, headers=headers)
+
+    async def _handle_x402_paid(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+        headers: Headers,
+    ) -> None:
+        settings = self._service.settings
+        tx_hash, header_error = extract_x402_payment(headers)
+        if header_error or not tx_hash:
+            await self._send_x402_rejected(
+                scope, receive, send, spec, "invalid_x402_payment",
+                header_error or "Send a confirmed Base tx_hash in X-PAYMENT or PAYMENT-SIGNATURE.",
+                status_code=400,
+            )
+            return
+        if getattr(self, "_fetcher", None) is None:
+            await self._send_x402_rejected(scope, receive, send, spec, "x402_unavailable", "x402 verification is not available.", status_code=503)
+            return
+        usd_rate = await self._usd_rate()
+        required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
+        try:
+            already_seen = await asyncio.to_thread(self._store.x402_payment_seen, tx_hash)
+        except StateStoreError:
+            await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be read. Try again shortly.")
+            return
+        if already_seen:
+            await self._send_x402_rejected(
+                scope, receive, send, spec, "x402_tx_already_used",
+                "This Base transaction hash was already credited and cannot be replayed.",
+                status_code=409,
+            )
+            return
+        try:
+            verification = await verify_usdc_transfer(
+                self._fetcher, settings, tx_hash, required_micro=required_micro
+            )
+        except AppError as exc:
+            await _send_json(
+                scope, receive, send,
+                int(getattr(exc, "status_code", 503)),
+                {"error": getattr(exc, "error_code", "x402_error"), "message": exc.message, **exc.details},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        if not verification.get("ok"):
+            await self._send_x402_rejected(
+                scope, receive, send, spec,
+                str(verification.get("error") or "x402_payment_invalid"),
+                str(verification.get("message") or "The on-chain payment is not sufficient."),
+                status_code=402,
+                extra={
+                    "paid_micro_usdc": verification.get("paid_micro_usdc", 0),
+                    "required_micro_usdc": required_micro,
+                    "tx_hash": tx_hash,
+                },
+            )
+            return
+        paid_micro = int(verification.get("paid_micro_usdc") or 0)
+        paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
+        leftover_sats = max(0, paid_sats_equivalent - int(spec.price_sats))
+        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
+            scope, receive, send, spec, body, token_id="x402:" + tx_hash[2:34]
+        )
+        if not quota_ok:
+            return
+        assert quota_reservation_id is not None
+        target_text = normalized_request_target(spec, body)
+        state = BillingState()
+
+        async def settle(response_body: bytes) -> dict[str, str] | None:
+            waiver = _billing_waiver(spec, response_body)
+            if waiver is not None:
+                await self._release_paid_quota_safely(quota_reservation_id)
+                waived_credit = max(1, int(paid_sats_equivalent) or int(spec.price_sats))
+                minted_waiver = self._service.create_prepaid_token(caveat_amount_sats=100)
+                btc_eur_rate = await self._converter.get_rate()
+                try:
+                    settled_waiver = await asyncio.to_thread(
+                        self._store.x402_credit_topup,
+                        tx_hash=tx_hash,
+                        payer=str(verification.get("payer") or ""),
+                        paid_micro_usdc=paid_micro,
+                        amount_sats=waived_credit,
+                        credited_sats=waived_credit,
+                        payment_id=str(minted_waiver["payment_id"]),
+                        payment_hash=str(minted_waiver["payment_hash"]),
+                        expires_at=int(minted_waiver["expires_at"]),
+                        btc_eur_rate=btc_eur_rate,
+                        receipt=None,
+                    )
+                except StateStoreError as exc:
+                    logger.error("State store error on waived x402 %s: %s", spec.path, exc)
+                    settled_waiver = None
+                if not settled_waiver or not settled_waiver.get("settled"):
+                    return None
+                return {
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Billing-Waiver": waiver,
+                    "X-L402-Balance-Remaining": str(waived_credit),
+                    "X-L402-Prepaid-Token": str(minted_waiver["token"]),
+                }
+            try:
+                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
+            except StateStoreError as exc:
+                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+                return None
+            receipt_payload, receipt_token = self._build_receipt(
+                endpoint=spec.path,
+                target_text=target_text,
+                response_body=response_body,
+                sats_charged=int(spec.price_sats),
+            )
+            leftover = None
+            prepaid_token = ""
+            if leftover_sats > 0:
+                minted = self._service.create_prepaid_token(caveat_amount_sats=100)
+                leftover = {
+                    "payment_id": minted["payment_id"],
+                    "payment_hash": minted["payment_hash"],
+                    "amount_sats": int(leftover_sats),
+                    "balance_sats": int(leftover_sats),
+                    "expires_at": int(minted["expires_at"]),
+                }
+                prepaid_token = str(minted["token"])
+            btc_eur_rate = await self._converter.get_rate()
+            try:
+                settled = await asyncio.to_thread(
+                    self._store.x402_settle_single,
+                    tx_hash=tx_hash,
+                    payer=str(verification.get("payer") or ""),
+                    paid_micro_usdc=paid_micro,
+                    endpoint=spec.path,
+                    amount_sats=int(spec.price_sats),
+                    btc_eur_rate=btc_eur_rate,
+                    receipt=receipt_store_fields(receipt_payload),
+                    leftover=leftover,
+                )
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                settled = None
+            if not settled or not settled.get("settled"):
+                await self._rollback_paid_quota_safely(quota_reservation_id)
+                return None
+            response_headers = {
+                "X-L402-Paid-Sats": str(spec.price_sats),
+                "X-L402-Charged-Sats": str(spec.price_sats),
+                "X-PAYMENT-RESPONSE": base64.b64encode(
+                    json.dumps(
+                        {"success": True, "tx_hash": tx_hash, "network": "eip155:8453", "rail": "x402_base_usdc"},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).decode("ascii"),
+                RECEIPT_HEADER: receipt_token,
+            }
+            if prepaid_token:
+                response_headers["X-L402-Prepaid-Token"] = prepaid_token
+                response_headers["X-L402-Balance-Remaining"] = str(leftover_sats)
+            if settled.get("milestone_reached_now"):
+                response_headers["X-Revenue-Milestone"] = (
+                    f"level-1-{self._service.settings.revenue_goal_eur:.2f}-eur"
+                )
+            logger.info(
+                "x402 payment accepted: endpoint=%s amount_sats=%d paid_micro_usdc=%d tx=%s",
+                spec.path, int(spec.price_sats), paid_micro, tx_hash[:18],
+            )
+            return response_headers
+
+        async def send_state_error() -> None:
+            await self._send_unavailable(
+                scope, receive, send, "state_store_unavailable",
+                "The on-chain payment was verified but could not be recorded. Retry with the same X-PAYMENT.",
+            )
+
+        async def release_reservations() -> None:
+            await self._release_paid_quota_safely(quota_reservation_id)
+
+        send_wrapper = build_billing_send_wrapper(
+            scope=scope,
+            send=send,
+            state=state,
+            settle=settle,
+            release=release_reservations,
+            send_state_error=send_state_error,
+            on_failed=lambda status: logger.info(
+                "x402 request failed with HTTP %d; tx_hash stays unclaimed: endpoint=%s", status, spec.path
+            ),
+        )
+        try:
+            await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
+        finally:
+            if not state.finalized:
+                await release_reservations()
+
     async def _handle_paid(self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec) -> None:
         headers = Headers(scope=scope)
+        settings = self._service.settings
         authorization = headers.get("authorization")
+        dry_run = _is_dry_run(scope, headers)
+        has_x402_header = x402_enabled(settings) and any(headers.get(name) for name in X402_HEADER_NAMES)
+        dynamic = spec.path in (PIPELINE_PATH, WATCH_PATH)
+        body: bytes | None = None
+        if dynamic or dry_run or has_x402_header:
+            body = await _read_request_body(receive)
+            if body is None:
+                return
+            receive = _replay_body(body)
+            rejection = _prevalidation_error(spec, body)
+            if rejection is not None:
+                logger.info(
+                    "Request rejected before payment: endpoint=%s status=%d",
+                    spec.path,
+                    rejection[0],
+                )
+                await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
+                return
+            spec = resolve_priced_spec(spec, body)
+        if dry_run:
+            scope["l402_dry_run_body"] = body or b""
+            await self._send_dry_run(scope, receive, send, spec)
+            return
         if authorization:
             await self._handle_authorized_paid(scope, receive, send, spec, authorization)
+            return
+        if has_x402_header:
+            await self._handle_x402_paid(scope, receive, send, spec, body or b"", headers)
             return
         await self._handle_free_or_challenge(scope, receive, send, spec)
 
@@ -117,8 +469,12 @@ class PaidMixin:
             )
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
-        # Marketplace registrations and calls are always paid: no free-tier bypass.
-        if spec.path == MARKETPLACE_REGISTER_PATH or spec.path.startswith(MARKETPLACE_CALL_PREFIX + "/"):
+        # Marketplace registrations/calls and v1.2.0 workflow endpoints are always paid.
+        if (
+            spec.path == MARKETPLACE_REGISTER_PATH
+            or spec.path.startswith(MARKETPLACE_CALL_PREFIX + "/")
+            or spec.path in _ALWAYS_PAID_PATHS
+        ):
             if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")

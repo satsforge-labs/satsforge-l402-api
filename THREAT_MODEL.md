@@ -1,0 +1,93 @@
+# SatFetch Threat Model (v1.2.0)
+
+This document names the assets, trust boundaries and controls that protect SatFetch.
+It covers every paid endpoint, the discovery routes, the public HTML pages, the
+renderer sidecar and the background workers.
+
+## Assets
+
+- Lightning and x402 revenue, prepaid balances, escrow holds, vault notes and maker earnings.
+- L402 macaroons, prepaid tokens, receipt signing keys and payment preimages.
+- Integrity manifest signatures and audit-chain records.
+- Service secrets: `L402_SECRET_KEY`, `ALBY_NWC_URL`, search API keys, renderer token,
+  integrity secret and Nostr keys.
+- User-facing HTML, JSON and Markdown output consumed by LLM agents.
+
+## Trust boundaries
+
+1. Client to API: untrusted URL, JSON, headers, query strings, PoW answers and payments.
+2. API to upstream sites: untrusted HTTP responses, redirects, DNS answers, TLS certificates
+   and decompressed bodies.
+3. API to renderer and renderer gateway: untrusted HTML and images passed to Chromium.
+4. API to marketplace makers and webhooks: third-party JSON, descriptions and slow responses.
+5. API to SQLite and filesystem: shared state, ledgers and manifest files.
+6. Repository and CI to production: dependencies, workflow files and build artifacts.
+
+## Threats and controls
+
+### Parser and decompression bombs
+JSON depth and size limits, the central bounded JSON parser, strict XML and HTML parsers,
+PDF page/object/depth caps, and bounded decompression streams reject bombs before allocation.
+Regression tests cover deep JSON, oversized PDFs, nested xref tables, FlateDecode bombs,
+encrypted PDFs, HTML nesting and ZIP/Gzip expansion limits.
+
+### SSRF, DNS rebinding and self-recursion
+All outbound URLs go through `SafeResolver` and `PinnedNetworkBackend` with public-address
+checks. IPv4-mapped IPv6, octal and decimal IPv4, NAT64, `file:`, `data:`, `blob:`, redirect
+chains and proxy tunnels are rejected. Watchdog and marketplace targets also reject the
+service's own `PUBLIC_BASE_URL`, loopback, private and Tailscale ranges.
+
+### Concurrency and double-spend
+Ledger, escrow, vault, prepaid and payout mutations use `BEGIN IMMEDIATE` transactions.
+Optimistic counters plus unique constraints make replay, overdraw and over-limit races fail
+atomically. Tests run concurrent escrow verify, vault put, payout and prepaid workers.
+
+### Cryptography and payment replay
+Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
+BOLT-11 parsing rejects testnet and regtest prefixes, expired hashes and wrong amounts.
+macaroons are HMAC-verified with key id, expiry and amount checks. x402 receipts are verified
+on-chain for chain id 8453, the USDC contract, recipient and minimum amount, and each
+transaction hash is claimed once in SQLite. Mock payments are not accepted in live mode.
+
+### Browser XSS, CSP and storage
+Every HTML page uses escaped server output and an exact SHA-256 CSP hash list with
+`default-src 'none'`. Client scripts use only `createElement`, `textContent` and
+`createTextNode`; `innerHTML`, `outerHTML`, `insertAdjacentHTML` and `eval` are absent.
+CORS headers appear on API and discovery paths only, never on HTML pages. Local storage keeps
+only safe UI state and offers a clear-local-balance action.
+
+### Prompt injection and output sanitization
+HTML extraction strips hidden CSS patterns, zero-width and bidi controls, homoglyph confusables
+and instruction-like system fields. Upstream and marketplace content carries
+`X-Content-Trust: untrusted`. Receipt and system-like JSON fields from third parties are ignored.
+
+### Resource exhaustion and free-tier bypass
+Per-network rate limits, PoW for free pre-checks, free-call caps, archive limits and storage
+ceilings bound database growth. Storage caps exist for fix-contribute (500 pending, 5,000
+approved), vault (10,000), escrow (1,000), watch (250) and webhook boxes (500). Slowloris
+timeouts and streamed byte caps bound slow upstreams. Path normalization rejects `%2e%2e`
+and encoded `.env` probes before routing.
+
+### Renderer isolation
+Chromium runs in a separate container behind `renderer_gateway.py` with a half-closed socket
+policy (`FIRST_COMPLETED`), seccomp profiles for amd64 and arm64, HMAC timestamp/nonce checks
+against `l402-renderer`, and hard caps on screenshot dimensions and bytes.
+
+### Crash recovery and accounting
+Ledger and manifest writes use a temporary file, fsync and atomic `os.replace`. An audit chain
+links entries and is verified by `verify_audit_chain()`; the integrity manifest is verified by
+`verify_manifest()`. Deferred escrow holds are separate from realized revenue, so the Level 1
+EUR 15.00 bounty counts only settled revenue. Escrow rounding is tested for 1, 5, 10, 17 and
+5,000 sats. SIGKILL subprocess tests confirm recovery after interrupted writes.
+
+### Secrets, supply chain and copy hygiene
+Secret values never appear in `/healthz`, `/status`, errors, logs or the repository.
+`requirements.txt` pins SHA-256 hashes. The `satsforge-mcp` wheel imports without server
+dependencies. Copy-hygiene tests block the old internal label and self-referential cleanup
+notes, and enforce the SatFetch brand and version across code, docs and manifests.
+
+## Out of scope
+
+- Compromise of the host operating system or Docker daemon.
+- Lightning node or Base RPC provider compromise.
+- Third-party websites that intentionally change content after fetching.

@@ -107,7 +107,7 @@ load_dotenv(override=False)
 DEFAULT_API_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 DEFAULT_MAX_PRICE_SATS = 100
 DEFAULT_MAX_SESSION_SATS = 500
-MCP_USER_AGENT = "SatsForge-MCP/1.1.9"
+MCP_USER_AGENT = "SatFetch-MCP/1.2.0"
 SESSION_BLOCK_TTL_SECONDS = 3600
 NWC_PAY_TIMEOUT_SECONDS = 30.0
 NWC_SHUTDOWN_TIMEOUT_SECONDS = 5.0
@@ -1343,7 +1343,7 @@ def main() -> None:
     if any(argument in ("-h", "--help") for argument in sys.argv[1:]):
         print(
             "Usage: satsforge-mcp [--help] [--version]\n\n"
-            "Run the SatsForge L402 Web Tools MCP stdio server.\n"
+            "Run the SatFetch L402 Web Tools MCP stdio server.\n"
             "Environment: L402_API_BASE_URL, L402_MCP_NWC_URL, L402_MCP_MAX_PRICE_SATS, "
             "L402_MCP_MAX_SESSION_SATS, L402_MCP_NETWORK, L402_MCP_STATE_FILE."
         )

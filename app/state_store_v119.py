@@ -1,4 +1,4 @@
-"""StateStore mixin for v1.1.9: webhook boxes, fix registry, reputation, escrow and vault."""
+"""StateStore mixin for v1.2.0: webhook boxes, fix registry, reputation, escrow and vault."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def _escrow_public(row: sqlite3.Row) -> dict[str, Any]:
 
 
 class V119Mixin:
-    """v1.1.9 tables and operations on the main state database."""
+    """v1.2.0 tables and operations on the main state database."""
 
     # ------------------------------------------------------------------
     # Fix registry
@@ -515,10 +515,14 @@ class V119Mixin:
             )
             paid_calls = int(row["paid_calls"]) if row is not None else 0
             accepted = max(int(row["accepted_fixes"]) if row is not None else 0, approved)
+            pioneer = conn.execute(
+                "SELECT 1 FROM bounty_pioneers WHERE pubkey = ?", (pubkey,)
+            ).fetchone() is not None
             return {
                 "pubkey": pubkey,
                 "paid_calls": paid_calls,
                 "accepted_fixes": accepted,
+                "pioneer": pioneer,
                 "first_seen_at": float(row["first_seen_at"]) if row is not None else None,
                 "updated_at": float(row["updated_at"]) if row is not None else None,
             }

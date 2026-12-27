@@ -2,6 +2,33 @@
 
 Notable changes to the L402 Web Tools API are documented here.
 
+## [1.2.0] - 2026-12-27
+
+### SatFetch rebrand, hybrid design and docs hub
+- Public brand renamed to **SatFetch** (`BRAND_NAME`, tagline "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."); internal env vars, container names, package name `satsforge-mcp`, repository URL and crypto prefixes stay compatible.
+- New hybrid Midnight-Hero + Pearl-Slate palette (`#0B1120` to `#111827` hero, amber `#F59E0B`, emerald `#10B981`, cyan `#38BDF8`, workspace `#F1F5F9`, cards `#FFFFFF`, borders `#CBD5E1`, ink `#0F172A`, cobalt `#2563EB`) on every public HTML route.
+- Public Beta banner (`v1.2.0`) on `/`, `/app` and README; self-hosted 15-second terminal demo SVG at `GET /demo-terminal.svg`; static zero-external-asset docs hub in `docs/index.html`; eight per-feature video briefs in `docs/video-briefs/`.
+- Public copy uses the Plain-Language Guide wording everywhere.
+
+### Pipelines, watchdogs, batch, proof reports and instant tools
+- `POST /v1/pipeline`: `domain_deep_dive` (75 sats: DNS/SSL audit, site report, screenshot proof hash) and `research_brief` (110 sats: top 3 search hits with clean Markdown and `content_sha256` verification). Always paid, 402 from call #1, atomic settlement after success.
+- `POST /v1/watch` (50 sats / 7 days, 150 sats / 30 days) with free `GET /v1/watch/{watch_id}?read_token=...`: background worker checks HTTP status, content hash and TLS expiry (< 14 days), with optional SSRF-validated webhook or Nostr DM. Max 250 active watches.
+- `POST /v1/batch-markdown` (40 sats for up to 5 URLs, shared fetch semaphore, 0 sats when all URLs fail).
+- `POST /v1/report/share` (15 sats) and `share: true` on `dns-ssl-audit` / `site-report` create a public `GET /report/{report_id}` proof page (7 days, max 2,000 reports, escaped HTML, strict CSP, Verified by SatFetch L402 badge).
+- Free zero-wallet tools: `GET/POST /v1/try/{tool}` (cached sample output) and `POST /v1/url-safety` (HMAC-signed proof-of-work and rate limit).
+- `GET /public-stats` alias, Level 1 (EUR 15.00) Self-Sustenance Bounty section and `POST /v1/bounty/claim`: verified Nostr Schnorr signature + valid receipt -> Verified Pioneer Hall of Fame and 100/100 Pioneer badge in `/v1/agent-reputation`.
+
+### Payments, protocols and developer conversion
+- Opt-in dual-rail x402 USDC on Base (`X402_RECEIVING_ADDRESS`, `X402_BASE_RPC_URL`): `accepts` in 402 bodies and `/.well-known/x402`, on-chain `eth_getTransactionReceipt` verification via the bounded `SafeFetcher`, `BEGIN IMMEDIATE` tx_hash replay protection, ledger rail `x402_base_usdc`, leftover value and top-ups returned as reusable prepaid L402 macaroon.
+- Prepaid top-up bonuses: 500 sats credits 525 sats (+5%), 5,000 sats credits 5,500 sats (+10%), 100 sats credits 100 sats; shown on `/topup`, `/app` and `/pricing`.
+- Machine-readable agent errors on every 402/4xx/5xx JSON response: `agent_instruction`, `fault_source`, `charged_sats: 0`, `retryable` and `working_example` for schema errors; free `X-Dry-Run: true` / `?dry_run=true` cost estimates on every paid `/v1/*` route.
+- Remote Streamable HTTP MCP (`POST /mcp`), `GET /SKILL.md` (`/skill.md`), `/install.sh`, `/claude-desktop.json`, `/cursor.json`, 1-click IDE/code tab switcher on `/` and `/app`, and three <= 30-line quickstarts in `examples/quickstart/`.
+- API-only CORS (`Access-Control-Allow-Origin: *`, no credentials) on API and discovery paths, never on HTML pages.
+
+### Security hardening
+- Shared structured page CSP helper no longer treats script-less HTML documents as legacy hash sources; `/report/{id}` serves an ASCII CSP with `script-src 'none'`.
+- Regression coverage for bounded parsers, SSRF/self-recursion, concurrency and double-spend, Nostr/BOLT-11/x402 replay, XSS/CSP storage, prompt injection, resource caps, renderer isolation, crash recovery and supply-chain/copy hygiene.
+
 ## [1.1.9] - 2026-12-26
 
 ### Light marketing theme and per-page 20s feature animations (Fase 5C)
@@ -11,7 +38,7 @@ Notable changes to the L402 Web Tools API are documented here.
 
 ### Community Marketplace (Fase 3B)
 - Accountless L402 micro-tool marketplace: `POST /v1/marketplace/register` costs 25 sats and accepts a public HTTPS `target_url` (validated with `SafeResolver` / `PinnedNetworkBackend`: no private IPs and no redirects), `slug`, `name`, `description`, `price_sats` 10-2,000 and a payout macaroon key, Lightning address or Nostr pubkey. Forbidden and misleading patterns are rejected; SQLite caps active tools at 100.
-- `GET /v1/marketplace/tools` is free; `POST /v1/marketplace/call/{slug}` uses the normal L402 or prepaid paywall at the maker price. SatsForge keeps a 10% platform fee with a 5 sat minimum as realized revenue and books the remainder to the maker balance in SQLite. `POST /v1/marketplace/earnings` shows earnings and accepts a payout request of at least 100 sats.
+- `GET /v1/marketplace/tools` is free; `POST /v1/marketplace/call/{slug}` uses the normal L402 or prepaid paywall at the maker price. SatFetch keeps a 10% platform fee with a 5 sat minimum as realized revenue and books the remainder to the maker balance in SQLite. `POST /v1/marketplace/earnings` shows earnings and accepts a payout request of at least 100 sats.
 - The proxy accepts JSON only, uses a 10 second timeout and a 256 KB response cap, passes targets through the pinned network backend and always adds `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.
 - `/app` has a Community Marketplace tab; `/about`, `/economics` and `llms.txt` describe the marketplace.
 
@@ -33,9 +60,9 @@ Notable changes to the L402 Web Tools API are documented here.
 - Prepaid escrow `POST /v1/escrow/create`, `submit` and `verify` (max 5,000 sats, 24 hour TTL, 10% fee with 5 sat minimum, `expected_sha256` or verifier pubkey/token, release, refund and expiry refund); encrypted vault `POST /v1/vault/put` (5 sats) with free signed `get` and `delete` (64 KB, 50 notes per key, 30 days).
 - Optional NIP-90 DVM worker (`NOSTR_DVM_NSEC`, `NOSTR_DVM_RELAYS`) with safe dry-run preview, kind 7000 invoice feedback, payment verification, internal safe tools and kind 6xxx results. All new tools are exposed in MCP, A2A, OpenAPI, `llms.txt` and the discovery manifests.
 
-### One-click app, MBO UX and CTO hardening
+### One-click app, plain-language UX and CTO hardening
 - `GET /app`: a Dutch one-click web app with one executable static script plus six CSP-hashed JSON-LD blocks, programmatic `script-src 'sha256-...'`, `default-src 'none'` and all DOM built with `createElement`, `textContent` and `createTextNode` (no HTML sinks). Eight tabs (Security Report 15 with a /10 grade and Markdown download, Reader 10 with optional Chromium render 35, anonymous search 20, Site Audit 50, PDF to Markdown 10, Screenshot/PDF 50 with preview and download, Webhook Box 20 with live inspector, Community Marketplace) plus a free sample report.
-- Dutch MBO-friendly explainers and weapons-first content on all HTML pages. New shared "Onder de Motorkap" 20-second walkthrough (Play, Pause, Step) on `/`, `/app`, `/playground` and `/topup`. 100 and 500 sats are listed first on `/app` and `/topup` (5,000 stays `hero_bundle` in JSON). WebLN, `localStorage` key `<macaroon>:<preimage>`, top-right `Saldo: ... sats`, "Wis lokaal saldo", "Kopieer sleutel" and "Download sleutel".
+- Plain-Language Guide explainers and weapons-first content on all HTML pages. New shared "Onder de Motorkap" 20-second walkthrough (Play, Pause, Step) on `/`, `/app`, `/playground` and `/topup`. 100 and 500 sats are listed first on `/app` and `/topup` (5,000 stays `hero_bundle` in JSON). WebLN, `localStorage` key `<macaroon>:<preimage>`, top-right `Saldo: ... sats`, "Wis lokaal saldo", "Kopieer sleutel" and "Download sleutel".
 - `GET /healthz` and `/about` show version 1.1.9, `manifest_sha256` (SHA-256 of the manifest file only), components (`api`, `integrity`, `sqlite`, `renderer_reachable`) and the Zero-Payload-Logging, Public-Web-Only and Post-Quantum Security Posture. x402 headers add `X-L402-Pricing-Sats`, `X-L402-Topup-Url` and `X-L402-App-Url`.
 - `/economics` adds per-endpoint funnel counts (`calls_by_endpoint`, `challenges_by_endpoint`, `paid_by_endpoint`). Honeypot probes (`/.env`, `/.git/config`, `/wp-login.php`, `/xmlrpc.php`) return 404 and block the client `/24` from the free tier for 24 hours. New `scripts/verify_live.py` checks a live deployment.
 
@@ -160,7 +187,7 @@ Notable changes to the L402 Web Tools API are documented here.
 - Untrusted content and MCP transport: `/v1/dns-ssl-audit` sends `X-Content-Trust: untrusted`; `mcp_server.py` and
   `examples/l402_client.py` wrap such responses in an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker, notice and
   `untrusted_content` boundary; the MCP client rejects plain `http://` base URLs except loopback during local
-  development. All `uvx --from git+...` commands are pinned to `@v1.1.8`, and the Awesome MCP Servers badge uses
+  development. All `uvx --from git+...` commands are pinned to `@v1.2.0`, and the Awesome MCP Servers badge uses
   `https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg`.
 - Container isolation and QR validation: the renderer is attached only to `internal_renderer` with no direct internet
   route; all browser egress chains through the controlled `renderer-egress` validating proxy on `renderer_egress`

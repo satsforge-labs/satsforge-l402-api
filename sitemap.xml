@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://satsforge.tail55ceab.ts.net/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>
+  <url><loc>https://satsforge.tail55ceab.ts.net/app</loc><changefreq>weekly</changefreq><priority>0.9</priority></url>
+  <url><loc>https://satsforge.tail55ceab.ts.net/playground</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://satsforge.tail55ceab.ts.net/pricing</loc><changefreq>weekly</changefreq><priority>0.8</priority></url>
+  <url><loc>https://satsforge.tail55ceab.ts.net/docs</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
+  <url><loc>https://satsforge.tail55ceab.ts.net/economics</loc><changefreq>daily</changefreq><priority>0.6</priority></url>
+</urlset>

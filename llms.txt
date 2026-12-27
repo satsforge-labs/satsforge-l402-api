@@ -3,7 +3,18 @@
 > Weapons first for agents: Site Audit (50 sats), Screenshot/PDF (50 sats), DNS/TLS Security Report (15 sats), PDF to Markdown (10 sats), Chromium render-extract (35 sats) and Webhook Box (20 sats), plus clean Markdown, metadata, web search and agent ecosystem tools. Five free light calls per client network (IPv4 /24, IPv6 /48) every 24 hours (render is always paid), then pay per call with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit (5,000 sats recommended; 100 and 500 sats for a quick start).
 
 Base URL: https://satsforge.tail55ceab.ts.net
-Version: 1.1.9
+Version: 1.2.0
+Badge: Public Beta (v1.2.0) — Feedback, bug reports & security disclosures welcome via GitHub or satsforge-labs@proton.me
+
+## MCP servers (Claude Desktop, Cursor, Cline, OpenClaw)
+
+```json
+{"mcpServers": {"satfetch": {"command": "uvx", "args": ["satsforge-mcp"], "env": {"L402_API_BASE_URL": "https://satsforge.tail55ceab.ts.net"}}}}
+```
+
+Remote Streamable HTTP MCP: `POST https://satsforge.tail55ceab.ts.net/mcp`. Skill: `/SKILL.md` (alias `/skill.md`). Install: `/install.sh`. IDE configs: `/claude-desktop.json`, `/cursor.json`.
+Quickstarts: `examples/quickstart/python_self_funding.py`, `examples/quickstart/ts_mcp_agent.ts`, `examples/quickstart/curl_l402.sh`.
+New in v1.2.0: `POST /v1/pipeline` (75/110 sats), `POST /v1/watch` (50/150 sats), `POST /v1/batch-markdown` (40 sats), `POST /v1/report/share` (15 sats), free `GET/POST /v1/try/{tool}`, `POST /v1/url-safety`, `GET /public-stats`, `POST /v1/bounty/claim`, `X-Dry-Run: true`, opt-in x402 USDC on Base, prepaid top-up bonuses (500 -> 525 sats, 5,000 -> 5,500 sats).
 
 ## Start here: strongest tools (weapons first)
 
@@ -78,7 +89,7 @@ Full examples: https://satsforge.tail55ceab.ts.net/llms-full.txt.
 - `clean_markdown` (`POST /v1/clean-markdown`, 10 sats): Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).
 - `extract_metadata` (`POST /v1/extract-metadata`, 5 sats): Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).
 - `web_search` (`POST /v1/web-search`, 20 sats): Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).
-- `fix_lookup` (`POST /v1/fix-lookup`, 10 sats): Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).
+- `fix_lookup` (`POST /v1/fix-lookup`, 10 sats): Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).
 - `agent_reputation` (`POST /v1/agent-reputation`, 10 sats): Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).
 - `vault_put` (`POST /v1/vault/put`, 5 sats): Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).
 
@@ -158,15 +169,15 @@ Response fields: `query`, `backend`, `results`, `result_count`.
 
 ### POST /v1/fix-lookup - 10 sats (Agent Fix Lookup)
 
-Searches the SatsForge Agent Fix Registry for verified fixes matching error_text and optional ecosystem. Personal paths and IP addresses are stripped from the query before lookup. Fair billing: when nothing matches, prepaid credit is not deducted. A fix_voucher from a valid contribution makes the lookup free. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools.
-Action trigger: Use when an error message needs a verified developer fix from the SatsForge Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).
+Searches the SatFetch Agent Fix Registry for verified fixes matching error_text and optional ecosystem. Personal paths and IP addresses are stripped from the query before lookup. Fair billing: when nothing matches, prepaid credit is not deducted. A fix_voucher from a valid contribution makes the lookup free. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools.
+Action trigger: Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).
 
 Request body: `{'error_text': 'SSLCertVerificationError: certificate verify failed', 'ecosystem': 'python'}` (JSON object, additional properties are rejected).
 Response fields: `matched`, `fixes`, `query_sanitized`, `voucher_applied`, `billing_waived`, `result_count`.
 
 ### POST /v1/agent-reputation - 10 sats (Agent Reputation Attestation)
 
-Verifies a Nostr Schnorr signature (NIP-98 authorization event or challenge signature) or L402 payment history, computes a 0-100 trust score from paid calls and accepted fixes, grants higher rate limits to proven agents, and returns a SatsForge-signed JSON reputation attestation with an HMAC-SHA256 signature and ML-DSA-65 hybrid-ready structure. Free for proven self-queries. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools.
+Verifies a Nostr Schnorr signature (NIP-98 authorization event or challenge signature) or L402 payment history, computes a 0-100 trust score from paid calls and accepted fixes, grants higher rate limits to proven agents, and returns a SatFetch-signed JSON reputation attestation with an HMAC-SHA256 signature and ML-DSA-65 hybrid-ready structure. Free for proven self-queries. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools.
 Action trigger: Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).
 
 Request body: `{'pubkey': '0000000000000000000000000000000000000000000000000000000000000000'}` (JSON object, additional properties are rejected).
@@ -200,7 +211,7 @@ Response fields: `note_id`, `pubkey`, `size_bytes`, `alg`, `expires_at`, `conten
 
 - Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit).
 - `GET /v1/marketplace/tools` lists active third-party tools for free. Call one with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); standard L402 or prepaid flow applies.
-- Split: SatsForge keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.
+- Split: SatFetch keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.
 - Makers inspect earnings or request a payout with `POST /v1/marketplace/earnings` using the one-time `maker_token` or the registered `payout_macaroon_key` (Lightning address or Nostr pubkey payout target).
 - Safety: target URLs are validated with the SSRF-safe resolver (public HTTPS only, no private IPs, no redirects) and scanned for forbidden or misleading patterns; max 100 active tools. Proxying forwards only a JSON object, times out at 10 seconds, caps responses at 256 KB, and always returns `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.
 - Community Marketplace UI: https://satsforge.tail55ceab.ts.net/app#marketplace. About: https://satsforge.tail55ceab.ts.net/about. Economics: https://satsforge.tail55ceab.ts.net/economics.
@@ -252,7 +263,7 @@ The repository ships `mcp_server.py` (MCP over stdio) with paid tools `site_repo
 The first free calls need no payment. After that it handles HTTP 402 automatically: invoices are paid with `L402_MCP_NWC_URL` (Nostr Wallet Connect) and capped by `L402_MCP_MAX_PRICE_SATS`.
 The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.
 Machine-readable manifests: https://satsforge.tail55ceab.ts.net/.well-known/mcp.json, https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json, https://satsforge.tail55ceab.ts.net/mcp.json and https://satsforge.tail55ceab.ts.net/.mcp.json.
-One-line MCP start: `uvx satsforge-mcp` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.1.9 satsforge-mcp`); from a clone: `L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.
+One-line MCP start: `uvx satsforge-mcp` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp`); from a clone: `L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.
 No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).
 Live progress badge: https://satsforge.tail55ceab.ts.net/badge/sustainability.svg (SVG).
 

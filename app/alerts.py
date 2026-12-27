@@ -85,7 +85,7 @@ class AlertNotifier:
             response = await client.post(
                 self._url,
                 json=payload,
-                headers={"Content-Type": "application/json", "User-Agent": f"SatsForge-Alerts/{APP_VERSION}"},
+                headers={"Content-Type": "application/json", "User-Agent": f"SatFetch-Alerts/{APP_VERSION}"},
             )
             return 200 <= int(response.status_code) < 300
         except Exception as exc:

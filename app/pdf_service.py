@@ -16,6 +16,7 @@ from io import BytesIO
 from typing import Any
 
 from .errors import AppError, ContentExtractionError
+from .prompt_guard import detect_prompt_injection, sanitize_extracted_text
 from .provenance import provenance_fields, sha256_bytes
 
 logger = logging.getLogger("app.pdf")
@@ -52,7 +53,8 @@ PDF_LIMITS: dict[str, int] = {
 
 
 def _clean_page_text(text: str) -> str:
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in str(text).splitlines()]
+    safe_text = sanitize_extracted_text(text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in safe_text.splitlines()]
     cleaned: list[str] = []
     blank = False
     for line in lines:
@@ -94,7 +96,7 @@ def _extract_pdf_inner(body: bytes, pdf_reader_cls: Any, limit_error_cls: type[B
         if metadata is not None:
             raw_title = getattr(metadata, "title", None)
             if isinstance(raw_title, str):
-                title = raw_title.strip()[:200]
+                title = sanitize_extracted_text(raw_title.strip())[:200].strip()
     except Exception:
         title = ""
     extracted_pages: list[str] = []
@@ -127,7 +129,9 @@ def _extract_pdf_inner(body: bytes, pdf_reader_cls: Any, limit_error_cls: type[B
             if first_line:
                 title = first_line[:120]
                 break
-    return {"title": title or "Untitled PDF", "pages": extracted_pages, "page_count": len(extracted_pages)}
+    clean_title = title or "Untitled PDF"
+    findings = detect_prompt_injection(clean_title + "\n" + "\n".join(extracted_pages))
+    return {"title": clean_title, "pages": extracted_pages, "page_count": len(extracted_pages), "prompt_injection_findings": findings}
 
 
 def _extract_pdf(body: bytes) -> dict[str, Any]:
@@ -340,8 +344,11 @@ async def convert_pdf_to_markdown(fetcher: Any, url: str) -> dict[str, Any]:
         except asyncio.TimeoutError as exc:
             raise ContentExtractionError("PDF text extraction took too long.") from exc
     digest = sha256_bytes(fetched.body)
+    raw_pages = [str(page_text) for page_text in extracted["pages"]]
+    clean_title = sanitize_extracted_text(str(extracted["title"] or "Untitled PDF")).strip() or "Untitled PDF"
+    findings = detect_prompt_injection(str(extracted["title"] or "") + "\n" + "\n".join(raw_pages))
     parts = [
-        f"# {extracted['title']}",
+        f"# {clean_title}",
         "",
         f"> Source: {fetched.final_url}",
         f"> SHA-256: {digest}",
@@ -351,15 +358,16 @@ async def convert_pdf_to_markdown(fetcher: Any, url: str) -> dict[str, Any]:
         if not page_text:
             continue
         parts.extend(["", f"## Page {index}", "", page_text])
-    markdown = "\n".join(parts).strip() + "\n"
+    markdown = sanitize_extracted_text("\n".join(parts).strip() + "\n")
     result = provenance_fields(source_url=url.strip(), final_url=fetched.final_url, digest=digest)
     result.update(
         {
-            "title": extracted["title"],
+            "title": clean_title,
             "page_count": int(extracted["page_count"]),
             "markdown": markdown,
             "word_count": len(markdown.split()),
             "markdown_characters": len(markdown),
+            "prompt_injection_findings": findings,
         }
     )
     return result

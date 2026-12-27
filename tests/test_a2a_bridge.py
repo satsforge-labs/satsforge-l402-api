@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH, A2AEndpointBridge, A2AResponseBridge, parse_a2a_request
 from app.errors import FetchError, UpstreamTimeoutError
 from test_suite import (
+
     PUBLIC_BASE,
     SAMPLE_ARTICLE_HTML,
     TEST_PREIMAGE,
@@ -124,6 +125,10 @@ def test_a2a_agent_card_and_openapi_advertise_bridge_endpoints(tmp_path: Path) -
         "render_extract": 35,
         "site_report": 50,
         "screenshot_pdf": 50,
+        "pipeline": 75,
+        "watch": 50,
+        "batch_markdown": 40,
+        "report_share": 15,
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
     assert set(skills) == set(expected)
@@ -359,7 +364,7 @@ def test_a2a_single_use_l402_prepaid_payment_replay_and_uniform_401(tmp_path: Pa
 
         replay = client.post("/a2a", json=envelope, headers=paid_headers)
         assert replay.status_code == 401
-        assert replay.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(replay.json()) == UNAUTHORIZED_BODY
         assert replay.headers["www-authenticate"] == "L402"
         assert replay.headers["cache-control"] == "no-store"
         v1_invalid = client.post(
@@ -368,7 +373,7 @@ def test_a2a_single_use_l402_prepaid_payment_replay_and_uniform_401(tmp_path: Pa
             headers={"Authorization": "L402 definitely-not-valid"},
         )
         assert v1_invalid.status_code == 401
-        assert replay.json() == v1_invalid.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(replay.json()) == _strip_agent_fields(v1_invalid.json()) == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 10
 
         topup = request_challenge(client, "/v1/topup", {"amount_sats": 100})
@@ -459,7 +464,7 @@ def test_a2a_render_is_never_free_and_l402_tokens_stay_bound_to_one_tool(tmp_pat
             headers=token_headers,
         )
         assert wrong_tool.status_code == 401
-        assert wrong_tool.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(wrong_tool.json()) == UNAUTHORIZED_BODY
         assert app.state.store.total_sats == 0
 
         # The same token still works for its own tool through the A2A bridge.
@@ -862,7 +867,7 @@ def test_a2a_alias_path_l402_render_and_replay_matrix(tmp_path: Path, path: str)
 
         replay = client.post(path, json=envelope, headers=paid_headers)
         assert replay.status_code == 401
-        assert replay.json() == UNAUTHORIZED_BODY
+        assert _strip_agent_fields(replay.json()) == UNAUTHORIZED_BODY
         assert replay.headers["www-authenticate"] == "L402"
         assert app.state.store.total_sats == 10
     assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls WHERE status = 'used'") == [{"n": 1}]
@@ -1102,3 +1107,12 @@ async def test_a2a_endpoint_bridge_failures_are_non_200_before_billing(tmp_path:
     for message in ok_messages:
         await response_bridge(message)
     assert passthrough_messages == ok_messages
+
+
+_AGENT_ERROR_FIELDS = {"agent_instruction", "fault_source", "charged_sats", "retryable", "working_example"}
+
+
+def _strip_agent_fields(body):
+    if not isinstance(body, dict):
+        return body
+    return {key: value for key, value in body.items() if key not in _AGENT_ERROR_FIELDS}
