@@ -12,7 +12,16 @@ Badge: Public Beta (v1.2.1) — Feedback, bug reports & security disclosures wel
 {"mcpServers": {"satfetch": {"command": "uvx", "args": ["satsforge-mcp"], "env": {"L402_API_BASE_URL": "https://satsforge.tail55ceab.ts.net"}}}}
 ```
 
-Remote Streamable HTTP MCP: `POST https://satsforge.tail55ceab.ts.net/mcp`. Skill: `/SKILL.md` (alias `/skill.md`). Install: `/install.sh`. IDE configs: `/claude-desktop.json`, `/cursor.json`.
+Remote Streamable HTTP MCP: `POST https://satsforge.tail55ceab.ts.net/mcp` (endpoint `POST /mcp`, JSON-RPC 2.0, `tools/list`, `tools/call`). Skill: `/SKILL.md` (alias `/skill.md`). Install: `/install.sh`. IDE configs: `/claude-desktop.json`, `/cursor.json`.
+Remote MCP copy-paste: `curl -sS -X POST https://satsforge.tail55ceab.ts.net/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`; paid `tools/call` adds `-H 'Authorization: L402 <macaroon>:<preimage>'` and params `{"name":"extract_metadata","arguments":{"url":"https://example.com"}}`.
+Docs and search: self-contained `https://satsforge.tail55ceab.ts.net/docs`; `GET /` and `HEAD /` send HTTP `Link` headers for `/llms.txt` (alternate), `/openapi.json` (service-desc), `/.well-known/mcp.json` and `/.well-known/agent.json` (describedby) and `/.well-known/x402` (payment). `/report/{id}` pages are public but `noindex, nofollow`.
+
+## Prices in sats and USDC on Base (x402)
+
+- Display USDC on Base prices (x402 opt-in, network `eip155:8453`, USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, 6 decimals, rounded up at the configured BTC/USD rate): `POST /v1/render-extract` 0.021000 USDC (35 sats); `POST /v1/dns-ssl-audit` 0.009000 (15); `POST /v1/pipeline` 0.045000 (75) or 0.066000 (110); `POST /v1/watch` 0.030000 (50) or 0.090000 (150); `POST /v1/batch-markdown` 0.024000 (40); `POST /v1/report/share` 0.009000 (15); `POST /v1/pdf-to-markdown` 0.006000 (10); `POST /v1/site-report` 0.030000 (50); `POST /v1/screenshot-pdf` 0.030000 (50); `POST /v1/webhook-box` 0.012000 (20); `POST /v1/clean-markdown` 0.006000 (10); `POST /v1/extract-metadata` 0.003000 (5); `POST /v1/web-search` 0.012000 (20); `POST /v1/fix-lookup` 0.006000 (10); `POST /v1/agent-reputation` 0.006000 (10); `POST /v1/vault/put` 0.003000 (5).
+- Four free light endpoints: `POST /v1/clean-markdown`, `POST /v1/extract-metadata`, `POST /v1/web-search` and `POST /v1/dns-ssl-audit` (5 calls per client network every 24 hours). All other endpoints are paid; `POST /v1/fix-lookup` also accepts a valid tiered fix_voucher.
+- Fix voucher tiers: `standard` <= 600 estimated tokens opens standard fixes; `deep` > 600 opens both. A standard voucher on a deep best match returns 402 `voucher_tier_insufficient` with `voucher_tier`, `required_tier` and `estimated_tokens` without consuming the voucher. Send a voucher in the lookup JSON body (`error_text`, optional `ecosystem`, `voucher`). Paid L402/x402 calls open all tiers.
+- `/.well-known/x402` lists `prices`, `free_light_endpoints`, `fix_voucher_tiers`, `remote_mcp`, examples and `accepts` when x402 is enabled.
 Quickstarts: `examples/quickstart/python_self_funding.py`, `examples/quickstart/ts_mcp_agent.ts`, `examples/quickstart/curl_l402.sh`.
 Current release v1.2.1: `POST /v1/pipeline` (75/110 sats), `POST /v1/watch` (50/150 sats), `POST /v1/batch-markdown` (40 sats), `POST /v1/report/share` (15 sats), free `GET/POST /v1/try/{tool}`, `POST /v1/url-safety`, `GET /public-stats`, `POST /v1/bounty/claim`, `X-Dry-Run: true`, opt-in x402 USDC on Base with atomic tx_hash reservation before RPC/downstream work (`409 x402_tx_in_flight` / `x402_tx_already_used`), prepaid top-up bonuses (500 -> 525 sats, 5,000 -> 5,500 sats). Watchdog webhooks accept public HTTPS targets only, never follow redirects and allow one success per 900 s up to 50 per watch; pipelines and batch Markdown share a global 8-slot fetch/render limiter. POST /v1/bounty/claim requires receipt_id plus mandatory payment_proof (Lightning preimage, valid L402 token or x402 tx_hash) and enforces optional X-Agent-Npub receipt binding; invalid ownership returns HTTP 403 receipt_not_owned, the first valid claim wins and a claimed receipt_id returns HTTP 409 receipt_already_used. Free-tier access uses a strict allowlist limited to POST /v1/clean-markdown, POST /v1/extract-metadata, POST /v1/web-search and POST /v1/dns-ssl-audit; every other endpoint and marketplace path returns HTTP 402 missing_authorization without valid L402, x402 or (for fix-lookup) a valid fix_voucher, regardless of User-Agent. Agent Fix Registry vouchers are tiered by estimated tokens (cleaned error_pattern plus solution length / 4): standard <=600 and deep >600; deep vouchers open both tiers, standard vouchers open only standard fixes (a deep best match returns 402 voucher_tier_insufficient without consuming the voucher), no-match lookups do not consume valid vouchers, and paid L402/x402 calls open every fix. NIP-90 DVM job events require a valid NIP-01 id hash (sha256([0,pubkey,created_at,kind,tags,content]) == id) and BIP-340 Schnorr signature.
 
@@ -25,12 +34,23 @@ Current release v1.2.1: `POST /v1/pipeline` (75/110 sats), `POST /v1/watch` (50/
 5. `POST /v1/render-extract` (35 sats): sandboxed Chromium JavaScript rendering with optional CSS selectors.
 6. `POST /v1/webhook-box` (20 sats): disposable webhook inbox for 1 hour, max 25 requests, live inspector.
 7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match or with a tiered fix_voucher; paid calls open all tiers), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).
-8. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.
+8. Free agent routes (0 sats): `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.
+
+## Free agent routes (0 sats)
+
+- POST /v1/fix-contribute: 0 (free; returns tier and estimated_tokens)
+- POST /v1/vault/get: 0 (free with signed request)
+- POST /v1/vault/delete: 0 (free with signed request)
+- POST /v1/escrow/create: 0 (free; prepaid authorization required)
+- POST /v1/escrow/submit: 0 (free; prepaid authorization required)
+- POST /v1/escrow/verify: 0 (free; prepaid authorization required)
+9. Public SEO and discovery: all public HTML pages have unique metadata, CSP-hashed JSON-LD and OpenGraph/Twitter tags; `/report/{id}` and report errors are `noindex, nofollow`. Optional `GOOGLE_SITE_VERIFICATION` (default empty) adds only an escaped homepage verification meta tag; no external fonts, CDNs or trackers are used. `/docs` is always public; `/sitemap.xml` and `/robots.txt` expose the public pages and AI crawlers.
 
 ## Discovery (free, no payment)
 - [https://satsforge.tail55ceab.ts.net/llms.txt](https://satsforge.tail55ceab.ts.net/llms.txt): compact instructions for LLMs and agents.
 - [https://satsforge.tail55ceab.ts.net/llms-full.txt](https://satsforge.tail55ceab.ts.net/llms-full.txt): complete API guide with request/response examples.
 - [https://satsforge.tail55ceab.ts.net/robots.txt](https://satsforge.tail55ceab.ts.net/robots.txt): crawler policy welcoming AI crawlers and agents.
+- [https://satsforge.tail55ceab.ts.net/docs](https://satsforge.tail55ceab.ts.net/docs): self-contained docs hub with quickstarts, L402 flow, prices and FAQ.
 - [https://satsforge.tail55ceab.ts.net/openapi.json](https://satsforge.tail55ceab.ts.net/openapi.json): OpenAPI schema with `x-price-sats` extensions and the `L402` security scheme.
 - [https://satsforge.tail55ceab.ts.net/.well-known/ai-plugin.json](https://satsforge.tail55ceab.ts.net/.well-known/ai-plugin.json): AI plugin manifest (paid endpoints require L402).
 - [https://satsforge.tail55ceab.ts.net/.well-known/mcp.json](https://satsforge.tail55ceab.ts.net/.well-known/mcp.json): MCP server manifest, tools and prices (aliases: https://satsforge.tail55ceab.ts.net/mcp.json and https://satsforge.tail55ceab.ts.net/.mcp.json).

@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .bounded_json import BoundedJSONError, loads_bounded
+from .catalog import FIX_VOUCHER_TIER_NOTE, FIX_VOUCHER_TIERS
 from .config import Settings
 from .errors import AppError
 from .input_policy import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, is_blocked_ip
@@ -51,6 +52,14 @@ def usdc_micro_for_sats(price_sats: int, btc_usd_rate: float) -> int:
         return 1
     usd = (sats / 100_000_000.0) * rate
     return max(1, int(math.ceil(usd * (10**X402_USDC_DECIMALS))))
+
+
+def usdc_base_amount(price_sats: int, btc_usd_rate: float) -> str:
+    """Return a display-ready USDC amount on Base for a sat price."""
+    if int(price_sats) <= 0:
+        return "0.000000"
+    micro = usdc_micro_for_sats(price_sats, btc_usd_rate)
+    return f"{micro / float(10**X402_USDC_DECIMALS):.6f}"
 
 
 def sats_equivalent_for_micro(micro_usdc: int, btc_usd_rate: float) -> int:
@@ -108,6 +117,50 @@ def x402_discovery_document(settings: Settings, btc_usd_rate: float, endpoints: 
                     description=str(entry.get("summary") or ""),
                 )
             )
+    prices: list[dict[str, Any]] = []
+    for entry in endpoints:
+        path = str(entry.get("path") or "")
+        price_sats = int(entry.get("price_sats") or 0)
+        micro = 0 if price_sats <= 0 else usdc_micro_for_sats(price_sats, btc_usd_rate)
+        prices.append(
+            {
+                "method": "POST",
+                "path": path,
+                "endpoint": f"{base}{path}" if path.startswith("/") else path,
+                "price_sats": price_sats,
+                "price_usdc_base": usdc_base_amount(price_sats, btc_usd_rate),
+                "amount_micro_usdc": micro,
+            }
+        )
+    remote_mcp = {
+        "url": f"{base}/mcp",
+        "endpoint": "POST /mcp",
+        "path": "/mcp",
+        "method": "POST",
+        "transport": "streamable-http",
+        "protocol": "JSON-RPC 2.0",
+        "headers": {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        },
+        "authorization": "Authorization: L402 <macaroon>:<preimage>",
+        "example": (
+            f"curl -sS -X POST {base}/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' "
+            "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'"
+        ),
+    }
+    examples = {
+        "l402_curl": (
+            f"curl -sS -X POST {base}/v1/extract-metadata -H 'Content-Type: application/json' "
+            "-d '{\"url\":\"https://example.com\"}'"
+        ),
+        "x402_header": "X-PAYMENT: 0x<64-hex Base mainnet USDC transfer tx_hash>",
+        "remote_mcp_tools_call": (
+            f"curl -sS -X POST {base}/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' "
+            "-H 'Authorization: L402 <macaroon>:<preimage>' "
+            "-d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"extract_metadata\",\"arguments\":{\"url\":\"https://example.com\"}}}'"
+        ),
+    }
     return {
         "enabled": enabled,
         "version": 1,
@@ -115,9 +168,21 @@ def x402_discovery_document(settings: Settings, btc_usd_rate: float, endpoints: 
         "network": X402_NETWORK,
         "asset": X402_USDC_CONTRACT,
         "decimals": X402_USDC_DECIMALS,
+        "currency": "USDC",
         "payTo": str(settings.x402_receiving_address).strip() if enabled else "",
         "receiving_address_configured": enabled,
         "accepts": accepts,
+        "prices": prices,
+        "free_light_endpoints": [
+            "/v1/clean-markdown",
+            "/v1/extract-metadata",
+            "/v1/web-search",
+            "/v1/dns-ssl-audit",
+        ],
+        "fix_voucher_tiers": FIX_VOUCHER_TIERS,
+        "fix_voucher_note": FIX_VOUCHER_TIER_NOTE,
+        "remote_mcp": remote_mcp,
+        "examples": examples,
         "rails": ["l402_lightning", *(["x402_base_usdc"] if enabled else [])],
         "headers": {
             "payment": "X-PAYMENT or PAYMENT-SIGNATURE (Base mainnet tx_hash or base64 JSON payload with tx_hash)",

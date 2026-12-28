@@ -93,6 +93,23 @@ Every HTML page uses escaped server output and an exact SHA-256 CSP hash list wi
 CORS headers appear on API and discovery paths only, never on HTML pages. Local storage keeps
 only safe UI state and offers a clear-local-balance action.
 
+### Search indexing, structured data and agent discovery
+Public HTML pages (`/`, `/app`, `/playground`, `/topup`, `/pricing`, `/status`, `/about`, `/contact`,
+`/economics`, `/legal`, `/privacy`, `/terms`, `/docs` and `/tools/{slug}`) carry unique SEO metadata,
+canonical URLs, OpenGraph/Twitter tags and Schema.org JSON-LD. Every inline script, JSON-LD included,
+is hashed in the response CSP with `default-src 'none'`; there are no external fonts, CDNs, trackers,
+inline event handlers or `javascript:` URIs. `/report/{id}` and report error HTML use
+`<meta name="robots" content="noindex, nofollow">` plus `X-Robots-Tag: noindex, nofollow`, so shared
+proof reports stay out of search indexes. `/robots.txt` exposes `Allow` rules for Googlebot, Bingbot,
+OAI-SearchBot, ChatGPT-User, ClaudeBot, Claude-Web, PerplexityBot, GPTBot, Google-Extended and
+Applebot-Extended on public pages, `/tools/*`, `/llms.txt`, `/llms-full.txt`, `/openapi.json` and
+`/.well-known/*`, while keeping `/report/`, `/v1/`, `/hook/` and `/topup/status` disallowed and
+keeping the `Sitemap:` line. `/sitemap.xml` and homepage `Link` headers list only public pages and
+discovery documents. Optional `GOOGLE_SITE_VERIFICATION` is operator-supplied, stripped, escaped with
+`html.escape(..., quote=True)`, and rendered only as a `<meta>` tag on `/`; it is not executed, logged
+or used for tracking. Discovery documents (`llms.txt`, `llms-full.txt`, agent/mcp/x402/OpenAPI) are
+generated from public prices and routes and contain no secrets, preimages or internal tokens.
+
 ### Prompt injection and output sanitization
 HTML extraction strips hidden CSS patterns, zero-width and bidi controls, homoglyph confusables
 and instruction-like system fields. Upstream and marketplace content carries

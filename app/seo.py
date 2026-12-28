@@ -41,7 +41,7 @@ class SeoMeta:
     priority: str
 
 
-CHANGELOG_LASTMOD = "2026-12-26T00:00:00Z"
+CHANGELOG_LASTMOD = "2026-12-28T00:00:00Z"
 
 SEO_ROUTES: dict[str, SeoMeta] = {
     "/": SeoMeta(
@@ -163,6 +163,16 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         label="API Status",
         changefreq="hourly",
         priority="0.5",
+    ),
+    "/docs": SeoMeta(
+        title="SatFetch Docs: L402 Web Tools API & Agent Quickstart",
+        description=(
+            "SatFetch L402 docs: 30-second IDE quickstarts for agents, HTTP 402 Lightning and "
+            "USDC on Base payments, fixed sat prices, free samples and security details."
+        ),
+        label="Documentation",
+        changefreq="weekly",
+        priority="0.7",
     ),
 }
 
@@ -842,10 +852,15 @@ def seo_meta_html(
     canonical = canonical_url(settings, path)
     base = str(settings.public_base_url).rstrip("/")
     image = f"{base}{OG_CARD_PATH}"
+    verification = str(getattr(settings, "google_site_verification", "") or "").strip()
     lines = [
         f"<title>{_esc(page_title)}</title>",
         f'<meta name="description" content="{_esc(page_description)}">',
         '<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">',
+    ]
+    if path == "/" and verification:
+        lines.append(f'<meta name="google-site-verification" content="{_esc(verification)}">')
+    lines += [
         f'<link rel="canonical" href="{_esc(canonical)}">',
         f'<meta property="og:title" content="{_esc(page_title)}">',
         f'<meta property="og:description" content="{_esc(page_description)}">',
@@ -865,6 +880,18 @@ def seo_meta_html(
         f'<meta name="twitter:image:alt" content="{_esc(OG_IMAGE_ALT)}">',
     ]
     return "\n".join(lines)
+
+
+def home_link_header(settings: Settings) -> str:
+    base = str(settings.public_base_url).rstrip("/")
+    links = (
+        (f"{base}/llms.txt", "alternate", "text/plain"),
+        (f"{base}/openapi.json", "service-desc", "application/openapi+json"),
+        (f"{base}/.well-known/mcp.json", "describedby", "application/json"),
+        (f"{base}/.well-known/agent.json", "describedby", "application/json"),
+        (f"{base}/.well-known/x402", "payment", "application/json"),
+    )
+    return ", ".join(f'<{url}>; rel="{rel}"; type="{media}"' for url, rel, media in links)
 
 
 def json_ld_payload(data: dict[str, Any]) -> str:

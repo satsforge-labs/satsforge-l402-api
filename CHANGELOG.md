@@ -21,6 +21,17 @@ Notable changes to the L402 Web Tools API are documented here.
 - Incoming NIP-90 DVM job events must match the canonical NIP-01 event hash `sha256([0,pubkey,created_at,kind,tags,content]) == id` and carry a valid BIP-340 Schnorr signature from `pubkey`; unsigned or forged events are rejected before tool dispatch.
 - Version `1.2.1` is synchronized across code, docs, manifests and pinned commands.
 
+### Google SEO, structured data and AI-agent discovery
+- Every public page (`/`, `/app`, `/playground`, `/topup`, `/pricing`, `/status`, `/about`, `/contact`, `/economics`, `/legal`, `/privacy`, `/terms`, `/docs` and all six `/tools/{slug}` pages) has a unique title and description, canonical URL, `index, follow` robots meta with `max-snippet:-1` and `max-image-preview:large`, full OpenGraph and Twitter Card tags, one breadcrumb navigation and JSON-LD (`WebAPI`, `SoftwareApplication`, `HowTo`, `BreadcrumbList`, `Organization`, plus `FAQPage` on FAQ pages). Every script block, JSON-LD included, is covered by an exact SHA-256 CSP hash under `default-src 'none'`.
+- `/docs` is now an always-public, self-contained documentation hub with quickstarts, L402 flow, endpoint prices, voucher tiers and FAQ. It uses no CDN or external assets; FastAPI ReDoc remains opt-in at `/redoc` with `ENABLE_API_DOCS`.
+- Report pages (`/report/{id}` and missing/expired report HTML) render `<meta name="robots" content="noindex, nofollow">` and send `X-Robots-Tag: noindex, nofollow`, alongside existing HTML error noindex headers, so proof reports are never indexed.
+- Optional `GOOGLE_SITE_VERIFICATION` (default empty, documented in `.env.example`) adds an escaped `<meta name="google-site-verification">` tag to the homepage only; the value is stripped and HTML-escaped with quote=True.
+- `/robots.txt` explicitly allows public pages, tools and discovery routes for Googlebot, Bingbot, OAI-SearchBot, ChatGPT-User, ClaudeBot, Claude-Web, PerplexityBot, GPTBot, Google-Extended and Applebot-Extended, including `/docs`, `/llms.txt`, `/llms-full.txt`, `/openapi.json`, `/.well-known/*` and `/tools/*`, while disallowing `/report/`, `/v1/`, `/hook/` and `/topup/status`; it keeps the `Sitemap:` line.
+- `/sitemap.xml` lists every public HTML page, tool page, `/llms.txt`, `/llms-full.txt` and `/openapi.json` with `lastmod`, `changefreq` and `priority`.
+- Homepage `GET /` and `HEAD /` send standard HTTP `Link` headers for `/llms.txt` (`alternate`), `/openapi.json` (`service-desc`), `/.well-known/mcp.json` and `/.well-known/agent.json` (`describedby`) and `/.well-known/x402` (`payment`).
+- `/llms.txt`, `/llms-full.txt`, `/.well-known/agent.json`, `/.well-known/mcp.json`, `/.well-known/mcp/server-card.json` and `/.well-known/x402` now state sats and display USDC on Base prices for all paid endpoints, the four free light endpoints, fix-voucher standard/deep tiers, remote Streamable HTTP MCP (`POST /mcp`) and copy-paste examples. OpenAPI metadata describes the same discovery routes.
+- Added `tests/test_v121_seo.py` regression coverage for public metadata, CSP-hashed JSON-LD, report noindex, AI crawler rules, sitemap entries, homepage Link headers and discovery-document synchronization.
+
 ## [1.2.0] - 2026-12-27
 
 ### SatFetch rebrand, hybrid design and docs hub

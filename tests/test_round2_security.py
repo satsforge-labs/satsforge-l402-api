@@ -230,12 +230,17 @@ def test_csp_api_json_and_html_pages_with_script_hash(tmp_path: Path) -> None:
         digest = base64.b64encode(hashlib.sha256(script_match.group(1).encode("utf-8")).digest()).decode("ascii")
         assert f"'sha256-{digest}'" in script_src
 
-        for docs_path in ("/docs", "/redoc"):
-            docs = client.get(docs_path)
-            assert docs.status_code == 200
-            docs_csp = docs.headers["content-security-policy"]
-            assert "https://cdn.jsdelivr.net" in docs_csp
-            assert "script-src" in docs_csp and "frame-ancestors 'none'" in docs_csp
+        docs = client.get("/docs")
+        assert docs.status_code == 200
+        docs_csp = docs.headers["content-security-policy"]
+        assert docs_csp.startswith("default-src 'none'")
+        assert "https://cdn.jsdelivr.net" not in docs_csp
+        assert "script-src" in docs_csp and "'sha256-" in docs_csp and "frame-ancestors 'none'" in docs_csp
+        redoc = client.get("/redoc")
+        assert redoc.status_code == 200
+        redoc_csp = redoc.headers["content-security-policy"]
+        assert "https://cdn.jsdelivr.net" in redoc_csp
+        assert "script-src" in redoc_csp and "frame-ancestors 'none'" in redoc_csp
 
         for path in ("/privacy", "/terms", "/legal", "/economics"):
             api_doc = client.get(path)

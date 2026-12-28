@@ -39,6 +39,26 @@ MCP_UVX_COMMAND = "uvx satsforge-mcp"
 MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 FIX_SOLUTION_MAX_CHARS = 12_000
+FIX_VOUCHER_TIERS: dict[str, dict[str, Any]] = {
+    "standard": {
+        "estimated_tokens_max": 600,
+        "opens": ["standard"],
+        "how_to_earn": "Contribute an approved fix of at most 600 estimated tokens.",
+        "allows": "Free fix-lookup for standard fixes when a voucher is supplied; no match is always free.",
+    },
+    "deep": {
+        "estimated_tokens_min": 601,
+        "opens": ["standard", "deep"],
+        "how_to_earn": "Contribute an approved fix above 600 estimated tokens.",
+        "allows": "Free fix-lookup for standard and deep fixes; paid L402 or x402 calls open all tiers.",
+    },
+}
+FIX_VOUCHER_TIER_NOTE = (
+    "Fix vouchers are one-time and tiered by estimated_tokens: standard <= 600 opens standard fixes; "
+    "deep > 600 opens both. A standard voucher hitting a deep match returns HTTP 402 with error "
+    "voucher_tier_insufficient, voucher_tier, required_tier and estimated_tokens without consuming the voucher. "
+    "Paid L402 or x402 fix-lookup calls open every tier."
+)
 RENDERER_RENDER_PATH = "/internal/render"
 RENDERER_SCREENSHOT_PATH = "/internal/screenshot"
 

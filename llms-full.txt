@@ -14,6 +14,39 @@ Base URL: https://satsforge.tail55ceab.ts.net (read from PUBLIC_BASE_URL; moving
 4. Failed calls cost 0 sats. Single-use tokens are accepted once; prepaid tokens can be reused until expiry.
 5. Optional x402 rail: when X402_RECEIVING_ADDRESS is set, 402 bodies and /.well-known/x402 list USDC on Base (eip155:8453, contract 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913). Send X-PAYMENT or PAYMENT-SIGNATURE; each tx_hash is reserved atomically with a 180-second lease before RPC verification or downstream work, so parallel duplicates get 409 x402_tx_in_flight or x402_tx_already_used without extra RPC or render calls. Confirmed payments become prepaid value with X-L402-Prepaid-Token; receipt transactionHash must match the requested hash and RPC URLs must be public HTTPS without credentials (private/loopback only with the test override or a mock fetcher).
 
+## Remote MCP and copy-paste examples
+
+- Docs hub: `GET https://satsforge.tail55ceab.ts.net/docs` (self-contained, strict CSP).
+- Remote Streamable HTTP MCP: `POST https://satsforge.tail55ceab.ts.net/mcp` (endpoint `POST /mcp`) with JSON-RPC 2.0. Tools list: `curl -sS -X POST https://satsforge.tail55ceab.ts.net/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`.
+- Paid MCP tool call: add `-H 'Authorization: L402 <macaroon>:<preimage>'` and `params: {"name":"extract_metadata","arguments":{"url":"https://example.com"}}` to `tools/call`.
+- Plain L402: `curl -sS -X POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata -H 'Content-Type: application/json' -d '{"url":"https://example.com"}'`; retry with `-H 'Authorization: L402 <macaroon>:<preimage>'` after paying the 402 invoice.
+- x402: send `X-PAYMENT: 0x<64-hex Base mainnet USDC transfer tx_hash>` (or `PAYMENT-SIGNATURE`); each tx_hash is accepted once.
+
+## USDC on Base prices (x402 opt-in)
+
+Network `eip155:8453`, asset USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, 6 decimals. Display amounts round up to 1 micro-USDC at the configured BTC/USD rate.
+
+- POST /v1/render-extract: 35 sats / 0.021000 USDC
+- POST /v1/dns-ssl-audit: 15 sats / 0.009000 USDC
+- POST /v1/pipeline: 75 sats / 0.045000 USDC or 110 sats / 0.066000 USDC
+- POST /v1/watch: 50 sats / 0.030000 USDC or 150 sats / 0.090000 USDC
+- POST /v1/batch-markdown: 40 sats / 0.024000 USDC
+- POST /v1/report/share: 15 sats / 0.009000 USDC
+- POST /v1/pdf-to-markdown: 10 sats / 0.006000 USDC
+- POST /v1/site-report: 50 sats / 0.030000 USDC
+- POST /v1/screenshot-pdf: 50 sats / 0.030000 USDC
+- POST /v1/webhook-box: 20 sats / 0.012000 USDC
+- POST /v1/clean-markdown: 10 sats / 0.006000 USDC
+- POST /v1/extract-metadata: 5 sats / 0.003000 USDC
+- POST /v1/web-search: 20 sats / 0.012000 USDC
+- POST /v1/fix-lookup: 10 sats / 0.006000 USDC
+- POST /v1/agent-reputation: 10 sats / 0.006000 USDC
+- POST /v1/vault/put: 5 sats / 0.003000 USDC
+
+Four free light endpoints: `/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/web-search` and `/v1/dns-ssl-audit` (5 free calls per client network every 24 hours).
+Fix voucher tiers: `standard` <= 600 estimated tokens opens standard fixes; `deep` > 600 opens both; a standard voucher on a deep match returns HTTP 402 `voucher_tier_insufficient` with `voucher_tier`, `required_tier` and `estimated_tokens` without consuming the voucher; paid L402/x402 calls open all tiers.
+`GET /.well-known/x402` includes `prices`, `free_light_endpoints`, `fix_voucher_tiers`, `remote_mcp`, copy-paste examples and `accepts` when enabled. `GET /` and `HEAD /` send HTTP `Link` headers for `/llms.txt`, `/openapi.json`, `/.well-known/mcp.json`, `/.well-known/agent.json` and `/.well-known/x402`. `/report/{id}` HTML is `noindex, nofollow`.
+
 ## Top-up bonuses
 
 - POST /v1/topup with amount_sats=100 credits 100 sats.
@@ -36,12 +69,12 @@ Base URL: https://satsforge.tail55ceab.ts.net (read from PUBLIC_BASE_URL; moving
 - POST /v1/fix-lookup: 10 (standard/deep fix_voucher tiers: standard <=600 estimated tokens opens standard only; deep >600 opens both; a deep best match with a standard voucher returns 402 voucher_tier_insufficient without consuming the voucher; paid L402/x402 calls open all fixes)
 - POST /v1/agent-reputation: 10
 - POST /v1/vault/put: 5
-- POST /v1/vault/get: 5
-- POST /v1/vault/delete: 5
-- POST /v1/escrow/create: 5
-- POST /v1/escrow/verify: 5
-- POST /v1/escrow/submit: 5
-- POST /v1/escrow/status: 0 with read_token
+- POST /v1/fix-contribute: 0 (free; returns tier and estimated_tokens)
+- POST /v1/vault/get: 0 (free with signed request)
+- POST /v1/vault/delete: 0 (free with signed request)
+- POST /v1/escrow/create: 0 (free; prepaid authorization required)
+- POST /v1/escrow/verify: 0 (free; prepaid authorization required)
+- POST /v1/escrow/submit: 0 (free; prepaid authorization required)
 - POST /v1/pipeline: 75 (domain_deep_dive) or 110 (research_brief)
 - POST /v1/watch: 50 (7 days) or 150 (30 days); GET /v1/watch/{watch_id}?read_token=... is free
 - POST /v1/batch-markdown: 40 for up to 5 URLs, 0 when all fail
@@ -55,6 +88,12 @@ Base URL: https://satsforge.tail55ceab.ts.net (read from PUBLIC_BASE_URL; moving
 - GET/POST /v1/try/{tool}: cached safe sample output for a tool (for example /v1/try/extract-metadata), 0 sats.
 - GET /v1/url-safety returns a single-use PoW challenge; POST /v1/url-safety verifies PoW and checks redirects, suspicious URL patterns and hidden prompt injection, 0 sats.
 - GET /healthz, GET /status, GET /, GET /pricing, GET /economics, GET /public-stats, GET /llms.txt, GET /openapi.json, /.well-known/*.
+
+## Public pages, SEO and Google verification
+
+- Public HTML pages (`/`, `/app`, `/playground`, `/topup`, `/pricing`, `/status`, `/about`, `/contact`, `/economics`, `/legal`, `/privacy`, `/terms`, `/docs`, `/tools/{slug}`) have unique title/description, canonical URL, robots index/follow, OpenGraph/Twitter tags, breadcrumbs and CSP-hashed JSON-LD. `/report/{id}` and report error HTML are `noindex, nofollow` with an `X-Robots-Tag` header.
+- Optional `GOOGLE_SITE_VERIFICATION` (default empty in `.env.example`) renders an HTML-escaped `<meta name="google-site-verification">` tag on `/` only. No cookies, external fonts, CDNs, trackers or inline event handlers are added.
+- `GET /docs` is always public and self-contained; `/redoc` stays opt-in with `ENABLE_API_DOCS`. `GET /` and `HEAD /` send HTTP `Link` headers for `/llms.txt`, `/openapi.json`, `/.well-known/mcp.json`, `/.well-known/agent.json` and `/.well-known/x402`. `/robots.txt` allows the listed search and AI crawlers on public pages and discovery routes while disallowing `/report/`, `/v1/`, `/hook/` and `/topup/status`.
 
 ## Dry-run and agent errors
 
@@ -106,7 +145,8 @@ Quickstarts (<= 30 lines each): examples/quickstart/python_self_funding.py, ts_m
 - GET /openapi.json: OpenAPI 3.1 schema.
 - GET /.well-known/x402: x402 accepts list when enabled.
 - GET /.well-known/mcp.json, /.well-known/l402.json, /.well-known/agent.json, /.well-known/ai-plugin.json.
-- GET /sitemap.xml, /robots.txt, /demo-terminal.svg.
+- GET /sitemap.xml, /robots.txt, /demo-terminal.svg, /docs (self-contained docs hub).
+- GET / and HEAD / send Link headers for /llms.txt (alternate), /openapi.json (service-desc), /.well-known/mcp.json and /.well-known/agent.json (describedby) and /.well-known/x402 (payment).
 - API and discovery paths allow CORS `Access-Control-Allow-Origin: *` without credentials and expose L402 headers. HTML pages never send CORS.
 
 ## Safety limits

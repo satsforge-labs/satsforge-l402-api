@@ -221,6 +221,7 @@ from .developer_assets import (
     build_install_sh,
     build_skill_md,
 )
+from .docs_page import build_docs_index
 from .report_page import build_report_not_found_page, build_report_page, report_page_csp
 from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
 from .v12_service import (
@@ -248,7 +249,7 @@ from .pages import (
     build_topup_page,
     topup_script_sha256,
 )
-from .seo import OG_CARD_PATH, TOOL_SLUGS
+from .seo import OG_CARD_PATH, TOOL_SLUGS, home_link_header
 from .playground import build_playground_page, playground_script_sha256
 from .prepaid_balance import UNAUTHORIZED_BODY, check_prepaid_balance
 from .qr import invoice_qr_svg
@@ -815,7 +816,7 @@ def create_app(
         version=settings.api_version,
         description=openapi_description(settings),
         openapi_url="/openapi.json",
-        docs_url="/docs" if docs_enabled else None,
+        docs_url=None,
         redoc_url="/redoc" if docs_enabled else None,
         redirect_slashes=False,
         lifespan=lifespan,
@@ -1000,7 +1001,11 @@ def create_app(
             btc_usd_rate=usd_snapshot.rate,
             usd_rate_source=usd_snapshot.source,
         )
-        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        headers = {
+            "Vary": "Accept",
+            "Cache-Control": "no-store",
+            "Link": home_link_header(settings),
+        }
         if prefers_html(request.headers.get("accept")):
             content = build_landing_page(settings, funnel, btc_usd_rate=usd_snapshot.rate)
             headers["Content-Security-Policy"] = landing_page_csp(content)
@@ -2918,7 +2923,11 @@ def create_app(
                 content=not_found.encode("utf-8"),
                 status_code=404,
                 media_type="text/html; charset=utf-8",
-                headers={"Cache-Control": "no-store", "Content-Security-Policy": document_page_csp(not_found)},
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": document_page_csp(not_found),
+                    "X-Robots-Tag": "noindex, nofollow",
+                },
             )
         page = build_report_page(report)
         body = page.encode("utf-8")
@@ -2928,6 +2937,7 @@ def create_app(
             headers={
                 "Cache-Control": "public, max-age=60",
                 "Content-Security-Policy": report_page_csp(page),
+                "X-Robots-Tag": "noindex, nofollow",
             },
         )
 
@@ -3545,6 +3555,37 @@ def create_app(
             media_type="image/svg+xml; charset=utf-8",
             headers={"Cache-Control": "public, max-age=3600", "Content-Security-Policy": "default-src 'none'"},
         )
+
+    def _docs_page_response(*, include_body: bool = True) -> Response:
+        content = build_docs_index(settings.public_base_url, settings.api_version)
+        match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', content)
+        csp = html.unescape(match.group(1)) if match else "default-src 'none'"
+        encoded = content.encode("utf-8")
+        headers = {
+            "Cache-Control": "public, max-age=300",
+            "Content-Security-Policy": csp,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if not include_body:
+            headers["Content-Length"] = str(len(encoded))
+        return Response(
+            content=encoded if include_body else b"",
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(
+        "/docs",
+        tags=["discovery"],
+        summary="Self-contained SatFetch documentation hub",
+        include_in_schema=False,
+    )
+    async def docs_page() -> Response:
+        return _docs_page_response()
+
+    @app.api_route("/docs", methods=["HEAD"], include_in_schema=False)
+    async def docs_page_head() -> Response:
+        return _docs_page_response(include_body=False)
 
     @app.get("/docs/index.html", tags=["discovery"], summary="Self-contained SatFetch static documentation page", include_in_schema=False)
     async def docs_index_html() -> Response:

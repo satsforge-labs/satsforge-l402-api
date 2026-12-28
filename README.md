@@ -13,7 +13,7 @@ endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it a
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
 
-v1.2.1 hardens remote MCP relay, SSRF self-targets, x402 reservations/overpayments and concurrency, and adds standard/deep token tiers for fix vouchers.
+v1.2.1 adds standard/deep fix-voucher tiers, per-page SEO with CSP-hashed JSON-LD, AI-agent discovery and stronger MCP, SSRF and x402 handling.
 
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
@@ -85,9 +85,9 @@ Pipelines never use the free tier: 402 from call #1 and atomic settlement after 
   hidden prompt-injection check before an agent visits a URL.
 - Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per 24 hours on the four light
   endpoints only; other endpoints are paid (`402 missing_authorization`) except fix-lookup with a valid voucher.
-- Free discovery: `/llms.txt`, `/llms-full.txt`, `/SKILL.md` (alias `/skill.md`), `/openapi.json`,
-  `/pricing`, `/a2a`, `/.well-known/*`, `/install.sh`, `/claude-desktop.json`, `/cursor.json`,
-  `/report/{report_id}` and `GET /public-stats`.
+- Free discovery: `/docs`, `/llms.txt`, `/llms-full.txt`, `/SKILL.md` (alias `/skill.md`), `/openapi.json`,
+  `/pricing`, `/a2a`, `/sitemap.xml`, `/robots.txt`, `/.well-known/*`, `/install.sh`, `/claude-desktop.json`,
+  `/cursor.json` and `GET /public-stats`; `/report/{report_id}` is public but noindex (`noindex, nofollow`).
 
 ## Prepaid top-up bonuses
 | Top-up | Spendable credit | Bonus |
@@ -149,8 +149,8 @@ binds the receipt to that npub; invalid ownership returns `403 receipt_not_owned
 - Install and IDE configs: `GET /install.sh`, `GET /claude-desktop.json`, `GET /cursor.json`.
 
 ## Security and operations
-- Zero external fonts, CDNs or trackers. Public HTML pages use exact SHA-256 CSP hashes with
-  `default-src 'none'`, no inline event handlers and only `document.createElement`/`textContent`.
+- Zero external fonts, CDNs or trackers. Public HTML pages use unique SEO tags, JSON-LD and exact SHA-256 CSP hashes
+  with `default-src 'none'`, no inline handlers and only `textContent`; optional `GOOGLE_SITE_VERIFICATION` adds an escaped homepage meta tag.
 - All outbound fetches use the bounded `SafeFetcher`, `SafeResolver` and pinned network backend:
   public http/https on ports 80 and 443 only, DNS pinning per hop, redirect checks, NAT64 and
   private/loopback/link-local blocking, bounded JSON depth, decompression and PDF limits.

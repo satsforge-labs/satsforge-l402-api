@@ -308,15 +308,18 @@ def test_host_validation_redirect_slashes_and_docs_switch(tmp_path: Path) -> Non
         renderer=FakeRenderer(),
     )
     with TestClient(prod_app) as client:
-        docs_404 = client.get("/docs")
-        assert docs_404.status_code == 404
-        assert "cdn.jsdelivr.net" not in docs_404.headers["content-security-policy"]
+        prod_docs = client.get("/docs")
+        assert prod_docs.status_code == 200
+        prod_docs_csp = prod_docs.headers["content-security-policy"]
+        assert prod_docs_csp.startswith("default-src 'none'")
+        assert "cdn.jsdelivr.net" not in prod_docs_csp and "unsafe-inline" not in prod_docs_csp
+        assert client.head("/docs").status_code == 200
         assert client.get("/redoc").status_code == 404
         assert client.get("/openapi.json").status_code == 200
         prod_robots = client.get("/robots.txt").text
         prod_sitemap = client.get("/sitemap.xml").text
-        assert "Allow: /docs" not in prod_robots
-        assert f"{PUBLIC_BASE}/docs" not in prod_sitemap
+        assert "Allow: /docs" in prod_robots
+        assert f"{PUBLIC_BASE}/docs" in prod_sitemap
         assert f"{PUBLIC_BASE}/redoc" not in prod_sitemap
         assert client.get("/healthz", headers={"Host": "evil.example"}).status_code == 400
         assert client.get("/healthz", headers={"Host": "api.example.test"}).status_code == 200
@@ -338,7 +341,12 @@ def test_host_validation_redirect_slashes_and_docs_switch(tmp_path: Path) -> Non
     with TestClient(docs_app) as client:
         docs = client.get("/docs")
         assert docs.status_code == 200
-        assert "cdn.jsdelivr.net" in docs.headers["content-security-policy"]
+        docs_csp = docs.headers["content-security-policy"]
+        assert docs_csp.startswith("default-src 'none'")
+        assert "cdn.jsdelivr.net" not in docs_csp and "unsafe-inline" not in docs_csp
+        redoc = client.get("/redoc")
+        assert redoc.status_code == 200
+        assert "cdn.jsdelivr.net" in redoc.headers["content-security-policy"]
 
 
 def test_security_txt_a2a_descriptor_and_mcp_dot_alias(tmp_path: Path) -> None:

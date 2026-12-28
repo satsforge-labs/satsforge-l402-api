@@ -34,4 +34,6 @@ There is no sign-up, no login, no tracking cookie and no advertising or analytic
 
 ## Other data
 
+Optional `GOOGLE_SITE_VERIFICATION` only renders a Google Search Console verification meta tag on the homepage when the operator sets it. It adds no cookie, font, CDN, analytics script or tracker, and public HTML pages use only self-hosted CSS/JS with exact CSP hashes. Proof report pages send `noindex, nofollow` so shared reports are not indexed.
+
 Top-up challenges use the same invoice expiry for activation and a 12-month token validity bound. URLs requested through tools are processed to deliver the result and are kept only inside transient rate-limit, free-tier and request-fingerprint windows. Request bodies and results are not sold or shared. Public counters at `/` and `/economics` are aggregate and anonymous.

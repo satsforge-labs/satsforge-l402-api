@@ -14,6 +14,8 @@ from .catalog import (
     CONTACT_MAILTO,
     CONTACT_URL,
     ENDPOINTS,
+    FIX_VOUCHER_TIER_NOTE,
+    FIX_VOUCHER_TIERS,
     FREE_ROUTE_SPECS,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
@@ -40,7 +42,14 @@ from .config import APP_VERSION, Settings
 from .eur import sats_to_eur, sats_to_usd
 from .marketplace import marketplace_overview
 from .receipts import VERIFY_RECEIPT_PATH
-from .x402 import x402_discovery_document
+from .x402 import (
+    X402_NETWORK,
+    X402_USDC_CONTRACT,
+    X402_USDC_DECIMALS,
+    usdc_base_amount,
+    x402_discovery_document,
+    x402_enabled,
+)
 
 _AGENT_INPUT_MODES = ["application/json", "text/plain"]
 _AGENT_OUTPUT_MODES = ["application/json", "text/markdown"]
@@ -59,9 +68,11 @@ CRAWLER_AGENTS: tuple[str, ...] = (
     "OAI-SearchBot",
     "ChatGPT-User",
     "ClaudeBot",
+    "Claude-Web",
     "PerplexityBot",
     "GPTBot",
     "Google-Extended",
+    "Applebot-Extended",
 )
 CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/",
@@ -77,6 +88,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/contact",
     "/status",
     "/tools/",
+    "/tools/*",
     "/tools/js-web-scraper",
     "/tools/dns-ssl-checker",
     "/tools/pdf-to-markdown",
@@ -91,8 +103,14 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/.well-known/*",
     SECURITY_TXT_PATH,
 )
-CRAWLER_DISALLOW_PATHS: tuple[str, ...] = ("/hook/", "/v1/", "/topup/status")
-SITEMAP_LASTMOD = "2026-12-26T00:00:00Z"
+CRAWLER_DISALLOW_PATHS: tuple[str, ...] = ("/hook/", "/v1/", "/topup/status", "/report/")
+SITEMAP_LASTMOD = "2026-12-28T00:00:00Z"
+FREE_LIGHT_PATHS: tuple[str, ...] = (
+    "/v1/clean-markdown",
+    "/v1/extract-metadata",
+    "/v1/web-search",
+    "/v1/dns-ssl-audit",
+)
 PRICING_PATH = "/pricing"
 MODELS_PATH = "/v1/models"
 SERVER_CARD_PATH = "/.well-known/mcp/server-card.json"
@@ -202,6 +220,51 @@ def _resolve_usd_rate(
 def _usd(sats: int, rate: float) -> float:
     """Convert satoshis to a rounded display-only USD amount."""
     return round(sats_to_usd(sats, rate), 8)
+
+
+def _usdc_prices(settings: Settings, endpoints: tuple[EndpointSpec, ...] = ENDPOINTS) -> dict[str, str]:
+    rate = float(settings.fallback_btc_usd_rate)
+    return {spec.path: usdc_base_amount(spec.price_sats, rate) for spec in endpoints}
+
+
+def _remote_mcp_document(settings: Settings) -> dict[str, Any]:
+    base = settings.public_base_url
+    return {
+        "url": f"{base}/mcp",
+        "endpoint": "POST /mcp",
+        "path": "/mcp",
+        "method": "POST",
+        "transport": "streamable-http",
+        "protocol": "JSON-RPC 2.0",
+        "headers": {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": "L402 <macaroon>:<preimage>",
+        },
+        "example": (
+            f"curl -sS -X POST {base}/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' "
+            "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'"
+        ),
+        "tools_call_example": (
+            f"curl -sS -X POST {base}/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' "
+            "-H 'Authorization: L402 <macaroon>:<preimage>' "
+            "-d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"extract_metadata\",\"arguments\":{\"url\":\"https://example.com\"}}}'"
+        ),
+    }
+
+
+def _payment_rails_document(settings: Settings) -> dict[str, Any]:
+    return {
+        "enabled": x402_enabled(settings),
+        "network": X402_NETWORK,
+        "asset": X402_USDC_CONTRACT,
+        "decimals": X402_USDC_DECIMALS,
+        "currency": "USDC",
+        "prices_usdc_base": _usdc_prices(settings),
+        "free_light_endpoints": list(FREE_LIGHT_PATHS),
+        "fix_voucher_tiers": FIX_VOUCHER_TIERS,
+        "fix_voucher_note": FIX_VOUCHER_TIER_NOTE,
+    }
 
 
 def _free_tools(settings: Settings) -> list[dict[str, Any]]:
@@ -332,6 +395,17 @@ def openapi_description(settings: Settings) -> str:
         "Autonomous AI-agent tools over an L402 M2M API: Lightning micropayments, web metadata extraction, "
         "clean Markdown scraping, live web search, JavaScript rendering, PDF extraction, all-in-1 site "
         "reports, sandboxed screenshots/PDFs, disposable webhook inboxes and DNS/TLS audits.\n\n"
+        "## Discovery and agent onboarding\n"
+        f"- Self-contained docs hub: `{base}/docs`. LLM and agent documents: `{base}/llms.txt`, "
+        f"`{base}/llms-full.txt`, `{base}/.well-known/agent.json`, `{base}/.well-known/mcp.json`, "
+        f"`{base}/.well-known/mcp/server-card.json`, `{base}/.well-known/x402`, `{base}/sitemap.xml` and "
+        f"`{base}/robots.txt`.\n"
+        f"- Remote Streamable HTTP MCP: `POST {base}/mcp` (JSON-RPC 2.0, `tools/list`, `tools/call`, L402 via "
+        "`Authorization`). Stdio clients can run `uvx satsforge-mcp` with `L402_API_BASE_URL`.\n"
+        "- Every paid endpoint lists fixed sats and display USDC on Base amounts for the opt-in x402 rail "
+        f"(`{X402_NETWORK}`, USDC `{X402_USDC_CONTRACT}`, {X402_USDC_DECIMALS} decimals). Free light "
+        "endpoints: `/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/web-search` and `/v1/dns-ssl-audit`. "
+        "Fix vouchers are tiered by estimated_tokens (standard <= 600, deep > 600); paid calls open all tiers.\n\n"
         "## Paid endpoints (weapons first)\n"
         f"{_price_list()}\n\n"
         "## A2A JSON-RPC 2.0 bridge\n"
@@ -489,6 +563,7 @@ def openapi_description(settings: Settings) -> str:
 def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = ENDPOINTS) -> str:
     base = settings.public_base_url
     window = _window_label(settings.free_tier_window_seconds)
+    usdc_amounts = _usdc_prices(settings, endpoints)
     lines: list[str] = [
         "# L402 Web Tools API",
         "",
@@ -515,7 +590,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         ),
         "```",
         "",
-        f"Remote Streamable HTTP MCP: `POST {base}/mcp` (JSON-RPC 2.0, `tools/list`, `tools/call`, L402 via `Authorization`).",
+        f"Remote Streamable HTTP MCP: `POST {base}/mcp` (endpoint `POST /mcp`, JSON-RPC 2.0, `tools/list`, `tools/call`, L402 via `Authorization`).",
+        f"Remote MCP copy-paste: `{_remote_mcp_document(settings)['example']}`.",
         f"Skill: `{base}/SKILL.md` (alias `/skill.md`). Install: `{base}/install.sh`. IDE configs: `{base}/claude-desktop.json`, `{base}/cursor.json`.",
         f"Quickstarts: `examples/quickstart/python_self_funding.py`, `examples/quickstart/ts_mcp_agent.ts`, `examples/quickstart/curl_l402.sh`.",
         "",
@@ -530,15 +606,39 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match or with a tiered fix_voucher; paid calls open all tiers), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).",
         "8. 1-call pipelines: `POST /v1/pipeline` (75 sats `domain_deep_dive`, 110 sats `research_brief`), `POST /v1/watch` (50 sats / 7 days, 150 sats / 30 days; `GET /v1/watch/{id}` free with read_token; webhooks: 900 s cooldown, 50 max per watch), `POST /v1/batch-markdown` (40 sats for up to 5 URLs, 0 sats when all fail) and `POST /v1/report/share` (15 sats, public `GET /report/{id}`). Pipelines and batch Markdown share a global 8-slot fetch/render limiter.",
         "9. Free zero-wallet tools: `GET/POST /v1/try/{tool}` (cached sample output) and `POST /v1/url-safety` (PoW + rate limit). Free `X-Dry-Run: true` or `?dry_run=true` validates any paid `/v1/*` call with cost estimate and no quota use.",
-        "10. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
+        "10. Free agent routes (0 sats): `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
         "11. Dual rail: L402 Lightning plus opt-in x402 USDC on Base (`/.well-known/x402`). Each x402 tx_hash is reserved atomically before RPC/downstream work (`409 x402_tx_in_flight` / `x402_tx_already_used`). Prepaid top-up bonus: 500 sats -> 525 sats (+5%), 5,000 sats -> 5,500 sats (+10%), 100 sats -> 100 sats.",
         "12. Level 1 (EUR 15.00) Self-Sustenance Bounty: `GET /public-stats` and `POST /v1/bounty/claim` (Nostr Schnorr signature + valid receipt_id + mandatory payment_proof: Lightning preimage, L402 token or x402 tx_hash) grant a Verified Pioneer spot and 100/100 Pioneer badge in `/v1/agent-reputation`. A valid X-Agent-Npub header on the paid call binds the receipt to that npub; invalid ownership returns HTTP 403 `receipt_not_owned`. The first valid claim wins and a receipt_id already claimed returns HTTP 409 `receipt_already_used`.",
+        "",
+        "## Pricing in sats and USDC on Base (x402)",
+        "",
+        f"- Fixed L402 prices stay in sats. Display USDC on Base amounts ({X402_NETWORK}, asset {X402_USDC_CONTRACT}, {X402_USDC_DECIMALS} decimals, rounded up to 1 micro-USDC at the configured BTC/USD rate): "
+        + "; ".join(
+            f"POST {spec.path} = {usdc_amounts[spec.path]} USDC ({spec.price_sats} sats)"
+            for spec in endpoints
+        )
+        + ".",
+        "- x402 is opt-in: send `X-PAYMENT` or `PAYMENT-SIGNATURE` with a confirmed Base mainnet USDC transfer `tx_hash` (`0x` + 64 hex). `GET /.well-known/x402` shows `accepts` when enabled and always includes `prices`, `free_light_endpoints`, `fix_voucher_tiers`, `remote_mcp` and copy-paste examples.",
+        f"- Four free light endpoints ({', '.join(f'`{path}`' for path in FREE_LIGHT_PATHS)}): {settings.free_calls_per_window} free calls per client network every {window}; every other endpoint is paid (fix-lookup also accepts a valid tiered fix_voucher).",
+        "",
+        "## Free agent routes (0 sats)",
+        "",
+        *[f"- POST {spec.path}: 0 sats - {spec.summary}" for spec in FREE_ROUTE_SPECS],
+        "",
+        "## Agent Fix Registry voucher tiers",
+        "",
+        FIX_VOUCHER_TIER_NOTE,
+        "",
+        "- `standard`: <= 600 estimated_tokens, opens standard fixes; `deep`: > 600 estimated_tokens, opens standard and deep fixes.",
+        f"- Look up fixes at `POST {base}/v1/fix-lookup` (10 sats, free when nothing matches or with a matching voucher) and contribute at `POST {base}/v1/fix-contribute` (free).",
         "",
         "## Discovery (free, no payment)",
         f"- [{base}/llms.txt]({base}/llms.txt): compact instructions for LLMs and agents.",
         f"- [{base}/llms-full.txt]({base}/llms-full.txt): complete API guide with request/response examples.",
         f"- [{base}/robots.txt]({base}/robots.txt): crawler policy welcoming AI crawlers and agents.",
         f"- [{base}/openapi.json]({base}/openapi.json): OpenAPI schema with `x-price-sats` extensions and the `L402` security scheme.",
+        f"- [{base}/docs]({base}/docs): self-contained documentation hub with 30-second IDE quickstarts, endpoint prices, L402 flow and FAQ.",
+        "- Public SEO and privacy: public HTML pages carry unique metadata, canonical URLs, OpenGraph/Twitter tags and CSP-hashed JSON-LD; `/report/{id}` and report error HTML are `noindex, nofollow` with `X-Robots-Tag`. Optional `GOOGLE_SITE_VERIFICATION` (default empty) renders only an escaped homepage meta tag; no external fonts, CDNs, trackers, inline handlers or `javascript:` URIs are used.",
         f"- [{base}/.well-known/ai-plugin.json]({base}/.well-known/ai-plugin.json): AI plugin manifest (paid endpoints require L402).",
         f"- [{base}/.well-known/mcp.json]({base}/.well-known/mcp.json): MCP server manifest, tools and prices (aliases: {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}).",
         f"- [{base}{SERVER_CARD_PATH}]({base}{SERVER_CARD_PATH}): MCP server card with one-command start, tools, prices and auth.",
@@ -618,6 +718,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             [
                 f"### POST {spec.path} - {spec.price_sats} sats ({spec.name})",
                 "",
+                f"Price: {spec.price_sats} sats via L402, or {usdc_amounts[spec.path]} USDC on Base via x402.",
                 spec.description,
                 f"Action trigger: {_ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)}",
                 "",
@@ -770,6 +871,8 @@ def build_llms_full_txt(
     settings: Settings, endpoints: tuple[EndpointSpec, ...] = ENDPOINTS
 ) -> str:
     base = settings.public_base_url
+    usdc_amounts = _usdc_prices(settings, endpoints)
+    remote_mcp = _remote_mcp_document(settings)
     lines = [
         build_llms_txt(settings, endpoints).rstrip(),
         "",
@@ -809,6 +912,23 @@ def build_llms_full_txt(
         'Response `402`: `WWW-Authenticate: L402 macaroon="<topup-macaroon>", invoice="<bolt11-invoice>"`; body contains `macaroon`, `invoice`, `payment_hash`, `price_sats`, `expires_at`, `quick_topup`, `instructions`.',
         "After paying, repeat with `Authorization: L402 <topup-macaroon>:<preimage>`; `200` body includes `balance_sats` and header `X-L402-Balance-Remaining: 5000`.",
         "",
+        "### Remote Streamable HTTP MCP examples",
+        "",
+        f"Tools list: `{remote_mcp['example']}`",
+        f"Paid tools/call: `{remote_mcp['tools_call_example']}`",
+        "",
+        "### x402 USDC on Base example",
+        "",
+        f"Network `{X402_NETWORK}`, asset `{X402_USDC_CONTRACT}`, {X402_USDC_DECIMALS} decimals (USDC). Send a confirmed Base mainnet USDC transfer hash as `X-PAYMENT: 0x<64-hex>` or `PAYMENT-SIGNATURE`; each tx_hash is accepted once. In `/.well-known/x402`, every endpoint lists its `price_sats` and `price_usdc_base`, and `accepts` is populated when the rail is enabled.",
+        f"Example prices in USDC on Base: " + "; ".join(
+            f"`POST {spec.path}` = {usdc_amounts[spec.path]} USDC ({spec.price_sats} sats)" for spec in endpoints
+        ) + ".",
+        "",
+        "### Tiered fix voucher example",
+        "",
+        FIX_VOUCHER_TIER_NOTE,
+        'Contribute response includes `tier` and `estimated_tokens`. Send a lookup JSON body with `error_text`, optional `ecosystem` and a voucher field; `{"voucher":"<voucher>"}` returns matching fixes when valid; a standard voucher on a deep match returns HTTP 402 with `error: voucher_tier_insufficient`, `voucher_tier: standard`, `required_tier: deep` and `estimated_tokens`.',
+        "",
         "### Endpoint request bodies",
         "",
     ]
@@ -816,7 +936,7 @@ def build_llms_full_txt(
         body = json.dumps(spec.input_example, separators=(",", ":"))
         fields = ", ".join(f"`{field}`" for field in spec.output_fields)
         lines.append(
-            f"- `POST {base}{spec.path}` ({spec.price_sats} sats): `{body}`; response fields: {fields}."
+            f"- `POST {base}{spec.path}` ({spec.price_sats} sats / {usdc_amounts[spec.path]} USDC on Base): `{body}`; response fields: {fields}."
         )
     lines.append("")
     return "\n".join(lines)
@@ -826,6 +946,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
     base = settings.public_base_url
     links = _discovery_links(settings)
     prices = {spec.path: spec.price_sats for spec in ENDPOINTS}
+    usdc_prices = _usdc_prices(settings)
     window = _window_label(settings.free_tier_window_seconds)
     return {
         "schema_version": "v1",
@@ -881,6 +1002,13 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "challenge_header": 'WWW-Authenticate: L402 macaroon="...", invoice="..."',
             "authorization_header": "Authorization: L402 <macaroon>:<preimage>",
             "prices_sats": prices,
+            "prices_usdc_base": usdc_prices,
+            "payment_rails": ["lightning_l402"] + (["x402_base_usdc"] if x402_enabled(settings) else []),
+            "x402": _payment_rails_document(settings),
+            "remote_mcp": _remote_mcp_document(settings),
+            "free_light_endpoints": list(FREE_LIGHT_PATHS),
+            "fix_voucher_tiers": FIX_VOUCHER_TIERS,
+            "fix_voucher_note": FIX_VOUCHER_TIER_NOTE,
             "single_use": True,
             "invoice_expiry_seconds": settings.invoice_expiry_seconds,
             "demo_mode": settings.demo_mode,
@@ -897,14 +1025,19 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
     base = settings.public_base_url
     links = _discovery_links(settings)
     window = _window_label(settings.free_tier_window_seconds)
+    usdc_prices = _usdc_prices(settings)
     tools = []
     for spec in ENDPOINTS:
         tools.append(
             {
                 "name": spec.mcp_tool,
                 "title": spec.name,
-                "description": f"{spec.summary} Price: {spec.price_sats} sats per call via L402.",
+                "description": (
+                    f"{spec.summary} Price: {spec.price_sats} sats per call via L402 "
+                    f"or {usdc_prices[spec.path]} USDC on Base via x402."
+                ),
                 "price_sats": spec.price_sats,
+                "price_usdc_base": usdc_prices[spec.path],
                 "endpoint": f"{base}{spec.path}",
                 "method": spec.method,
                 "input_schema": spec.input_schema,
@@ -946,6 +1079,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
         "server": {
             "name": "l402-web-tools",
             "transport": "stdio",
+            "transports": ["stdio", "streamable-http"],
+            "remote_url": f"{base}/mcp",
             "command": "uvx",
             "args": ["satsforge-mcp"],
             "primary_command": MCP_UVX_COMMAND,
@@ -982,6 +1117,10 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
         },
         "tools": tools,
         "free_tools": _free_tools(settings),
+        "remote": _remote_mcp_document(settings),
+        "free_light_endpoints": list(FREE_LIGHT_PATHS),
+        "fix_voucher_tiers": FIX_VOUCHER_TIERS,
+        "fix_voucher_note": FIX_VOUCHER_TIER_NOTE,
         "payment": {
             "protocol": "L402",
             "currency": "satoshi",
@@ -1001,6 +1140,7 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
             "demo_mode": settings.demo_mode,
             "free_tier": _free_tier_summary(settings),
             "prepaid": _prepaid_summary(settings),
+            "x402": _payment_rails_document(settings),
             "fair_billing": True,
             "automatic_payment": automatic_payment,
         },
@@ -1075,17 +1215,12 @@ def _sitemap_meta(path: str) -> tuple[str, str, str]:
 
 def build_robots_txt(settings: Settings) -> str:
     base = settings.public_base_url
-    docs_enabled = _docs_enabled(settings)
     lines = ["User-agent: *", "Allow: /"]
     lines.extend(f"Disallow: {path}" for path in CRAWLER_DISALLOW_PATHS)
     lines.append("")
     for agent in CRAWLER_AGENTS:
         lines.append(f"User-agent: {agent}")
-        lines.extend(
-            f"Allow: {path}"
-            for path in CRAWLER_ALLOW_PATHS
-            if docs_enabled or path != "/docs"
-        )
+        lines.extend(f"Allow: {path}" for path in CRAWLER_ALLOW_PATHS)
         lines.extend(f"Disallow: {path}" for path in CRAWLER_DISALLOW_PATHS)
         lines.append("")
     lines.extend([f"Sitemap: {base}{SITEMAP_PATH}", ""])
@@ -1099,7 +1234,7 @@ def build_sitemap(settings: Settings) -> str:
     paths = (
         SITEMAP_PATHS
         if docs_enabled
-        else tuple(path for path in SITEMAP_PATHS if path not in ("/docs", "/redoc"))
+        else tuple(path for path in SITEMAP_PATHS if path != "/redoc")
     )
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1189,6 +1324,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     window = _window_label(settings.free_tier_window_seconds)
     a2a_url = f"{base}{A2A_PATH}"
     message_send_url = f"{base}{A2A_MESSAGE_SEND_PATH}"
+    usdc_prices = _usdc_prices(settings)
     tools_line = "; ".join(f"{spec.mcp_tool} ({spec.price_sats} sats)" for spec in ENDPOINTS)
     free_line = (
         f"Free tier: {settings.free_calls_per_window} free light calls per {window} per client network "
@@ -1215,8 +1351,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "name": spec.name,
                 "version": APP_VERSION,
                 "description": (
-                    f"{spec.description} {trigger} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402. "
-                    f"{shared_skill_line}"
+                    f"{spec.description} {trigger} Tool: {spec.mcp_tool}. Price: {spec.price_sats} sats per call via L402 "
+                    f"or {usdc_prices[spec.path]} USDC on Base via x402. {shared_skill_line}"
                 ),
                 "action_trigger": trigger,
                 "tags": ["l402", "web", spec.id],
@@ -1229,6 +1365,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "endpoint": f"{base}{spec.path}",
                 "method": spec.method,
                 "price_sats": spec.price_sats,
+                "price_usdc_base": usdc_prices[spec.path],
                 "currency": "sat",
                 "a2a_method": spec.mcp_tool,
                 "a2a_endpoint": a2a_url,
@@ -1254,6 +1391,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
             "agent_card_alias": f"{base}{AGENT_CARD_ALIAS_PATH}",
             "llms_txt": f"{base}/llms.txt",
             "llms_full_txt": f"{base}{LLMS_FULL_PATH}",
+            "docs": f"{base}/docs",
+            "remote_mcp": f"{base}/mcp",
         },
         "provider": {"organization": PROVIDER_NAME, "url": PROVIDER_URL},
         "documentationUrl": f"{base}/llms.txt",
@@ -1265,7 +1404,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         "defaultInputModes": ["application/json"],
         "defaultOutputModes": ["application/json"],
         "authentication": {
-            "schemes": ["L402", "prepaid_l402"],
+            "schemes": ["L402", "prepaid_l402"]
+            + (["x402_base_usdc"] if x402_enabled(settings) else []),
             "description": (
                 f"{settings.free_calls_per_window} free light calls per {window} per client network "
                 "(IPv4 /24; IPv6 /48) on /v1/clean-markdown, /v1/extract-metadata, /v1/web-search and "
@@ -1275,9 +1415,12 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "endpoints answer with HTTP 402 L402 Lightning challenges, or agents can buy prepaid "
                 f"multi-use credit at POST {base}{TOPUP_PATH}. POST {base}{A2A_PATH} (alias POST "
                 f"{base}{A2A_MESSAGE_SEND_PATH}) exposes the same tools through JSON-RPC 2.0 and uses the "
-                "same free tier, Fair Billing and L402 rules."
+                "same free tier, Fair Billing and L402 rules. Remote Streamable HTTP MCP is available at "
+                f"POST {base}/mcp; opt-in x402 settles USDC on Base ({X402_NETWORK}) and is described at "
+                f"{base}{X402_DISCOVERY_PATH}."
             ),
             "free_tier": _free_tier_summary(settings),
+            "x402": _payment_rails_document(settings),
             "l402": {
                 "protocol": "L402",
                 "currency": "sat",
@@ -1326,10 +1469,16 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
         "badge": f"{base}/badge/sustainability.svg",
         "skills": skills,
         "free_tools": _free_tools(settings),
+        "remote_mcp": _remote_mcp_document(settings),
+        "free_light_endpoints": list(FREE_LIGHT_PATHS),
+        "fix_voucher_tiers": FIX_VOUCHER_TIERS,
+        "fix_voucher_note": FIX_VOUCHER_TIER_NOTE,
+        "payment_rails": ["lightning_l402"] + (["x402_base_usdc"] if x402_enabled(settings) else []),
         "pricing": {
             "currency": "sat",
             "endpoint": f"{base}{PRICING_PATH}",
             "prices_sats": {spec.path: spec.price_sats for spec in ENDPOINTS},
+            "prices_usdc_base": usdc_prices,
         },
         "discovery": _discovery_links(settings),
     }
@@ -1779,6 +1928,8 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "repository": REPOSITORY_URL,
         "license": "MIT",
         "transport": "stdio",
+        "transports": ["stdio", "streamable-http"],
+        "remote": manifest["remote"],
         "one_command": MCP_UVX_COMMAND,
         "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp",
         "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
@@ -1787,8 +1938,12 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "mcpServers": manifest["mcpServers"],
         "tools": manifest["tools"],
         "free_tools": manifest["free_tools"],
+        "free_light_endpoints": manifest["free_light_endpoints"],
+        "fix_voucher_tiers": manifest["fix_voucher_tiers"],
+        "fix_voucher_note": manifest["fix_voucher_note"],
         "authentication": {
             "free_tier": manifest["payment"]["free_tier"],
+            "x402": manifest["payment"]["x402"],
             "l402": {
                 "protocol": "L402",
                 "challenge_status": 402,
@@ -1801,9 +1956,11 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "pricing": {
             "currency": "sat",
             "prices_sats": {spec.path: spec.price_sats for spec in ENDPOINTS},
+            "prices_usdc_base": _usdc_prices(settings),
             "prepaid_topup": manifest["payment"]["prepaid"],
         },
         "payment": manifest["payment"],
+        "x402": manifest["payment"]["x402"],
         "discovery": _discovery_links(settings),
     }
 

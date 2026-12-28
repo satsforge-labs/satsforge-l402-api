@@ -116,6 +116,8 @@ class Settings(BaseSettings):
     app_name: str = BRAND_NAME
     api_version: str = Field(default_factory=lambda: APP_VERSION)
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
+    # Optional Google Search Console verification token, rendered only on the homepage.
+    google_site_verification: str = ""
     # Optional comma-separated extra public hosts that outbound URL tools must block.
     extra_self_hosts: str = ""
 
@@ -286,6 +288,11 @@ class Settings(BaseSettings):
         if parts.query or parts.fragment or parts.path not in ("", "/"):
             raise ValueError("PUBLIC_BASE_URL must be a base URL without path, query or fragment.")
         return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+    @field_validator("google_site_verification")
+    @classmethod
+    def _strip_google_site_verification(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("lnbits_url")
     @classmethod

@@ -41,7 +41,7 @@ def _report_document(title: str, description: str, body: str) -> str:
         '<meta name="color-scheme" content="light">\n'
         f"<title>{_esc(title)}</title>\n"
         f'<meta name="description" content="{_esc(description)}">\n'
-        '<meta name="robots" content="index, follow">\n'
+        '<meta name="robots" content="noindex, nofollow">\n'
         f"<style>{DESIGN_CSS}{_REPORT_CSS}</style>\n"
         "</head>\n"
         '<body class="surface-light">\n'

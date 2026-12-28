@@ -62,7 +62,7 @@ def _directive(csp: str, name: str) -> str:
 def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in PUBLIC_HTML_ROUTES}
-    assert len(pages) == 18
+    assert len(pages) == 19
     for path, response in pages.items():
         assert response.status_code == 200, path
         html = response.text
@@ -106,7 +106,7 @@ def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path
         jsonld = [json.loads(block) for block in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL)]
         types = {doc.get("@type") for doc in jsonld}
         assert {"WebAPI", "SoftwareApplication", "BreadcrumbList"} <= types, path
-        assert any(doc.get("@type") == "FAQPage" for doc in jsonld) or path in ("/about", "/economics", "/terms", "/privacy", "/legal", "/contact", "/playground", "/status"), path
+        assert any(doc.get("@type") == "FAQPage" for doc in jsonld) or path in ("/about", "/economics", "/terms", "/privacy", "/legal", "/contact", "/playground", "/status", "/docs"), path
         versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.2.1"]
         assert versioned, path
 
@@ -212,7 +212,16 @@ def test_docs_index_static_page_is_self_contained_and_hashed() -> None:
     assert soup.find("title") is not None
     assert soup.find("meta", attrs={"name": "description"}) is not None
     assert soup.find("link", rel="canonical") is not None
-    assert len(soup.find_all("script", type="application/ld+json")) == 2
+    jsonld = [json.loads(block.get_text()) for block in soup.find_all("script", type="application/ld+json")]
+    assert len(jsonld) == 5
+    assert {doc["@type"] for doc in jsonld} == {
+        "WebAPI",
+        "SoftwareApplication",
+        "HowTo",
+        "BreadcrumbList",
+        "Organization",
+    }
+    assert all(doc.get("@context") == "https://schema.org" for doc in jsonld)
     for href in re.findall(r'href="([^"]+)"', docs):
         assert href.startswith(("https://satsforge.tail55ceab.ts.net", "https://github.com/", "mailto:", "#")), href
 

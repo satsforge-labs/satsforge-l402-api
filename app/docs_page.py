@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 from .catalog import CONTACT_EMAIL, CONTACT_MAILTO, ENDPOINTS, HERO_TOPUP_SATS, REPOSITORY_URL
 from .page_security import all_script_sources, all_style_sources
-from .seo import FAQ_BY_PATH, json_ld_payload
+from .seo import FAQ_BY_PATH, breadcrumb_html, seo_head_html
 from .web_ui import DESIGN_CSS, esc, public_beta_banner, quickstart_script, quickstart_tabs_html, terminal_demo_html
 
 _DOCS_CSS_EXTRA = """
@@ -32,6 +33,15 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
         f'<div class="faq-item"><h3>{esc(question)}</h3><p>{esc(answer)}</p></div>'
         for question, answer in FAQ_BY_PATH["/"]
     )
+    meta_settings: Any = SimpleNamespace(
+        public_base_url=base,
+        api_version=version,
+        fallback_btc_usd_rate=60_000.0,
+        app_name="SatFetch",
+        google_site_verification="",
+    )
+    crumb = breadcrumb_html(meta_settings, "/docs")
+    seo_head = seo_head_html(meta_settings, "/docs")
     quickstart_html = quickstart_tabs_html(base)
     quickstart_js = quickstart_script()
     script = f'''const API_BASE = {json.dumps(base)};
@@ -45,28 +55,6 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   }});
 }})();
 {quickstart_js}'''
-    website_ld = {
-        "@context": "https://schema.org",
-        "@type": "WebAPI",
-        "name": "SatFetch L402 Web Tools API",
-        "version": version,
-        "url": f"{base}/",
-        "documentation": f"{base}/llms.txt",
-        "description": "Pay-per-call web tools and agent infrastructure with Bitcoin Lightning L402 or USDC. No account, no API key, no subscription.",
-        "provider": {"@type": "Organization", "name": "SatFetch Labs", "url": REPOSITORY_URL, "email": CONTACT_EMAIL},
-    }
-    faq_ld = {
-        "@context": "https://schema.org",
-        "@type": "FAQPage",
-        "mainEntity": [
-            {"@type": "Question", "name": question, "acceptedAnswer": {"@type": "Answer", "text": answer}}
-            for question, answer in FAQ_BY_PATH["/"]
-        ],
-    }
-    jsonld_scripts = "\n".join(
-        f'<script type="application/ld+json">{json_ld_payload(item)}</script>'
-        for item in (website_ld, faq_ld)
-    )
     style = f"<style>{DESIGN_CSS}{_DOCS_CSS_EXTRA}</style>"
     body = f"""
 <div class="page-wrap">
@@ -80,6 +68,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <a href="{esc(base)}/status">Status</a>
     </div>
   </nav>
+  {crumb}
   {public_beta_banner(version)}
   <header class="surface-dark hero docs-hero" id="docs-hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH DOCS &bull; L402 + USDC &bull; 30-SECOND QUICKSTART</span>
@@ -157,17 +146,8 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta name="color-scheme" content="light">\n'
-        "<title>SatFetch Docs: L402 Web Tools API &amp; Agent Quickstart</title>\n"
-        '<meta name="description" content="SatFetch L402 docs: 30-second IDE quickstarts, HTTP 402 Lightning and USDC payments, fixed sat prices, free samples and security details.">\n'
-        '<meta name="robots" content="index, follow">\n'
-        f'<link rel="canonical" href="{esc(base)}/docs">\n'
-        f'<meta property="og:title" content="SatFetch Docs: L402 Web Tools API &amp; Agent Quickstart">\n'
-        f'<meta property="og:description" content="Pay-per-call web tools and agent infrastructure with Bitcoin Lightning or USDC.">\n'
-        f'<meta property="og:type" content="website">\n'
-        f'<meta property="og:url" content="{esc(base)}/docs">\n'
-        f'<meta name="twitter:card" content="summary_large_image">\n'
         f"{placeholder}\n"
-        f"{jsonld_scripts}\n"
+        f"{seo_head}\n"
         f"{style}\n"
         "</head>\n"
         '<body class="surface-light">\n'

@@ -479,6 +479,7 @@ STATIC_READ_PATHS = frozenset(
         "/legal",
         "/pricing",
         "/status",
+        "/docs",
         "/docs/index.html",
         "/api/pricing",
         "/favicon.ico",
@@ -584,13 +585,14 @@ class SecurityHeadersMiddleware:
                     or path == "/hook"
                     or path.startswith("/hook/")
                     or path == "/topup/status"
+                    or path == "/report"
+                    or path.startswith("/report/")
                 ):
                     headers["X-Robots-Tag"] = "noindex, nofollow"
                 if "content-security-policy" not in headers:
                     content_type = headers.get("content-type", "").lower()
                     if content_type.startswith("text/html"):
                         docs_path = self._docs_enabled and path in (
-                            "/docs",
                             "/redoc",
                             "/docs/oauth2-redirect",
                         )
