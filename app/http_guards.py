@@ -478,6 +478,7 @@ STATIC_READ_PATHS = frozenset(
         "/privacy",
         "/legal",
         "/pricing",
+        "/status",
         "/api/pricing",
         "/favicon.ico",
         "/robots.txt",

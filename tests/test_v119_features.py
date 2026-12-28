@@ -193,45 +193,63 @@ def test_app_page_single_script_csp_seven_tabs_and_safe_dom(tmp_path: Path) -> N
     assert hashes == expected_hashes
     for label in ("report", "reader", "search", "site", "pdf", "shot", "hook", "marketplace"):
         assert f'data-tab="{label}"' in html
-    assert html.count('role="tab"') == 8
+    assert html.count('data-tab="') == 8
     assert "Community Marketplace" in html
     assert "WebLN" in html and "localStorage" in html and 'id="saldo"' in html
-    assert "data.balance_sats" in html and "Probeer gratis voorbeeld-rapport" in html
+    assert "data.balance_sats" in html and "Try Free Sample (0 sats)" in html
+    assert html.count("Try Free Sample (0 sats)") == 8
+    for label in ("Claude Code", "Cursor", "Cline", "OpenClaw", "cURL", "Python", "TypeScript"):
+        assert label in html
+    assert html.count(">Copy</button>") == 7
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "javascript:"):
         assert forbidden not in html, forbidden
 
 
-def test_walkthrough_present_on_four_pages_and_landing_csp_hashes_match(tmp_path: Path) -> None:
-    expected_titles = {
-        "/": "Van Vraag -> HTTP 402 -> Lightning QR -> Direct Antwoord zonder Account",
-        "/app": "Kies een taak -> Scan QR of klik WebLN -> Download je schone rapport",
-        "/playground": "Hoe een AI-agent automatisch een 402-challenge oplost",
-        "/topup": "1x 100 of 500 sats opwaarderen -> Honderden calls uitvoeren met één sleutel",
-    }
+def test_quickstart_tabs_hero_and_hashed_csp_without_walkthrough(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
-        pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in expected_titles}
+        pages = {
+            path: client.get(path, headers={"Accept": "text/html"})
+            for path in ("/", "/app", "/playground", "/topup")
+        }
     for path, response in pages.items():
         assert response.status_code == 200, path
-        assert "In 20s: " + expected_titles[path] in response.text, path
-        assert "Onder de Motorkap" in response.text, path
-        assert 'data-wt-seconds="20"' in response.text, path
+        body = response.text
+        assert 'id="walkthrough"' not in body, path
+        assert 'data-wt-seconds' not in body, path
+        assert "In 20s:" not in body, path
+        assert "Onder de Motorkap" not in body, path
         for button_id in ('id="wt-play"', 'id="wt-pause"', 'id="wt-replay"', 'id="wt-step-btn"'):
-            assert button_id in response.text, (path, button_id)
-    assert "Jij stuurt een vraag" in pages["/"].text
-    assert "Jij stuurt een vraag" not in pages["/app"].text
+            assert button_id not in body, (path, button_id)
+        csp = response.headers["content-security-policy"]
+        style_src = next(part for part in csp.split(";") if part.strip().startswith("style-src"))
+        assert "unsafe-inline" not in style_src
+        style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", body, re.DOTALL | re.IGNORECASE)
+        style_hashes = [base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in style_blocks]
+        assert re.findall(r"'sha256-([^']+)'", style_src) == style_hashes
+        script_blocks = re.findall(r"<script[^>]*>(.*?)</script>", body, re.DOTALL | re.IGNORECASE)
+        script_src = next(part for part in csp.split(";") if part.strip().startswith("script-src"))
+        assert re.findall(r"'sha256-([^']+)'", script_src) == [
+            base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in script_blocks
+        ]
     landing = pages["/"]
-    scripts = re.findall(r"<script[^>]*>(.*?)</script>", landing.text, re.DOTALL)
-    assert len(scripts) == 7  # six JSON-LD blocks plus the walkthrough script
-    for block in scripts[:6]:
+    for needle in (
+        "Web Tools & Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC.",
+        "No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call.",
+        "Open 1-Click Web App (/app)",
+        "Connect AI Agent (30s Quickstart)",
+    ):
+        assert needle in landing.text, needle
+    app = pages["/app"]
+    for label in ("Claude Code", "Cursor", "Cline", "OpenClaw", "cURL", "Python", "TypeScript"):
+        assert label in app.text
+    assert app.text.count(">Copy</button>") == 7
+    assert app.text.count("Try Free Sample (0 sats)") == 8
+    landing_scripts = re.findall(r"<script[^>]*>(.*?)</script>", landing.text, re.DOTALL | re.IGNORECASE)
+    assert len(landing_scripts) == 7  # six JSON-LD blocks plus the quickstart script
+    for block in landing_scripts[:6]:
         assert block.lstrip().startswith("{") and '"@context"' in block
-    assert "Jij stuurt een vraag" in scripts[6] and "STEPS" in scripts[6]
-    assert 'id="wt-replay"' in landing.text and 'getElementById("wt-replay")' in scripts[6]
-    csp = landing.headers["content-security-policy"]
-    script_src = next(part for part in csp.split(";") if part.strip().startswith("script-src"))
-    hashes = re.findall(r"'sha256-([^']+)'", script_src)
-    expected = [base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in scripts]
-    assert hashes == expected
-    assert "default-src 'none'" in csp
+    assert "data-code-tab" in landing_scripts[6] and "clipboard" in landing_scripts[6]
+    assert "walkthrough" not in landing_scripts[6] and "TOTAL_SECONDS" not in landing_scripts[6]
 
 
 def test_topup_quick_start_amounts_order_on_app_and_topup_pages(tmp_path: Path) -> None:

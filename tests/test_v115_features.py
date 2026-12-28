@@ -618,11 +618,13 @@ def test_item11_root_json_html_landing_csp_and_agents_docs(tmp_path: Path) -> No
     script_blocks = re.findall(r'<script type="application/ld\+json">(.*?)</script>', html_body, re.DOTALL)
     assert len(script_blocks) == 6
     assert html_body.lower().count("<script") == len(script_blocks) + 1
-    assert "Onder de Motorkap" in html_body
+    assert "Onder de Motorkap" not in html_body and "In 20s:" not in html_body
+    assert "Sandboxed Chromium" in html_body and "Runtime Integrity Guard" in html_body
     assert "onclick=" not in html_body.lower() and "onload=" not in html_body.lower()
     for needle in ("https://fonts.", "https://cdn.", "google-analytics", "googletagmanager", "facebook.net", "//cdn", "<iframe"):
         assert needle not in html_body
-    assert html_body.count("<img") == 1 and "/demo-terminal.svg" in html_body
+    assert html_body.count("<img") == 0
+    assert 'class="terminal-code"' in html_body and "/demo-terminal.svg" not in html_body
     assert "5,000-sat" in html_body and f'href="{PUBLIC_BASE}/topup"' in html_body
     assert "1,000 metadata" in html_body and "142 JS-renders" in html_body
     for spec in ENDPOINTS:

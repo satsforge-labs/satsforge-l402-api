@@ -91,6 +91,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/terms",
         f"{PUBLIC_BASE}/privacy",
         f"{PUBLIC_BASE}/legal",
+        f"{PUBLIC_BASE}/status",
         f"{PUBLIC_BASE}/llms.txt",
         f"{PUBLIC_BASE}/llms-full.txt",
         f"{PUBLIC_BASE}/robots.txt",

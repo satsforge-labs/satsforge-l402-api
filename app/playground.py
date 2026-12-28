@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import json
 
 from .catalog import (
@@ -15,10 +14,8 @@ from .catalog import (
 )
 from .config import Settings
 from .page_security import script_sha256
-from .page_theme import BASE_THEME_CSS
-from .pages import _cta_row_html, _site_footer, _site_topbar
-from .seo import SEO_CSS, TOOL_PAGES, TOOL_SLUGS, breadcrumb_html, seo_head_html
-from .walkthrough import WALKTHROUGH_CSS, walkthrough_markup, walkthrough_script
+from .seo import FAQ_BY_PATH, TOOL_PAGES, TOOL_SLUGS, faq_html
+from .web_ui import cta_row, esc, page_shell, terminal_demo_html
 
 _PLAYGROUND_ENDPOINTS = (
     ("/v1/extract-metadata", "Public URL", "https://example.com"),
@@ -373,72 +370,14 @@ _PLAYGROUND_SCRIPT_TEMPLATE = r"""
 """
 
 
-_PLAYGROUND_CSS = BASE_THEME_CSS + """
-  main { width: min(1040px, 100%); margin: 0 auto; padding: 0 22px 56px; }
-  .hero { display: flex; flex-direction: column; gap: 16px; padding: 44px 0 8px; }
-  h1 { margin: 0; max-width: 22ch; font-size: clamp(2rem, 4.8vw, 3.25rem); line-height: 1.07; letter-spacing: -0.035em; }
-  .lead { margin: 0; max-width: 72ch; color: var(--muted); font-size: clamp(1rem, 1.5vw, 1.12rem); }
-  .hero-sub { margin: 0; max-width: 78ch; color: var(--muted-strong); font-size: 0.92rem; }
-  .card { padding: 20px; margin-top: 18px; }
-  .card h2:first-child { margin-top: 0; }
-  h2 { font-size: clamp(1.2rem, 2.2vw, 1.55rem); line-height: 1.18; }
-  h3 { margin: 18px 0 6px; font-size: 1rem; }
-  .section-head { gap: 10px; margin-bottom: 12px; }
-  .value-chip { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
-  .endpoints { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0 12px; }
-  button { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--heading); cursor: pointer; font-weight: 650; }
-  button:hover { border-color: var(--amber); background: var(--amber-soft); }
-  button.endpoint-btn.active { background: var(--amber-soft); color: #92400E; border-color: var(--amber); font-weight: 800; }
-  button.primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); font-weight: 800; box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
-  button.primary:hover { background: var(--amber); color: #111827; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-link { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 9px; background: var(--amber-bright); color: #111827; text-decoration: none; font-weight: 800; border: 1px solid var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
-  .btn-link:hover { text-decoration: none; background: var(--amber); color: #111827; }
-  .value-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0 16px; }
-  .value-card { padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
-  .value-card strong { display: block; margin: 2px 0 3px; color: var(--heading); font-size: 1.08rem; letter-spacing: -0.015em; }
-  .value-card .muted { display: block; }
-  label { display: block; font-weight: 650; margin-top: 8px; color: var(--muted-strong); }
-  input { font: inherit; width: 100%; padding: 10px 12px; margin-top: 6px; border: 1px solid var(--border-strong); border-radius: 9px; background: #FFFFFF; color: var(--heading); }
-  input:focus { outline: 2px solid var(--blue); outline-offset: 1px; border-color: var(--blue); }
-  #pg-result { min-height: 110px; color: var(--heading); }
-  #pg-qr { display: block; width: 220px; max-width: 100%; height: auto; margin: 10px 0; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 8px; box-shadow: var(--shadow-sm); }
-  .muted { font-size: 0.9rem; }
-  .small { font-size: 0.84rem; }
-  .status { margin: 10px 0; font-weight: 600; min-height: 1.5em; }
-  .ok { color: #047857; }
-  .err { color: var(--red); }
-  .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
-  .payment-card { border-color: var(--amber-line); background: linear-gradient(180deg, #FFFBEB, #FFFFFF); }
-  .bundle-offer { margin: 14px 0; padding: 16px; border: 1px solid var(--amber-line); border-radius: 12px; background: #FFFBEB; }
-  .bundle-offer h3 { margin: 0 0 6px; font-size: 1.08rem; }
-  .invoice-box { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: #F1F5F9; }
-  .invoice-box h3 { margin: 0 0 4px; font-size: 0.95rem; color: var(--muted-strong); }
-  .support-card { border-color: var(--border); background: #FFFFFF; }
-  .support-links { display: flex; flex-wrap: wrap; gap: 6px 14px; }
-  .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--border-strong); background: #FFFFFF; color: var(--heading); font-weight: 700; text-decoration: none; }
-  .btn:hover { border-color: var(--amber); background: var(--amber-soft); text-decoration: none; }
-  .btn-primary { background: var(--amber-bright); color: #111827; border-color: var(--amber); box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24); }
-  .btn-primary:hover { background: var(--amber); color: #111827; }
-  .btn-ghost { border-color: var(--border-strong); background: #FFFFFF; color: var(--heading); }
-  footer { margin-top: 36px; padding-top: 18px; font-size: 0.85rem; }
-  @media (max-width: 640px) {
-    main { padding: 0 16px 40px; }
-    .hero { padding: 30px 0 6px; }
-    .bundle-offer .btn-link, .buttons button { width: 100%; }
-  }
-"""
-
-
 def build_playground_page(settings: Settings) -> str:
     """Render the interactive browser playground under a strict SHA-256 CSP."""
-    base = html.escape(settings.public_base_url, quote=True)
+    base = esc(str(settings.public_base_url).rstrip("/"))
     metadata = ENDPOINTS_BY_PATH["/v1/extract-metadata"]
     audit = ENDPOINTS_BY_PATH["/v1/dns-ssl-audit"]
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
-    free_calls = settings.free_calls_per_window
-    free_hours = round(settings.free_tier_window_seconds / 3600)
+    free_calls = int(getattr(settings, "free_calls_per_window", 0) or 0)
+    free_hours = max(1, round(int(getattr(settings, "free_tier_window_seconds", 86_400) or 86_400) / 3600))
     if free_calls > 0:
         trial_label = "free trial"
         initial_status = (
@@ -450,6 +389,11 @@ def build_playground_page(settings: Settings) -> str:
             f"needs payment, the page shows the Lightning invoice and a link to the "
             f"{HERO_TOPUP_SATS:,}-sat prepaid bundle."
         )
+        hero_intro = (
+            f"{free_calls} free light calls every {free_hours}h (no signup), then "
+            "5–50 sats per successful call, with zero accounts, zero API keys, "
+            "zero credit cards and zero monthly subscriptions."
+        )
     else:
         trial_label = "paid"
         initial_status = (
@@ -459,32 +403,25 @@ def build_playground_page(settings: Settings) -> str:
             "The free trial is disabled on this deployment. A call that needs payment shows "
             f"the Lightning invoice and a link to the {HERO_TOPUP_SATS:,}-sat prepaid bundle."
         )
-    contact_email = html.escape(CONTACT_EMAIL, quote=True)
-    contact_mailto = html.escape(CONTACT_MAILTO, quote=True)
-    mcp_command = html.escape(MCP_UVX_COMMAND, quote=True)
-    api_version = html.escape(str(settings.api_version), quote=True)
-    metadata_calls = calls[metadata.mcp_tool]
-    audit_calls = calls[audit.mcp_tool]
-    if free_calls > 0:
-        hero_intro = (
-            f"{free_calls} free light calls every {free_hours}h (no signup), then "
-            "5–50 sats per successful call, with zero accounts, zero API keys, "
-            "zero credit cards and zero monthly subscriptions."
-        )
-    else:
         hero_intro = (
             "Paid calls cost 5 to 50 sats per successful call, with zero accounts, "
             "zero API keys, zero credit cards and zero monthly subscriptions."
         )
-    safe_free_copy = html.escape(free_copy, quote=True)
-    safe_initial_status = html.escape(initial_status, quote=True)
-    safe_hero_intro = html.escape(hero_intro, quote=True)
+    contact_email = esc(CONTACT_EMAIL)
+    contact_mailto = esc(CONTACT_MAILTO)
+    mcp_command = esc(MCP_UVX_COMMAND)
+    api_version = esc(str(getattr(settings, "api_version", "1.2.0")))
+    metadata_calls = calls[metadata.mcp_tool]
+    audit_calls = calls[audit.mcp_tool]
+    safe_free_copy = esc(free_copy)
+    safe_initial_status = esc(initial_status)
+    safe_hero_intro = esc(hero_intro)
     script = (
         _PLAYGROUND_SCRIPT_TEMPLATE.replace("__API_BASE__", _js_literal(settings.public_base_url))
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
         .replace(
             "__PLAYGROUND_UA__",
-            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{settings.api_version})"),
+            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.0')})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
         .replace("__METADATA_CALLS__", str(metadata_calls))
@@ -492,35 +429,21 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__FREE_CALLS__", str(free_calls))
         .replace("__ENDPOINTS__", _js_literal(_endpoint_config()))
     )
-    script = script + "\n" + walkthrough_script("/playground")
-    walkthrough_html = walkthrough_markup("/playground")
-    playground_seo_head = seo_head_html(settings, "/playground")
     tool_links_html = "".join(
-        f'<li><a href="{base}/tools/{slug}">{html.escape(TOOL_PAGES[slug]["h1"], quote=True)}</a></li>'
+        f'<li><a href="{base}/tools/{slug}">{esc(TOOL_PAGES[slug]["h1"])}</a></li>'
         for slug in TOOL_SLUGS
     )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{playground_seo_head}
-<style>{_PLAYGROUND_CSS}{WALKTHROUGH_CSS}{SEO_CSS}</style>
-</head>
-<body>
-<main>
-  {_site_topbar(settings, active="playground")}
-  {breadcrumb_html(settings, "/playground")}
-  <header class="hero hero-band">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE • BROWSER PLAYGROUND • NO ACCOUNT OR API KEY</span>
+    playground_faq = faq_html(settings, "/playground") if "/playground" in FAQ_BY_PATH else ""
+    body = f"""
+  <header class="surface-dark hero" id="playground-hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE &bull; BROWSER PLAYGROUND &bull; NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
-    <p class="muted small">{safe_free_copy}</p>
-    {_cta_row_html(base)}
+    <p class="small">{safe_free_copy}</p>
+    {cta_row(str(settings.public_base_url).rstrip("/"))}
   </header>
-  <img class="demo-terminal" src="{base}/demo-terminal.svg" width="1280" height="720" alt="15-second terminal demo: agent request, HTTP 402 for 5 sats, Lightning payment, clean Markdown response">
-  {walkthrough_html}
+  {terminal_demo_html()}
   <section class="card plain-card">
     <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Zo test je een tool</h2>
@@ -534,24 +457,21 @@ def build_playground_page(settings: Settings) -> str:
   </section>
   <section class="card">
     <div class="section-head">
-      <div>
-        <p class="eyebrow">Step 1</p>
-        <h2>Pick an endpoint</h2>
-      </div>
+      <div><p class="eyebrow">Step 1</p><h2>Pick an endpoint</h2></div>
       <span class="value-chip">5–50 sats per successful call</span>
     </div>
     <div class="endpoints" id="endpoints">
-      <button type="button" class="endpoint-btn active" data-endpoint="/v1/extract-metadata" aria-pressed="true">{html.escape(metadata.name, quote=True)} &middot; {metadata.price_sats} sats ({trial_label})</button>
-      <button type="button" class="endpoint-btn" data-endpoint="/v1/dns-ssl-audit" aria-pressed="false">{html.escape(audit.name, quote=True)} &middot; {audit.price_sats} sats ({trial_label})</button>
+      <button type="button" class="endpoint-btn active" data-endpoint="/v1/extract-metadata" aria-pressed="true">{esc(metadata.name)} &middot; {metadata.price_sats} sats ({trial_label})</button>
+      <button type="button" class="endpoint-btn" data-endpoint="/v1/dns-ssl-audit" aria-pressed="false">{esc(audit.name)} &middot; {audit.price_sats} sats ({trial_label})</button>
     </div>
     <div class="value-grid" aria-label="Per-call value">
       <div class="value-card">
-        <span class="eyebrow">{html.escape(metadata.name, quote=True)}</span>
+        <span class="eyebrow">{esc(metadata.name)}</span>
         <strong>{metadata.price_sats} sats <span class="muted">/ call</span></strong>
         <span class="muted small">Up to {metadata_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
       </div>
       <div class="value-card">
-        <span class="eyebrow">{html.escape(audit.name, quote=True)}</span>
+        <span class="eyebrow">{esc(audit.name)}</span>
         <strong>{audit.price_sats} sats <span class="muted">/ call</span></strong>
         <span class="muted small">Up to {audit_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
       </div>
@@ -559,7 +479,7 @@ def build_playground_page(settings: Settings) -> str:
     <label for="pg-input" id="pg-input-label">Public URL</label>
     <input id="pg-input" type="text" value="https://example.com" placeholder="https://example.com" autocomplete="off" spellcheck="false" maxlength="2048">
     <div class="buttons">
-      <button type="button" class="primary" id="run-test">Run live test</button>
+      <button type="button" class="btn btn-primary" id="run-test">Run live test</button>
     </div>
     <p class="muted">Requests send your browser's standard User-Agent, marked with <code>X-Playground-Client: browser</code>, so the free-trial check matches any other browser call.</p>
     <div class="status" id="pg-status" aria-live="polite">{safe_initial_status}</div>
@@ -580,16 +500,13 @@ def build_playground_page(settings: Settings) -> str:
       <h3>Or pay for this single call</h3>
       <p class="muted">Single-call Lightning invoice:</p>
       <pre id="pg-invoice"></pre>
-      <img id="pg-qr" alt="Lightning invoice QR code" width="220" height="220" hidden>
+      <img id="pg-qr" class="qr" alt="Lightning invoice QR code" width="220" height="220" hidden>
       <p class="muted" id="pg-payment-status" aria-live="polite"></p>
     </div>
   </section>
   <section class="card">
     <div class="section-head">
-      <div>
-        <p class="eyebrow">Step 2</p>
-        <h2>Copy-paste snippets</h2>
-      </div>
+      <div><p class="eyebrow">Step 2</p><h2>Copy-paste snippets</h2></div>
     </div>
     <p class="muted" id="pg-snippet-note"></p>
     <h3>curl</h3>
@@ -606,12 +523,16 @@ def build_playground_page(settings: Settings) -> str:
   </section>
   <section class="card support-card">
     <h2>Support &amp; fair billing</h2>
-    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid for 12 months after the last activity.</p>
+    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid 12 months after the last activity.</p>
     <p class="muted support-links"><span>Support and security reports: <a href="{contact_mailto}">{contact_email}</a></span><span><a href="{base}/contact">Contact page</a></span><span><a href="{base}/legal">Fair billing policy</a></span></p>
   </section>
-  {_site_footer(settings)}
-</main>
-<script>{script}</script>
-</body>
-</html>
+  {playground_faq}
 """
+    return page_shell(
+        settings,
+        path="/playground",
+        title="Live L402 API Playground: Test Lightning Web Tools",
+        body=body,
+        scripts=script,
+        active="playground",
+    )

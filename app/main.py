@@ -217,7 +217,7 @@ from .developer_assets import (
     build_install_sh,
     build_skill_md,
 )
-from .report_page import build_report_page, report_page_csp
+from .report_page import build_report_not_found_page, build_report_page, report_page_csp
 from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
 from .v12_service import (
     perform_watch_check,
@@ -238,6 +238,7 @@ from .pages import (
     build_document_page,
     build_landing_page,
     build_pricing_page,
+    build_status_page,
     build_tool_page,
     build_topup_page,
     topup_script_sha256,
@@ -1240,6 +1241,51 @@ def create_app(
     @app.api_route(CONTACT_PATH, methods=["HEAD"], include_in_schema=False)
     async def contact(request: Request) -> Any:
         return _document_response(request, "Contact", build_contact(settings), path=CONTACT_PATH)
+
+    def _status_payload() -> dict[str, Any]:
+        component_state = _component_status()
+        state = component_state["integrity_state"]
+        healthy = component_state["healthy"]
+        return {
+            "status": "ok" if healthy else "error",
+            "service": settings.app_name,
+            "brand_name": BRAND_NAME,
+            "version": settings.api_version,
+            "demo_mode": settings.demo_mode,
+            "manifest_sha256": manifest_sha256(),
+            "components": component_state["components"],
+            "integrity": {
+                "ok": healthy,
+                "quick_check": bool(state.get("quick_check")),
+                "audit_chain": bool(state.get("audit_chain")),
+                "checked_at": state.get("checked_at"),
+            },
+        }
+
+    @app.get(
+        "/status",
+        tags=["discovery"],
+        summary="Public API status, component health and integrity overview",
+        description=(
+            "Public L402 API status page and JSON health summary for autonomous agents: "
+            "version, component health, runtime integrity, Lightning micropayments and pricing overview."
+        ),
+    )
+    @app.api_route("/status", methods=["HEAD"], include_in_schema=False)
+    async def status_page(request: Request) -> Response:
+        payload = _status_payload()
+        accept = request.headers.get("accept", "").lower()
+        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        if "application/json" in accept and "text/html" not in accept:
+            return JSONResponse(content=payload, headers=headers)
+        funnel = await _cached_funnel()
+        content = build_status_page(settings, health=payload, funnel=funnel)
+        headers["Content-Security-Policy"] = document_page_csp(content)
+        return Response(
+            content=content,
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
 
     def _app_response(*, include_body: bool = True) -> Response:
         page = build_app_page(settings)
@@ -2828,19 +2874,12 @@ def create_app(
         valid = bool(re.fullmatch(r"rpt_[0-9a-f]{16}", report_id))
         report = await asyncio.to_thread(store.get_public_report, report_id) if valid else None
         if report is None:
-            not_found = (
-                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-                "<title>Report not found — SatFetch</title></head>"
-                "<body style=\"font-family:system-ui,sans-serif;background:#F1F5F9;color:#0F172A;padding:48px\">"
-                "<h1>Report not found or expired</h1>"
-                "<p>This proof report does not exist or was valid for 7 days and has expired.</p>"
-                "<p><a href=\"/app\">Scan your own website in 10 seconds (15 sats)</a></p></body></html>"
-            )
+            not_found = build_report_not_found_page()
             return Response(
                 content=not_found.encode("utf-8"),
                 status_code=404,
                 media_type="text/html; charset=utf-8",
-                headers={"Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+                headers={"Cache-Control": "no-store", "Content-Security-Policy": document_page_csp(not_found)},
             )
         page = build_report_page(report)
         body = page.encode("utf-8")
@@ -3025,6 +3064,8 @@ def create_app(
         "render-extract": ("/v1/render-extract", {"url": "https://example.com"}),
         "screenshot-pdf": ("/v1/screenshot-pdf", {"url": "https://example.com", "format": "png", "full_page": False}),
         "web-search": ("/v1/web-search", {"query": "example domain"}),
+        "pdf-to-markdown": (PDF_TO_MARKDOWN_PATH, {"url": "https://example.com/document.pdf"}),
+        "webhook-box": (WEBHOOK_BOX_PATH, {}),
     }
 
     async def _execute_try_tool(tool: str, request: Request) -> dict[str, Any]:
@@ -3091,6 +3132,35 @@ def create_app(
                     for hit in hits
                 ],
                 "result_count": len(hits),
+            }
+        if tool == "pdf-to-markdown":
+            return {
+                "source_url": "https://example.com/document.pdf",
+                "title": "SatFetch sample PDF",
+                "page_count": 1,
+                "markdown": "# SatFetch sample PDF\n\nThis cached free sample shows LLM-ready Markdown output from a public PDF.",
+                "word_count": 16,
+                "content_sha256": sha256_bytes(b"SatFetch sample PDF"),
+            }
+        if tool == "webhook-box":
+            return {
+                "box_id": "demo_box",
+                "hook_url": f"{settings.public_base_url.rstrip('/')}/hook/demo_box",
+                "read_token": "demo-read-token",
+                "expires_at": "one hour after creation",
+                "max_requests": 25,
+                "request_count": 1,
+                "requests": [
+                    {
+                        "sequence": 1,
+                        "method": "POST",
+                        "query": "?source=free-sample",
+                        "content_type": "application/json",
+                        "headers": {"content-type": "application/json"},
+                        "body": '{"event":"demo","sats":0}',
+                        "received_at": "cached sample",
+                    }
+                ],
             }
         raise AppError("Unsupported tool for instant sample.")
 

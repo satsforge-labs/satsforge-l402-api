@@ -29,20 +29,7 @@ RENDER_EXTRACT_PATH = "/v1/render-extract"
 OG_CARD_PATH = "/og-card.svg"
 OG_IMAGE_ALT = "SatFetch L402 Web Tools API social preview card"
 
-SEO_CSS = """
-.breadcrumb { margin: 0 0 14px; font-size: .84rem; color: #475569; }
-.breadcrumb ol { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; }
-.breadcrumb li + li::before { content: "/"; margin-right: 8px; color: #94A3B8; }
-.breadcrumb a { color: #1D4ED8; font-weight: 600; }
-.faq-list { display: grid; gap: 10px; margin-top: 12px; }
-.faq-item { border: 1px solid #CBD5E1; border-radius: 12px; padding: 12px 14px; background: #F1F5F9; }
-.faq-item h3 { margin: 0 0 6px; font-size: 1rem; color: #0F172A; }
-.faq-item p { margin: 0; color: #334155; }
-.tool-example { white-space: pre-wrap; word-break: break-word; }
-.related-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); margin-top: 12px; }
-.related-card { border: 1px solid #CBD5E1; border-radius: 12px; padding: 12px 14px; background: #F1F5F9; }
-.related-card h3 a { color: #0F172A; }
-"""
+SEO_CSS = ""
 
 
 @dataclass(frozen=True)
@@ -165,6 +152,16 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         ),
         label="Contact",
         changefreq="monthly",
+        priority="0.5",
+    ),
+    "/status": SeoMeta(
+        title="SatFetch API Status: Live Service Health & Incident Log",
+        description=(
+            "Live SatFetch L402 API status: health checks, component availability, integrity "
+            "verification and incident notes. Check uptime before your agent pays a call."
+        ),
+        label="API Status",
+        changefreq="hourly",
         priority="0.5",
     ),
 }

@@ -64,13 +64,21 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         for block in all_blocks
     ]
 
+    style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", body, re.DOTALL | re.IGNORECASE)
+    style_hashes = [
+        "'sha256-" + base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") + "'"
+        for block in style_blocks
+    ]
     expected_csp = (
-        "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        f"script-src {' '.join(all_hashes)}; connect-src 'self'; frame-ancestors 'none'; "
-        "base-uri 'none'; form-action 'self'"
+        "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
+        f"connect-src 'self'; img-src 'self' data:; style-src {' '.join(style_hashes)}; "
+        f"script-src {' '.join(all_hashes)}"
     )
     assert page.headers["content-security-policy"] == expected_csp
     assert head.headers["content-security-policy"] == expected_csp
+    assert "unsafe-inline" not in expected_csp
+    assert "unsafe-inline" not in expected_csp.split("style-src ", 1)[1].split(";", 1)[0]
+    assert "'self'" not in expected_csp.split("style-src ", 1)[1].split(";", 1)[0]
     assert "unsafe-inline" not in expected_csp.split("script-src ", 1)[1].split(";", 1)[0]
     assert "'self'" not in expected_csp.split("script-src ", 1)[1].split(";", 1)[0]
 

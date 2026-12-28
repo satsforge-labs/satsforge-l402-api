@@ -392,7 +392,7 @@ def test_docs_length_and_discovery_a2a_listing() -> None:
     assert "/a2a" in build_llms_txt(settings)
 
 
-def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path: Path) -> None:
+def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: Path) -> None:
     settings = make_settings(tmp_path, revenue_goal_eur=15.0)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(app) as client:
@@ -409,42 +409,44 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
 
     body = response.text
     csp = response.headers["content-security-policy"]
-    assert csp.startswith(
-        "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
-        "img-src 'self' data:; style-src 'unsafe-inline'; script-src "
-    )
+    assert csp.startswith("default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; style-src ")
+    assert "unsafe-inline" not in csp
+    style_src = next(part.strip() for part in csp.split(";") if part.strip().startswith("style-src"))
     script_src = csp.split("script-src ", 1)[1]
     assert "'self'" not in script_src and "'unsafe-inline'" not in script_src
+    style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", body, re.DOTALL | re.IGNORECASE)
+    assert len(style_blocks) == 1
+    style_hashes = [base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in style_blocks]
+    assert re.findall(r"'sha256-([^']+)'", style_src) == style_hashes
 
     scripts = re.findall(r"<script([^>]*)>(.*?)</script>", body, re.DOTALL | re.IGNORECASE)
     assert len(scripts) == 7
-    for attrs, payload in scripts[:3]:
+    for attrs, payload in scripts[:6]:
         assert attrs.strip().lower() == 'type="application/ld+json"'
         assert "</" not in payload
-    for attrs, payload in scripts[3:6]:
-        assert attrs.strip().lower() == 'type="application/ld+json"'
-        assert "</" not in payload
-    assert scripts[6][0].strip() == "" and "Jij stuurt een vraag" in scripts[6][1]
-    assert "Onder de Motorkap" in body
-    for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
-        assert forbidden not in scripts[6][1]
+    assert scripts[6][0].strip() == ""
+    quickstart_script = scripts[6][1]
+    for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+        assert forbidden not in quickstart_script
+    assert "walkthrough" not in body.lower() and "data-wt-seconds" not in body
+    assert "In 20s:" not in body and "Onder de Motorkap" not in body
+    assert "setInterval" not in quickstart_script
     assert body.lower().count("<script") == len(scripts)
     assert body.lower().count("</script>") == len(scripts)
     assert re.search(r"\son[a-z]+\s*=", body, re.IGNORECASE) is None
     assert "javascript:" not in body.lower()
     assert "<iframe" not in body.lower() and "<embed" not in body.lower() and "<object" not in body.lower()
-    assert body.lower().count("<img") == 1
-    assert f'<img class="demo-terminal" src="{PUBLIC_BASE}/demo-terminal.svg"' in body
+    assert body.lower().count("<img") == 0
     assert "<form" not in body.lower()
     link_tags = re.findall(r"<link\b[^>]*>", body, re.IGNORECASE)
     assert link_tags == [f'<link rel="canonical" href="{PUBLIC_BASE}/">']
     assert "<base" not in body.lower()
-    assert body.lower().count("src=") == 1
-    assert "url(http" not in body.lower() and "@import" not in body.lower() and "<style>" in body.lower()
+    assert "src=" not in body.lower()
+    assert "url(http" not in body.lower() and "@import" not in body.lower()
     for href in re.findall(r'href="([^"]+)"', body):
-        assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}", "https://github.com/satsforge-labs/satsforge-l402-api")), href
+        assert href.startswith((PUBLIC_BASE, f"mailto:{CONTACT_EMAIL}", "https://github.com/satsforge-labs/satsforge-l402-api", "#")), href
 
-    payloads = [payload for _attrs, payload in scripts]
+    payloads = [payload for _attrs, payload in scripts[:6]]
     parsed = [json.loads(payload) for payload in payloads[:3]]
     assert [doc["@type"] for doc in parsed] == ["WebAPI", "SoftwareApplication", "FAQPage"]
     web_api, application, faq = parsed
@@ -460,44 +462,32 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     assert isinstance(offer_list, list) and offer_list
     assert all(offer["@type"] == "Offer" for offer in offer_list)
     assert {"USD", "BTC"} <= {offer["priceCurrency"] for offer in offer_list}
-    assert any(
-        offer["priceCurrency"] == "USD" and offer["price"] == "0" for offer in offer_list
-    )
-    assert any(
-        offer["priceCurrency"] == "BTC" and offer["price"] == "0" for offer in offer_list
-    )
+    assert any(offer["priceCurrency"] == "USD" and offer["price"] == "0" for offer in offer_list)
+    assert any(offer["priceCurrency"] == "BTC" and offer["price"] == "0" for offer in offer_list)
     assert "prepaid bundles from 100 to 5,000 sats" in application["description"]
     assert CONTACT_EMAIL in json.dumps(parsed)
+    assert [json.loads(payload)["@type"] for payload in payloads[3:]] == ["HowTo", "BreadcrumbList", "Organization"]
     questions = faq["mainEntity"]
     assert len(questions) >= 4
-    assert all(
-        question["@type"] == "Question" and question["acceptedAnswer"]["@type"] == "Answer"
-        for question in questions
-    )
-    faq_text = json.dumps(faq).lower()
-    for needle in ("l402", "free tier", "mcp", "prepaid"):
-        assert needle in faq_text
+    assert all(question["@type"] == "Question" and question["acceptedAnswer"]["@type"] == "Answer" for question in questions)
+    all_payloads = [payload for _attrs, payload in scripts]
     expected_hashes = [
         "'sha256-" + base64.b64encode(hashlib.sha256(payload.encode("utf-8")).digest()).decode("ascii") + "'"
-        for payload in payloads
+        for payload in all_payloads
     ]
     assert script_src.strip() == " ".join(expected_hashes)
 
     assert f'<link rel="canonical" href="{PUBLIC_BASE}/">' in body
     for meta in (
-        '<meta property="og:title"',
-        '<meta property="og:description"',
-        '<meta property="og:url"',
-        '<meta property="og:type" content="website">',
-        '<meta name="twitter:card"',
-        '<meta name="twitter:title"',
+        '<meta property="og:title"', '<meta property="og:description"', '<meta property="og:url"',
+        '<meta property="og:type" content="website">', '<meta name="twitter:card"', '<meta name="twitter:title"',
         '<meta name="twitter:description"',
     ):
         assert meta in body
-    assert f'<meta property="og:url" content="{PUBLIC_BASE}/">' in body
-    assert "LIVE • L402 LIGHTNING + x402 USDC • NO ACCOUNT OR KYC" in body
-    assert f'href="{PUBLIC_BASE}/topup">Koop 100 of 500 sats</a>' in body
-    assert f'href="{PUBLIC_BASE}/app"' in body
+    assert "Web Tools & Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC." in body
+    assert "No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call." in body
+    assert f'href="{PUBLIC_BASE}/app">Open 1-Click Web App (/app)</a>' in body
+    assert f'href="{PUBLIC_BASE}/topup">Top up 100 or 500 sats</a>' in body
     assert f'href="{PUBLIC_BASE}/playground">Try Live Playground</a>' in body
     assert MCP_UVX_COMMAND in body
     for spec in ENDPOINTS:
@@ -507,28 +497,15 @@ def test_landing_page_hashed_jsonld_csp_and_zero_executable_javascript(tmp_path:
     assert f"{settings.free_calls_per_window} free light calls / {free_hours}h" in body
     assert "5,000-sat" in body and "1,000 metadata" in body and "142 JS-renders" in body
     assert 'role="progressbar"' in body and "EUR 15.00" in body and "0.0% complete" in body
-    for card in (
-        "Sandboxed Chromium",
-        "SSRF DNS Pinning",
-        "HMAC Hash-Chained Ledger",
-        "Runtime Integrity Guard",
-    ):
+    for card in ("Sandboxed Chromium", "SSRF DNS Pinning", "HMAC Hash-Chained Ledger", "Runtime Integrity Guard"):
         assert card in body
     assert "Startup in live mode or with <code>INTEGRITY_ENFORCE=true</code>" in body
-    for path in (
-        "/llms.txt",
-        "/openapi.json",
-        "/.well-known/agent-card.json",
-        "/.well-known/security.txt",
-        "/economics",
-        "/legal",
-    ):
+    for path in ("/llms.txt", "/openapi.json", "/.well-known/agent-card.json", "/.well-known/security.txt", "/economics", "/legal"):
         assert f'href="{PUBLIC_BASE}{path}"' in body
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
-    assert "--hero-start: #0B1120" in body and "--amber: #F59E0B" in body
-    assert "--emerald: #10B981" in body and "--cyan: #38BDF8" in body
-    assert "--cobalt: #2563EB" in body and "--pearl: #F1F5F9" in body
-    assert "background:" in body and "grid-template-columns" in body
+    for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155", "surface-dark", "surface-light"):
+        assert token in body, token
+    assert "Public Beta" in body and "1.2.0" in body
 
 
 def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:
@@ -575,9 +552,13 @@ def test_support_email_on_contact_legal_security_txt_and_docs(tmp_path: Path) ->
     assert '"@type":"WebAPI"' in contact_html.text
     for response in (contact_html, legal_html):
         plain_scripts = re.findall(r"<script>(.*?)</script>", response.text, re.DOTALL)
-        assert len(plain_scripts) == 1 and "STEPS" in plain_scripts[0]
-        digest = base64.b64encode(hashlib.sha256(plain_scripts[0].encode("utf-8")).digest()).decode("ascii")
+        assert plain_scripts == []
+        assert 'id="walkthrough"' not in response.text and "In 20s:" not in response.text
+        style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", response.text, re.DOTALL | re.IGNORECASE)
+        assert len(style_blocks) == 1
+        digest = base64.b64encode(hashlib.sha256(style_blocks[0].encode("utf-8")).digest()).decode("ascii")
         assert f"'sha256-{digest}'" in response.headers["content-security-policy"]
+        assert "unsafe-inline" not in response.headers["content-security-policy"]
     assert legal_json.status_code == 200 and legal_json.json()["contact_email"] == CONTACT_EMAIL
     assert CONTACT_EMAIL in legal_json.text
     assert legal_html.status_code == 200 and CONTACT_EMAIL in legal_html.text

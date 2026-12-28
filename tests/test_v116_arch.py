@@ -334,9 +334,10 @@ def test_polling_pages_use_eight_seconds_and_exponential_backoff() -> None:
     assert "setTimeout" in playground and "8000" in playground
     assert "MAX_POLL_DELAY" in playground and "Retry-After" in playground
     assert "404" in playground and "paid" in playground
-    assert "setInterval" not in pages
-    assert "setTimeout" in pages and "8000" in pages
-    assert "Retry-After" in pages and "MAX_POLL_DELAY" in pages
+    topup = (root / "app" / "topup_page.py").read_text(encoding="utf-8")
+    assert "setInterval" not in pages and "setInterval" not in topup
+    assert "setTimeout" in topup and "8000" in topup
+    assert "Retry-After" in topup and "MAX_POLL_DELAY" in topup
 
 
 def test_topup_status_bucket_is_per_network_and_payment_hash() -> None:

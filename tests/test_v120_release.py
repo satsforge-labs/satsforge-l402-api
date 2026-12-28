@@ -545,8 +545,9 @@ def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
         health = client.get("/healthz").json()
         assert health["version"] == "1.2.0" and health["brand_name"] == "SatFetch"
         assert health["integrity"]["ok"] is True
-        assert client.get("/status").status_code == 404
-        public_bodies = client.get("/healthz").text + client.get("/").text + client.get("/app").text
+        status_page = client.get("/status", headers={"Accept": "text/html"})
+        assert status_page.status_code == 200 and "Public Beta" in status_page.text
+        public_bodies = client.get("/healthz").text + client.get("/").text + client.get("/app").text + status_page.text
         for secret_name in (
             "L402_SECRET_KEY",
             "ALBY_NWC_URL",

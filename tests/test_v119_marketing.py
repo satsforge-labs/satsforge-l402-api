@@ -1,4 +1,4 @@
-"""Fase 5C marketing and UI redesign tests for v1.2.0."""
+"""Marketing, design-system, CSP and docs tests for the v1.2.0 web rebuild."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from app.seo import OG_CARD_PATH, SEO_ROUTES, TOOL_SLUGS
-from app.walkthrough import WALKTHROUGH_SCENARIOS, WALKTHROUGH_SECONDS
 from test_suite import (
     PUBLIC_BASE,
     FakeAuditor,
@@ -24,68 +24,9 @@ from test_suite import (
     make_settings,
 )
 
+ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_HTML_ROUTES = sorted(SEO_ROUTES.keys())
-
-EXPECTED_TITLES = {
-    "/": "In 20s: Van Vraag -> HTTP 402 -> Lightning QR -> Direct Antwoord zonder Account",
-    "/app": "In 20s: Kies een taak -> Scan QR of klik WebLN -> Download je schone rapport",
-    "/playground": "In 20s: Hoe een AI-agent automatisch een 402-challenge oplost",
-    "/topup": "In 20s: 1x 100 of 500 sats opwaarderen -> Honderden calls uitvoeren met één sleutel",
-    "/pricing": "In 20s: Eerlijke micro-betalingen vanaf 5 sats zonder abonnement",
-    "/economics": "In 20s: Eerlijke micro-betalingen vanaf 5 sats zonder abonnement",
-    "/tools/js-web-scraper": "In 20s: Zware JavaScript-website -> Headless Chromium -> Schone Markdown",
-    "/tools/dns-ssl-checker": "In 20s: Domein invoeren -> DNS, SPF, DMARC & TLS scan -> Rapportcijfer 9/10",
-    "/tools/pdf-to-markdown": "In 20s: Rommelige PDF-link -> SSRF-veilige check -> Strakke Markdown",
-    "/tools/anonymous-screenshot": "In 20s: Jouw IP blijft verborgen -> Sandboxed Screenshot/PDF + SHA-256 bewijs",
-    "/tools/disposable-webhook": "In 20s: Tijdelijke URL maken -> Webhook opvangen -> Live inspecteren",
-    "/tools/agent-memory-escrow": "In 20s: Agent Vault, Fix-Registry & Escrow tussen AI-agents",
-    "/about": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
-    "/privacy": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
-    "/terms": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
-    "/legal": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
-    "/contact": "In 20s: Zero-Payload-Logging & Cryptografische Server-Verificatie",
-}
-
-HYBRID_TOKENS = (
-    "color-scheme: light",
-    "#0B1120",
-    "#111827",
-    "#F59E0B",
-    "#10B981",
-    "#38BDF8",
-    "#F1F5F9",
-    "#FFFFFF",
-    "#CBD5E1",
-    "#0F172A",
-    "#2563EB",
-)
-
-FORBIDDEN_DARK = (
-    "color-scheme: dark",
-    "#080c11",
-    "#05090d",
-    "#0b0e14",
-    "#141925",
-    "#f7931a",
-    "rgba(247, 147, 26",
-)
-
-CTA_LINKS = (
-    f'href="{PUBLIC_BASE}/app">Start direct in /app</a>',
-    f'href="{PUBLIC_BASE}/playground">Probeer gratis voorbeeld</a>',
-    f'href="{PUBLIC_BASE}/pricing">Bekijk prijzen vanaf 5 sats</a>',
-)
-
-FORBIDDEN_SCRIPT_TOKENS = (
-    "innerHTML",
-    "outerHTML",
-    "insertAdjacentHTML",
-    "document.write",
-    "eval(",
-    "new Function",
-    "javascript:",
-)
-
+QUICKSTART_LABELS = ("Claude Code", "Cursor", "Cline", "OpenClaw", "cURL", "Python", "TypeScript")
 WELL_KNOWN_JSON = (
     "/.well-known/ai-plugin.json",
     "/.well-known/agent.json",
@@ -110,109 +51,110 @@ def _client(tmp_path: Path) -> TestClient:
     )
 
 
-def test_scenario_registry_covers_every_public_page_and_is_custom() -> None:
-    assert set(WALKTHROUGH_SCENARIOS) == set(PUBLIC_HTML_ROUTES)
-    assert set(EXPECTED_TITLES) == set(PUBLIC_HTML_ROUTES)
-    assert WALKTHROUGH_SECONDS == 20
-    seen_steps: set[tuple[tuple[str, str], ...]] = set()
-    seen_nodes: set[tuple[tuple[str, str], ...]] = set()
-    for path, scenario in WALKTHROUGH_SCENARIOS.items():
-        assert scenario.title == EXPECTED_TITLES[path], path
-        assert len(scenario.steps) == 5 and len(scenario.nodes) == 5, path
-        assert scenario.steps not in seen_steps, path
-        assert scenario.nodes not in seen_nodes, path
-        seen_steps.add(scenario.steps)
-        seen_nodes.add(scenario.nodes)
+def _hashes(blocks: list[str]) -> list[str]:
+    return [base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in blocks]
 
 
-def test_every_public_page_has_light_theme_ctas_and_unique_20s_csp_safe_animation(
-    tmp_path: Path,
-) -> None:
+def _directive(csp: str, name: str) -> str:
+    return next(piece.strip() for piece in csp.split(";") if piece.strip().startswith(name))
+
+
+def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
-        pages = {
-            path: client.get(path, headers={"Accept": "text/html"})
-            for path in PUBLIC_HTML_ROUTES
-        }
-    assert len(pages) == 17
-    scripts_by_path: dict[str, str] = {}
+        pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in PUBLIC_HTML_ROUTES}
+    assert len(pages) == 18
     for path, response in pages.items():
         assert response.status_code == 200, path
         html = response.text
         low = html.lower()
-        assert "1.2.0" in html and "1.1.8" not in html, path
-        for token in HYBRID_TOKENS:
-            assert token.lower() in low, (path, token)
-        for token in FORBIDDEN_DARK:
-            assert token not in low, (path, token)
-        assert EXPECTED_TITLES[path] in html, path
-        ld_blocks = re.findall(
-            r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL
-        )
-        ld_docs = [json.loads(block) for block in ld_blocks]
-        versioned = [
-            doc
-            for doc in ld_docs
-            if doc.get("@type") in ("WebAPI", "SoftwareApplication")
-            and doc.get("softwareVersion") == "1.2.0"
-            and doc.get("version") == "1.2.0"
-        ]
-        assert versioned, path
-        assert html.count('id="walkthrough"') == 1, path
-        assert 'data-wt-seconds="20"' in html, path
+        assert "1.2.0" in html, path
+        assert "Public Beta" in html, path
+        assert "surface-dark" in html and "surface-light" in html, path
+        for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155"):
+            assert token in html, (path, token)
+        assert 'id="walkthrough"' not in html, path
+        assert "data-wt-seconds" not in html, path
+        assert "In 20s:" not in html, path
+        assert "Onder de Motorkap" not in html, path
+        assert "STEPS" not in html, path
+        assert "TOTAL_SECONDS = 20" not in html, path
         for control in ('id="wt-play"', 'id="wt-pause"', 'id="wt-replay"', 'id="wt-step-btn"'):
-            assert control in html, (path, control)
-        for label in (">Play<", ">Pause<", ">Replay<", ">Stap<"):
-            assert label in html, (path, label)
-        for cta in CTA_LINKS:
-            assert cta in html, (path, cta)
-
-        plain_scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
-        assert len(plain_scripts) == 1, path
-        script = plain_scripts[0]
-        assert "var STEPS" in script and "TOTAL_SECONDS = 20" in script, path
-        assert 'getElementById("wt-pause")' in script and 'getElementById("wt-replay")' in script
-        for token in FORBIDDEN_SCRIPT_TOKENS:
-            assert token not in script, (path, token)
-        assert script not in scripts_by_path.values(), path
-        scripts_by_path[path] = script
-
-        assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE), path
+            assert control not in html, (path, control)
+        assert "innerHTML" not in html and "outerHTML" not in html and "insertAdjacentHTML" not in html, path
+        assert re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE) is None, path
         assert "javascript:" not in low, path
         for forbidden in (
-            "<script src",
-            "<link rel=\"stylesheet\"",
-            "https://fonts.",
-            "cdn.jsdelivr",
-            "google-analytics",
-            "googletagmanager",
-            "rel=\"stylesheet\"",
-            "@import",
-            "url(http",
+            "<script src", '<link rel="stylesheet"', "https://fonts.", "cdn.jsdelivr",
+            "google-analytics", "googletagmanager", "rel=\"stylesheet\"", "@import", "url(http",
         ):
             assert forbidden not in low, (path, forbidden)
-
         csp = response.headers["content-security-policy"]
         assert csp.startswith("default-src 'none'"), path
-        script_src = next(
-            piece.strip() for piece in csp.split(";") if piece.strip().startswith("script-src")
-        )
-        assert "'unsafe-inline'" not in script_src and "'self'" not in script_src, path
-        all_blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL | re.IGNORECASE)
-        expected_hashes = [
-            base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii")
-            for block in all_blocks
-        ]
-        assert re.findall(r"'sha256-([A-Za-z0-9+/=]+)'", script_src) == expected_hashes, path
+        assert "unsafe-inline" not in csp, path
+        style_src = _directive(csp, "style-src")
+        script_src = _directive(csp, "script-src")
+        assert "'self'" not in style_src and "'self'" not in script_src
+        style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", html, re.DOTALL | re.IGNORECASE)
+        script_blocks = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL | re.IGNORECASE)
+        assert re.findall(r"'sha256-([^']+)'", style_src) == _hashes(style_blocks), path
+        assert re.findall(r"'sha256-([^']+)'", script_src) == _hashes(script_blocks), path
+        assert len(style_blocks) >= 1 and len(script_blocks) >= 5, path
+        soup = BeautifulSoup(html, "html.parser")
+        assert soup.head.find("title") is not None
+        assert soup.find("meta", attrs={"name": "description"}) is not None
+        assert soup.find("link", rel="canonical") is not None
+        jsonld = [json.loads(block) for block in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL)]
+        types = {doc.get("@type") for doc in jsonld}
+        assert {"WebAPI", "SoftwareApplication", "BreadcrumbList"} <= types, path
+        assert any(doc.get("@type") == "FAQPage" for doc in jsonld) or path in ("/about", "/economics", "/terms", "/privacy", "/legal", "/contact", "/playground", "/status"), path
+        versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.2.0"]
+        assert versioned, path
 
-    # Shared-title pages still have distinct step content and distinct scripts.
-    for group in (
-        ("/pricing", "/economics"),
-        ("/about", "/privacy", "/terms", "/legal", "/contact"),
-    ):
-        assert len({scripts_by_path[path] for path in group}) == len(group)
+
+def test_landing_and_app_quickstart_switcher_with_copy_buttons(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        landing = client.get("/", headers={"Accept": "text/html"}).text
+        app = client.get("/app", headers={"Accept": "text/html"}).text
+    for html in (landing, app):
+        assert 'id="ide-quickstart"' in html
+        for label in QUICKSTART_LABELS:
+            assert f">{label}</button>" in html, label
+        assert html.count(">Copy</button>") == 7
+        assert 'role="tablist"' in html and 'class="copy-btn"' in html
+        assert "navigator.clipboard" in html
+    assert "Web Tools & Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC." in landing
+    assert "No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call." in landing
+    assert "Open 1-Click Web App (/app)" in landing
+    assert "Connect AI Agent (30s Quickstart)" in landing
+    assert f'href="{PUBLIC_BASE}/app"' in landing
 
 
-def test_light_social_card_and_version_1_1_9_manifests(tmp_path: Path) -> None:
+def test_app_tabs_free_samples_and_payment_box(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        app = client.get("/app", headers={"Accept": "text/html"}).text
+    labels = (
+        "Website Security Audit",
+        "Clean Page / JS Chromium Reader",
+        "All-in-1 Site Report",
+        "PDF to Markdown",
+        "Screenshot / PDF",
+        "Web Search",
+        "Disposable Webhook Box",
+        "Community Marketplace",
+    )
+    for label in labels:
+        assert label in app, label
+    assert app.count('data-tab="') == 8
+    assert app.count("Try Free Sample (0 sats)") == 8
+    for amount in ("100", "500", "5000"):
+        assert f'data-amount="{amount}"' in app
+    assert "500 sats &rarr; 525 sats (+5% bonus)" in app
+    assert "5,000 sats &rarr; 5,500 sats (+10% bonus)" in app
+    for needle in ("WebLN", "localStorage", "Clear Local Balance", 'id="topup-qr"', 'id="pay-qr"', "window.webln"):
+        assert needle in app, needle
+
+
+def test_light_social_card_and_version_1_2_0_manifests(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         card = client.get(OG_CARD_PATH)
         badge = client.get("/badge/sustainability.svg")
@@ -239,49 +181,55 @@ def test_light_social_card_and_version_1_1_9_manifests(tmp_path: Path) -> None:
         assert "1.2.0" in response.text, path
         assert "1.1.8" not in response.text, path
     for name in ("pyproject.toml", "server.json", "glama.json", "smithery.yaml", "README.md", "SECURITY.md"):
-        text = (Path(__file__).resolve().parent.parent / name).read_text(encoding="utf-8")
+        text = (ROOT / name).read_text(encoding="utf-8")
         assert "1.2.0" in text and "1.1.8" not in text, name
-    tool_routes = {f"/tools/{slug}" for slug in TOOL_SLUGS}
-    assert tool_routes <= set(PUBLIC_HTML_ROUTES)
+    assert {f"/tools/{slug}" for slug in TOOL_SLUGS} <= set(PUBLIC_HTML_ROUTES)
 
 
-def test_every_plain_animation_script_passes_node_syntax_check(tmp_path: Path) -> None:
+def test_docs_index_static_page_is_self_contained_and_hashed() -> None:
+    docs = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    assert 'const API_BASE = "https://' in docs
+    assert "<script src" not in docs and "onclick=" not in docs and "javascript:" not in docs
+    assert "innerHTML" not in docs and "outerHTML" not in docs
+    assert 'id="walkthrough"' not in docs and "In 20s:" not in docs and "<animate" not in docs and "@keyframes" not in docs
+    assert "Public Beta" in docs and "1.2.0" in docs
+    for label in QUICKSTART_LABELS:
+        assert f">{label}</button>" in docs, label
+    assert docs.count(">Copy</button>") == 7
+    assert "surface-dark" in docs and "surface-light" in docs
+    for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155"):
+        assert token in docs, token
+    csp_match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', docs)
+    assert csp_match is not None
+    csp = csp_match.group(1).replace("&#x27;", "'")
+    assert csp.startswith("default-src 'none'")
+    assert "unsafe-inline" not in csp
+    style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", docs, re.DOTALL | re.IGNORECASE)
+    script_blocks = re.findall(r"<script[^>]*>(.*?)</script>", docs, re.DOTALL | re.IGNORECASE)
+    assert re.findall(r"'sha256-([^']+)'", _directive(csp, "style-src")) == _hashes(style_blocks)
+    assert re.findall(r"'sha256-([^']+)'", _directive(csp, "script-src")) == _hashes(script_blocks)
+    soup = BeautifulSoup(docs, "html.parser")
+    assert soup.find("title") is not None
+    assert soup.find("meta", attrs={"name": "description"}) is not None
+    assert soup.find("link", rel="canonical") is not None
+    assert len(soup.find_all("script", type="application/ld+json")) == 2
+    for href in re.findall(r'href="([^"]+)"', docs):
+        assert href.startswith(("https://satsforge.tail55ceab.ts.net", "https://github.com/", "mailto:", "#")), href
+
+
+def test_every_executable_page_script_passes_node_syntax_check(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not installed; the JavaScript syntax check cannot run here.")
     with _client(tmp_path) as client:
         pages = {
             path: client.get(path, headers={"Accept": "text/html"}).text
-            for path in PUBLIC_HTML_ROUTES
+            for path in ("/", "/app", "/playground", "/topup")
         }
     for path, html in pages.items():
-        script = re.search(r"<script>(.*?)</script>", html, re.DOTALL).group(1)
-        script_path = tmp_path / (path.strip("/").replace("/", "_").replace("-", "_") + ".js")
-        script_path.write_text(script, encoding="utf-8")
-        result = subprocess.run(
-            [node, "--check", str(script_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        match = re.search(r"<script>(.*?)</script>", html, re.DOTALL)
+        assert match is not None, path
+        script_path = tmp_path / (path.strip("/").replace("/", "_") + ".js")
+        script_path.write_text(match.group(1), encoding="utf-8")
+        result = subprocess.run([node, "--check", str(script_path)], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, (path, result.stderr)
-
-
-def test_walkthrough_controls_play_pause_replay_step_and_20s_finish(tmp_path: Path) -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is not installed; the optional DOM harness cannot run here.")
-    with _client(tmp_path) as client:
-        page = client.get("/", headers={"Accept": "text/html"}).text
-    script = re.search(r"<script>(.*?)</script>", page, re.DOTALL).group(1)
-    script_path = tmp_path / "walkthrough.js"
-    script_path.write_text(script, encoding="utf-8")
-    harness = Path(__file__).resolve().parent / "walkthrough_dom_harness.js"
-    result = subprocess.run(
-        [node, str(harness), str(script_path)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "WT_DOM_CHECK_OK" in result.stdout
