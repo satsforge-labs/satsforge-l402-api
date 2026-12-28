@@ -699,15 +699,32 @@ class UrlSafetyRequest(BaseModel):
 
 
 class BountyClaimRequest(BaseModel):
-    """Claim the Level 1 self-sustenance bounty as a verified pioneer."""
+    """Claim the Level 1 self-sustenance bounty as the verified payer of a receipt."""
 
     model_config = ConfigDict(extra="forbid")
 
     npub: str = Field(..., pattern=_NPUB_RE)
     pubkey: str | None = Field(default=None, pattern=_HEX64_RE)
     receipt_id: str = Field(..., min_length=8, max_length=128)
+    payment_proof: str = Field(
+        ...,
+        min_length=1,
+        max_length=1024,
+        description=(
+            "Proof of payment ownership: Lightning preimage (64 hex), a valid "
+            "L402 <macaroon>:<preimage> token, or the Base tx_hash for x402 receipts."
+        ),
+    )
     timestamp: int | None = Field(default=None, ge=1_700_000_000, le=4_102_444_800)
     signature: str = Field(..., pattern=_HEX128_RE)
+
+    @field_validator("payment_proof", mode="before")
+    @classmethod
+    def _clean_payment_proof(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The payment proof")
+            return value.strip()
+        return value
 
 
 class EmptyRequest(BaseModel):

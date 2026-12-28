@@ -33,6 +33,7 @@ from .middleware_helpers import (
     _request_fingerprint,
     _target_domain,
     logger,
+    request_agent_npub,
 )
 from .receipts import (
     RECEIPT_HEADER,
@@ -223,6 +224,7 @@ class PaidMixin:
         headers: Headers,
     ) -> None:
         settings = self._service.settings
+        agent_npub = request_agent_npub(scope)
         tx_hash, header_error = extract_x402_payment(headers)
         if header_error or not tx_hash:
             await self._send_x402_rejected(
@@ -397,7 +399,13 @@ class PaidMixin:
                     amount_sats=int(spec.price_sats),
                     received_sats=received_sats,
                     btc_eur_rate=btc_eur_rate,
-                    receipt=receipt_store_fields(receipt_payload),
+                    receipt=receipt_store_fields(
+                        receipt_payload,
+                        payment_hash=tx_hash[2:],
+                        tx_hash=tx_hash,
+                        payer=str(verification.get("payer") or ""),
+                        agent_npub=agent_npub,
+                    ),
                     leftover=leftover,
                 )
             except StateStoreError as exc:
@@ -689,6 +697,7 @@ class PaidMixin:
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
     ) -> None:
         settings = self._service.settings
+        agent_npub = request_agent_npub(scope)
         scope["l402_auth"] = "single"
         scope["l402_context"] = "paid_call"
         if token.resource != spec.path:
@@ -795,7 +804,11 @@ class PaidMixin:
                     self._store.settle_token,
                     payment_id,
                     btc_eur_rate=btc_eur_rate,
-                    receipt=receipt_store_fields(receipt_payload),
+                    receipt=receipt_store_fields(
+                        receipt_payload,
+                        payment_hash=token.payment_hash or "",
+                        agent_npub=agent_npub,
+                    ),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -858,6 +871,7 @@ class PaidMixin:
     ) -> None:
         scope["l402_auth"] = "prepaid"
         scope["l402_context"] = "paid_call"
+        agent_npub = request_agent_npub(scope)
         payment_id = token.payment_id or ""
         try:
             status = await asyncio.to_thread(self._store.prepaid_status, payment_id)
@@ -996,7 +1010,11 @@ class PaidMixin:
                     self._store.settle_prepaid_hold,
                     hold_id,
                     btc_eur_rate=btc_eur_rate,
-                    receipt=receipt_store_fields(receipt_payload),
+                    receipt=receipt_store_fields(
+                        receipt_payload,
+                        payment_hash=token.payment_hash or "",
+                        agent_npub=agent_npub,
+                    ),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)

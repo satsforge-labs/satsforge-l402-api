@@ -1,8 +1,9 @@
-"""SatFetch v1.2.1 red-team regression suite for Batch 2 security fixes."""
+"""SatFetch v1.2.1 red-team regression suite for Batch 2 and Batch 3 security fixes."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import html
 import json
@@ -18,7 +19,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import test_v119_features as tf
 from app.errors import FetchError, StateStoreError
+from app.receipts import RECEIPT_HEADER
 from app.security import FetchedPage, RawResponse, self_host_scope
 from app.state_store import StateStore
 from app.v12_service import (
@@ -35,15 +38,19 @@ from app.x402 import (
 )
 from test_suite import (
     PUBLIC_BASE,
+    TEST_PREIMAGE,
     FakeAuditor,
     FakeFetcher,
     FakeRenderer,
+    auth_headers,
     db_rows,
     make_app,
     make_settings,
     paid_post,
+    prepaid_session,
+    request_challenge,
 )
-from test_v120_release import ADDR, usdc_log
+from test_v120_release import ADDR, _npub_encode, usdc_log
 
 
 class ReceiptFetcher(FakeFetcher):
@@ -150,6 +157,72 @@ def _x402_settings(tmp_path: Path, rate: float = 60_000.0, **overrides: Any):
         free_calls_per_window=0,
         **overrides,
     )
+
+
+def _bounty_settings(tmp_path: Path):
+    return make_settings(
+        tmp_path,
+        fallback_btc_eur_rate=100_000_000.0,
+        rate_limit_requests=10_000,
+        free_calls_per_window=0,
+    )
+
+
+def _bounty_app(tmp_path: Path, *, settings: Any = None, fetcher: Any = None):
+    return make_app(
+        settings or _bounty_settings(tmp_path),
+        fetcher=fetcher or FakeFetcher(),
+        auditor=FakeAuditor(),
+        renderer=FakeRenderer(),
+    )
+
+
+def _receipt_id_from_response(response: httpx.Response) -> str:
+    token = response.headers[RECEIPT_HEADER]
+    encoded = token.split(".", 1)[0]
+    payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    return str(payload["receipt_id"])
+
+
+def _nostr_identity(secret: int) -> tuple[str, str]:
+    pubkey = tf._pubkey_x(secret)
+    return pubkey, _npub_encode(pubkey)
+
+
+def _claim_body(
+    receipt_id: str, secret: int, npub: str, payment_proof: str
+) -> dict[str, str]:
+    message = f"satfetch-bounty-claim:{receipt_id}:{npub}"
+    return {
+        "npub": npub,
+        "receipt_id": receipt_id,
+        "payment_proof": payment_proof,
+        "signature": tf._schnorr_sign_digest(secret, hashlib.sha256(message.encode()).digest()),
+    }
+
+
+def _paid_with_challenge(
+    client: TestClient, path: str, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None
+) -> tuple[dict[str, Any], httpx.Response]:
+    challenge = request_challenge(client, path, payload)
+    headers = {**auth_headers(challenge), **(extra_headers or {})}
+    response = client.post(path, json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+    return challenge, response
+
+
+def _three_paid_calls(
+    client: TestClient, *, extra_headers: dict[str, str] | None = None
+) -> tuple[dict[str, Any], httpx.Response]:
+    payload = {"url": "https://example.com"}
+    challenge: dict[str, Any] = {}
+    response: httpx.Response | None = None
+    for _ in range(3):
+        challenge, response = _paid_with_challenge(
+            client, "/v1/extract-metadata", payload, extra_headers=extra_headers
+        )
+    assert response is not None
+    return challenge, response
 
 
 def test_parallel_x402_same_tx_does_one_rpc_and_one_downstream_call(tmp_path: Path) -> None:
@@ -699,6 +772,324 @@ def test_create_watch_limit_is_atomic_and_cleans_expired_watches(tmp_path: Path)
         ("w_0000000000000000",),
     )
     assert status_row == [{"status": "expired"}]
+
+
+def test_bounty_claim_rejects_third_party_without_payment_proof(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    with TestClient(app) as client:
+        _, paid = _three_paid_calls(client)
+        receipt_id = _receipt_id_from_response(paid)
+        _, attacker_npub = _nostr_identity(222)
+        for wrong_proof in ("0" * 64, "wrong", "attacker-without-preimage"):
+            denied = client.post(
+                "/v1/bounty/claim",
+                json=_claim_body(receipt_id, 222, attacker_npub, wrong_proof),
+            )
+            assert denied.status_code == 403
+            body = denied.json()
+            assert body["error"] == "receipt_not_owned"
+            assert body["message"]
+        missing = client.post(
+            "/v1/bounty/claim",
+            json={
+                key: value
+                for key, value in _claim_body(receipt_id, 222, attacker_npub, "0" * 64).items()
+                if key != "payment_proof"
+            },
+        )
+        assert missing.status_code == 422
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM bounty_pioneers") == [{"n": 0}]
+
+
+def test_bounty_claim_accepts_l402_preimage_and_verify_receipt_hides_secrets(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    with TestClient(app) as client:
+        challenge, paid = _three_paid_calls(client)
+        receipt_token = paid.headers[RECEIPT_HEADER]
+        receipt_id = _receipt_id_from_response(paid)
+        verified = client.post("/v1/verify-receipt", json={"receipt": receipt_token})
+        assert verified.status_code == 200
+        body = verified.json()
+        assert set(body) == {
+            "valid", "receipt_id", "endpoint", "sats_charged", "ts", "ledger_anchored"
+        }
+        payment_hash = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+        for forbidden in (TEST_PREIMAGE, challenge["macaroon"], payment_hash):
+            assert forbidden not in verified.text
+        for key in ("preimage", "macaroon", "payment_hash", "tx_hash", "payer", "agent_npub"):
+            assert key not in body
+
+        _, npub = _nostr_identity(555)
+        wrong = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 555, npub, "f" * 64),
+        )
+        assert wrong.status_code == 403
+        assert wrong.json()["error"] == "receipt_not_owned"
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 555, npub, TEST_PREIMAGE),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+        assert claim.json()["pioneer_badge"] == "100/100 Verified Pioneer"
+    rows = db_rows(
+        tmp_path,
+        "SELECT payment_id, payment_hash, tx_hash, payer, agent_npub FROM receipts",
+    )
+    assert rows[0]["payment_id"]
+    assert rows[0]["payment_hash"] == payment_hash
+    assert rows[0]["tx_hash"] == "" and rows[0]["payer"] == "" and rows[0]["agent_npub"] == ""
+
+
+def test_bounty_claim_accepts_l402_token_formats(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    with TestClient(app) as client:
+        for index, secret in enumerate((601, 602)):
+            if index == 0:
+                challenge, paid = _three_paid_calls(client)
+            else:
+                challenge, paid = _paid_with_challenge(
+                    client, "/v1/extract-metadata", {"url": "https://example.com"}
+                )
+            receipt_id = _receipt_id_from_response(paid)
+            _, npub = _nostr_identity(secret)
+            token = f"{challenge['macaroon']}:{challenge['demo_preimage']}"
+            proof = f"L402 {token}" if index == 0 else token
+            claim = client.post(
+                "/v1/bounty/claim",
+                json=_claim_body(receipt_id, secret, npub, proof),
+            )
+            assert claim.status_code == 200, claim.text
+            assert claim.json()["status"] == "verified_pioneer"
+            if index == 0:
+                _, other_npub = _nostr_identity(604)
+                replay = client.post(
+                    "/v1/bounty/claim",
+                    json=_claim_body(receipt_id, 604, other_npub, proof),
+                )
+                assert replay.status_code == 409
+                assert replay.json()["error"] == "receipt_already_used"
+
+
+def test_bounty_claim_accepts_prepaid_token_proof(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    with TestClient(app) as client:
+        topup, _ = prepaid_session(client, 100)
+        headers = auth_headers(topup)
+        response: httpx.Response | None = None
+        for _ in range(3):
+            response = client.post(
+                "/v1/extract-metadata",
+                json={"url": "https://example.com"},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+        assert response is not None
+        receipt_id = _receipt_id_from_response(response)
+        _, npub = _nostr_identity(603)
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 603, npub, headers["Authorization"]),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+        rows = db_rows(tmp_path, "SELECT payment_hash, tx_hash FROM receipts ORDER BY created_at LIMIT 1")
+        assert rows[0]["payment_hash"] == hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+        assert rows[0]["tx_hash"] == ""
+
+
+def test_bounty_claim_enforces_x_agent_npub_binding(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    _, owner_npub = _nostr_identity(701)
+    _, attacker_npub = _nostr_identity(702)
+    with TestClient(app) as client:
+        _, paid = _three_paid_calls(client, extra_headers={"X-Agent-Npub": owner_npub})
+        receipt_id = _receipt_id_from_response(paid)
+        stolen = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 702, attacker_npub, TEST_PREIMAGE),
+        )
+        assert stolen.status_code == 403
+        assert stolen.json()["error"] == "receipt_not_owned"
+        wrong_proof = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 701, owner_npub, "0" * 64),
+        )
+        assert wrong_proof.status_code == 403
+        assert wrong_proof.json()["error"] == "receipt_not_owned"
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 701, owner_npub, TEST_PREIMAGE),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+    rows = db_rows(tmp_path, "SELECT agent_npub, payment_hash FROM receipts")
+    assert rows[0]["agent_npub"] == owner_npub
+    assert rows[0]["payment_hash"] == hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+
+
+def test_bounty_claim_accepts_x402_tx_hash_proof(tmp_path: Path) -> None:
+    rate = 60_000.0
+    fetcher = ReceiptFetcher()
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(40, rate))]
+    tx_hash = "0x" + "d1" * 32
+    app = make_app(
+        _x402_settings(tmp_path, rate, fallback_btc_eur_rate=100_000_000.0),
+        fetcher=fetcher,
+        auditor=FakeAuditor(),
+        renderer=FakeRenderer(),
+    )
+    with TestClient(app) as client:
+        paid = client.post(
+            "/v1/extract-metadata",
+            json={"url": "https://example.com"},
+            headers={"X-PAYMENT": tx_hash},
+        )
+        assert paid.status_code == 200, paid.text
+        receipt_token = paid.headers[RECEIPT_HEADER]
+        receipt_id = _receipt_id_from_response(paid)
+        verified = client.post("/v1/verify-receipt", json={"receipt": receipt_token})
+        assert verified.status_code == 200
+        assert tx_hash[2:] not in verified.text.lower()
+        assert "payment_hash" not in verified.json() and "tx_hash" not in verified.json()
+        _, npub = _nostr_identity(801)
+        for wrong_proof in (TEST_PREIMAGE, "0x" + "ff" * 32):
+            denied = client.post(
+                "/v1/bounty/claim",
+                json=_claim_body(receipt_id, 801, npub, wrong_proof),
+            )
+            assert denied.status_code == 403
+            assert denied.json()["error"] == "receipt_not_owned"
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 801, npub, "0x" + ("d1" * 32).upper()),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+    rows = db_rows(tmp_path, "SELECT payment_hash, tx_hash, payer, agent_npub FROM receipts")
+    assert rows[0]["tx_hash"] == tx_hash
+    assert rows[0]["payer"] == "0x" + "cd" * 20
+    assert rows[0]["payment_hash"] == tx_hash[2:]
+    assert rows[0]["agent_npub"] == ""
+
+
+def test_bounty_claim_l402_topup_receipt_binds_npub(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    _, owner_npub = _nostr_identity(901)
+    _, attacker_npub = _nostr_identity(902)
+    with TestClient(app) as client:
+        challenge = request_challenge(client, "/v1/topup", {"amount_sats": 100})
+        headers = {**auth_headers(challenge), "X-Agent-Npub": owner_npub}
+        activated = client.post("/v1/topup", json={"amount_sats": 100}, headers=headers)
+        assert activated.status_code == 200, activated.text
+        topup_receipt_id = _receipt_id_from_response(activated)
+        for _ in range(3):
+            paid = client.post(
+                "/v1/extract-metadata", json={"url": "https://example.com"}, headers=headers
+            )
+            assert paid.status_code == 200, paid.text
+        proof = f"{challenge['macaroon']}:{challenge['demo_preimage']}"
+        stolen = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(topup_receipt_id, 902, attacker_npub, proof),
+        )
+        assert stolen.status_code == 403
+        assert stolen.json()["error"] == "receipt_not_owned"
+        wrong_proof = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(topup_receipt_id, 901, owner_npub, "0" * 64),
+        )
+        assert wrong_proof.status_code == 403
+        assert wrong_proof.json()["error"] == "receipt_not_owned"
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(topup_receipt_id, 901, owner_npub, proof),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+    rows = db_rows(
+        tmp_path,
+        "SELECT payment_hash, tx_hash, agent_npub FROM receipts WHERE receipt_id = ?",
+        (topup_receipt_id,),
+    )
+    assert rows[0]["payment_hash"] == hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
+    assert rows[0]["tx_hash"] == ""
+    assert rows[0]["agent_npub"] == owner_npub
+
+
+def test_bounty_claim_accepts_x402_topup_tx_hash_proof(tmp_path: Path) -> None:
+    rate = 60_000.0
+    fetcher = ReceiptFetcher()
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(130, rate))]
+    tx_hash = "0x" + "e2" * 32
+    app = _bounty_app(
+        tmp_path,
+        settings=_x402_settings(tmp_path, rate, fallback_btc_eur_rate=100_000_000.0),
+        fetcher=fetcher,
+    )
+    with TestClient(app) as client:
+        topup = client.post(
+            "/v1/topup", json={"amount_sats": 100}, headers={"X-PAYMENT": tx_hash}
+        )
+        assert topup.status_code == 200, topup.text
+        topup_receipt_id = _receipt_id_from_response(topup)
+        prepaid_token = topup.headers["x-l402-prepaid-token"]
+        for _ in range(3):
+            paid = client.post(
+                "/v1/extract-metadata",
+                json={"url": "https://example.com"},
+                headers={"Authorization": "L402 " + prepaid_token},
+            )
+            assert paid.status_code == 200, paid.text
+        _, npub = _nostr_identity(903)
+        denied = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(topup_receipt_id, 903, npub, TEST_PREIMAGE),
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"] == "receipt_not_owned"
+        claim = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(topup_receipt_id, 903, npub, "0x" + ("e2" * 32).upper()),
+        )
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["status"] == "verified_pioneer"
+    rows = db_rows(
+        tmp_path,
+        "SELECT payment_hash, tx_hash, payer FROM receipts WHERE receipt_id = ?",
+        (topup_receipt_id,),
+    )
+    assert rows[0]["tx_hash"] == tx_hash
+    assert rows[0]["payer"] == "0x" + "cd" * 20
+    assert len(rows[0]["payment_hash"]) == 64
+
+
+def test_bounty_claim_rejects_tampered_receipt_proof_fields(tmp_path: Path) -> None:
+    app = _bounty_app(tmp_path)
+    with TestClient(app) as client:
+        _, paid = _three_paid_calls(client)
+        receipt_id = _receipt_id_from_response(paid)
+        _, attacker_npub = _nostr_identity(905)
+        with closing(sqlite3.connect(str(tmp_path / "api_state.db"))) as conn:
+            conn.execute(
+                "UPDATE receipts SET payment_id = 'tampered', agent_npub = ?, "
+                "payment_hash = ? WHERE receipt_id = ?",
+                (attacker_npub, "f" * 64, receipt_id),
+            )
+            conn.commit()
+        tampered = client.post(
+            "/v1/bounty/claim",
+            json=_claim_body(receipt_id, 905, attacker_npub, TEST_PREIMAGE),
+        )
+        assert tampered.status_code in (400, 403)
+        assert tampered.json()["charged_sats"] == 0
+        assert "not anchored" in tampered.text
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM bounty_pioneers") == [{"n": 0}]
+    assert db_rows(
+        tmp_path, "SELECT COUNT(*) AS n FROM integrity_events WHERE table_name = 'receipts'"
+    ) == [{"n": 1}]
+    assert app.state.store.verify_audit_chain() is False
 
 
 def test_watch_state_hides_claim_internals_and_uses_injected_clock(tmp_path: Path) -> None:

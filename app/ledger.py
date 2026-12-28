@@ -20,7 +20,7 @@ HMAC_START_META_KEY = "ledger_hmac_start_id"
 HMAC_MAC_META_KEY = "ledger_hmac_mac"
 REVISION_META_KEY = "ledger_revision"
 _FALLBACK_SECRET = "l402-ledger-unconfigured-key"
-INTEGRITY_TRIGGER_TABLES = ("ledger_events", "payments", "prepaid_charges")
+INTEGRITY_TRIGGER_TABLES = ("ledger_events", "payments", "prepaid_charges", "receipts")
 INTEGRITY_TRIGGER_ACTIONS = ("update", "delete")
 
 

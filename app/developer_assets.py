@@ -46,7 +46,7 @@ Bitcoin Lightning (L402) or USDC on Base (x402, when enabled).
 - Free: `GET /v1/try/{{tool}}` and `POST /v1/try/{{tool}}` (cached example.com sample),
   `GET /v1/url-safety` (PoW challenge) and `POST /v1/url-safety` (PoW + rate limit).
 - `GET /public-stats`: public Level 1 (EUR 15) bounty progress.
-- `POST /v1/bounty/claim`: verified pioneers register their `npub` with a Nostr signature.
+- `POST /v1/bounty/claim`: verified pioneers register their `npub` with a Nostr signature, valid `receipt_id` and mandatory `payment_proof` (Lightning preimage, L402 `<macaroon>:<preimage>` token or x402 `tx_hash`). An invalid or non-matching proof returns HTTP 403 `receipt_not_owned`.
 
 ## Agent rules
 - Always send `X-Dry-Run: true` or `?dry_run=true` first if you want a free validation and cost estimate.

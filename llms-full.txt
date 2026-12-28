@@ -77,7 +77,7 @@ POST /v1/batch-markdown with `{"urls":["https://example.com","https://example.or
 
 POST /v1/report/share creates GET /report/{report_id}: read-only, escaped HTML, strict CSP, Verified by SatFetch L402 badge with score, content_sha256 and fetched_at_utc.
 
-GET /public-stats is an alias for public funnel data with the Level 1 (EUR 15.00) bounty and Verified Pioneer Hall of Fame. Once realized revenue passes EUR 15.00, submit POST /v1/bounty/claim with a strict npub1... key, a receipt_id and a Nostr Schnorr signature. The receipt_id is a one-time bearer proof of payment: the first valid claim wins and a receipt_id already claimed returns HTTP 409 receipt_already_used. Verified pioneers get 100/100 Verified Pioneer in /v1/agent-reputation.
+GET /public-stats is an alias for public funnel data with the Level 1 (EUR 15.00) bounty and Verified Pioneer Hall of Fame. Once realized revenue passes EUR 15.00, submit POST /v1/bounty/claim with a strict npub1... key, a receipt_id, a Nostr Schnorr signature and mandatory payment_proof: the Lightning preimage (64 hex), a valid L402 <macaroon>:<preimage> token, or for x402 receipts the Base tx_hash (0x + 64 hex). If the paid call included a valid X-Agent-Npub header, the claim npub must match the receipt's agent_npub binding. Invalid ownership returns HTTP 403 receipt_not_owned; the first valid claim wins and a claimed receipt_id returns HTTP 409 receipt_already_used. Verified pioneers get 100/100 Verified Pioneer in /v1/agent-reputation.
 
 ## MCP and developer setup
 
@@ -117,6 +117,6 @@ Quickstarts (<= 30 lines each): examples/quickstart/python_self_funding.py, ts_m
 
 ## Level 1 bounty
 
-The Level 1 (EUR 15.00) Self-Sustenance Bounty rewards the developer or agent who crosses EUR 15.00 realized revenue with a place in the Verified Pioneer Hall of Fame and a 100/100 Pioneer badge in /v1/agent-reputation. The receipt_id is a one-time bearer proof of payment: the first valid claim wins and reuse returns HTTP 409 receipt_already_used.
+The Level 1 (EUR 15.00) Self-Sustenance Bounty rewards the developer or agent who crosses EUR 15.00 realized revenue with a place in the Verified Pioneer Hall of Fame and a 100/100 Pioneer badge in /v1/agent-reputation. Claims require receipt_id, a Nostr signature and payment_proof (Lightning preimage, valid L402 token or x402 tx_hash), plus a matching agent_npub binding when the paid call sent a valid X-Agent-Npub header. Invalid ownership returns HTTP 403 receipt_not_owned; the first valid claim wins and reuse returns HTTP 409 receipt_already_used.
 
 Contact: satsforge-labs@proton.me. Source: https://github.com/satsforge-labs/satsforge-l402-api.

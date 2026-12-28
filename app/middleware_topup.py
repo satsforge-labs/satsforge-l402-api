@@ -44,6 +44,7 @@ from .middleware_helpers import (
     _read_request_body,
     _replay_body,
     logger,
+    request_agent_npub,
 )
 from .models import TopupRequest
 from .receipts import RECEIPT_HEADER, receipt_store_fields
@@ -185,6 +186,7 @@ class TopupMixin:
         settlement_checked: bool = False,
     ) -> None:
         payment_id = token.payment_id or ""
+        agent_npub = request_agent_npub(scope)
         try:
             lock_state = await asyncio.to_thread(self._store.lock_prepaid_activation, payment_id)
         except StateStoreError as exc:
@@ -286,7 +288,11 @@ class TopupMixin:
                 provider=self._service.backend.provider_name,
                 btc_eur_rate=btc_eur_rate,
                 extend_from_now=True,
-                receipt=receipt_store_fields(receipt_payload),
+                receipt=receipt_store_fields(
+                    receipt_payload,
+                    payment_hash=token.payment_hash or "",
+                    agent_npub=agent_npub,
+                ),
             )
         except StateStoreError as exc:
             logger.error("State store error on %s: %s", TOPUP_SPEC.path, exc)
@@ -466,6 +472,7 @@ class TopupMixin:
         headers: Headers,
     ) -> None:
         settings = self._service.settings
+        agent_npub = request_agent_npub(scope)
         if not x402_enabled(settings):
             await _send_json(
                 scope, receive, send, 400,
@@ -630,7 +637,13 @@ class TopupMixin:
                 payment_hash=payment_hash,
                 expires_at=expires_at,
                 btc_eur_rate=btc_eur_rate,
-                receipt=receipt_store_fields(receipt_payload),
+                receipt=receipt_store_fields(
+                    receipt_payload,
+                    payment_hash=payment_hash,
+                    tx_hash=tx_hash,
+                    payer=str(verification.get("payer") or ""),
+                    agent_npub=agent_npub,
+                ),
             )
         except StateStoreError as exc:
             await release_reservation()

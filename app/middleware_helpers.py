@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 
 from .catalog import (
     HERO_TOPUP_SATS,
@@ -31,6 +32,7 @@ from .discovery import _discovery_links
 from .errors import AppError
 from .l402 import PaymentChallenge
 from .receipts import normalized_request_target
+from .reputation import decode_nostr_npub
 from .request_validation import (
     DuplicateJSONKeyError,
     prevalidate_paid_request,
@@ -39,6 +41,20 @@ from .request_validation import (
 )
 
 logger = logging.getLogger("app.api")
+
+
+def request_agent_npub(scope: dict[str, Any]) -> str:
+    """Return a valid X-Agent-Npub header value, or an empty string."""
+    headers = scope.get("headers")
+    if not headers:
+        return ""
+    raw = Headers(raw=list(headers)).get("x-agent-npub")
+    if not raw:
+        return ""
+    candidate = str(raw).strip()
+    if not candidate or decode_nostr_npub(candidate) is None:
+        return ""
+    return candidate
 
 
 def _iso_epoch(epoch_seconds: int) -> str:

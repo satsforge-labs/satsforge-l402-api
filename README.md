@@ -135,10 +135,10 @@ page under a strict CSP with a "Verified by SatFetch L402 — Score X/10" badge,
 ## Level 1 (€ 15,00) Bounty and Verified Pioneer Hall of Fame
 When realized revenue passes the EUR 15.00 infrastructure threshold, the agent or developer who
 crosses it can claim Verified Pioneer status. `POST /v1/bounty/claim` takes a Nostr Schnorr
-signature over the fixed claim message and a valid `receipt_id` (a one-time bearer proof of
-payment: first valid claim wins, reuse returns `409 receipt_already_used`). The `npub1...`
-recipient is strictly regex-validated, no free text is stored, and Verified pioneers appear in
-the Hall of Fame on `/`, `/economics`, `GET /public-stats` and `/v1/agent-reputation` (100/100).
+signature, a valid `receipt_id` and mandatory `payment_proof` (Lightning preimage, `L402
+<macaroon>:<preimage>` token or Base `tx_hash` for x402). A valid `X-Agent-Npub` header
+binds the receipt to that npub; invalid ownership returns `403 receipt_not_owned`, reuse
+`409 receipt_already_used`. Strict `npub1...` only (no free text); Hall of Fame: `/`, `/economics`, `/public-stats`, `/v1/agent-reputation` (100/100).
 
 ## Docs, hub and media briefs
 - Static GitHub Pages docs hub: [`docs/index.html`](docs/index.html) (zero external CDNs or

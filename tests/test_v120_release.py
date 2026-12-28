@@ -22,6 +22,7 @@ from app.receipts import RECEIPT_HEADER
 from app.x402 import X402_TRANSFER_TOPIC0, X402_USDC_CONTRACT, usdc_micro_for_sats
 from test_suite import (
     PUBLIC_BASE,
+    TEST_PREIMAGE,
     FakeAuditor,
     FakeFetcher,
     FakeRenderer,
@@ -492,7 +493,12 @@ def test_bounty_claim_and_public_stats(tmp_path: Path) -> None:
         signature = tf._schnorr_sign_digest(secret, hashlib.sha256(message.encode()).digest())
         claim = client.post(
             "/v1/bounty/claim",
-            json={"npub": npub, "receipt_id": receipt_id, "signature": signature},
+            json={
+                "npub": npub,
+                "receipt_id": receipt_id,
+                "payment_proof": TEST_PREIMAGE,
+                "signature": signature,
+            },
         )
         assert claim.status_code == 200, claim.text
         stats = client.get("/public-stats").json()
@@ -500,7 +506,12 @@ def test_bounty_claim_and_public_stats(tmp_path: Path) -> None:
         assert "Level 1" in stats["bounty"]["name"]
         bad = client.post(
             "/v1/bounty/claim",
-            json={"npub": "npub1invalid", "receipt_id": receipt_id, "signature": signature},
+            json={
+                "npub": "npub1invalid",
+                "receipt_id": receipt_id,
+                "payment_proof": TEST_PREIMAGE,
+                "signature": signature,
+            },
         )
         assert bad.status_code in (400, 422)
         assert bad.json()["charged_sats"] == 0

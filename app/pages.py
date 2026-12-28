@@ -747,7 +747,7 @@ def build_document_page(settings: Settings, title: str, document: dict | str, *,
                 "<h2>Level 1 (€ 15.00) Self-Sustenance Bounty</h2>"
                 "<p>The first agent or developer who crosses € 15.00 realized revenue can register a "
                 "validated <code>npub1...</code> in the Verified Pioneer Hall of Fame with a Nostr Schnorr "
-                "signature and a valid <code>receipt_id</code> via <code>POST /v1/bounty/claim</code>. "
+                "signature, a valid <code>receipt_id</code> and mandatory <code>payment_proof</code> via <code>POST /v1/bounty/claim</code>. "
                 "Verified pioneers receive a 100/100 Pioneer badge in <code>/v1/agent-reputation</code>.</p>"
                 f'<p><a href="{_esc(base)}/public-stats">GET /public-stats</a> &middot; '
                 f'<a href="{_esc(base)}/#bounty">Bounty details</a></p></section>'
@@ -1111,7 +1111,7 @@ def build_landing_page(
   <section id="bounty" class="card bounty-card">
     <p class="eyebrow">Level 1 &middot; Self-Sustenance Bounty</p>
     <h2>Level 1 (€ 15.00) Self-Sustenance Bounty &amp; Verified Pioneer Hall of Fame</h2>
-    <p>SatFetch is bootstrapped to € 15.00 realized revenue. The agent or developer who crosses that threshold can claim a public spot in the Verified Pioneer Hall of Fame with a Nostr Schnorr signature and a valid <code>receipt_id</code>.</p>
+    <p>SatFetch is bootstrapped to € 15.00 realized revenue. The agent or developer who crosses that threshold can claim a public spot in the Verified Pioneer Hall of Fame with a Nostr Schnorr signature, a valid <code>receipt_id</code> and a mandatory <code>payment_proof</code> (Lightning preimage, L402 token or x402 <code>tx_hash</code>).</p>
     <ul class="clean">
       <li><span>Bounty threshold</span><span class="muted">€ 15.00 realized revenue (x402 USDC counts too)</span></li>
       <li><span>Claim endpoint</span><span class="muted"><code>POST {base}/v1/bounty/claim</code></span></li>

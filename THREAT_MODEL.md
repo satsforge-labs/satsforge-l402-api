@@ -67,6 +67,14 @@ HTTPS without credentials and public unless a test override or mock fetcher is u
 receipt `transactionHash` must match the requested hash case-insensitively. Mock payments
 are not accepted in live mode. Settlement enforces that leftover credit never exceeds
 `max(0, received_sats - charged_sats)`.
+Bounty claims bind receipt ownership: anchored receipt rows keep `payment_id`,
+`payment_hash`, x402 `tx_hash`/`payer` and an optional valid `X-Agent-Npub` internally,
+protected by tamper-evidence triggers, and lookup requires the receipt `payment_id` to match
+its ledger row. `/v1/verify-receipt` returns only whitelisted public fields.
+`POST /v1/bounty/claim` requires a matching bound npub and a cryptographic `payment_proof`
+(Lightning preimage, valid L402 token or x402 `tx_hash`); an invalid or non-matching proof
+returns `403 receipt_not_owned` before the bounty goal check, while missing or malformed
+request fields return `422`.
 x402 overpayments convert the full paid micro-USDC amount to `received_sats` and book that
 amount in `x402_payments`, the ledger, payment rows and cash reporting for single calls and
 top-ups; bonus and leftover prepaid credit stay explicit. Single-call leftover credit is

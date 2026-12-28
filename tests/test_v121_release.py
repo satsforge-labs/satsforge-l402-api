@@ -306,7 +306,7 @@ def test_x402_overpayment_books_received_sats_without_double_counting(tmp_path: 
     ) == [{"sats": 1000}]
 
 
-def test_bounty_receipt_is_a_single_use_bearer_proof(tmp_path: Path) -> None:
+def test_bounty_claim_requires_payment_proof_and_keeps_reuse_semantics(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())
     with TestClient(app) as client:
@@ -314,12 +314,18 @@ def test_bounty_receipt_is_a_single_use_bearer_proof(tmp_path: Path) -> None:
             "description"
         ]
         stats = client.get("/public-stats").json()["bounty"]
-    assert "one-time bearer proof" in description
+        skill = client.get("/SKILL.md").text
+    assert "payment_proof" in description
+    assert "403 receipt_not_owned" in description
     assert "409 receipt_already_used" in description
     assert stats["duplicate_receipt_status"] == 409
     assert stats["duplicate_receipt_error"] == "receipt_already_used"
-    assert "one-time bearer proof" in stats["receipt_id_semantics"]
+    assert stats["payment_proof_required"] is True
+    assert stats["ownership_status"] == 403
+    assert stats["ownership_error"] == "receipt_not_owned"
+    assert "payment_proof" in stats["receipt_id_semantics"]
+    assert "payment_proof" in skill and "receipt_not_owned" in skill
     root = Path(__file__).resolve().parents[1]
     for name in ("README.md", "llms.txt", "llms-full.txt"):
         text = (root / name).read_text(encoding="utf-8")
-        assert "one-time bearer proof" in text and "receipt_already_used" in text, name
+        assert "payment_proof" in text and "receipt_already_used" in text, name

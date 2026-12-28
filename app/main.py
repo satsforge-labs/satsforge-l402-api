@@ -134,6 +134,7 @@ from .discovery import (
     build_sitemap,
     build_terms,
     build_topup_info,
+    bounty_program,
     openapi_description,
     prefers_html,
 )
@@ -256,6 +257,7 @@ from .receipts import (
     ReceiptService,
     VerifyReceiptRequest,
     VerifyReceiptResponse,
+    payment_proof_matches,
     receipt_matches_record,
 )
 
@@ -3407,18 +3409,9 @@ def create_app(
         ]
         stats["brand_name"] = BRAND_NAME
         stats["version"] = settings.api_version
-        stats["bounty"] = {
-            "name": "Level 1 (EUR 15.00) Self-Sustenance Bounty",
-            "goal_eur": float(settings.revenue_goal_eur),
-            "goal_basis": "realized_revenue",
-            "goal_reached": bool(stats.get("goal_exceeded") or stats.get("goal_reached")),
-            "reward": "Verified Pioneer Hall of Fame + 100/100 Pioneer badge in /v1/agent-reputation",
-            "claim_endpoint": f"{settings.public_base_url}{BOUNTY_CLAIM_PATH}",
-            "claim_method": "POST",
-            "receipt_id_semantics": "one-time bearer proof of payment; the first valid claim wins and reuse returns HTTP 409 receipt_already_used",
-            "duplicate_receipt_status": 409,
-            "duplicate_receipt_error": "receipt_already_used",
-        }
+        bounty = bounty_program(settings)
+        bounty["goal_reached"] = bool(stats.get("goal_exceeded") or stats.get("goal_reached"))
+        stats["bounty"] = bounty
         stats["pioneers"] = hall
         stats["hall_of_fame"] = hall
         stats["pioneer_count"] = len(hall)
@@ -3434,10 +3427,12 @@ def create_app(
         tags=["discovery"],
         summary="Claim the Level 1 EUR 15 bounty as a verified pioneer",
         description=(
-            "Claim the Level 1 bounty with a Nostr signature and receipt from L402 Lightning "
-            "micropayments for autonomous agent tools. The receipt_id is a one-time bearer proof "
-            "of payment: the first valid claim wins and a receipt_id already claimed returns "
-            "HTTP 409 receipt_already_used."
+            "Claim the Level 1 bounty with a Nostr Schnorr signature, receipt_id and mandatory "
+            "payment_proof: a Lightning preimage (64 hex), a valid L402 <macaroon>:<preimage> "
+            "token, or the Base tx_hash for x402 receipts. If the paid call included a valid "
+            "X-Agent-Npub header, the claiming npub must match it. Invalid ownership returns "
+            "HTTP 403 receipt_not_owned; the first valid claim wins and a receipt_id already "
+            "claimed returns HTTP 409 receipt_already_used."
         ),
     )
     async def bounty_claim_endpoint(payload: BountyClaimRequest, request: Request, response: Response) -> Any:
@@ -3454,9 +3449,31 @@ def create_app(
             message = f"{message}:{int(payload.timestamp)}"
         if not await asyncio.to_thread(verify_challenge_signature, decoded_pubkey, message, payload.signature):
             raise AppError("Invalid Nostr Schnorr signature for this receipt, npub and timestamp.", details={"error": "invalid_signature"})
-        receipt = await asyncio.to_thread(store.receipt_lookup, payload.receipt_id)
-        if receipt is None:
+        receipt = await asyncio.to_thread(store.receipt_claim_record, payload.receipt_id)
+        if receipt is None or receipt.get("ledger_anchored") is not True:
             raise AppError("receipt_id is unknown or not anchored in the ledger.", details={"error": "invalid_receipt"})
+        bound_npub = str(receipt.get("agent_npub") or "").strip()
+        if bound_npub and payload.npub != bound_npub:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "receipt_not_owned",
+                    "message": "This receipt is bound to a different Nostr npub.",
+                },
+            )
+        if not await asyncio.to_thread(
+            payment_proof_matches,
+            receipt,
+            payload.payment_proof,
+            l402_service=request.app.state.l402,
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "receipt_not_owned",
+                    "message": "The payment_proof does not prove ownership of this receipt.",
+                },
+            )
         try:
             rate = await converter.get_rate()
             report = await asyncio.to_thread(store.report, btc_eur_rate=rate, rate_source="live")

@@ -20,7 +20,8 @@ Concurrency model
 Privacy
 -------
 Preimages, secrets and raw request headers are never written to the database. Only
-payment hashes (public invoice data), amounts, endpoints and timestamps are stored.
+payment hashes (public invoice data), x402 tx hashes/payers, amounts, endpoints,
+timestamps and a validated optional X-Agent-Npub identifier are stored with receipts.
 """
 
 from __future__ import annotations
@@ -208,6 +209,10 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         receipt_id TEXT PRIMARY KEY,
         ledger_event_id INTEGER NOT NULL,
         payment_id TEXT NOT NULL,
+        payment_hash TEXT NOT NULL DEFAULT '',
+        tx_hash TEXT NOT NULL DEFAULT '',
+        payer TEXT NOT NULL DEFAULT '',
+        agent_npub TEXT NOT NULL DEFAULT '',
         endpoint TEXT NOT NULL,
         target_sha256 TEXT NOT NULL,
         response_sha256 TEXT NOT NULL,

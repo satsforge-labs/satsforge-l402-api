@@ -870,11 +870,22 @@ class IntegrityMixin:
         return self._run("read the financial ledger", op)
 
     def receipt_lookup(self, receipt_id: str) -> dict[str, Any] | None:
-        """Look up an anchored receipt in O(1) without exposing payment secrets.
+        """Public-safe O(1) receipt lookup used by /v1/verify-receipt."""
+        return self._receipt_record(receipt_id, include_payment_proof=False)
+
+    def receipt_claim_record(self, receipt_id: str) -> dict[str, Any] | None:
+        """Internal receipt lookup for bounty ownership checks; never return it from public endpoints."""
+        return self._receipt_record(receipt_id, include_payment_proof=True)
+
+    def _receipt_record(
+        self, receipt_id: str, *, include_payment_proof: bool
+    ) -> dict[str, Any] | None:
+        """Look up an anchored receipt in O(1) from the primary key and its ledger row.
 
         The full hash-chain, trigger and tamper-log check runs in the background
-        integrity worker and is read from the cached ``integrity_state``. This method
-        only reads the receipt primary key and its directly indexed ledger row.
+        integrity worker and is read from the cached ``integrity_state``. The
+        single-row check still rejects recorded tamper events immediately and
+        requires the receipt payment_id to match its ledger row.
         """
         normalized = str(receipt_id or "").strip().lower()
         state = self.integrity_state()
@@ -891,8 +902,10 @@ class IntegrityMixin:
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
-                "SELECT r.receipt_id, r.endpoint, r.target_sha256, r.response_sha256, "
-                "r.sats_charged, r.kid, r.created_at, l.id AS ledger_id, l.sats AS ledger_sats, "
+                "SELECT r.receipt_id, r.payment_id AS receipt_payment_id, r.payment_hash, "
+                "r.tx_hash, r.payer, r.agent_npub, r.endpoint, r.target_sha256, "
+                "r.response_sha256, r.sats_charged, r.kid, r.created_at, "
+                "l.id AS ledger_id, l.sats AS ledger_sats, "
                 "l.endpoint AS ledger_endpoint, l.receipt_id AS ledger_receipt_id, "
                 "l.row_hash AS ledger_row_hash, l.prev_hash AS ledger_prev_hash, "
                 "l.created_at AS ledger_created_at, l.event_type AS ledger_event_type, "
@@ -928,15 +941,21 @@ class IntegrityMixin:
                 ledger_eur,
                 str(row["ledger_payment_id"] or ""),
             )
+            tamper_row = conn.execute("SELECT 1 FROM integrity_events LIMIT 1").fetchone()
+            receipt_payment_id = str(row["receipt_payment_id"] or "")
+            ledger_payment_id = str(row["ledger_payment_id"] or "")
             anchored = (
                 cached_ok
+                and tamper_row is None
+                and bool(receipt_payment_id)
+                and receipt_payment_id == ledger_payment_id
                 and str(row["ledger_receipt_id"] or "") == normalized
                 and ledger_sats == sats_charged
                 and str(row["ledger_endpoint"]) == str(row["endpoint"])
                 and bool(row["ledger_row_hash"])
                 and hmac.compare_digest(str(row["ledger_row_hash"]), expected_row_hash)
             )
-            return {
+            result = {
                 "receipt_id": str(row["receipt_id"]),
                 "endpoint": str(row["endpoint"]),
                 "target_sha256": str(row["target_sha256"]),
@@ -947,6 +966,17 @@ class IntegrityMixin:
                 "ledger_event_id": ledger_id,
                 "ledger_anchored": anchored,
             }
+            if include_payment_proof:
+                result.update(
+                    {
+                        "payment_id": ledger_payment_id,
+                        "payment_hash": str(row["payment_hash"] or ""),
+                        "tx_hash": str(row["tx_hash"] or ""),
+                        "payer": str(row["payer"] or ""),
+                        "agent_npub": str(row["agent_npub"] or ""),
+                    }
+                )
+            return result
 
         return self._run("look up the receipt", op)
 

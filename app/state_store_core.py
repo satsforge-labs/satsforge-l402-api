@@ -69,6 +69,7 @@ from .state_store_base import (
     _INTEGRITY_TRIGGER_TABLES,
     _NEW_CHALLENGES_TABLE_SQL,
     _STATE_SCHEMA_STATEMENTS,
+    _integrity_trigger_name,
     _integrity_trigger_sql,
     logger,
 )
@@ -383,13 +384,17 @@ class CoreMixin:
         )
         if receipt is not None:
             conn.execute(
-                "INSERT INTO receipts(receipt_id, ledger_event_id, payment_id, endpoint, "
-                "target_sha256, response_sha256, sats_charged, kid, created_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO receipts(receipt_id, ledger_event_id, payment_id, payment_hash, "
+                "tx_hash, payer, agent_npub, endpoint, target_sha256, response_sha256, "
+                "sats_charged, kid, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     str(receipt["receipt_id"]),
                     int(cursor.lastrowid),
                     payment_id,
+                    str(receipt.get("payment_hash") or ""),
+                    str(receipt.get("tx_hash") or ""),
+                    str(receipt.get("payer") or ""),
+                    str(receipt.get("agent_npub") or ""),
                     endpoint,
                     str(receipt["target_sha256"]),
                     str(receipt["response_sha256"]),
@@ -688,6 +693,15 @@ class CoreMixin:
                         }
                         if "receipt_id" not in ledger_columns:
                             conn.execute("ALTER TABLE ledger_events ADD COLUMN receipt_id TEXT")
+                        receipt_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(receipts)").fetchall()
+                        }
+                        for column_name in ("payment_hash", "tx_hash", "payer", "agent_npub"):
+                            if column_name not in receipt_columns:
+                                conn.execute(
+                                    f"ALTER TABLE receipts ADD COLUMN {column_name} TEXT NOT NULL DEFAULT ''"
+                                )
                         if "payment_rail" not in ledger_columns:
                             conn.execute(
                                 "ALTER TABLE ledger_events ADD COLUMN payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'"
@@ -861,6 +875,25 @@ class CoreMixin:
                             for table_name in _INTEGRITY_TRIGGER_TABLES:
                                 for action in _INTEGRITY_TRIGGER_ACTIONS:
                                     conn.execute(_integrity_trigger_sql(table_name, action))
+                        receipt_triggers_migrated = conn.execute(
+                            "SELECT 1 FROM meta WHERE key = 'receipt_integrity_triggers_v1'"
+                        ).fetchone()
+                        if receipt_triggers_migrated is None:
+                            existing_receipt_triggers = {
+                                str(trigger_row["name"])
+                                for trigger_row in conn.execute(
+                                    "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                    "AND tbl_name = 'receipts'"
+                                ).fetchall()
+                            }
+                            for action in _INTEGRITY_TRIGGER_ACTIONS:
+                                trigger_name = _integrity_trigger_name("receipts", action)
+                                if trigger_name not in existing_receipt_triggers:
+                                    conn.execute(_integrity_trigger_sql("receipts", action))
+                            conn.execute(
+                                "INSERT INTO meta(key, value) VALUES('receipt_integrity_triggers_v1', '1') "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                            )
                         accounting = compute_accounting(conn, self._fallback_rate, self._now())
                         exceeded, _ = goal_progress(self._goal_eur, float(accounting["realized_revenue_eur"]))
                         row = conn.execute(

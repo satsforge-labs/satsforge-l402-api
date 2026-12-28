@@ -39,6 +39,7 @@ _SIGNATURE_DOMAIN = b"satsforge-l402-receipt-sig-v1\x00"
 _KID_DOMAIN = b"l402-kid-v1"
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_X402_TX_RE = re.compile(r"^0x[0-9a-f]{64}$", re.IGNORECASE)
 _KID_RE = re.compile(r"^[0-9a-f]{8}$")
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,1024}\.[A-Za-z0-9_-]{1,128}$")
@@ -290,15 +291,72 @@ def build_receipt(
     return payload, service.sign(payload)
 
 
-def receipt_store_fields(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return the fields StateStore needs to anchor a receipt in the ledger transaction."""
+def receipt_store_fields(
+    payload: dict[str, Any],
+    *,
+    payment_hash: str = "",
+    tx_hash: str = "",
+    payer: str = "",
+    agent_npub: str = "",
+) -> dict[str, Any]:
+    """Return the fields StateStore needs to anchor a receipt and its payment proof."""
     return {
         "receipt_id": payload["receipt_id"],
         "target_sha256": payload["target_sha256"],
         "response_sha256": payload["response_sha256"],
         "kid": payload["kid"],
         "ts": int(payload["ts"]),
+        "payment_hash": str(payment_hash or "").strip().lower(),
+        "tx_hash": str(tx_hash or "").strip().lower(),
+        "payer": str(payer or "").strip().lower(),
+        "agent_npub": str(agent_npub or "").strip(),
     }
+
+
+def payment_proof_matches(
+    record: dict[str, Any] | None,
+    payment_proof: str,
+    *,
+    l402_service: Any,
+) -> bool:
+    """Verify that payment_proof cryptographically proves ownership of the receipt payment."""
+    if not isinstance(record, dict) or record.get("ledger_anchored") is not True:
+        return False
+    proof = str(payment_proof or "").strip()
+    if not proof or len(proof) > 1024:
+        return False
+    tx_hash = str(record.get("tx_hash") or "").strip().lower()
+    if tx_hash:
+        return bool(
+            _X402_TX_RE.fullmatch(tx_hash)
+            and _X402_TX_RE.fullmatch(proof)
+            and hmac.compare_digest(proof.lower(), tx_hash)
+        )
+    payment_hash = str(record.get("payment_hash") or "").strip().lower()
+    if not _HEX64_RE.fullmatch(payment_hash):
+        return False
+    if _HEX64_RE.fullmatch(proof.lower()):
+        try:
+            digest = hashlib.sha256(bytes.fromhex(proof)).hexdigest()
+        except ValueError:
+            return False
+        return hmac.compare_digest(digest, payment_hash)
+    raw_token = proof
+    scheme, separator, credentials = proof.partition(" ")
+    if separator and scheme.upper() in ("L402", "LSAT"):
+        raw_token = credentials.strip()
+    if not raw_token:
+        return False
+    token = l402_service.parse_authorization(f"L402 {raw_token}")
+    payment_id = str(record.get("payment_id") or "")
+    return bool(
+        token.valid
+        and token.payment_id
+        and token.payment_hash
+        and payment_id
+        and hmac.compare_digest(str(token.payment_hash).lower(), payment_hash)
+        and hmac.compare_digest(str(token.payment_id), payment_id)
+    )
 
 
 def receipt_matches_record(payload: dict[str, Any], record: dict[str, Any] | None) -> bool:
