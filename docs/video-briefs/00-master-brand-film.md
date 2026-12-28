@@ -1,7 +1,7 @@
 # SatFetch — Master Brand Film Brief
 
 **File:** `00-master-brand-film.md`
-**Campaign:** SatFetch v1.2.0 — Public Beta launch
+**Campaign:** SatFetch v1.2.1 — Public Beta launch
 **Film title:** "THE INTERNET WASN'T BUILT FOR AI"
 **Length:** 60–90 seconds (hero cut 75 s; short cut 45 s; teaser 15 s)
 **Owner:** SatFetch Labs — Brand & Product Marketing
@@ -24,7 +24,7 @@ Confident, calm, technical, optimistic. No hype, no fear-mongering, no
 "AI replacing humans" imagery.
 
 **Public Beta honesty:** The film ends with a clear, proud Public Beta badge for
-v1.2.0 and invites feedback, bug reports and security disclosures.
+v1.2.1 and invites feedback, bug reports and security disclosures.
 
 ---
 
@@ -82,7 +82,7 @@ Cobalt is reserved for workspace call-to-action buttons.
 - Terminal window with a single blinking cursor; typed code uses monospace only.
 - Proof hashes (`sha256:…`) that condense into a shield badge reading
   **"Verified by SatFetch L402"**.
-- Badge lockup: **Public Beta (v1.2.0)** in amber outline pill.
+- Badge lockup: **Public Beta (v1.2.1)** in amber outline pill.
 
 ### 3.4 Motion Rules
 
@@ -127,7 +127,7 @@ Cobalt is reserved for workspace call-to-action buttons.
 - Visual: SatFetch mark (amber diamond/bolt) draws itself in a single stroke,
   centered on `#0B1120` with a faint `#111827` radial glow.
 - Wordmark: **SatFetch**; sub-line: *Pay-per-call web tools & agent infrastructure*.
-- On-screen pill: **Public Beta v1.2.0**.
+- On-screen pill: **Public Beta v1.2.1**.
 - SFX: deep whoosh resolving into a clean rising synth note.
 
 ---
@@ -188,7 +188,7 @@ Cobalt is reserved for workspace call-to-action buttons.
   buttons. Fast, tasteful UI shots: choosing a tool tab, entering a URL, scanning
   the Lightning QR, downloading a report.
 - Show the promos: **Top up 500 sats → 525 usable (+5%)**, **5,000 sats → 5,500
-  usable (+10%)**, plus the **Public Beta (v1.2.0)** banner at the top.
+  usable (+10%)**, plus the **Public Beta (v1.2.1)** banner at the top.
 - On-screen: `15-second demo · /demo-terminal.svg`.
 - VO: "Everything runs in a clean workspace. Top up once, and every tool draws
   from the same balance."
@@ -217,7 +217,7 @@ Cobalt is reserved for workspace call-to-action buttons.
 - Visual: Midnight-Slate `#0B1120`. SatFetch mark + wordmark. Tagline:
   **"Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning
   (L402) and x402."**
-- Badge: **Public Beta (v1.2.0) — Feedback, bug reports & security disclosures
+- Badge: **Public Beta (v1.2.1) — Feedback, bug reports & security disclosures
   welcome via GitHub or satsforge-labs@proton.me**.
 - URL (built from `API_BASE`): `https://satsforge.tail55ceab.ts.net` (the single
   env switch later moves this to `https://satfetch.dev`).
@@ -291,7 +291,7 @@ metadata, no external CDN calls in any end-slate graphic.
 - [ ] Only system fonts appear on screen; no third-party logos or trademarks.
 - [ ] Palette uses `#0B1120` / `#111827` hero, `#F59E0B` amber, `#10B981`
       emerald, `#38BDF8` cyan, `#F1F5F9` / `#FFFFFF` workspace, `#2563EB` CTA.
-- [ ] Public Beta (v1.2.0) badge appears in Act I title card and end card.
+- [ ] Public Beta (v1.2.1) badge appears in Act I title card and end card.
 - [ ] Contact `satsforge-labs@proton.me` and the GitHub repository URL appear in
       the end card.
 - [ ] No claim of "free unlimited"; free tools are `/v1/try/{tool}` and

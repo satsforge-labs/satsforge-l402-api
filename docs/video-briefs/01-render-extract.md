@@ -71,7 +71,7 @@ Secondary CTA: `GET /v1/try/render-extract` shows a cached real sample with 0 sa
 ## 6. 1:1 Square Cut (20 s)
 
 - Split frame at 9–15 s: left = rendered page, right = Markdown; selector chip
-  bridges both. End card centered with badge **Public Beta (v1.2.0)**.
+  bridges both. End card centered with badge **Public Beta (v1.2.1)**.
 
 ---
 
@@ -109,7 +109,7 @@ variant for landing-page hero use.
 - **Transition into end card:** Fold wipe from rendered page to Markdown using
   the same cubic-bezier curve as the on-page 20-second walkthrough so brand
   motion stays consistent between web and video.
-- **Localization:** Keep VO English for v1.2.0; reserve 15% text expansion room
+- **Localization:** Keep VO English for v1.2.1; reserve 15% text expansion room
   for future subtitles. Do not bake essential info only into tiny corner text.
 - **Brand guardrails:** Never say "free unlimited scraping", never imply the
   renderer bypasses authentication, and never show a real person's data.

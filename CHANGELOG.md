@@ -2,6 +2,17 @@
 
 Notable changes to the L402 Web Tools API are documented here.
 
+## [1.2.1] - 2026-12-28
+
+### Security, reliability and accounting fixes
+- Remote MCP (`POST /mcp`) now preserves the original ASGI client address and forwards trusted proxy headers to the internal tool call, so per-IP rate limits, quotas and audit logs resolve the real visitor IP instead of `127.0.0.1`.
+- Remote MCP relays `X-L402-Receipt`, `X-L402-Prepaid-Token`, `X-L402-Prepaid-Expires-At`, `X-L402-Balance-Remaining`, `X-L402-Price-Sats`, `X-L402-Topup-Url`, `X-Content-Trust`, `X-Marketplace-Provider`, `WWW-Authenticate` and `Retry-After` on successful and error responses with `Cache-Control: no-store`.
+- `parse_and_validate_url` blocks the API's own `PUBLIC_BASE_URL` host (plus optional `EXTRA_SELF_HOSTS`) case-insensitively on any port or path with an explicit SSRF self-target error, covering prevalidation and URL/watchdog endpoints while keeping marketplace `self_target` rejection consistent.
+- `/v1/try/{tool}` uses a per-key singleflight lock with waiter-counted cleanup so concurrent cache misses share one Chromium or upstream call and waiters read the filled cache.
+- x402 overpayments book the full received value (`received_sats`, derived from paid micro-USDC) in the payment record, ledger and cash reporting for single calls and top-ups; `x402_payments.received_sats` records the exact received amount. Single-call overpayment credit is marked realized so spending it later does not double-count revenue or deferred balance.
+- Manifest regression tests use a deterministic temporary manifest and test secret without touching the repository manifest; `POST /v1/bounty/claim` and docs state that `receipt_id` is a one-time bearer proof and reuse returns `409 receipt_already_used`.
+- Version `1.2.1` is synchronized across code, docs, manifests and pinned commands.
+
 ## [1.2.0] - 2026-12-27
 
 ### SatFetch rebrand, hybrid design and docs hub

@@ -410,7 +410,7 @@ def build_playground_page(settings: Settings) -> str:
     contact_email = esc(CONTACT_EMAIL)
     contact_mailto = esc(CONTACT_MAILTO)
     mcp_command = esc(MCP_UVX_COMMAND)
-    api_version = esc(str(getattr(settings, "api_version", "1.2.0")))
+    api_version = esc(str(getattr(settings, "api_version", "1.2.1")))
     metadata_calls = calls[metadata.mcp_tool]
     audit_calls = calls[audit.mcp_tool]
     safe_free_copy = esc(free_copy)
@@ -421,7 +421,7 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
         .replace(
             "__PLAYGROUND_UA__",
-            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.0')})"),
+            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.1')})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
         .replace("__METADATA_CALLS__", str(metadata_calls))

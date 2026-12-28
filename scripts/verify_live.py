@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a live or local SatFetch L402 deployment after release 1.2.0.
+"""Verify a live or local SatFetch L402 deployment after release 1.2.1.
 
 Usage:
     python scripts/verify_live.py --base-url https://satsforge.tail55ceab.ts.net
@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-EXPECTED_VERSION = "1.2.0"
+EXPECTED_VERSION = "1.2.1"
 WEAPON_ORDER = (
     "/v1/render-extract",
     "/v1/dns-ssl-audit",
@@ -56,7 +56,7 @@ class Client:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.opener = urllib.request.build_opener()
-        self.opener.addheaders = [("User-Agent", "SatFetch-VerifyLive/1.2.0")]
+        self.opener.addheaders = [("User-Agent", "SatFetch-VerifyLive/1.2.1")]
 
     def request(
         self, path: str, *, method: str = "GET", accept: str = "application/json"

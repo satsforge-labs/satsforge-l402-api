@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit
 
 from .catalog import EndpointSpec
 from .errors import AppError, HostResolutionError, InvalidURLError
 from .fix_registry import scan_contribution
-from .security import validate_target
+from .security import self_hosts_for, validate_target
 
 MARKETPLACE_REGISTER_PATH = "/v1/marketplace/register"
 MARKETPLACE_TOOLS_PATH = "/v1/marketplace/tools"
@@ -81,15 +80,10 @@ MARKETPLACE_REGISTER_SPEC = EndpointSpec(
 )
 
 
-def same_marketplace_host(url: str, base_url: str) -> bool:
-    """Return True when a marketplace target points at the API's own host."""
-
-    def _host(value: str) -> str:
-        return (urlsplit(str(value or "")).hostname or "").lower().rstrip(".")
-
-    target_host = _host(url)
-    api_host = _host(base_url)
-    return bool(target_host and api_host and target_host == api_host)
+def same_marketplace_host(url: str, base_url: str, extra_hosts: str = "") -> bool:
+    """Return True when a marketplace target points at the API's own public hosts."""
+    target = validate_target(url, block_self_host=False)
+    return target.host in self_hosts_for(base_url, extra_hosts)
 
 
 def marketplace_fee(price_sats: int) -> tuple[int, int]:
@@ -141,7 +135,9 @@ def scan_marketplace_listing(text: str) -> str | None:
 async def validate_marketplace_target(url: str, resolver: Any) -> str:
     """Validate a marketplace target: public HTTPS only, no private DNS answers."""
     raw = str(url or "").strip()
-    target = validate_target(raw)
+    # The marketplace route explicitly rejects self-targets after resolution
+    # with rejection_reason=self_target; all other URL tools block them in validate_target.
+    target = validate_target(raw, block_self_host=False)
     if target.scheme != "https":
         raise InvalidURLError("Marketplace target_url must use https://.")
     try:

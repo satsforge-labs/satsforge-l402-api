@@ -1,4 +1,4 @@
-# SatFetch Threat Model (v1.2.0)
+# SatFetch Threat Model (v1.2.1)
 
 This document names the assets, trust boundaries and controls that protect SatFetch.
 It covers every paid endpoint, the discovery routes, the public HTML pages, the
@@ -34,13 +34,21 @@ encrypted PDFs, HTML nesting and ZIP/Gzip expansion limits.
 ### SSRF, DNS rebinding and self-recursion
 All outbound URLs go through `SafeResolver` and `PinnedNetworkBackend` with public-address
 checks. IPv4-mapped IPv6, octal and decimal IPv4, NAT64, `file:`, `data:`, `blob:`, redirect
-chains and proxy tunnels are rejected. Watchdog and marketplace targets also reject the
-service's own `PUBLIC_BASE_URL`, loopback, private and Tailscale ranges.
+chains and proxy tunnels are rejected. `parse_and_validate_url` rejects the service's own
+`PUBLIC_BASE_URL` host (case-insensitive, any port or path, plus optional `EXTRA_SELF_HOSTS`)
+with an SSRF self-target error before any payment, so prevalidation and every URL tool
+(`clean-markdown`, `watch`, `batch-markdown`, `pipeline`, render and browser guards) refuse
+self-calls. Watchdog and marketplace targets reject the same host, loopback, private and
+Tailscale ranges; the marketplace route keeps its explicit `self_target` rejection.
 
 ### Concurrency and double-spend
 Ledger, escrow, vault, prepaid and payout mutations use `BEGIN IMMEDIATE` transactions.
 Optimistic counters plus unique constraints make replay, overdraw and over-limit races fail
 atomically. Tests run concurrent escrow verify, vault put, payout and prepaid workers.
+`/v1/try/{tool}` cache misses hold a per-key singleflight lock with waiter-counted cleanup,
+so concurrent callers share one upstream or Chromium execution. Remote MCP internal calls
+keep the original ASGI peer and trusted proxy headers, so internal rate limits and logs use
+the real visitor IP rather than loopback.
 
 ### Cryptography and payment replay
 Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
@@ -48,6 +56,11 @@ BOLT-11 parsing rejects testnet and regtest prefixes, expired hashes and wrong a
 macaroons are HMAC-verified with key id, expiry and amount checks. x402 receipts are verified
 on-chain for chain id 8453, the USDC contract, recipient and minimum amount, and each
 transaction hash is claimed once in SQLite. Mock payments are not accepted in live mode.
+x402 overpayments convert the full paid micro-USDC amount to `received_sats` and book that
+amount in `x402_payments`, the ledger, payment rows and cash reporting for single calls and
+top-ups; bonus and leftover prepaid credit stay explicit. Single-call leftover credit is
+marked as already realized on the prepaid macaroon, so later spending adds no second
+realized revenue and no deferred balance, keeping revenue equal to cash received.
 
 ### Browser XSS, CSP and storage
 Every HTML page uses escaped server output and an exact SHA-256 CSP hash list with

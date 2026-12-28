@@ -42,7 +42,7 @@ sample at `GET /v1/try/pdf-to-markdown`.
 | 4.0–8.0 | SSRF-safe fetch | Terminal card: `POST /v1/pdf-to-markdown` with `{"url":"https://example.com/report.pdf"}`. An amber safety rail checks the URL; a download meter fills with caps `5 MB` and `30 pages`. Price pill: `10 sats`. | `POST /v1/pdf-to-markdown` · `10 sats` · `≤ 5 MB · ≤ 30 pages` | Keystroke; scanner beep; VO: "Give SatFetch a public PDF link. Ten sats, no upload." |
 | 8.0–12.0 | Bounded parsing | The PDF enters an isolated parser pod (cyan ring). A page counter ticks `1… 30` and stops cleanly. Headings, paragraphs and lists lift off the page as separate layers. | `Isolated parser` · `Caps enforced` · `No JavaScript` | Lock click; calm ticking; VO: "The parser checks the type and size, then extracts headings and text." |
 | 12.0–16.0 | Clean Markdown + hash | Layers snap into Markdown lines. A JSON strip appears: `content_sha256: 3f9c…`, `fetched_at_utc`. Emerald `200 OK` sweep. | `Clean Markdown` · `content_sha256` · `HTTP 200` | Paper-fold swish; chime; VO: "Clean Markdown and a SHA-256 proof of the exact source." |
-| 16.0–20.0 | Fair billing + CTA | End card: `10 sats` badge, `Failed conversions cost 0 sats`, Public Beta v1.2.0 pill, buttons `Open /app` and `Try free sample`. | `PDF to Markdown · 10 sats` · `Only HTTP 200 settles` | Resolve chord; VO: "PDF to Markdown. Ten sats, only when it works." |
+| 16.0–20.0 | Fair billing + CTA | End card: `10 sats` badge, `Failed conversions cost 0 sats`, Public Beta v1.2.1 pill, buttons `Open /app` and `Try free sample`. | `PDF to Markdown · 10 sats` · `Only HTTP 200 settles` | Resolve chord; VO: "PDF to Markdown. Ten sats, only when it works." |
 
 ---
 

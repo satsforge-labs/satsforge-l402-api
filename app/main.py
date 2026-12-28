@@ -314,7 +314,14 @@ from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
 from .search_service import WebSearchService
 from .state_store import StateStore, StateStoreError
-from .security import SafeFetcher, SafeResolver, parse_and_validate_url
+from .security import (
+    SafeFetcher,
+    SafeResolver,
+    SelfTargetGuardMiddleware,
+    parse_and_validate_url,
+    register_self_hosts,
+    self_host_scope,
+)
 from .topup_status import (
     TopupStatusRateLimitedError,
     TopupStatusService,
@@ -352,6 +359,33 @@ def _request_log_path(request: Request) -> str:
     return str(request.scope.get("a2a_original_path") or request.url.path)
 
 
+class _KeyedAsyncLocks:
+    """Per-key singleflight locks with waiter-counted cleanup."""
+
+    def __init__(self) -> None:
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._waiters: dict[tuple[str, str], int] = {}
+
+    @asynccontextmanager
+    async def hold(self, key: tuple[str, str]) -> Any:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        self._waiters[key] = self._waiters.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._waiters.get(key, 1) - 1
+            if remaining <= 0:
+                self._waiters.pop(key, None)
+                if self._locks.get(key) is lock:
+                    self._locks.pop(key, None)
+            else:
+                self._waiters[key] = remaining
+
+
 async def _close_component(component: Any) -> None:
     """Close one app component, awaiting its closer only when it is awaitable."""
     closer = getattr(component, "close", None)
@@ -385,6 +419,7 @@ def create_app(
         secret=settings.resolved_integrity_secret,
         enforce=settings.integrity_enforce or not settings.demo_mode,
     )
+    register_self_hosts(settings.public_base_url, settings.extra_self_hosts)
     notifier = alert_notifier or AlertNotifier(settings.alert_webhook_url)
     store = StateStore(
         settings.state_db_path,
@@ -729,7 +764,8 @@ def create_app(
                     await asyncio.to_thread(store.expire_watches)
                     due = await asyncio.to_thread(store.due_watches, limit=20)
                     for watch in due:
-                        result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
+                        with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
+                            result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
                         updated = await asyncio.to_thread(
                             store.record_watch_check,
                             watch_id=str(watch["watch_id"]),
@@ -1638,7 +1674,9 @@ def create_app(
         target_url = await validate_marketplace_target(
             payload.target_url, request.app.state.marketplace_resolver
         )
-        if same_marketplace_host(target_url, str(settings.public_base_url)):
+        if same_marketplace_host(
+            target_url, str(settings.public_base_url), settings.extra_self_hosts
+        ):
             raise MarketplaceRejectedError(
                 "Marketplace target_url cannot point to the SatFetch API host.",
                 details={"rejection_reason": "self_target"},
@@ -1803,7 +1841,9 @@ def create_app(
             raise MarketplaceUpstreamError(
                 "The marketplace provider target is not publicly reachable."
             ) from exc
-        if same_marketplace_host(target_url, str(settings.public_base_url)):
+        if same_marketplace_host(
+            target_url, str(settings.public_base_url), settings.extra_self_hosts
+        ):
             raise MarketplaceUpstreamError(
                 "The marketplace provider target is not publicly reachable."
             )
@@ -2772,7 +2812,7 @@ def create_app(
         raise HTTPException(status_code=500, detail="Top-up requests are handled by the payment layer.")
 
     # ------------------------------------------------------------------
-    # SatFetch v1.2.0 routes: pipelines, watchdogs, batch, proof reports,
+    # SatFetch routes: pipelines, watchdogs, batch, proof reports,
     # instant tools, URL safety, bounty, developer assets and remote MCP
     # ------------------------------------------------------------------
 
@@ -3191,6 +3231,8 @@ def create_app(
             }
         raise AppError("Unsupported tool for instant sample.")
 
+    _try_locks = _KeyedAsyncLocks()
+
     @app.get(
         TRY_PREFIX + "{tool}",
         tags=["discovery"],
@@ -3218,20 +3260,28 @@ def create_app(
             )
         path, sample_input = entry
         spec = ENDPOINTS_BY_PATH.get(path)
-        cached_payload: dict[str, Any] | None = None
-        try:
-            cached_payload = await asyncio.to_thread(store.get_try_cache, tool)
-        except StateStoreError:
-            cached_payload = None
-        cached = isinstance(cached_payload, dict) and isinstance(cached_payload.get("result"), dict)
-        if cached:
-            result = dict(cached_payload["result"])
-        else:
-            result = await _execute_try_tool(tool, request)
+
+        async def read_cache() -> dict[str, Any] | None:
             try:
-                await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
+                payload = await asyncio.to_thread(store.get_try_cache, tool)
             except StateStoreError:
-                pass
+                return None
+            if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
+                return dict(payload["result"])
+            return None
+
+        result = await read_cache()
+        cached = result is not None
+        if result is None:
+            async with _try_locks.hold((tool, "sample")):
+                result = await read_cache()
+                cached = result is not None
+                if result is None:
+                    result = await _execute_try_tool(tool, request)
+                    try:
+                        await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
+                    except StateStoreError:
+                        pass
         payload = dict(result)
         payload.update(
             {
@@ -3369,6 +3419,9 @@ def create_app(
             "reward": "Verified Pioneer Hall of Fame + 100/100 Pioneer badge in /v1/agent-reputation",
             "claim_endpoint": f"{settings.public_base_url}{BOUNTY_CLAIM_PATH}",
             "claim_method": "POST",
+            "receipt_id_semantics": "one-time bearer proof of payment; the first valid claim wins and reuse returns HTTP 409 receipt_already_used",
+            "duplicate_receipt_status": 409,
+            "duplicate_receipt_error": "receipt_already_used",
         }
         stats["pioneers"] = hall
         stats["hall_of_fame"] = hall
@@ -3384,7 +3437,12 @@ def create_app(
         BOUNTY_CLAIM_PATH,
         tags=["discovery"],
         summary="Claim the Level 1 EUR 15 bounty as a verified pioneer",
-        description="Claim the Level 1 bounty with a Nostr signature and receipt from L402 Lightning micropayments for autonomous agent tools.",
+        description=(
+            "Claim the Level 1 bounty with a Nostr signature and receipt from L402 Lightning "
+            "micropayments for autonomous agent tools. The receipt_id is a one-time bearer proof "
+            "of payment: the first valid claim wins and a receipt_id already claimed returns "
+            "HTTP 409 receipt_already_used."
+        ),
     )
     async def bounty_claim_endpoint(payload: BountyClaimRequest, request: Request, response: Response) -> Any:
         response.headers["Cache-Control"] = "no-store"
@@ -3516,6 +3574,18 @@ def create_app(
     }
     _MCP_TOOL_MAP["check_balance"] = (PREPAID_BALANCE_PATH, "POST")
     _MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+    _MCP_RELAY_HEADERS = (
+        "X-L402-Receipt",
+        "X-L402-Prepaid-Token",
+        "X-L402-Prepaid-Expires-At",
+        "X-L402-Balance-Remaining",
+        "X-L402-Price-Sats",
+        "X-L402-Topup-Url",
+        "X-Content-Trust",
+        "X-Marketplace-Provider",
+        "WWW-Authenticate",
+        "Retry-After",
+    )
 
     def _mcp_error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
         error: dict[str, Any] = {"code": int(code), "message": message}
@@ -3602,9 +3672,25 @@ def create_app(
             value = request.headers.get(name)
             if value:
                 forward_headers[name] = value
+        proxy_headers = (
+            "x-forwarded-for",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "forwarded",
+            str(settings.trusted_proxy_header or "").strip().lower(),
+        )
+        for header_name in proxy_headers:
+            if not header_name:
+                continue
+            values = [part.strip() for part in request.headers.getlist(header_name) if part.strip()]
+            if values:
+                forward_headers[header_name] = ", ".join(values)
+        raw_client = request.scope.get("client")
+        client_addr = tuple(raw_client) if raw_client else ("127.0.0.1", 0)
         try:
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=request.app),
+                transport=httpx.ASGITransport(app=request.app, client=client_addr),
                 base_url=settings.public_base_url,
                 timeout=60.0,
             ) as client:
@@ -3616,19 +3702,23 @@ def create_app(
             inner_json = inner.json()
         except ValueError:
             inner_json = None
-        if inner.status_code >= 400:
-            relay_headers: dict[str, str] = {"Cache-Control": "no-store"}
-            for header_name in ("WWW-Authenticate", "X-L402-Price-Sats", "X-L402-Topup-Url", "Retry-After", "X-L402-Balance-Remaining"):
+
+        def relay_headers() -> dict[str, str]:
+            headers_out: dict[str, str] = {"Cache-Control": "no-store"}
+            for header_name in _MCP_RELAY_HEADERS:
                 header_value = inner.headers.get(header_name)
                 if header_value:
-                    relay_headers[header_name] = header_value
+                    headers_out[header_name] = header_value
+            return headers_out
+
+        if inner.status_code >= 400:
             message = "Payment required" if inner.status_code == 402 else "Tool call failed"
             code = -32002 if inner.status_code == 402 else -32000
             data = inner_json if inner_json is not None else {"message": inner.text[:500]}
             return JSONResponse(
                 status_code=inner.status_code,
                 content=_mcp_error(request_id, code, message, data),
-                headers=relay_headers,
+                headers=relay_headers(),
             )
         text_body = inner.text
         result_payload: dict[str, Any] = {
@@ -3639,7 +3729,7 @@ def create_app(
             result_payload["structuredContent"] = inner_json
         return JSONResponse(
             content={"jsonrpc": "2.0", "id": request_id, "result": result_payload},
-            headers={"Cache-Control": "no-store"},
+            headers=relay_headers(),
         )
 
     # ------------------------------------------------------------------
@@ -3872,8 +3962,8 @@ def create_app(
     app.openapi = custom_openapi  # type: ignore[method-assign]
 
     # Starlette runs the last added middleware first:
-    # RequestLog -> SecurityHeaders -> HostValidation -> RateLimit -> BodySizeLimit -> L402
-    # -> ExceptionMiddleware -> router.
+    # RequestLog -> SecurityHeaders -> SelfTargetGuard -> HostValidation -> RateLimit
+    # -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
     app.add_middleware(
         L402Middleware,
         service=l402_service,
@@ -3900,6 +3990,11 @@ def create_app(
         HostValidationMiddleware,
         public_base_url=settings.public_base_url,
         allow_test_hosts=settings.demo_mode or bool(os.environ.get("PYTEST_CURRENT_TEST")),
+    )
+    app.add_middleware(
+        SelfTargetGuardMiddleware,
+        public_base_url=settings.public_base_url,
+        extra_hosts=settings.extra_self_hosts,
     )
     app.add_middleware(
         SecurityHeadersMiddleware,

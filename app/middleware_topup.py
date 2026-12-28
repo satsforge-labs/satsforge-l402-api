@@ -553,6 +553,7 @@ class TopupMixin:
             "status": "active",
             "rail": "x402_base_usdc",
             "amount_sats": amount_sats,
+            "received_sats": paid_sats_equivalent,
             "paid_sats_equivalent": paid_sats_equivalent,
             "bonus_sats": bonus,
             "overpayment_sats": overpayment_sats,
@@ -572,7 +573,7 @@ class TopupMixin:
             endpoint=TOPUP_PATH,
             target_text=f"amount_sats={amount_sats};rail=x402",
             response_body=encode_json_response(payload),
-            sats_charged=amount_sats,
+            sats_charged=paid_sats_equivalent,
         )
         btc_eur_rate = await self._converter.get_rate()
         try:
@@ -583,6 +584,7 @@ class TopupMixin:
                 paid_micro_usdc=paid_micro,
                 amount_sats=amount_sats,
                 credited_sats=credited,
+                received_sats=paid_sats_equivalent,
                 payment_id=payment_id,
                 payment_hash=payment_hash,
                 expires_at=expires_at,
@@ -615,8 +617,8 @@ class TopupMixin:
             "Cache-Control": "no-store",
         }
         logger.info(
-            "x402 top-up credited: amount_sats=%d credited_sats=%d tx=%s",
-            amount_sats, credited, tx_hash[:18],
+            "x402 top-up credited: amount_sats=%d received_sats=%d credited_sats=%d tx=%s",
+            amount_sats, paid_sats_equivalent, credited, tx_hash[:18],
         )
         await _send_json(scope, receive, send, 200, payload, headers=headers_out)
 

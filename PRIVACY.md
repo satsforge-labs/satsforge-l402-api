@@ -1,6 +1,6 @@
 # Privacy Statement
 
-This statement matches the fields and retention times used by the SatFetch L402 Web Tools API (version 1.2.0). The live machine-readable version is served at `/privacy`. Raw client IP addresses are not stored permanently.
+This statement matches the fields and retention times used by the SatFetch L402 Web Tools API (version 1.2.1). The live machine-readable version is served at `/privacy`. Raw client IP addresses are not stored permanently.
 
 ## No accounts or cookies
 

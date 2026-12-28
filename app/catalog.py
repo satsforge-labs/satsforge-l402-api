@@ -28,7 +28,7 @@ BRAND_TAGLINE = (
     "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
 )
 PUBLIC_BETA_BADGE = (
-    "Public Beta (v1.2.0) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
+    "Public Beta (v1.2.1) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
     "satsforge-labs@proton.me"
 )
 CONTACT_EMAIL = "satsforge-labs@proton.me"
@@ -36,7 +36,7 @@ CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
-MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 RENDERER_RENDER_PATH = "/internal/render"
 RENDERER_SCREENSHOT_PATH = "/internal/screenshot"

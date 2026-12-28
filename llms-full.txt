@@ -1,8 +1,8 @@
-# SatFetch L402 Web Tools API - full guide for agents (v1.2.0)
+# SatFetch L402 Web Tools API - full guide for agents (v1.2.1)
 
 > Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402.
 
-Public Beta (v1.2.0) — Feedback, bug reports & security disclosures welcome via GitHub or satsforge-labs@proton.me
+Public Beta (v1.2.1) — Feedback, bug reports & security disclosures welcome via GitHub or satsforge-labs@proton.me
 
 Base URL: https://satsforge.tail55ceab.ts.net (read from PUBLIC_BASE_URL; moving to satfetch.dev is one .env line).
 
@@ -77,7 +77,7 @@ POST /v1/batch-markdown with `{"urls":["https://example.com","https://example.or
 
 POST /v1/report/share creates GET /report/{report_id}: read-only, escaped HTML, strict CSP, Verified by SatFetch L402 badge with score, content_sha256 and fetched_at_utc.
 
-GET /public-stats is an alias for public funnel data with the Level 1 (EUR 15.00) bounty and Verified Pioneer Hall of Fame. Once realized revenue passes EUR 15.00, submit POST /v1/bounty/claim with a strict npub1... key, a receipt_id and a Nostr Schnorr signature. Verified pioneers get 100/100 Verified Pioneer in /v1/agent-reputation.
+GET /public-stats is an alias for public funnel data with the Level 1 (EUR 15.00) bounty and Verified Pioneer Hall of Fame. Once realized revenue passes EUR 15.00, submit POST /v1/bounty/claim with a strict npub1... key, a receipt_id and a Nostr Schnorr signature. The receipt_id is a one-time bearer proof of payment: the first valid claim wins and a receipt_id already claimed returns HTTP 409 receipt_already_used. Verified pioneers get 100/100 Verified Pioneer in /v1/agent-reputation.
 
 ## MCP and developer setup
 
@@ -116,6 +116,6 @@ Quickstarts (<= 30 lines each): examples/quickstart/python_self_funding.py, ts_m
 
 ## Level 1 bounty
 
-The Level 1 (EUR 15.00) Self-Sustenance Bounty rewards the developer or agent who crosses EUR 15.00 realized revenue with a place in the Verified Pioneer Hall of Fame and a 100/100 Pioneer badge in /v1/agent-reputation.
+The Level 1 (EUR 15.00) Self-Sustenance Bounty rewards the developer or agent who crosses EUR 15.00 realized revenue with a place in the Verified Pioneer Hall of Fame and a 100/100 Pioneer badge in /v1/agent-reputation. The receipt_id is a one-time bearer proof of payment: the first valid claim wins and reuse returns HTTP 409 receipt_already_used.
 
 Contact: satsforge-labs@proton.me. Source: https://github.com/satsforge-labs/satsforge-l402-api.

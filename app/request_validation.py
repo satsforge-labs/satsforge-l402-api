@@ -27,7 +27,7 @@ from .catalog import (
 from .dns_ssl_service import validate_domain
 from .errors import InvalidURLError, PayloadTooLargeError
 from .marketplace import MARKETPLACE_MAX_REQUEST_BYTES
-from .security import validate_target
+from .security import ensure_not_self_host, parse_and_validate_url, validate_target
 from .models import (
     AgentReputationRequest,
     BatchMarkdownRequest,
@@ -44,7 +44,6 @@ from .models import (
     VaultPutRequest,
     WebSearchRequest,
 )
-from .security import parse_and_validate_url
 
 
 class _EmptyObjectRequest(BaseModel):
@@ -189,7 +188,9 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         return
     if spec.input_field == "marketplace_register":
         parsed_register = MarketplaceRegisterRequest.model_validate_json(body)
-        target = validate_target(parsed_register.target_url)
+        # The marketplace route applies its own self-target rejection with
+        # rejection_reason=self_target after public-IP resolution.
+        target = validate_target(parsed_register.target_url, block_self_host=False)
         if target.scheme != "https":
             raise InvalidURLError("Marketplace target_url must use https://.")
         return
@@ -205,7 +206,8 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         parsed_pipeline = PipelineRequest.model_validate_json(body)
         if parsed_pipeline.mode == "domain_deep_dive":
             if parsed_pipeline.domain:
-                validate_domain(parsed_pipeline.domain)
+                _, ascii_domain = validate_domain(parsed_pipeline.domain)
+                ensure_not_self_host(ascii_domain)
             else:
                 parse_and_validate_url(parsed_pipeline.url or "")
         return

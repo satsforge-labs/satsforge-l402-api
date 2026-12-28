@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 BRAND_NAME: str = "SatFetch"
 BRAND_TAGLINE: str = (
     "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
@@ -116,6 +116,8 @@ class Settings(BaseSettings):
     app_name: str = BRAND_NAME
     api_version: str = Field(default_factory=lambda: APP_VERSION)
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
+    # Optional comma-separated extra public hosts that outbound URL tools must block.
+    extra_self_hosts: str = ""
 
     # Opt-in dual-rail x402 (USDC on Base mainnet -> prepaid L402 macaroon bridge).
     x402_receiving_address: str = ""
@@ -287,6 +289,11 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_lnbits_url(cls, value: str) -> str:
         return value.strip().rstrip("/")
+
+    @field_validator("extra_self_hosts")
+    @classmethod
+    def _strip_extra_self_hosts(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("x402_receiving_address")
     @classmethod

@@ -49,7 +49,7 @@ from .x402 import (
     x402_enabled,
 )
 
-# New v1.2.0 workflow endpoints never use the free tier: paid from call #1.
+# Workflow endpoints never use the free tier: paid from call #1.
 _ALWAYS_PAID_PATHS = frozenset(
     {PIPELINE_PATH, WATCH_PATH, BATCH_MARKDOWN_PATH, REPORT_SHARE_PATH}
 )
@@ -300,6 +300,7 @@ class PaidMixin:
                         paid_micro_usdc=paid_micro,
                         amount_sats=waived_credit,
                         credited_sats=waived_credit,
+                        received_sats=waived_credit,
                         payment_id=str(minted_waiver["payment_id"]),
                         payment_hash=str(minted_waiver["payment_hash"]),
                         expires_at=int(minted_waiver["expires_at"]),
@@ -323,11 +324,12 @@ class PaidMixin:
             except StateStoreError as exc:
                 logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
                 return None
+            received_sats = max(int(spec.price_sats), int(paid_sats_equivalent))
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
-                sats_charged=int(spec.price_sats),
+                sats_charged=received_sats,
             )
             leftover = None
             prepaid_token = ""
@@ -350,6 +352,7 @@ class PaidMixin:
                     paid_micro_usdc=paid_micro,
                     endpoint=spec.path,
                     amount_sats=int(spec.price_sats),
+                    received_sats=received_sats,
                     btc_eur_rate=btc_eur_rate,
                     receipt=receipt_store_fields(receipt_payload),
                     leftover=leftover,
@@ -379,8 +382,8 @@ class PaidMixin:
                     f"level-1-{self._service.settings.revenue_goal_eur:.2f}-eur"
                 )
             logger.info(
-                "x402 payment accepted: endpoint=%s amount_sats=%d paid_micro_usdc=%d tx=%s",
-                spec.path, int(spec.price_sats), paid_micro, tx_hash[:18],
+                "x402 payment accepted: endpoint=%s amount_sats=%d received_sats=%d paid_micro_usdc=%d tx=%s",
+                spec.path, int(spec.price_sats), received_sats, paid_micro, tx_hash[:18],
             )
             return response_headers
 
@@ -469,7 +472,7 @@ class PaidMixin:
             )
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
-        # Marketplace registrations/calls and v1.2.0 workflow endpoints are always paid.
+        # Marketplace registrations/calls and workflow endpoints are always paid.
         if (
             spec.path == MARKETPLACE_REGISTER_PATH
             or spec.path.startswith(MARKETPLACE_CALL_PREFIX + "/")

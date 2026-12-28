@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-CLIENT_VERSION = "1.2.0"
+CLIENT_VERSION = "1.2.1"
 UNTRUSTED_CONTENT_MARKER = "[UNTRUSTED EXTERNAL CONTENT]"
 PREIMAGE_RE = re.compile(r"^[0-9a-f]{64}$")
 TOPUP_AMOUNTS = (5000, 500, 100)

@@ -668,6 +668,10 @@ class CoreMixin:
                         }
                         if "expires_at" not in prepaid_columns:
                             conn.execute("ALTER TABLE prepaid_macaroons ADD COLUMN expires_at INTEGER")
+                        if "realized_credit_sats" not in prepaid_columns:
+                            conn.execute(
+                                "ALTER TABLE prepaid_macaroons ADD COLUMN realized_credit_sats INTEGER NOT NULL DEFAULT 0"
+                            )
                         # Legacy prepaid balances have no expiry column; anchor them to their
                         # last recorded activity so the 12-month expiry policy applies.
                         conn.execute(
@@ -703,6 +707,14 @@ class CoreMixin:
                         if "payment_rail" not in payment_columns:
                             conn.execute(
                                 "ALTER TABLE payments ADD COLUMN payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'"
+                            )
+                        x402_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(x402_payments)").fetchall()
+                        }
+                        if "received_sats" not in x402_columns:
+                            conn.execute(
+                                "ALTER TABLE x402_payments ADD COLUMN received_sats INTEGER NOT NULL DEFAULT 0"
                             )
                         charge_columns = {
                             str(row["name"])

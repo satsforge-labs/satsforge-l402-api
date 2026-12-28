@@ -785,7 +785,7 @@ def _json_ld_script(data: dict) -> str:
 def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours: int) -> list[dict]:
     """Build the Schema.org WebAPI, SoftwareApplication and FAQPage blocks for GET /."""
     base = settings.public_base_url
-    api_version = getattr(settings, "api_version", "1.2.0")
+    api_version = getattr(settings, "api_version", "1.2.1")
     provider = {"@type": "Organization", "name": "SatFetch Labs", "url": REPOSITORY_URL, "email": CONTACT_EMAIL}
     contact_point = {
         "@type": "ContactPoint",

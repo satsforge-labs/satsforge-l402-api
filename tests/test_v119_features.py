@@ -1,4 +1,4 @@
-"""Regression and feature tests for v1.2.0: new tools, agent economy, 1-click app and red-team round fixes."""
+"""Regression and feature tests for v1.2.1: new tools, agent economy, 1-click app and red-team round fixes."""
 
 from __future__ import annotations
 
@@ -277,7 +277,7 @@ def test_healthz_and_about_expose_manifest_components_and_posture_without_secret
     digest = manifest_sha256()
     assert len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
     for document in (health_json, about_json):
-        assert document["version"] == "1.2.0"
+        assert document["version"] == "1.2.1"
         assert document["manifest_sha256"] == digest
         assert isinstance(document["components"], dict) and document["components"]
         assert isinstance(document["post_quantum_security_posture"], dict)
@@ -306,7 +306,7 @@ def test_x402_payment_required_headers_and_discovery_alias(tmp_path: Path) -> No
         assert x402.status_code == alias.status_code == l402.status_code == 200
         assert x402.json() == alias.json() == l402.json()
         document = x402.json()
-        assert document["version"] == "1.2.0"
+        assert document["version"] == "1.2.1"
         assert isinstance(document["endpoints"], list) and len(document["endpoints"]) == 16
         paths = {entry["path"] for entry in document["endpoints"]}
         assert {SITE_REPORT_PATH, SCREENSHOT_PDF_PATH, "/v1/pdf-to-markdown", WEBHOOK_BOX_PATH, FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH, VAULT_PUT_PATH} <= paths
@@ -919,7 +919,7 @@ def test_a2a_handshake_is_jsonrpc_and_never_422(tmp_path: Path) -> None:
         assert {"site_report", "screenshot_pdf", "pdf_to_markdown", "webhook_box", "fix_lookup", "agent_reputation", "vault_put", "vault_get", "escrow_create"} <= names
         assert any(tool["name"] == "site_report" and tool["price_sats"] == 50 for tool in tools)
         card = client.post("/a2a", json={"jsonrpc": "2.0", "id": 2, "method": "agent/getCard"}).json()["result"]
-        assert card["version"] == "1.2.0"
+        assert card["version"] == "1.2.1"
         mirror = client.get("/.well-known/agent-card.json")
         mirror_agent = client.get("/.well-known/agent.json")
         assert mirror.status_code == mirror_agent.status_code == 200
@@ -1021,7 +1021,7 @@ def test_mcp_network_default_mainnet_explicit_opt_in_and_invoice_guard(monkeypat
 
 def test_python_package_version_workflow_and_supply_chain_contracts() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.0"' in pyproject
+    assert 'version = "1.2.1"' in pyproject
     assert 'satsforge-mcp = "mcp_server:main"' in pyproject
     import tomllib
 
@@ -1060,7 +1060,7 @@ def test_wheel_build_contains_mcp_server_and_app_without_server_extra_deps(tmp_p
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    wheels = list(output.glob("satsforge_mcp-1.2.0-*.whl"))
+    wheels = list(output.glob("satsforge_mcp-1.2.1-*.whl"))
     assert len(wheels) == 1, list(output.iterdir())
     with zipfile.ZipFile(wheels[0]) as wheel:
         names = wheel.namelist()
@@ -1068,7 +1068,7 @@ def test_wheel_build_contains_mcp_server_and_app_without_server_extra_deps(tmp_p
         assert any(name.startswith("app/") and name.endswith(".py") for name in names)
         metadata_name = next(name for name in names if name.endswith(".dist-info/METADATA"))
         metadata = wheel.read(metadata_name).decode("utf-8")
-        assert "Version: 1.2.0" in metadata
+        assert "Version: 1.2.1" in metadata
         lower = metadata.lower()
         base_requirements = [
             line.lower()
@@ -1089,5 +1089,5 @@ def test_live_verifier_script_is_importable_and_has_cli_help() -> None:
     result = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     source = script.read_text(encoding="utf-8")
-    for needle in ("/healthz", "/openapi.json", "/.well-known", "/app", "/topup", "/.env", "1.2.0"):
+    for needle in ("/healthz", "/openapi.json", "/.well-known", "/app", "/topup", "/.env", "1.2.1"):
         assert needle in source, needle

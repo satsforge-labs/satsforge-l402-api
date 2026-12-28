@@ -3,7 +3,7 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "Site Audit, Screenshot/PDF, PDF to Markdown, render-extract, web-search, webhook box. L402.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "satsforge-mcp",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -53,7 +53,7 @@
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "mcpCommand": "uvx satsforge-mcp",
-      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp",
+      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp",
       "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
       "actionTriggers": {
         "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",

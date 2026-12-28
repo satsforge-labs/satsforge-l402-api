@@ -1,4 +1,4 @@
-"""SatFetch v1.2.0 workflow services: pipelines, batch markdown, URL safety and watch checks."""
+"""SatFetch workflow services: pipelines, batch markdown, URL safety and watch checks."""
 
 from __future__ import annotations
 

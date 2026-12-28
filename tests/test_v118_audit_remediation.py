@@ -1,4 +1,4 @@
-"""v1.2.0 external audit remediation regression tests."""
+"""v1.2.1 external audit remediation regression tests."""
 
 from __future__ import annotations
 
@@ -629,7 +629,7 @@ def test_all_uvx_git_commands_are_pinned_to_the_release(tmp_path: Path) -> None:
     expected = "uvx satsforge-mcp"
     assert MCP_UVX_COMMAND == expected
     assert MCP_UVX_GIT_COMMAND == (
-        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp"
+        "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp"
     )
     pattern = re.compile(
         r"uvx --from git\+https://github\.com/satsforge-labs/satsforge-l402-api[^\s`\"']*"
@@ -637,13 +637,13 @@ def test_all_uvx_git_commands_are_pinned_to_the_release(tmp_path: Path) -> None:
     for relative in ("README.md", "llms.txt", "server.json"):
         text = (ROOT / relative).read_text(encoding="utf-8")
         matches = pattern.findall(text)
-        assert all(match.endswith("@v1.2.0") for match in matches), (relative, matches)
+        assert all(match.endswith("@v1.2.1") for match in matches), (relative, matches)
         assert expected in text, relative
 
     settings = make_settings(tmp_path)
     for document in (build_llms_txt(settings), build_llms_full_txt(settings)):
         matches = pattern.findall(document)
-        assert all(match.endswith("@v1.2.0") for match in matches)
+        assert all(match.endswith("@v1.2.1") for match in matches)
 
 
 # ---------------------------------------------------------------------------

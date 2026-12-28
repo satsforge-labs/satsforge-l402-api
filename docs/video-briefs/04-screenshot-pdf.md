@@ -43,7 +43,7 @@ sample at `GET /v1/try/screenshot-pdf`.
 | 4.0–8.0 | One call, 50 sats | Terminal card: `POST /v1/screenshot-pdf` with `{"url":"https://example.com","format":"png","full_page":true}`. Amber pill `50 sats`. A shield icon blocks private IPs; label `Public HTTPS only`. | `POST /v1/screenshot-pdf` · `50 sats` · `Public HTTPS only` | Typing; shield lock; VO: "One call to SatFetch. Fifty sats. Public pages only." |
 | 8.0–12.0 | Isolated Chromium | The viewfinder enters a glowing sandbox cube. A fresh browser context spins up; network requests are filtered through a single validating egress lane. Counters show `15s timeout` and `8000 px max`. | `Isolated Chromium` · `Fresh context` · `Caps: 4 MB · 8000 px · 15 s` | Servo whirr; filtered packet ticks; VO: "Chromium runs in an isolated sandbox with hard size and time limits." |
 | 12.0–16.0 | Capture + proof | Shutter pulses emerald. A full-page PNG rolls out into the pearl workspace, then switches to a PDF preview. A cyan hash ribbon prints `content_sha256` and `fetched_at_utc`. | `PNG or PDF` · `SHA-256 proof` · `X-Content-Trust: untrusted` | Shutter click; paper roll; chime; VO: "Get a PNG or PDF, with a SHA-256 proof of the exact bytes." |
-| 16.0–20.0 | Fair billing + CTA | End card: brand mark, `50 sats`, `Failed captures cost 0 sats`, Public Beta v1.2.0 pill, buttons `Open /app` / `View docs`. | `Screenshot / PDF · 50 sats` · `Only HTTP 200 settles` | Resolve chord; VO: "Screenshot or PDF. Fifty sats, only when it works." |
+| 16.0–20.0 | Fair billing + CTA | End card: brand mark, `50 sats`, `Failed captures cost 0 sats`, Public Beta v1.2.1 pill, buttons `Open /app` / `View docs`. | `Screenshot / PDF · 50 sats` · `Only HTTP 200 settles` | Resolve chord; VO: "Screenshot or PDF. Fifty sats, only when it works." |
 
 ---
 
@@ -117,4 +117,4 @@ viewfinder loop for the tool landing page.
 - **Crop checks:** Keep viewfinder and cap chips inside central 80% for 9:16
   and 1:1; ensure the PNG/PDF toggle chip is readable at mobile size.
 - **QA pass:** Captions synced, −16 LUFS mix, no repeated shutter clicks, no
-  third-party logos, and the end card shows the Public Beta (v1.2.0) pill.
+  third-party logos, and the end card shows the Public Beta (v1.2.1) pill.

@@ -1,4 +1,4 @@
-"""StateStore mixin for the v1.2.0 Community Marketplace."""
+"""StateStore mixin for the Community Marketplace."""
 
 from __future__ import annotations
 

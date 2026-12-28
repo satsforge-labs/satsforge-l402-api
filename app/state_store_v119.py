@@ -1,4 +1,4 @@
-"""StateStore mixin for v1.2.0: webhook boxes, fix registry, reputation, escrow and vault."""
+"""StateStore mixin: webhook boxes, fix registry, reputation, escrow and vault."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def _escrow_public(row: sqlite3.Row) -> dict[str, Any]:
 
 
 class V119Mixin:
-    """v1.2.0 tables and operations on the main state database."""
+    """Extended tables and operations on the main state database."""
 
     # ------------------------------------------------------------------
     # Fix registry

@@ -651,8 +651,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     from app.catalog import HERO_TOPUP_SATS
 
     root = Path(__file__).resolve().parent.parent
-    assert app.__version__ == "1.2.0"
-    assert Settings(_env_file=None, demo_mode=True).api_version == "1.2.0"
+    assert app.__version__ == "1.2.1"
+    assert Settings(_env_file=None, demo_mode=True).api_version == "1.2.1"
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     glama = json.loads((root / "glama.json").read_text(encoding="utf-8"))
     smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
@@ -660,10 +660,10 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert server["version"] == glama["version"] == "1.2.0"
-    assert 'version: "1.2.0"' in smithery
+    assert server["version"] == glama["version"] == "1.2.1"
+    assert 'version: "1.2.1"' in smithery
     for text in (readme, security, llms):
-        assert "1.2.0" in text
+        assert "1.2.1" in text
     assert "## [1.1.8] - 2026-12-25" in changelog
     assert "## [1.1.7] - 2026-12-24" in changelog
     assert "## [1.1.6] - 2026-12-23" in changelog
@@ -686,7 +686,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     openapi = app_instance.openapi()
-    assert openapi["info"]["version"] == "1.2.0"
+    assert openapi["info"]["version"] == "1.2.1"
     paths = openapi["paths"]
     for spec in ENDPOINTS:
         assert spec.path in paths
@@ -699,8 +699,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         card = client.get("/.well-known/mcp/server-card.json").json()
         discovery = client.get("/.well-known/l402.json").json()
         live_llms = client.get("/llms.txt").text
-    assert manifest["version"] == card["version"] == discovery["version"] == "1.2.0"
+    assert manifest["version"] == card["version"] == discovery["version"] == "1.2.1"
     assert [tool["name"] for tool in manifest["tools"]] == [spec.mcp_tool for spec in ENDPOINTS]
     assert [tool["price_sats"] for tool in manifest["tools"]] == [spec.price_sats for spec in ENDPOINTS]
-    assert "Version: 1.2.0" in live_llms
+    assert "Version: 1.2.1" in live_llms
     assert "X-L402-Topup-Hint" in live_llms and "DuckDuckGo" in live_llms

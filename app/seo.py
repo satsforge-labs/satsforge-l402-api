@@ -910,7 +910,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.0")
+    api_version = getattr(settings, "api_version", "1.2.1")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -964,7 +964,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.0")
+    api_version = getattr(settings, "api_version", "1.2.1")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {

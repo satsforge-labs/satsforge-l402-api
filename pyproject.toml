@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "satsforge-mcp"
-version = "1.2.0"
+version = "1.2.1"
 description = "MCP stdio server and L402 client for the SatFetch L402 Web Tools API."
 readme = "README.md"
 requires-python = ">=3.11"

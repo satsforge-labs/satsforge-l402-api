@@ -44,7 +44,7 @@ summary and `content_sha256` provenance. Then show the 1-call pipeline upsell
 | 4.0–8.0 | One call collapses the stack | A cyan URL chip `https://example.com` drops into `POST /v1/site-report`. The five windows collapse into one amber-bordered card. Price pill: `50 sats`. | `POST /v1/site-report` · `50 sats` · `One call` | Pings stop; clean whoosh; VO: "One call to SatFetch runs the whole audit." |
 | 8.0–12.0 | Five modules at work | The report card flips open into five rows, lighting in sequence: `DNS/TLS`, `Metadata`, `Clean Markdown`, `Security headers`, `Links`. Each row shows a status chip (✅ or ⚠) with original placeholder data. | `DNS/TLS · Metadata · Markdown · Headers · Links` | Five ascending ticks; VO: "DNS and TLS, metadata, clean Markdown, security headers and links." |
 | 12.0–16.0 | Score + proof | A circular gauge fills to `9/10` in emerald; summary text types in; `content_sha256` ribbon prints; a **Verified by SatFetch L402** badge locks in. | `Score 9/10` · `content_sha256` · `Verified by SatFetch L402` | Gauge sweep; seal stamp; chime; VO: "You get a score, a summary and a hash of the exact source." |
-| 16.0–20.0 | Pipeline + CTA | Split flash: `POST /v1/pipeline · domain_deep_dive · 75 sats` adds a full-page screenshot proof hash to the bundle. End card with Public Beta v1.2.0 pill and Cobalt CTA **Run a Site Report — 50 sats**. | `Deep dive pipeline · 75 sats` · `Scan your own website in 10 seconds` | Layered confirm chord; VO: "Or go deeper with a one-call pipeline. Fifty sats, only on success." |
+| 16.0–20.0 | Pipeline + CTA | Split flash: `POST /v1/pipeline · domain_deep_dive · 75 sats` adds a full-page screenshot proof hash to the bundle. End card with Public Beta v1.2.1 pill and Cobalt CTA **Run a Site Report — 50 sats**. | `Deep dive pipeline · 75 sats` · `Scan your own website in 10 seconds` | Layered confirm chord; VO: "Or go deeper with a one-call pipeline. Fifty sats, only on success." |
 
 ---
 
@@ -119,4 +119,4 @@ for the `/app` Site Audit tab header.
 - **Crop checks:** In 9:16 stack the five report rows as full-width pills; in
   1:1 keep the gauge centered and CTA within the safe square.
 - **QA pass:** Captions synced, mix at −16 LUFS, no flash above 3 Hz, sample
-  data obviously fictional, and end card shows Public Beta (v1.2.0).
+  data obviously fictional, and end card shows Public Beta (v1.2.1).

@@ -117,14 +117,21 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
         (rate_per_sat, rate_per_sat),
     ).fetchone()
     charge_row = conn.execute(
-        "SELECT COALESCE(SUM(amount_sats), 0) AS charge_sats, "
-        "COALESCE(SUM(COALESCE(eur_amount, amount_sats * ?)), 0.0) AS charge_eur "
-        "FROM prepaid_charges",
-        (rate_per_sat,),
+        "SELECT COALESCE(SUM(c.amount_sats), 0) AS charge_sats, "
+        "COALESCE(SUM(COALESCE(c.eur_amount, c.amount_sats * ?)), 0.0) AS charge_eur, "
+        "COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN MIN(c.amount_sats, m.realized_credit_sats) ELSE 0 END), 0) AS excluded_sats, "
+        "COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN COALESCE(c.eur_amount, c.amount_sats * ?) ELSE 0.0 END), 0.0) AS excluded_eur "
+        "FROM prepaid_charges c LEFT JOIN prepaid_macaroons m ON m.payment_id = c.payment_id",
+        (rate_per_sat, rate_per_sat),
     ).fetchone()
     active_row = conn.execute(
-        "SELECT COALESCE(SUM(balance_sats), 0) AS outstanding FROM prepaid_macaroons "
-        "WHERE balance_sats > 0 AND (expires_at IS NULL OR expires_at >= ?)",
+        "SELECT COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN "
+        "MAX(0, m.balance_sats - MAX(0, m.realized_credit_sats - COALESCE(c.charged, 0))) "
+        "ELSE m.balance_sats END), 0) AS outstanding "
+        "FROM prepaid_macaroons m LEFT JOIN ("
+        "SELECT payment_id, SUM(amount_sats) AS charged FROM prepaid_charges GROUP BY payment_id"
+        ") c ON c.payment_id = m.payment_id "
+        "WHERE m.balance_sats > 0 AND (m.expires_at IS NULL OR m.expires_at >= ?)",
         (int(now),),
     ).fetchone()
     collected_sats = int(payment_row["collected_sats"])
@@ -133,6 +140,8 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
     single_eur = float(payment_row["single_eur"])
     charge_sats = int(charge_row["charge_sats"])
     charge_eur = float(charge_row["charge_eur"])
+    excluded_sats = int(charge_row["excluded_sats"])
+    excluded_eur = float(charge_row["excluded_eur"])
     deferred_sats = int(active_row["outstanding"])
     try:
         escrow_row = conn.execute(
@@ -151,9 +160,12 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
     except sqlite3.OperationalError:
         marketplace_maker_sats = 0
     # Marketplace calls are collected gross in payments/prepaid_charges; the maker share is a
-    # liability, so only the platform fee counts as realized revenue.
-    realized_sats = single_sats + charge_sats - marketplace_maker_sats
-    realized_eur = single_eur + charge_eur - sats_to_eur(marketplace_maker_sats, rate)
+    # liability, so only the platform fee counts as realized revenue. x402 single-call
+    # overpayment credit is realized at issue, so spending it later is not revenue again.
+    effective_charge_sats = max(0, charge_sats - excluded_sats)
+    effective_charge_eur = max(0.0, charge_eur - excluded_eur)
+    realized_sats = single_sats + effective_charge_sats - marketplace_maker_sats
+    realized_eur = single_eur + effective_charge_eur - sats_to_eur(marketplace_maker_sats, rate)
     return {
         "collected_cash_sats": collected_sats,
         "collected_cash_eur": round(collected_eur, 4),

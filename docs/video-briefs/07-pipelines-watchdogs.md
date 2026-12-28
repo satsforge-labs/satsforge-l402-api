@@ -11,7 +11,7 @@ proof reports (`POST /v1/pipeline`, `POST /v1/watch`, `POST /v1/batch-markdown`,
 
 ## 1. Objective
 
-Frame SatFetch v1.2.0 as agent infrastructure, not just a list of tools: one
+Frame SatFetch v1.2.1 as agent infrastructure, not just a list of tools: one
 paid call runs a whole workflow, scheduled watchdogs watch sites and certificates,
 batch Markdown processes five URLs at once, and public proof reports make results
 shareable and verifiable. Every frame reinforces Fair Billing: HTTP 200 settles,
@@ -46,7 +46,7 @@ or `research_brief` (110 sats). Start free with `GET /v1/try/site-report`.
 | 4.0–8.0 | Research brief | The `research_brief` card opens: `web-search` returns 3 sources; each source card turns into clean Markdown with a cyan `content_sha256` chip and `X-Content-Trust: untrusted` tag. A dossier outline builds. | `web-search → 3 sources` · `content_sha256 per source` | Typing; three soft page turns; VO: "Search, fetch and verify every source in one call." |
 | 8.0–12.0 | Watchdogs | Midnight split: a watchdog radar sweeps every 6 hours across a small site list. Rings pulse emerald for `200 OK`, amber for `content changed`, and red-amber for `TLS expires < 14 days`. Price chips: `50 sats / 7 days`, `150 sats / 30 days`; badge `max 250 active watches`. A notification bell lights (Nostr DM or validated webhook). | `POST /v1/watch · 50 / 7d · 150 / 30d` · `every 6h` · `TLS < 14d alert` | Heartbeat pulse; alert ping; VO: "Watchdogs check status, content changes and certificate expiry around the clock." |
 | 12.0–16.0 | Batch Markdown + proof report | Five URL cards fan into `POST /v1/batch-markdown · 40 sats`, expanding in parallel into Markdown panes with hashes (`0 sats if all URLs fail`). The panes fold into a pearl proof page: **Verified by SatFetch L402 — Score 9/10**, `content_sha256`, `fetched_at_utc`, and a Cobalt button **Scan your own website in 10 seconds (15 sats)**. | `POST /v1/batch-markdown · 40 sats` · `GET /report/{report_id}` · `7-day proof` | Parallel swishes; seal stamp; confident chime; VO: "Batch up to five URLs, then share a verified proof report anyone can read." |
-| 16.0–20.0 | End card + CTA | Brand mark on midnight; three chips: `Pipelines`, `Watchdogs`, `Proof reports`. Public Beta v1.2.0 pill. Buttons: `Open /app` · `Try free sample` · `Read the docs`. | `SatFetch v1.2.0` · `Only HTTP 200 settles` · `Pay-per-call · L402 + x402` | Resolve chord; VO: "SatFetch. One call, always watching, proof you can share." |
+| 16.0–20.0 | End card + CTA | Brand mark on midnight; three chips: `Pipelines`, `Watchdogs`, `Proof reports`. Public Beta v1.2.1 pill. Buttons: `Open /app` · `Try free sample` · `Read the docs`. | `SatFetch v1.2.1` · `Only HTTP 200 settles` · `Pay-per-call · L402 + x402` | Resolve chord; VO: "SatFetch. One call, always watching, proof you can share." |
 
 ---
 
@@ -130,4 +130,4 @@ ads using beats 0–4 and 12–20 only.
 - **Crop checks:** In 9:16, cap the batch fan to five vertical chips; in 1:1,
   cycle phases on the central ring and keep CTA within the safe square.
 - **QA pass:** Captions synced, −16 LUFS mix, no flash above 3 Hz, every price
-  matches the live catalog, and end card shows Public Beta (v1.2.0).
+  matches the live catalog, and end card shows Public Beta (v1.2.1).

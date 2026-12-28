@@ -55,7 +55,7 @@ def build_app_page(settings: "Settings") -> str:
         f'<li><a href="{base}/tools/{slug}">{esc(TOOL_PAGES[slug]["h1"])}</a></li>'
         for slug in TOOL_SLUGS
     )
-    version = esc(getattr(settings, "api_version", "1.2.0"))
+    version = esc(getattr(settings, "api_version", "1.2.1"))
     body = f"""
   {public_beta_banner(version)}
   <div class="saldo-wrap" aria-label="Local balance">

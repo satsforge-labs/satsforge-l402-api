@@ -1,4 +1,4 @@
-"""SatFetch v1.2.0 feature, policy and red-team regression suite."""
+"""SatFetch v1.2.1 feature, policy and red-team regression suite."""
 
 from __future__ import annotations
 
@@ -103,15 +103,15 @@ def _solve_pow(challenge: str, zeros: int = 4) -> str:
 
 
 def test_brand_version_public_beta_and_docs_are_synchronized() -> None:
-    assert APP_VERSION == "1.2.0"
+    assert APP_VERSION == "1.2.1"
     assert BRAND_NAME == "SatFetch"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert len(readme.splitlines()) < 200
-    assert "Public Beta (`v1.2.0`)" in readme
+    assert "Public Beta (`v1.2.1`)" in readme
     assert "/demo-terminal.svg" in readme and "mcpServers" in readme
     for name in ("THREAT_MODEL.md", "llms.txt", "llms-full.txt", "CHANGELOG.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert "SatFetch" in text and "1.2.0" in text, name
+        assert "SatFetch" in text and "1.2.1" in text, name
     docs = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert 'const API_BASE = "https://' in docs
     assert "<script src" not in docs and "onclick=" not in docs and "javascript:" not in docs
@@ -562,10 +562,17 @@ def test_redteam_ssrf_self_recursion_and_path_traversal(tmp_path: Path) -> None:
 
 
 def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
-    _, app, client = _client(tmp_path)
+    from pydantic import SecretStr
+    from app.integrity import generate_manifest, verify_integrity
+
+    integrity_secret = "deterministic-satfetch-test-integrity-secret-v1"
+    temporary_manifest = tmp_path / "test-integrity.manifest.json"
+    generate_manifest(ROOT, temporary_manifest, secret=integrity_secret)
+    assert verify_integrity(root=ROOT, manifest_path=temporary_manifest, secret=integrity_secret) is True
+    _, app, client = _client(tmp_path, integrity_secret=SecretStr(integrity_secret))
     with client:
         health = client.get("/healthz").json()
-        assert health["version"] == "1.2.0" and health["brand_name"] == "SatFetch"
+        assert health["version"] == "1.2.1" and health["brand_name"] == "SatFetch"
         assert health["integrity"]["ok"] is True
         status_page = client.get("/status", headers={"Accept": "text/html"})
         assert status_page.status_code == 200 and "Public Beta" in status_page.text

@@ -111,17 +111,105 @@ HTML_DECODE_TIMEOUT_SECONDS = 2.0
 _HTML_DECODE_EXECUTOR = make_executor(4, "l402-html-decode")
 
 
-def validate_target(url: str) -> UrlTarget:
+_DEFAULT_SELF_HOSTS = frozenset({"satsforge.tail55ceab.ts.net"})
+_ACTIVE_SELF_HOSTS: set[str] = set(_DEFAULT_SELF_HOSTS)
+_REQUEST_SELF_HOSTS: ContextVar[frozenset[str] | None] = ContextVar(
+    "satfetch_request_self_hosts", default=None
+)
+
+
+def _normalize_self_host(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    try:
+        host = urlsplit(text).hostname if "://" in text else urlsplit("//" + text).hostname
+    except ValueError:
+        return ""
+    host = (host or "").strip().rstrip(".").lower()
+    if host and ":" not in host:
+        try:
+            host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return ""
+    return host if re.fullmatch(r"[a-z0-9.:-]+", host) else ""
+
+
+def self_hosts_for(public_base_url: str, extra_hosts: str = "") -> frozenset[str]:
+    """Return the normalized public hosts that must never be fetched."""
+    hosts: set[str] = set(_DEFAULT_SELF_HOSTS)
+    for raw in (public_base_url, *str(extra_hosts or "").split(",")):
+        host = _normalize_self_host(raw)
+        if host:
+            hosts.add(host)
+    return frozenset(hosts)
+
+
+def register_self_hosts(public_base_url: str, extra_hosts: str = "") -> frozenset[str]:
+    """Register one app's public hosts for checks outside a request context."""
+    hosts = self_hosts_for(public_base_url, extra_hosts)
+    _ACTIVE_SELF_HOSTS.clear()
+    _ACTIVE_SELF_HOSTS.update(hosts)
+    return hosts
+
+
+def active_self_hosts() -> frozenset[str]:
+    """Return the request-scoped self hosts, or the registered process hosts."""
+    scoped = _REQUEST_SELF_HOSTS.get()
+    return scoped if scoped is not None else frozenset(_ACTIVE_SELF_HOSTS)
+
+
+def ensure_not_self_host(host: str) -> None:
+    """Raise when a target host is the service's own public host (SSRF self-target)."""
+    normalized = (host or "").strip().rstrip(".").lower()
+    if normalized and normalized in active_self_hosts():
+        raise SSRFBlockedError(
+            "Self-target requests to the service's own public host are blocked (SSRF policy)."
+        )
+
+
+@contextmanager
+def self_host_scope(public_base_url: str, extra_hosts: str = "") -> Iterator[None]:
+    """Bind the active app's public hosts for background work outside HTTP requests."""
+    token = _REQUEST_SELF_HOSTS.set(self_hosts_for(public_base_url, extra_hosts))
+    try:
+        yield
+    finally:
+        _REQUEST_SELF_HOSTS.reset(token)
+
+
+class SelfTargetGuardMiddleware:
+    """Bind the app's own public hosts to every HTTP request for URL validation."""
+
+    def __init__(self, app: Any, *, public_base_url: str, extra_hosts: str = "") -> None:
+        self.app = app
+        self._hosts = self_hosts_for(public_base_url, extra_hosts)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        token = _REQUEST_SELF_HOSTS.set(self._hosts)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _REQUEST_SELF_HOSTS.reset(token)
+
+
+def validate_target(url: str, *, block_self_host: bool = True) -> UrlTarget:
     """Canonical outbound URL policy shared by fetchers, search, browser guard and browser proxy.
 
     Validates URL syntax, scheme, standard port, credentials and hostname without doing DNS.
     """
-    return validate_url_target(url)
+    target = validate_url_target(url)
+    if block_self_host:
+        ensure_not_self_host(target.host)
+    return target
 
 
-def parse_and_validate_url(url: str) -> UrlTarget:
+def parse_and_validate_url(url: str, *, block_self_host: bool = True) -> UrlTarget:
     """Backward-compatible alias for validate_target()."""
-    return validate_target(url)
+    return validate_target(url, block_self_host=block_self_host)
 
 
 def upgrade_render_url(url: str) -> str:

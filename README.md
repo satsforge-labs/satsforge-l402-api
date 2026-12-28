@@ -1,18 +1,19 @@
 # SatFetch
-**Public Beta (`v1.2.0`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
+**Public Beta (`v1.2.1`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
 
 ![SatFetch 15-second L402 terminal demo](https://satsforge.tail55ceab.ts.net/demo-terminal.svg)
 
 Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402.
 
-[![SatFetch v1.2.0](https://img.shields.io/badge/version-1.2.0-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
+[![SatFetch v1.2.1](https://img.shields.io/badge/version-1.2.1-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
 
 SatFetch turns a request into a result with no account, API key, card or KYC. Call a paid
 endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it and retry with
 `Authorization: L402 <macaroon>:<preimage>`. Failed paid calls cost 0 sats (Fair Billing).
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
-is a one-line change. The terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`
-and updates with that setting.
+is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
+
+v1.2.1 fixes remote MCP client-IP and header relay, blocks own-host SSRF targets, adds `/v1/try` singleflight locks, and books full x402 overpayments.
 
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
@@ -63,7 +64,7 @@ Copy-paste starters live in [`examples/quickstart/`](examples/quickstart):
 | `POST /v1/extract-metadata` | 5 | Title, OpenGraph, JSON-LD, canonical URL, language and links |
 | `POST /v1/vault/put` | 5 | Client-side encrypted blob (64 KB, 50 notes, 30 day TTL) |
 
-New v1.2.0 products:
+Featured products:
 
 | Endpoint | Price (sats) | Returns |
 | --- | ---: | --- |
@@ -134,10 +135,10 @@ page under a strict CSP with a "Verified by SatFetch L402 — Score X/10" badge,
 ## Level 1 (€ 15,00) Bounty and Verified Pioneer Hall of Fame
 When realized revenue passes the EUR 15.00 infrastructure threshold, the agent or developer who
 crosses it can claim Verified Pioneer status. `POST /v1/bounty/claim` takes a Nostr Schnorr
-signature over the fixed claim message and a valid `receipt_id`; the `npub1...` recipient is
-strictly regex-validated and no free text is stored. Verified pioneers appear in the Hall of Fame
-on `/`, `/economics`, `GET /public-stats` and in `/v1/agent-reputation` with a 100/100 Pioneer
-badge.
+signature over the fixed claim message and a valid `receipt_id` (a one-time bearer proof of
+payment: first valid claim wins, reuse returns `409 receipt_already_used`). The `npub1...`
+recipient is strictly regex-validated, no free text is stored, and Verified pioneers appear in
+the Hall of Fame on `/`, `/economics`, `GET /public-stats` and `/v1/agent-reputation` (100/100).
 
 ## Docs, hub and media briefs
 - Static GitHub Pages docs hub: [`docs/index.html`](docs/index.html) (zero external CDNs or
@@ -183,7 +184,7 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 - Limits: `L402_MCP_MAX_SESSION_SATS`, `PAID_PER_DOMAIN_HOURLY_LIMIT`, `ALERT_WEBHOOK_URL`; retention 24 hours; `archive.sqlite3`.
 - Operations: `SQLite` WAL with `BEGIN IMMEDIATE`, Docker, `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXY_HOPS`, `sandbox` and `selectors`.
 - Internal: `internal_renderer`, `renderer-egress`, `integrity.manifest.json`, `[UNTRUSTED EXTERNAL CONTENT]`, the "`https://` API base URL" rule and `PYTHONPATH=. python -m app.revenue --drill`.
-- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.0 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
+- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
 - Limits and checks: no public `/metrics` endpoint; `SCMP_ACT_ERRNO`, `BOLT-11`, `page.content()`, `5,000 sats`, `/topup`, `/economics`, `/terms`, fence sandbox notes.
 - Bundle and security regression checks: 5,000 sats covers 1,000 metadata calls or 142 JS-renders; checks cover fair billing, SSRF, parser limits and prompt injection.
 
@@ -193,7 +194,6 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 | Access | No API key; works with Claude or Cursor | API key |
 
 ## Policies and contact
-Fair billing, refunds and privacy: `/legal`, `/privacy`, `/terms`, `/.well-known/security.txt`.
-Support and security disclosures: `satsforge-labs@proton.me` or <https://github.com/satsforge-labs/satsforge-l402-api/issues>.
+Fair billing, refunds and privacy: `/legal`, `/privacy`, `/terms`, `/.well-known/security.txt`. Support and security disclosures: `satsforge-labs@proton.me` or <https://github.com/satsforge-labs/satsforge-l402-api/issues>.
 
-Version 1.2.0 (from `APP_VERSION` in `app/config.py`).
+Version 1.2.1 (from `APP_VERSION` in `app/config.py`).

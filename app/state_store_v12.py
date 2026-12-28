@@ -1,4 +1,4 @@
-"""StateStore mixin for SatFetch v1.2.0 tables.
+"""StateStore mixin for SatFetch workflow, x402 and discovery tables.
 
 Covers scheduled watches, shareable proof reports, x402 on-chain settlements, the
 Level 1 bounty pioneer registry and cached ``/v1/try/{tool}`` demo responses.
@@ -27,7 +27,7 @@ def _hash_token(token: str) -> str:
 
 
 class V12Mixin:
-    """SatFetch v1.2.0 persistence: watches, reports, x402, bounty, try cache."""
+    """SatFetch persistence: watches, reports, x402, bounty, try cache."""
 
     # ------------------------------------------------------------------
     # x402 on-chain settlement (single payment or prepaid top-up)
@@ -56,6 +56,7 @@ class V12Mixin:
         payment_id: str,
         payment_hash: str,
         expires_at: int,
+        received_sats: int | None = None,
         provider: str = "x402_base_usdc",
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
@@ -63,6 +64,7 @@ class V12Mixin:
         """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
         tx = str(tx_hash or "").strip().lower()
         rate = self._resolve_rate(btc_eur_rate)
+        booked_sats = max(1, int(received_sats) if received_sats is not None else int(amount_sats))
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
@@ -71,8 +73,9 @@ class V12Mixin:
                     return {"settled": False, "replay": True}
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
-                    "credited_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, '/v1/topup', ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(credited_sats), now),
+                    "credited_sats, received_sats, endpoint, created_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, '/v1/topup', ?)",
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(credited_sats), booked_sats, now),
                 )
                 initial_sats = int(credited_sats)
                 conn.execute(
@@ -80,12 +83,12 @@ class V12Mixin:
                     "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                     (payment_id, payment_hash, int(amount_sats), initial_sats, provider, now, now, int(expires_at)),
                 )
-                amount_eur = sats_to_eur(int(amount_sats), rate)
+                amount_eur = sats_to_eur(booked_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
                     event_type="prepaid_topup",
                     endpoint="/v1/topup",
-                    sats=int(amount_sats),
+                    sats=booked_sats,
                     rate=rate,
                     payment_id=payment_id,
                     created_at=now,
@@ -96,7 +99,7 @@ class V12Mixin:
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
                     "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
                     "VALUES(?, ?, '/v1/topup', ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), provider, now, rate, amount_eur, prev_hash, row_hash, provider),
+                    (payment_id, payment_hash, booked_sats, provider, now, rate, amount_eur, prev_hash, row_hash, provider),
                 )
                 self._refresh_ledger_revision_in_tx(conn)
                 return {
@@ -105,6 +108,7 @@ class V12Mixin:
                     "payment_id": payment_id,
                     "balance_sats": initial_sats,
                     "amount_sats": int(amount_sats),
+                    "received_sats": booked_sats,
                     "bonus_sats": initial_sats - int(amount_sats),
                     "expires_at": int(expires_at),
                     "created_at": now,
@@ -125,6 +129,7 @@ class V12Mixin:
         paid_micro_usdc: int,
         endpoint: str,
         amount_sats: int,
+        received_sats: int | None = None,
         provider: str = "x402_base_usdc",
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
@@ -134,6 +139,7 @@ class V12Mixin:
         tx = str(tx_hash or "").strip().lower()
         rate = self._resolve_rate(btc_eur_rate)
         payment_id = "x402:" + tx[2:34]
+        booked_sats = max(1, int(received_sats) if received_sats is not None else int(amount_sats))
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
@@ -142,15 +148,15 @@ class V12Mixin:
                     return {"settled": False, "replay": True}
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
-                    "credited_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(amount_sats), endpoint, now),
+                    "credited_sats, received_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(amount_sats), booked_sats, endpoint, now),
                 )
-                amount_eur = sats_to_eur(int(amount_sats), rate)
+                amount_eur = sats_to_eur(booked_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
                     event_type="single",
                     endpoint=endpoint,
-                    sats=int(amount_sats),
+                    sats=booked_sats,
                     rate=rate,
                     payment_id=payment_id,
                     created_at=now,
@@ -161,18 +167,20 @@ class V12Mixin:
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
                     "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
                     "VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?, ?, ?, ?)",
-                    (payment_id, tx[2:], endpoint, int(amount_sats), provider, now, rate, amount_eur, prev_hash, row_hash, provider),
+                    (payment_id, tx[2:], endpoint, booked_sats, provider, now, rate, amount_eur, prev_hash, row_hash, provider),
                 )
                 if isinstance(leftover, dict):
+                    leftover_sats = int(leftover["balance_sats"])
                     conn.execute(
                         "INSERT OR IGNORE INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
-                        "balance_sats, provider, created_at, activated_at, expires_at) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        "balance_sats, realized_credit_sats, provider, created_at, activated_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             str(leftover["payment_id"]),
                             str(leftover["payment_hash"]),
                             int(leftover["amount_sats"]),
-                            int(leftover["balance_sats"]),
+                            leftover_sats,
+                            leftover_sats,
                             provider,
                             now,
                             now,
@@ -185,6 +193,7 @@ class V12Mixin:
                     "settled": True,
                     "replay": False,
                     "payment_id": payment_id,
+                    "received_sats": booked_sats,
                     "total_sats": total,
                     "total_eur": total_eur,
                     "milestone_reached_now": milestone_now,

@@ -227,6 +227,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payer TEXT NOT NULL DEFAULT '',
         paid_micro_usdc INTEGER NOT NULL CHECK (paid_micro_usdc >= 0),
         credited_sats INTEGER NOT NULL CHECK (credited_sats > 0),
+        received_sats INTEGER NOT NULL DEFAULT 0 CHECK (received_sats >= 0),
         endpoint TEXT NOT NULL,
         created_at REAL NOT NULL
     )
@@ -307,6 +308,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payment_hash TEXT NOT NULL,
         amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
         balance_sats INTEGER NOT NULL CHECK (balance_sats >= 0),
+        realized_credit_sats INTEGER NOT NULL DEFAULT 0 CHECK (realized_credit_sats >= 0),
         provider TEXT NOT NULL,
         created_at REAL NOT NULL,
         activated_at REAL NOT NULL,

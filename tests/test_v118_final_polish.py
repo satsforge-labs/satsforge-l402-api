@@ -1,4 +1,4 @@
-"""v1.2.0 release polish: host checks, search POST, cooldowns, keys and discovery."""
+"""v1.2.1 release polish: host checks, search POST, cooldowns, keys and discovery."""
 
 from __future__ import annotations
 
@@ -505,7 +505,7 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
     for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155", "surface-dark", "surface-light"):
         assert token in body, token
-    assert "Public Beta" in body and "1.2.0" in body
+    assert "Public Beta" in body and "1.2.1" in body
 
 
 def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:

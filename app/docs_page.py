@@ -18,7 +18,7 @@ _DOCS_CSS_EXTRA = """
 """
 
 
-def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.0") -> str:
+def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.1") -> str:
     """Return a complete static docs/index.html with hashed CSP-safe style and scripts."""
     base = base_url.rstrip("/")
     sample_endpoints = "".join(
