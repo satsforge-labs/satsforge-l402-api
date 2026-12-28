@@ -234,25 +234,56 @@ class PaidMixin:
         if getattr(self, "_fetcher", None) is None:
             await self._send_x402_rejected(scope, receive, send, spec, "x402_unavailable", "x402 verification is not available.", status_code=503)
             return
-        usd_rate = await self._usd_rate()
-        required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
         try:
-            already_seen = await asyncio.to_thread(self._store.x402_payment_seen, tx_hash)
+            reservation = await asyncio.to_thread(self._store.x402_reserve_tx, tx_hash)
         except StateStoreError:
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be read. Try again shortly.")
             return
-        if already_seen:
+        reservation_status = str(reservation.get("status") or "")
+        if reservation_status == "already_used":
             await self._send_x402_rejected(
                 scope, receive, send, spec, "x402_tx_already_used",
                 "This Base transaction hash was already credited and cannot be replayed.",
                 status_code=409,
             )
             return
+        if reservation_status == "in_flight":
+            await self._send_x402_rejected(
+                scope, receive, send, spec, "x402_tx_in_flight",
+                "This Base transaction hash is already being verified. Retry shortly.",
+                status_code=409,
+            )
+            return
+        if reservation_status != "reserved" or not reservation.get("reservation_id"):
+            await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be reserved. Try again shortly.")
+            return
+        reservation_id = str(reservation["reservation_id"])
+        reservation_active = True
+
+        async def release_tx_reservation() -> None:
+            nonlocal reservation_active
+            if not reservation_active:
+                return
+            reservation_active = False
+            try:
+                await asyncio.to_thread(
+                    self._store.x402_release_tx_reservation, tx_hash, reservation_id
+                )
+            except StateStoreError as exc:
+                logger.warning("Could not release x402 reservation for %s: %s", tx_hash[:18], exc)
+
+        try:
+            usd_rate = await self._usd_rate()
+        except Exception:
+            await release_tx_reservation()
+            raise
+        required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
         try:
             verification = await verify_usdc_transfer(
                 self._fetcher, settings, tx_hash, required_micro=required_micro
             )
         except AppError as exc:
+            await release_tx_reservation()
             await _send_json(
                 scope, receive, send,
                 int(getattr(exc, "status_code", 503)),
@@ -260,7 +291,17 @@ class PaidMixin:
                 headers={"Cache-Control": "no-store"},
             )
             return
+        except Exception as exc:
+            await release_tx_reservation()
+            logger.warning("Unexpected x402 verification failure: %s", type(exc).__name__)
+            await _send_json(
+                scope, receive, send, 503,
+                {"error": "x402_rpc_unavailable", "message": "The Base RPC endpoint could not verify the payment. Try again shortly."},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
         if not verification.get("ok"):
+            await release_tx_reservation()
             await self._send_x402_rejected(
                 scope, receive, send, spec,
                 str(verification.get("error") or "x402_payment_invalid"),
@@ -280,6 +321,7 @@ class PaidMixin:
             scope, receive, send, spec, body, token_id="x402:" + tx_hash[2:34]
         )
         if not quota_ok:
+            await release_tx_reservation()
             return
         assert quota_reservation_id is not None
         target_text = normalized_request_target(spec, body)
@@ -312,6 +354,7 @@ class PaidMixin:
                     settled_waiver = None
                 if not settled_waiver or not settled_waiver.get("settled"):
                     return None
+                reservation_active = False
                 return {
                     "X-L402-Paid-Sats": "0",
                     "X-L402-Charged-Sats": "0",
@@ -363,6 +406,7 @@ class PaidMixin:
             if not settled or not settled.get("settled"):
                 await self._rollback_paid_quota_safely(quota_reservation_id)
                 return None
+            reservation_active = False
             response_headers = {
                 "X-L402-Paid-Sats": str(spec.price_sats),
                 "X-L402-Charged-Sats": str(spec.price_sats),
@@ -395,6 +439,7 @@ class PaidMixin:
 
         async def release_reservations() -> None:
             await self._release_paid_quota_safely(quota_reservation_id)
+            await release_tx_reservation()
 
         send_wrapper = build_billing_send_wrapper(
             scope=scope,

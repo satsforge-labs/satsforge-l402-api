@@ -53,15 +53,17 @@ def _report_document(title: str, description: str, body: str) -> str:
 def build_report_page(report: dict[str, Any]) -> str:
     report_id = _esc(report.get("report_id", ""))
     kind_raw = str(report.get("kind", "site")).replace("_", " ").title()
-    kind = _esc(kind_raw)
-    target = _esc(report.get("target", ""))
+    target_raw = str(report.get("target", ""))
+    target = _esc(target_raw)
+    title_raw = str(report.get("title") or f"{kind_raw} proof report")
+    title = _esc(title_raw)
     score_raw = report.get("score", 0)
     try:
         score_int = max(0, min(100, int(score_raw)))
     except (TypeError, ValueError):
         score_int = 0
     score_ten = f"{score_int / 10.0:.1f}"
-    summary = _esc(report.get("summary") or f"Verified {kind} report for {target}.")
+    summary = _esc(str(report.get("summary") or f"Verified {kind_raw} report for {target_raw}."))
     content_sha256 = _esc(report.get("content_sha256", ""))
     fetched_at = _esc(report.get("fetched_at_utc", ""))
     expires_at = _esc(report.get("expires_at", ""))
@@ -113,7 +115,7 @@ def build_report_page(report: dict[str, Any]) -> str:
     body = f"""
   <header class="surface-dark hero" id="report-hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>Verified by {_esc(BRAND_NAME)} L402 &mdash; Score {score_ten}/10</span>
-    <h1>{kind} proof report</h1>
+    <h1>{title}</h1>
     <p class="lead">{target}</p>
     <div class="hero-stat-grid">
       <div class="hero-stat"><strong>{score_ten}/10</strong><span>Verified score</span></div>
@@ -151,7 +153,7 @@ def build_report_page(report: dict[str, Any]) -> str:
   </footer>
 """
     return _report_document(
-        f"SatFetch Proof Report {report.get('report_id', '')} — {score_ten}/10",
+        f"SatFetch Proof Report {report.get('report_id', '')} — {title_raw} — {score_ten}/10",
         f"Verified by {BRAND_NAME} L402 — Score {score_ten}/10. Shareable read-only proof report.",
         body,
     )

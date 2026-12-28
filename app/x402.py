@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import math
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from .bounded_json import BoundedJSONError, loads_bounded
 from .config import Settings
-from .errors import AppError, FetchError
+from .errors import AppError
+from .input_policy import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, is_blocked_ip
 
 
 class X402RpcUnavailable(AppError):
@@ -200,6 +203,53 @@ def _topic_address(topic: Any) -> str:
     return "0x" + text[-40:]
 
 
+def _validated_rpc_url(settings: Settings, fetcher: Any) -> str:
+    """Validate the Base RPC URL and reject loopback/private targets unless testing."""
+    raw = str(getattr(settings, "x402_base_rpc_url", "") or "").strip()
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+        )
+    try:
+        parts = urlsplit(raw)
+        parts.port
+    except ValueError as exc:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+        ) from exc
+    from .security import SafeFetcher
+
+    allow_test_target = bool(getattr(settings, "x402_allow_private_rpc", False)) or not isinstance(
+        fetcher, SafeFetcher
+    )
+    scheme = parts.scheme.lower()
+    if scheme not in (("http", "https") if allow_test_target else ("https",)):
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+        )
+    if parts.username is not None or parts.password is not None:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL must not contain credentials.",
+            details={"error": "x402_rpc_invalid"},
+        )
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+        )
+    blocked_host = host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES)
+    if not blocked_host:
+        try:
+            blocked_host = is_blocked_ip(ipaddress.ip_address(host))
+        except ValueError:
+            blocked_host = False
+    if blocked_host and not allow_test_target:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint URL must be a public host.", details={"error": "x402_rpc_invalid"}
+        )
+    return raw.rstrip("/")
+
+
 async def verify_usdc_transfer(
     fetcher: Any,
     settings: Settings,
@@ -214,6 +264,7 @@ async def verify_usdc_transfer(
     receiving = str(settings.x402_receiving_address).strip().lower()
     if not receiving:
         raise AppError("x402 is not enabled on this server.", details={"error": "x402_disabled"})
+    rpc_url = _validated_rpc_url(settings, fetcher)
     rpc_payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -223,7 +274,7 @@ async def verify_usdc_transfer(
     try:
         response = await fetcher.request_json(
             "POST",
-            str(settings.x402_base_rpc_url).rstrip("/"),
+            rpc_url,
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
@@ -231,14 +282,35 @@ async def verify_usdc_transfer(
             },
             payload=rpc_payload,
         )
-    except (FetchError, AppError) as exc:
+    except X402RpcUnavailable:
+        raise
+    except Exception as exc:
         raise X402RpcUnavailable(
             "The Base RPC endpoint could not verify the payment. Try again shortly.",
             details={"error": "x402_rpc_unavailable"},
         ) from exc
     try:
-        body = loads_bounded(response.body, max_bytes=262_144, max_depth=16)
-    except (BoundedJSONError, ValueError) as exc:
+        status_code = int(getattr(response, "status_code", getattr(response, "status", 200)))
+    except (TypeError, ValueError, AttributeError):
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint returned an invalid response.",
+            details={"error": "x402_rpc_invalid"},
+        ) from None
+    if status_code != 200:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint could not verify the payment. Try again shortly.",
+            details={"error": "x402_rpc_unavailable"},
+        )
+    try:
+        raw_body = response.body
+    except AttributeError as exc:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint returned an invalid response.",
+            details={"error": "x402_rpc_invalid"},
+        ) from exc
+    try:
+        body = loads_bounded(raw_body, max_bytes=262_144, max_depth=16)
+    except (BoundedJSONError, ValueError, TypeError, AttributeError) as exc:
         raise X402RpcUnavailable(
             "The Base RPC endpoint returned an invalid response.",
             details={"error": "x402_rpc_invalid"},
@@ -254,6 +326,21 @@ async def verify_usdc_transfer(
     if not isinstance(receipt, dict):
         raise X402RpcUnavailable(
             "The Base RPC endpoint returned an invalid receipt.",
+            details={"error": "x402_rpc_invalid"},
+        )
+    receipt_tx_seen = False
+    for field in ("transactionHash", "transaction_hash"):
+        if field in receipt:
+            receipt_tx_seen = True
+            receipt_tx = receipt[field]
+            if not isinstance(receipt_tx, str) or receipt_tx.lower() != tx:
+                raise X402RpcUnavailable(
+                    "The Base RPC receipt does not match the requested transaction.",
+                    details={"error": "x402_rpc_invalid"},
+                )
+    if not receipt_tx_seen:
+        raise X402RpcUnavailable(
+            "The Base RPC receipt does not include the transaction hash.",
             details={"error": "x402_rpc_invalid"},
         )
     status = str(receipt.get("status") or "").lower()

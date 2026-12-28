@@ -716,6 +716,20 @@ class CoreMixin:
                             conn.execute(
                                 "ALTER TABLE x402_payments ADD COLUMN received_sats INTEGER NOT NULL DEFAULT 0"
                             )
+                        watch_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(watches)").fetchall()
+                        }
+                        for column_name, column_definition in (
+                            ("webhook_last_sent_at", "REAL"),
+                            ("webhook_delivery_count", "INTEGER NOT NULL DEFAULT 0"),
+                            ("webhook_claim_id", "TEXT NOT NULL DEFAULT ''"),
+                            ("webhook_claim_expires_at", "REAL NOT NULL DEFAULT 0"),
+                        ):
+                            if column_name not in watch_columns:
+                                conn.execute(
+                                    f"ALTER TABLE watches ADD COLUMN {column_name} {column_definition}"
+                                )
                         charge_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(prepaid_charges)").fetchall()

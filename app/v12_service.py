@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from .catalog import (
     BATCH_MARKDOWN_MAX_URLS,
@@ -30,6 +34,23 @@ _SUSPICIOUS_KEYWORDS = (
     "login", "signin", "verify", "account", "wallet", "seed", "password", "passwd",
     "recover", "unlock", "kyc", "free-gift", "airdrop",
 )
+GLOBAL_SUBFETCH_LIMIT = 8
+_GLOBAL_SUBFETCH_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+logger = logging.getLogger("satfetch.v12")
+
+
+@asynccontextmanager
+async def _global_subfetch_slot():
+    """Bound shared sub-fetches, audits, searches and renders across all pipelines."""
+    loop = asyncio.get_running_loop()
+    semaphore = _GLOBAL_SUBFETCH_SEMAPHORES.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(GLOBAL_SUBFETCH_LIMIT)
+        _GLOBAL_SUBFETCH_SEMAPHORES[loop] = semaphore
+    async with semaphore:
+        yield
 
 
 def _normalize_domain_from_url(url: str) -> str:
@@ -51,11 +72,21 @@ async def run_domain_deep_dive(
     else:
         host = str(domain or "").strip().lower()
         target_url = f"https://{host}/"
-    audit_task = auditor.audit(host)
-    report_task = build_site_report(fetcher, auditor, target_url)
+    async def _audit() -> dict[str, Any]:
+        async with _global_subfetch_slot():
+            return await auditor.audit(host)
+
+    audit_task = _audit()
+
+    async def _report() -> dict[str, Any]:
+        async with _global_subfetch_slot():
+            return await build_site_report(fetcher, auditor, target_url)
+
+    report_task = _report()
 
     async def _proof() -> dict[str, Any]:
-        shot = await renderer.screenshot(target_url, "pdf", True)
+        async with _global_subfetch_slot():
+            shot = await renderer.screenshot(target_url, "pdf", True)
         content = bytes(getattr(shot, "content", b"") or b"")
         digest = sha256_bytes(content)
         return {
@@ -97,9 +128,10 @@ async def run_research_brief(
     max_concurrency: int = 4,
 ) -> dict[str, Any]:
     """Search the top 3 results and return clean Markdown with source hashes."""
-    hits, backend = await search_service.search_with_backend(
-        query, 3, allow_paid_providers=True
-    )
+    async with _global_subfetch_slot():
+        hits, backend = await search_service.search_with_backend(
+            query, 3, allow_paid_providers=True
+        )
     if not hits:
         raise FetchError("The web search returned no results for this query.")
     semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
@@ -114,8 +146,9 @@ async def run_research_brief(
         }
         try:
             async with semaphore:
-                page = await fetcher.fetch(item["url"], require_html=True)
-                extracted = await run_clean_markdown(page.text, page.url)
+                async with _global_subfetch_slot():
+                    page = await fetcher.fetch(item["url"], require_html=True)
+                    extracted = await run_clean_markdown(page.text, page.url)
             markdown = str(extracted.get("markdown") or "")
             findings = extracted.get("prompt_injection_findings")
             item.update(
@@ -203,8 +236,9 @@ async def run_batch_markdown(
         entry: dict[str, Any] = {"index": index, "requested_url": target, "content_trust": "untrusted"}
         try:
             async with semaphore:
-                page = await fetcher.fetch(target, require_html=True)
-                extracted = await run_clean_markdown(page.text, page.url)
+                async with _global_subfetch_slot():
+                    page = await fetcher.fetch(target, require_html=True)
+                    extracted = await run_clean_markdown(page.text, page.url)
             markdown = str(extracted.get("markdown") or "")
             findings = extracted.get("prompt_injection_findings")
             entry.update(
@@ -389,7 +423,8 @@ async def perform_watch_check(
     tls_days_remaining: int | None = None
     error = ""
     try:
-        page = await fetcher.fetch(url, require_html=False)
+        target = parse_and_validate_url(url)
+        page = await fetcher.fetch(target.normalized, require_html=False)
         http_status = int(getattr(page, "status_code", 200) or 200)
         content_sha256 = sha256_text(str(getattr(page, "text", "") or ""))
     except AppError as exc:
@@ -439,3 +474,73 @@ async def perform_watch_check(
         "reasons": reasons,
         "error": error,
     }
+
+
+async def deliver_watch_webhook(
+    watch: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    fetcher: Any,
+    store: Any,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """POST one watch change through the SSRF-safe fetcher with anti-flood limits."""
+    watch_id = str(watch.get("watch_id") or "")
+    hook_url = str(watch.get("webhook_url") or "").strip()
+    if not watch_id or not hook_url:
+        return {"delivered": False, "reason": "missing_webhook"}
+    try:
+        hook_target = parse_and_validate_url(hook_url)
+        if hook_target.scheme != "https":
+            return {"delivered": False, "reason": "invalid_url"}
+    except AppError as exc:
+        return {"delivered": False, "reason": exc.error_code}
+    checked_at = float(now if now is not None else (result.get("checked_at") or time.time()))
+    try:
+        claim = await asyncio.to_thread(store.claim_watch_webhook, watch_id, now=checked_at)
+    except Exception as exc:
+        logger.warning("Watch webhook claim failed for %s: %s", watch_id, type(exc).__name__)
+        return {"delivered": False, "reason": "state_unavailable"}
+    if not claim.get("allowed"):
+        return {"delivered": False, "reason": str(claim.get("reason") or "blocked")}
+    claim_id = str(claim.get("claim_id") or "")
+    payload = {
+        "event": "satfetch_watch_changed",
+        "watch_id": watch.get("watch_id"),
+        "url": watch.get("url"),
+        "reasons": result.get("reasons") or [],
+        "http_status": result.get("http_status"),
+        "content_sha256": result.get("content_sha256"),
+        "tls_days_remaining": result.get("tls_days_remaining"),
+        "checked_at": result.get("checked_at"),
+    }
+    delivered = False
+    try:
+        response = await fetcher.request_json(
+            "POST",
+            hook_target.normalized,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            payload=payload,
+        )
+        status = int(getattr(response, "status", getattr(response, "status_code", 0)) or 0)
+        if 200 <= status < 300:
+            delivered = bool(
+                await asyncio.to_thread(
+                    store.complete_watch_webhook, watch_id, claim_id, sent_at=checked_at
+                )
+            )
+        else:
+            logger.warning(
+                "Watch webhook delivery rejected with HTTP %d for %s", status, watch_id
+            )
+    except Exception as exc:
+        logger.warning("Watch webhook delivery failed for %s: %s", watch_id, type(exc).__name__)
+    finally:
+        if not delivered:
+            try:
+                await asyncio.to_thread(store.release_watch_webhook_claim, watch_id, claim_id)
+            except Exception as exc:
+                logger.warning(
+                    "Watch webhook claim release failed for %s: %s", watch_id, type(exc).__name__
+                )
+    return {"delivered": delivered, "reason": "ok" if delivered else "delivery_failed"}

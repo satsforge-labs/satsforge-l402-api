@@ -10,11 +10,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
 import time
 from typing import Any
 
-from .catalog import REPORT_MAX_STORED, REPORT_TTL_SECONDS, WATCH_MAX_ACTIVE
+from .catalog import (
+    REPORT_MAX_STORED,
+    REPORT_TTL_SECONDS,
+    WATCH_MAX_ACTIVE,
+    WATCH_WEBHOOK_COOLDOWN_SECONDS,
+    WATCH_WEBHOOK_MAX_DELIVERIES,
+    topup_credited_sats,
+)
 from .errors import StateStoreError
 from .eur import sats_to_eur
 
@@ -45,6 +53,61 @@ class V12Mixin:
 
         return self._run("read the x402 payment state", op)
 
+    def x402_reserve_tx(self, tx_hash: str, *, ttl_seconds: int = 180) -> dict[str, Any]:
+        """Reserve a Base tx_hash atomically before any RPC call or paid work."""
+        tx = str(tx_hash or "").strip().lower()
+        ttl = max(30, min(600, int(ttl_seconds)))
+        reservation_id = secrets.token_hex(12)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM x402_tx_reservations WHERE expires_at <= ?", (now,))
+                if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    return {"status": "already_used", "reserved": False}
+                existing = conn.execute(
+                    "SELECT expires_at FROM x402_tx_reservations WHERE tx_hash = ?", (tx,)
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "status": "in_flight",
+                        "reserved": False,
+                        "expires_at": float(existing["expires_at"]),
+                    }
+                expires_at = now + ttl
+                conn.execute(
+                    "INSERT INTO x402_tx_reservations(tx_hash, reservation_id, reserved_at, expires_at) "
+                    "VALUES(?, ?, ?, ?)",
+                    (tx, reservation_id, now, expires_at),
+                )
+                return {
+                    "status": "reserved",
+                    "reserved": True,
+                    "reservation_id": reservation_id,
+                    "expires_at": expires_at,
+                }
+
+        return self._run("reserve the x402 transaction", op)
+
+    def x402_release_tx_reservation(self, tx_hash: str, reservation_id: str | None = None) -> bool:
+        """Release an unsettled reservation, optionally owner-checked."""
+        tx = str(tx_hash or "").strip().lower()
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                if reservation_id is None:
+                    cursor = conn.execute(
+                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,)
+                    )
+                else:
+                    cursor = conn.execute(
+                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND reservation_id = ?",
+                        (tx, str(reservation_id)),
+                    )
+                return int(cursor.rowcount or 0) > 0
+
+        return self._run("release the x402 transaction reservation", op)
+
     def x402_credit_topup(
         self,
         *,
@@ -64,19 +127,28 @@ class V12Mixin:
         """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
         tx = str(tx_hash or "").strip().lower()
         rate = self._resolve_rate(btc_eur_rate)
-        booked_sats = max(1, int(received_sats) if received_sats is not None else int(amount_sats))
+        charged_sats = int(amount_sats)
+        booked_sats = int(received_sats) if received_sats is not None else charged_sats
+        if booked_sats < charged_sats or charged_sats <= 0:
+            raise StateStoreError("x402 received_sats is below the charged amount.")
+        credited_sats = int(credited_sats)
+        leftover_sats = credited_sats - topup_credited_sats(charged_sats)
+        if leftover_sats > max(0, booked_sats - charged_sats):
+            raise StateStoreError("x402 leftover_sats exceeds the received overpayment.")
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             with self._write_transaction(conn):
                 if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
                     return {"settled": False, "replay": True}
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
                     "credited_sats, received_sats, endpoint, created_at) "
                     "VALUES(?, ?, ?, ?, ?, ?, '/v1/topup', ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(credited_sats), booked_sats, now),
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), credited_sats, booked_sats, now),
                 )
+                conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
                 initial_sats = int(credited_sats)
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
@@ -139,18 +211,35 @@ class V12Mixin:
         tx = str(tx_hash or "").strip().lower()
         rate = self._resolve_rate(btc_eur_rate)
         payment_id = "x402:" + tx[2:34]
-        booked_sats = max(1, int(received_sats) if received_sats is not None else int(amount_sats))
+        charged_sats = int(amount_sats)
+        booked_sats = int(received_sats) if received_sats is not None else charged_sats
+        if booked_sats < charged_sats or charged_sats <= 0:
+            raise StateStoreError("x402 received_sats is below the charged amount.")
+        max_leftover = max(0, booked_sats - charged_sats)
+        leftover_sats = 0
+        if leftover is not None:
+            if not isinstance(leftover, dict):
+                raise StateStoreError("x402 leftover_sats is invalid.")
+            try:
+                leftover_amount = int(leftover["amount_sats"])
+                leftover_sats = int(leftover["balance_sats"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise StateStoreError("x402 leftover_sats is invalid.") from exc
+            if leftover_amount < 0 or leftover_amount != leftover_sats or leftover_sats > max_leftover:
+                raise StateStoreError("x402 leftover_sats exceeds the received overpayment.")
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             with self._write_transaction(conn):
                 if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
                     return {"settled": False, "replay": True}
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
                     "credited_sats, received_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), int(amount_sats), booked_sats, endpoint, now),
+                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), charged_sats, booked_sats, endpoint, now),
                 )
+                conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
                 amount_eur = sats_to_eur(booked_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
@@ -169,8 +258,7 @@ class V12Mixin:
                     "VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?, ?, ?, ?)",
                     (payment_id, tx[2:], endpoint, booked_sats, provider, now, rate, amount_eur, prev_hash, row_hash, provider),
                 )
-                if isinstance(leftover, dict):
-                    leftover_sats = int(leftover["balance_sats"])
+                if leftover_sats > 0:
                     conn.execute(
                         "INSERT OR IGNORE INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
                         "balance_sats, realized_credit_sats, provider, created_at, activated_at, expires_at) "
@@ -215,17 +303,21 @@ class V12Mixin:
         def op(conn: sqlite3.Connection) -> int:
             row = conn.execute(
                 "SELECT COUNT(*) AS n FROM watches WHERE status = 'active' AND expires_at > ?",
-                (time.time(),),
+                (self._now(),),
             ).fetchone()
             return int(row["n"])
 
         return self._run("count active watches", op)
 
     def create_watch(self, watch: dict[str, Any]) -> dict[str, Any]:
-        """Insert a watch after enforcing the global 250 active-watch cap atomically."""
+        """Expire old watches and enforce the 250 active-watch cap in one transaction."""
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
-            now = time.time()
+            now = self._now()
             with self._write_transaction(conn):
+                conn.execute(
+                    "UPDATE watches SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+                    (now,),
+                )
                 active = conn.execute(
                     "SELECT COUNT(*) AS n FROM watches WHERE status = 'active' AND expires_at > ?",
                     (now,),
@@ -260,7 +352,7 @@ class V12Mixin:
     def get_watch(self, watch_id: str, read_token: str, *, now: float | None = None) -> dict[str, Any] | None:
         """Return a watch and its latest checks when the read token matches."""
         token_hash = _hash_token(read_token)
-        current = time.time() if now is None else now
+        current = self._now() if now is None else now
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
@@ -279,6 +371,8 @@ class V12Mixin:
             ).fetchall()
             data = dict(row)
             data.pop("read_token_hash", None)
+            data.pop("webhook_claim_id", None)
+            data.pop("webhook_claim_expires_at", None)
             data["active"] = data["status"] == "active" and float(data["expires_at"]) > current
             data["recent_checks"] = [dict(item) for item in checks]
             return data
@@ -286,7 +380,7 @@ class V12Mixin:
         return self._run("read the watch", op)
 
     def due_watches(self, *, now: float | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        current = time.time() if now is None else now
+        current = self._now() if now is None else now
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
@@ -299,7 +393,7 @@ class V12Mixin:
         return self._run("read due watches", op)
 
     def expire_watches(self, *, now: float | None = None) -> int:
-        current = time.time() if now is None else now
+        current = self._now() if now is None else now
 
         def op(conn: sqlite3.Connection) -> int:
             with self._write_transaction(conn):
@@ -310,6 +404,76 @@ class V12Mixin:
                 return int(cursor.rowcount or 0)
 
         return self._run("expire watches", op)
+
+    def claim_watch_webhook(self, watch_id: str, *, now: float | None = None) -> dict[str, Any]:
+        """Atomically claim one webhook delivery under cooldown and lifetime limits."""
+        current = self._now() if now is None else float(now)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT status, expires_at, webhook_last_sent_at, webhook_delivery_count, "
+                    "webhook_claim_expires_at FROM watches WHERE watch_id = ?",
+                    (str(watch_id),),
+                ).fetchone()
+                if row is None or row["status"] != "active" or float(row["expires_at"]) <= current:
+                    return {"allowed": False, "reason": "inactive"}
+                if int(row["webhook_delivery_count"] or 0) >= WATCH_WEBHOOK_MAX_DELIVERIES:
+                    return {"allowed": False, "reason": "delivery_limit_reached"}
+                last_sent = row["webhook_last_sent_at"]
+                if last_sent is not None and current - float(last_sent) < WATCH_WEBHOOK_COOLDOWN_SECONDS:
+                    return {
+                        "allowed": False,
+                        "reason": "cooldown",
+                        "retry_after_seconds": round(WATCH_WEBHOOK_COOLDOWN_SECONDS - (current - float(last_sent)), 3),
+                    }
+                if float(row["webhook_claim_expires_at"] or 0) > current:
+                    return {"allowed": False, "reason": "in_flight"}
+                claim_id = secrets.token_hex(12)
+                conn.execute(
+                    "UPDATE watches SET webhook_claim_id = ?, webhook_claim_expires_at = ? WHERE watch_id = ?",
+                    (claim_id, current + 120.0, str(watch_id)),
+                )
+                return {"allowed": True, "claim_id": claim_id, "expires_at": current + 120.0}
+
+        return self._run("claim the watch webhook", op)
+
+    def complete_watch_webhook(
+        self, watch_id: str, claim_id: str, *, sent_at: float | None = None
+    ) -> bool:
+        """Record a successful webhook delivery and clear its claim."""
+        current = self._now() if sent_at is None else float(sent_at)
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT webhook_claim_id, webhook_delivery_count FROM watches WHERE watch_id = ?",
+                    (str(watch_id),),
+                ).fetchone()
+                if row is None or str(row["webhook_claim_id"] or "") != str(claim_id):
+                    return False
+                conn.execute(
+                    "UPDATE watches SET webhook_delivery_count = ?, webhook_last_sent_at = ?, "
+                    "webhook_claim_id = '', webhook_claim_expires_at = 0 WHERE watch_id = ?",
+                    (int(row["webhook_delivery_count"] or 0) + 1, current, str(watch_id)),
+                )
+                return True
+
+        return self._run("complete the watch webhook delivery", op)
+
+    def release_watch_webhook_claim(self, watch_id: str, claim_id: str) -> bool:
+        """Release an unsuccessful webhook claim without consuming the cooldown."""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                cursor = conn.execute(
+                    "UPDATE watches SET webhook_claim_id = '', webhook_claim_expires_at = 0 "
+                    "WHERE watch_id = ? AND webhook_claim_id = ?",
+                    (str(watch_id), str(claim_id)),
+                )
+                return int(cursor.rowcount or 0) > 0
+
+        return self._run("release the watch webhook claim", op)
 
     def record_watch_check(
         self,

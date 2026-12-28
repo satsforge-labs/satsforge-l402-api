@@ -490,36 +490,72 @@ class TopupMixin:
                 headers={"Cache-Control": "no-store"},
             )
             return
-        usd_rate = await self._usd_rate()
-        required_micro = usdc_micro_for_sats(amount_sats, usd_rate)
         try:
-            seen = await asyncio.to_thread(self._store.x402_payment_seen, tx_hash)
+            reservation = await asyncio.to_thread(self._store.x402_reserve_tx, tx_hash)
         except StateStoreError:
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be read. Try again shortly.")
             return
-        if seen:
+        reservation_status = str(reservation.get("status") or "")
+        if reservation_status in ("already_used", "in_flight"):
+            error = "x402_tx_already_used" if reservation_status == "already_used" else "x402_tx_in_flight"
+            message = (
+                "This Base transaction hash was already credited and cannot be replayed."
+                if reservation_status == "already_used"
+                else "This Base transaction hash is already being verified. Retry shortly."
+            )
             await _send_json(
                 scope, receive, send, 409,
-                {
-                    "error": "x402_tx_already_used",
-                    "message": "This Base transaction hash was already credited and cannot be replayed.",
-                    "payment_rail": "x402_base_usdc",
-                },
+                {"error": error, "message": message, "payment_rail": "x402_base_usdc"},
                 headers={"Cache-Control": "no-store"},
             )
             return
+        if reservation_status != "reserved" or not reservation.get("reservation_id"):
+            await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be reserved. Try again shortly.")
+            return
+        reservation_id = str(reservation["reservation_id"])
+        reservation_active = True
+
+        async def release_reservation() -> None:
+            nonlocal reservation_active
+            if not reservation_active:
+                return
+            reservation_active = False
+            try:
+                await asyncio.to_thread(
+                    self._store.x402_release_tx_reservation, tx_hash, reservation_id
+                )
+            except StateStoreError as exc:
+                logger.warning("Could not release x402 reservation for %s: %s", tx_hash[:18], exc)
+
+        try:
+            usd_rate = await self._usd_rate()
+        except Exception:
+            await release_reservation()
+            raise
+        required_micro = usdc_micro_for_sats(amount_sats, usd_rate)
         try:
             verification = await verify_usdc_transfer(
                 self._fetcher, settings, tx_hash, required_micro=required_micro
             )
         except AppError as exc:
+            await release_reservation()
             await _send_json(
                 scope, receive, send, int(getattr(exc, "status_code", 503)),
                 {"error": getattr(exc, "error_code", "x402_error"), "message": exc.message, **exc.details},
                 headers={"Cache-Control": "no-store"},
             )
             return
+        except Exception as exc:
+            await release_reservation()
+            logger.warning("Unexpected x402 verification failure: %s", type(exc).__name__)
+            await _send_json(
+                scope, receive, send, 503,
+                {"error": "x402_rpc_unavailable", "message": "The Base RPC endpoint could not verify the payment. Try again shortly."},
+                headers={"Cache-Control": "no-store"},
+            )
+            return
         if not verification.get("ok"):
+            await release_reservation()
             accepts = build_x402_accepts(
                 settings, resource=TOPUP_PATH, price_sats=amount_sats,
                 btc_usd_rate=usd_rate, description="Prepaid top-up via USDC on Base",
@@ -541,6 +577,7 @@ class TopupMixin:
             return
         paid_micro = int(verification.get("paid_micro_usdc") or 0)
         paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
+        received_sats = max(int(amount_sats), int(paid_sats_equivalent))
         overpayment_sats = max(0, paid_sats_equivalent - amount_sats)
         bonus = topup_credited_sats(amount_sats) - amount_sats
         credited = amount_sats + bonus + overpayment_sats
@@ -553,8 +590,8 @@ class TopupMixin:
             "status": "active",
             "rail": "x402_base_usdc",
             "amount_sats": amount_sats,
-            "received_sats": paid_sats_equivalent,
-            "paid_sats_equivalent": paid_sats_equivalent,
+            "received_sats": received_sats,
+            "paid_sats_equivalent": received_sats,
             "bonus_sats": bonus,
             "overpayment_sats": overpayment_sats,
             "credited_sats": credited,
@@ -573,9 +610,13 @@ class TopupMixin:
             endpoint=TOPUP_PATH,
             target_text=f"amount_sats={amount_sats};rail=x402",
             response_body=encode_json_response(payload),
-            sats_charged=paid_sats_equivalent,
+            sats_charged=received_sats,
         )
-        btc_eur_rate = await self._converter.get_rate()
+        try:
+            btc_eur_rate = await self._converter.get_rate()
+        except Exception:
+            await release_reservation()
+            raise
         try:
             result = await asyncio.to_thread(
                 self._store.x402_credit_topup,
@@ -584,7 +625,7 @@ class TopupMixin:
                 paid_micro_usdc=paid_micro,
                 amount_sats=amount_sats,
                 credited_sats=credited,
-                received_sats=paid_sats_equivalent,
+                received_sats=received_sats,
                 payment_id=payment_id,
                 payment_hash=payment_hash,
                 expires_at=expires_at,
@@ -592,16 +633,19 @@ class TopupMixin:
                 receipt=receipt_store_fields(receipt_payload),
             )
         except StateStoreError as exc:
+            await release_reservation()
             logger.error("State store error on %s: %s", TOPUP_PATH, exc)
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment was verified but could not be recorded. Retry with the same X-PAYMENT.")
             return
         if not result or not result.get("settled"):
+            await release_reservation()
             await _send_json(
                 scope, receive, send, 409,
                 {"error": "x402_tx_already_used", "message": "This Base transaction hash was already credited and cannot be replayed."},
                 headers={"Cache-Control": "no-store"},
             )
             return
+        reservation_active = False
         headers_out = {
             "X-L402-Balance-Remaining": str(credited),
             "X-L402-Paid-Sats": str(amount_sats),
@@ -618,7 +662,7 @@ class TopupMixin:
         }
         logger.info(
             "x402 top-up credited: amount_sats=%d received_sats=%d credited_sats=%d tx=%s",
-            amount_sats, paid_sats_equivalent, credited, tx_hash[:18],
+            amount_sats, received_sats, credited, tx_hash[:18],
         )
         await _send_json(scope, receive, send, 200, payload, headers=headers_out)
 

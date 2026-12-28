@@ -13,7 +13,7 @@ endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it a
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
 
-v1.2.1 fixes remote MCP client-IP and header relay, blocks own-host SSRF targets, adds `/v1/try` singleflight locks, and books full x402 overpayments.
+v1.2.1 fixes remote MCP client-IP and header relay, blocks own-host SSRF targets, adds `/v1/try` singleflight locks, books full x402 overpayments, reserves x402 tx hashes before RPC, limits watchdog webhooks and global pipeline concurrency.
 
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
@@ -109,9 +109,9 @@ x402 is clean-off by default. Set `X402_RECEIVING_ADDRESS` to enable it (optiona
   micro-amount, `payTo` and resource.
 - Send `X-PAYMENT` or `PAYMENT-SIGNATURE` with a Base mainnet `tx_hash` on any `/v1/*` call, or
   call `POST /v1/topup` with `rail: "x402"`.
-- The server verifies `eth_getTransactionReceipt` through the bounded `SafeFetcher` RPC call:
-  `status == 0x1`, a USDC `Transfer` log to `X402_RECEIVING_ADDRESS` for at least the required
-  amount, and a `tx_hash` that was never claimed before (`BEGIN IMMEDIATE` replay protection).
+- The server reserves `tx_hash` atomically before RPC/downstream work (180 s lease, `409` on duplicate,
+  receipt `transactionHash` binding) and verifies `eth_getTransactionReceipt` via `SafeFetcher`:
+  `status == 0x1` and a USDC `Transfer` log to `X402_RECEIVING_ADDRESS` for at least the required amount.
 - Confirmed payments land in the HMAC ledger with `payment_rail = "x402_base_usdc"` and count
   toward the Level 1 EUR 15.00 goal. Top-ups and leftover value return a reusable prepaid L402
   macaroon in `X-L402-Prepaid-Token`.
@@ -160,8 +160,8 @@ the Hall of Fame on `/`, `/economics`, `GET /public-stats` and `/v1/agent-reputa
   `python -m app.integrity --sign` after source edits; live startup fails closed on mismatch.
 - API-only CORS (`Access-Control-Allow-Origin: *`, no credentials) applies to `/v1/*`,
   `/.well-known/*`, `/openapi.json`, `/llms.txt`, `/a2a` and `/mcp`, never to HTML pages.
-- Watchdogs cap at 250 active watches and validate notification webhooks against the SSRF policy;
-  batch Markdown shares the `FETCH_MAX_CONCURRENCY` semaphore; reports cap at 2,000 rows.
+- Watchdogs cap at 250 after expiring stale rows, reject private/self webhooks and redirects, allow
+  one delivery per 900 s up to 50, and share an 8-slot pipeline/batch limiter; reports cap at 2,000.
 
 ## Run locally and test
 ```bash

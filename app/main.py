@@ -222,6 +222,7 @@ from .developer_assets import (
 from .report_page import build_report_not_found_page, build_report_page, report_page_csp
 from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
 from .v12_service import (
+    deliver_watch_webhook,
     perform_watch_check,
     run_batch_markdown,
     run_pipeline,
@@ -727,26 +728,8 @@ def create_app(
 
         async def _notify_watch_change(watch: dict[str, Any], result: dict[str, Any]) -> None:
             notify = str(watch.get("notify") or "none")
-            payload = {
-                "event": "satfetch_watch_changed",
-                "watch_id": watch.get("watch_id"),
-                "url": watch.get("url"),
-                "reasons": result.get("reasons") or [],
-                "http_status": result.get("http_status"),
-                "content_sha256": result.get("content_sha256"),
-                "tls_days_remaining": result.get("tls_days_remaining"),
-                "checked_at": result.get("checked_at"),
-            }
             if notify == "webhook" and watch.get("webhook_url"):
-                try:
-                    await fetcher.request_json(
-                        "POST",
-                        str(watch["webhook_url"]),
-                        headers={"Content-Type": "application/json"},
-                        payload=payload,
-                    )
-                except Exception as exc:
-                    logger.warning("Watch webhook notification failed for %s: %s", watch.get("watch_id"), type(exc).__name__)
+                await deliver_watch_webhook(watch, result, fetcher=fetcher, store=store)
             elif notify == "nostr_dm":
                 logger.info(
                     "Watch %s change queued for Nostr DM %s",
@@ -766,22 +749,22 @@ def create_app(
                     for watch in due:
                         with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
                             result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
-                        updated = await asyncio.to_thread(
-                            store.record_watch_check,
-                            watch_id=str(watch["watch_id"]),
-                            checked_at=float(result["checked_at"]),
-                            next_check_at=float(result["checked_at"]) + float(settings.watch_interval_seconds),
-                            http_status=result.get("http_status"),
-                            content_sha256=result.get("content_sha256"),
-                            tls_days_remaining=result.get("tls_days_remaining"),
-                            changed=bool(result.get("changed")),
-                            error=str(result.get("error") or ""),
-                            expected_content_sha256=watch.get("last_content_sha256"),
-                            expected_http_status=watch.get("last_status"),
-                            expected_tls_days=watch.get("last_tls_days"),
-                        )
-                        if result.get("changed") and updated.get("updated"):
-                            await _notify_watch_change(watch, result)
+                            updated = await asyncio.to_thread(
+                                store.record_watch_check,
+                                watch_id=str(watch["watch_id"]),
+                                checked_at=float(result["checked_at"]),
+                                next_check_at=float(result["checked_at"]) + float(settings.watch_interval_seconds),
+                                http_status=result.get("http_status"),
+                                content_sha256=result.get("content_sha256"),
+                                tls_days_remaining=result.get("tls_days_remaining"),
+                                changed=bool(result.get("changed")),
+                                error=str(result.get("error") or ""),
+                                expected_content_sha256=watch.get("last_content_sha256"),
+                                expected_http_status=watch.get("last_status"),
+                                expected_tls_days=watch.get("last_tls_days"),
+                            )
+                            if result.get("changed") and updated.get("updated"):
+                                await _notify_watch_change(watch, result)
                 except StateStoreError as exc:
                     logger.warning("Watchdog cycle failed: %s", exc)
                 except Exception as exc:  # pragma: no cover - defensive background task
@@ -2225,6 +2208,7 @@ def create_app(
                 content_sha256=digest,
                 fetched_at_utc=str(report.get("audited_at") or utc_now_iso()),
                 findings=report.get("findings") if isinstance(report.get("findings"), list) else [],
+                title=f"DNS and TLS audit: {report.get('domain') or payload.domain}",
             )
             data.update(share["inline"])
             return JSONResponse(content=data)
@@ -2302,6 +2286,7 @@ def create_app(
                 fetched_at_utc=str(report.get("fetched_at_utc") or utc_now_iso()),
                 findings=findings,
                 security_headers=report.get("security_headers") if isinstance(report.get("security_headers"), dict) else None,
+                title=str(report.get("title") or ""),
             )
             report.update(share["inline"])
         return report
@@ -2827,6 +2812,7 @@ def create_app(
         fetched_at_utc: str,
         findings: list[Any] | None = None,
         security_headers: dict[str, Any] | None = None,
+        title: str | None = None,
     ) -> dict[str, Any]:
         now_epoch = time.time()
         expires_dt = datetime.fromtimestamp(now_epoch + REPORT_TTL_SECONDS, tz=timezone.utc)
@@ -2837,6 +2823,7 @@ def create_app(
         report_payload: dict[str, Any] = {
             "report_id": report_id,
             "kind": kind,
+            "title": str(title or ""),
             "target": target,
             "score": score_int,
             "score_out_of_10": round(score_int / 10.0, 1),
@@ -2889,6 +2876,7 @@ def create_app(
             fetched_at_utc=str(report.get("fetched_at_utc") or utc_now_iso()),
             findings=findings,
             security_headers=report.get("security_headers") if isinstance(report.get("security_headers"), dict) else None,
+            title=str(report.get("title") or ""),
         )
         inline = created["inline"]
         return {
@@ -3015,6 +3003,14 @@ def create_app(
         duration_seconds = int(WATCH_DURATIONS[payload.duration])
         expires_at = now_epoch + duration_seconds
         target = parse_and_validate_url(payload.url)
+        if target.scheme != "https":
+            raise AppError("Watch URLs must use https://.", details={"error": "invalid_url"})
+        webhook_url = ""
+        if payload.notify == "webhook":
+            hook = parse_and_validate_url(payload.webhook_url or "")
+            if hook.scheme != "https":
+                raise AppError("webhook_url must use https://.", details={"error": "invalid_url"})
+            webhook_url = hook.normalized
         scope_override = request.scope.get("l402_auth")
         payment_rail = "prepaid_l402" if scope_override == "prepaid" else (
             "single_l402" if scope_override == "single" else "x402_base_usdc" if request.headers.get("x-payment") or request.headers.get("payment-signature") else "free"
@@ -3027,7 +3023,7 @@ def create_app(
             "duration_days": 30 if payload.duration == "30d" else 7,
             "price_sats": int(WATCH_PRICES[payload.duration]),
             "notify": payload.notify,
-            "webhook_url": payload.webhook_url or "",
+            "webhook_url": webhook_url,
             "nostr_npub": payload.nostr_npub or "",
             "expires_at": expires_at,
             "payment_rail": payment_rail,

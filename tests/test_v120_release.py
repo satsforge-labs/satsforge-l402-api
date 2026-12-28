@@ -43,10 +43,18 @@ class FakeX402Fetcher(FakeFetcher):
         self.status = "0x1"
 
     async def request_json(self, method, url, *, headers=None, payload=None, **kw):
+        tx_hash = "0x" + "11" * 32
+        if isinstance(payload, dict) and isinstance(payload.get("params"), list) and payload["params"]:
+            tx_hash = str(payload["params"][0]).lower()
         body = {
             "jsonrpc": "2.0",
             "id": 1,
-            "result": {"status": self.status, "logs": self.logs, "blockNumber": "0x10"},
+            "result": {
+                "status": self.status,
+                "logs": self.logs,
+                "blockNumber": "0x10",
+                "transactionHash": tx_hash,
+            },
         }
         return SimpleNamespace(
             status_code=200,

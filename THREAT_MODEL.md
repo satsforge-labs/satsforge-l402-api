@@ -38,24 +38,35 @@ chains and proxy tunnels are rejected. `parse_and_validate_url` rejects the serv
 `PUBLIC_BASE_URL` host (case-insensitive, any port or path, plus optional `EXTRA_SELF_HOSTS`)
 with an SSRF self-target error before any payment, so prevalidation and every URL tool
 (`clean-markdown`, `watch`, `batch-markdown`, `pipeline`, render and browser guards) refuse
-self-calls. Watchdog and marketplace targets reject the same host, loopback, private and
-Tailscale ranges; the marketplace route keeps its explicit `self_target` rejection.
+self-calls. Watchdog targets and webhook URLs reject the same host, loopback, private,
+IPv6-mapped/NAT64 and Tailscale ranges; webhook POSTs use the SSRF-safe fetcher without
+following redirects, with a 900-second success cooldown and a 50-delivery lifetime cap per
+watch. The marketplace route keeps its explicit `self_target` rejection.
 
 ### Concurrency and double-spend
 Ledger, escrow, vault, prepaid and payout mutations use `BEGIN IMMEDIATE` transactions.
 Optimistic counters plus unique constraints make replay, overdraw and over-limit races fail
 atomically. Tests run concurrent escrow verify, vault put, payout and prepaid workers.
 `/v1/try/{tool}` cache misses hold a per-key singleflight lock with waiter-counted cleanup,
-so concurrent callers share one upstream or Chromium execution. Remote MCP internal calls
-keep the original ASGI peer and trusted proxy headers, so internal rate limits and logs use
-the real visitor IP rather than loopback.
+so concurrent callers share one upstream or Chromium execution. x402 `tx_hash` values are
+reserved atomically under `BEGIN IMMEDIATE` with a 180-second lease before RPC checks or
+downstream work, so parallel duplicates fail fast with `409` and failed attempts release the
+reservation. Watch creation expires stale rows before checking the 250 active-watch cap in
+the same transaction, and pipelines/batch Markdown share a global 8-slot fetcher/render
+semaphore in addition to per-call limits. Remote MCP internal calls keep the original ASGI
+peer and trusted proxy headers, so internal rate limits and logs use the real visitor IP
+rather than loopback.
 
 ### Cryptography and payment replay
 Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
 BOLT-11 parsing rejects testnet and regtest prefixes, expired hashes and wrong amounts.
 macaroons are HMAC-verified with key id, expiry and amount checks. x402 receipts are verified
 on-chain for chain id 8453, the USDC contract, recipient and minimum amount, and each
-transaction hash is claimed once in SQLite. Mock payments are not accepted in live mode.
+transaction hash is reserved before RPC and claimed once in SQLite. The RPC URL must be
+HTTPS without credentials and public unless a test override or mock fetcher is used; a
+receipt `transactionHash` must match the requested hash case-insensitively. Mock payments
+are not accepted in live mode. Settlement enforces that leftover credit never exceeds
+`max(0, received_sats - charged_sats)`.
 x402 overpayments convert the full paid micro-USDC amount to `received_sats` and book that
 amount in `x402_payments`, the ledger, payment rows and cash reporting for single calls and
 top-ups; bonus and leftover prepaid credit stay explicit. Single-call leftover credit is
@@ -64,7 +75,8 @@ realized revenue and no deferred balance, keeping revenue equal to cash received
 
 ### Browser XSS, CSP and storage
 Every HTML page uses escaped server output and an exact SHA-256 CSP hash list with
-`default-src 'none'`. Client scripts use only `createElement`, `textContent` and
+`default-src 'none'`; `/report/{id}` escapes title, target, summary and findings under
+`script-src 'none'`. Client scripts use only `createElement`, `textContent` and
 `createTextNode`; `innerHTML`, `outerHTML`, `insertAdjacentHTML` and `eval` are absent.
 CORS headers appear on API and discovery paths only, never on HTML pages. Local storage keeps
 only safe UI state and offers a clear-local-balance action.
@@ -77,9 +89,10 @@ and instruction-like system fields. Upstream and marketplace content carries
 ### Resource exhaustion and free-tier bypass
 Per-network rate limits, PoW for free pre-checks, free-call caps, archive limits and storage
 ceilings bound database growth. Storage caps exist for fix-contribute (500 pending, 5,000
-approved), vault (10,000), escrow (1,000), watch (250) and webhook boxes (500). Slowloris
-timeouts and streamed byte caps bound slow upstreams. Path normalization rejects `%2e%2e`
-and encoded `.env` probes before routing.
+approved), vault (10,000), escrow (1,000), watch (250), watch webhook deliveries (50 per
+watch, one per 900 s) and webhook boxes (500). Pipelines and batch Markdown share a global
+8-slot sub-fetch/Chromium limiter. Slowloris timeouts and streamed byte caps bound slow
+upstreams. Path normalization rejects `%2e%2e` and encoded `.env` probes before routing.
 
 ### Renderer isolation
 Chromium runs in a separate container behind `renderer_gateway.py` with a half-closed socket

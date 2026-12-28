@@ -233,6 +233,15 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS x402_tx_reservations (
+        tx_hash TEXT PRIMARY KEY,
+        reservation_id TEXT NOT NULL,
+        reserved_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_x402_tx_reservations_expiry ON x402_tx_reservations(expires_at)",
+    """
     CREATE TABLE IF NOT EXISTS watches (
         watch_id TEXT PRIMARY KEY,
         read_token_hash TEXT NOT NULL,
@@ -254,7 +263,11 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         last_change_at REAL,
         last_error TEXT NOT NULL DEFAULT '',
         check_count INTEGER NOT NULL DEFAULT 0,
-        payment_rail TEXT NOT NULL DEFAULT 'lightning_l402'
+        payment_rail TEXT NOT NULL DEFAULT 'lightning_l402',
+        webhook_last_sent_at REAL,
+        webhook_delivery_count INTEGER NOT NULL DEFAULT 0,
+        webhook_claim_id TEXT NOT NULL DEFAULT '',
+        webhook_claim_expires_at REAL NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_watches_due ON watches(status, next_check_at)",

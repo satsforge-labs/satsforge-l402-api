@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 APP_VERSION = "1.2.1"
@@ -121,6 +121,8 @@ class Settings(BaseSettings):
 
     # Opt-in dual-rail x402 (USDC on Base mainnet -> prepaid L402 macaroon bridge).
     x402_receiving_address: str = ""
+    # Test-only override that permits loopback/private RPC URLs and http://.
+    x402_allow_private_rpc: bool = False
     x402_base_rpc_url: str = "https://mainnet.base.org"
 
     # Payment mode
@@ -307,12 +309,17 @@ class Settings(BaseSettings):
 
     @field_validator("x402_base_rpc_url")
     @classmethod
-    def _validate_x402_rpc_url(cls, value: str) -> str:
+    def _validate_x402_rpc_url(cls, value: str, info: ValidationInfo) -> str:
         cleaned = value.strip().rstrip("/")
         if not cleaned:
             raise ValueError("X402_BASE_RPC_URL must not be empty.")
-        parts = urlsplit(cleaned)
-        if parts.scheme.lower() != "https" or not parts.hostname:
+        try:
+            parts = urlsplit(cleaned)
+            parts.port
+        except ValueError as exc:
+            raise ValueError("X402_BASE_RPC_URL is not a valid URL.") from exc
+        allowed_schemes = ("http", "https") if bool(info.data.get("x402_allow_private_rpc")) else ("https",)
+        if parts.scheme.lower() not in allowed_schemes or not parts.hostname:
             raise ValueError("X402_BASE_RPC_URL must be an https:// URL with a host.")
         if parts.username is not None or parts.password is not None:
             raise ValueError("X402_BASE_RPC_URL must not contain credentials.")
