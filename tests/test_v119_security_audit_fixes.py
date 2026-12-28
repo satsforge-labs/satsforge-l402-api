@@ -802,7 +802,7 @@ def test_mcp_dockerfile_hash_lock_pinned_actions_and_state_permissions(
     assert "requirements-mcp.txt" in dockerfile
     assert "pip install --no-cache-dir mcp==" not in dockerfile
     requirements = (ROOT / "requirements-mcp.txt").read_text(encoding="utf-8")
-    assert "mcp==2.4.0" in requirements and "httpx==0.29.0" in requirements
+    assert "mcp==2.4.1" in requirements and "httpx==0.29.0" in requirements
     lines = requirements.splitlines()
     for index, line in enumerate(lines):
         if line and not line.startswith(("#", " ", "\t")):

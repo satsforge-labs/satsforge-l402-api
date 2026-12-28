@@ -18,7 +18,7 @@ RUN groupadd --system --gid 10001 app \
 WORKDIR /app
 
 # Only the MCP client dependencies are needed; the API stack stays out of this image.
-# mcp==2.4.0, httpx==0.29.0 and their transitive closure are SHA-256 locked.
+# mcp==2.4.1, httpx==0.29.0 and their transitive closure are SHA-256 locked.
 COPY --chown=root:root requirements-mcp.txt /app/requirements-mcp.txt
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements-mcp.txt \
     && find /usr/local/lib/python3.14/site-packages -type d -name "__pycache__" -prune -exec rm -rf {} +

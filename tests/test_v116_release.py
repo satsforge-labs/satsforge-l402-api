@@ -1050,7 +1050,7 @@ def test_glama_manifest_and_mcp_dockerfile_support_directory_inspection() -> Non
     assert f"FROM {base.group(1)}" in mcp_dockerfile
     assert "RUN pip install --no-cache-dir --require-hashes -r /app/requirements-mcp.txt" in mcp_dockerfile
     mcp_requirements = (ROOT / "requirements-mcp.txt").read_text(encoding="utf-8")
-    assert "mcp==2.4.0" in mcp_requirements and "httpx==0.29.0" in mcp_requirements
+    assert "mcp==2.4.1" in mcp_requirements and "httpx==0.29.0" in mcp_requirements
     for line in (
         "COPY --chown=root:root mcp_server.py /app/mcp_server.py",
         "COPY --chown=root:root app/bolt11.py /app/app/bolt11.py",
