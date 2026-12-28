@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
   "httpx==0.29.0",
-  "mcp==2.4.0",
+  "mcp==2.4.1",
   "pydantic==2.14.4",
 ]
 
