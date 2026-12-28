@@ -47,6 +47,8 @@ Base URL: https://satsforge.tail55ceab.ts.net (read from PUBLIC_BASE_URL; moving
 - POST /v1/batch-markdown: 40 for up to 5 URLs, 0 when all fail
 - POST /v1/report/share: 15; public proof page at GET /report/{report_id} (7 days)
 - POST /v1/marketplace/register: 25; POST /v1/marketplace/call/{slug}: maker price; POST /v1/marketplace/earnings: free
+- Free tier: 5 free calls per rolling 24 hours per client network (IPv4 /24, IPv6 /48) only on POST /v1/clean-markdown, POST /v1/extract-metadata, POST /v1/web-search and POST /v1/dns-ssl-audit. Every other endpoint and marketplace path, including POST /v1/render-extract, POST /v1/screenshot-pdf, POST /v1/site-report, POST /v1/pdf-to-markdown, POST /v1/pipeline, POST /v1/watch, POST /v1/batch-markdown, POST /v1/vault/put, POST /v1/webhook-box, POST /v1/fix-lookup and POST /v1/agent-reputation, is always paid and returns HTTP 402 missing_authorization without valid L402 or x402 authorization, regardless of User-Agent.
+- Optional NIP-90 DVM job events must match the canonical NIP-01 id hash sha256([0,pubkey,created_at,kind,tags,content]) == id and carry a valid BIP-340 Schnorr signature from pubkey; unsigned or forged events are rejected.
 
 ## Free tools
 

@@ -59,6 +59,10 @@ rather than loopback.
 
 ### Cryptography and payment replay
 Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
+Incoming NIP-90 DVM job events must carry an integer `created_at`, string-list `tags` and a
+128-hex `sig`. The parser recomputes `sha256([0,pubkey,created_at,kind,tags,content]) == id`
+and verifies the BIP-340 Schnorr signature over that event id from `pubkey` before tool
+dispatch, rejecting unsigned or forged events.
 BOLT-11 parsing rejects testnet and regtest prefixes, expired hashes and wrong amounts.
 macaroons are HMAC-verified with key id, expiry and amount checks. x402 receipts are verified
 on-chain for chain id 8453, the USDC contract, recipient and minimum amount, and each
@@ -101,6 +105,13 @@ approved), vault (10,000), escrow (1,000), watch (250), watch webhook deliveries
 watch, one per 900 s) and webhook boxes (500). Pipelines and batch Markdown share a global
 8-slot sub-fetch/Chromium limiter. Slowloris timeouts and streamed byte caps bound slow
 upstreams. Path normalization rejects `%2e%2e` and encoded `.env` probes before routing.
+Free-tier access is a strict allowlist limited to `/v1/clean-markdown`, `/v1/extract-metadata`,
+`/v1/web-search` and `/v1/dns-ssl-audit`. Every other catalog endpoint (including render-extract,
+screenshot-pdf, site-report, pdf-to-markdown, pipeline, watch, batch-markdown, vault/put,
+webhook-box, fix-lookup and agent-reputation) and every marketplace path is classified as always
+paid and returns `402 missing_authorization` without valid L402 or x402 authorization,
+regardless of `User-Agent`; unclassified paths fail closed as paid. An invariant test enforces
+that every catalog and marketplace endpoint is classified.
 
 ### Renderer isolation
 Chromium runs in a separate container behind `renderer_gateway.py` with a half-closed socket

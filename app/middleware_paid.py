@@ -15,10 +15,15 @@ from .catalog import (
     AGENT_REPUTATION_PATH,
     BATCH_MARKDOWN_PATH,
     FIX_LOOKUP_PATH,
+    PDF_TO_MARKDOWN_PATH,
     PIPELINE_PATH,
     REPORT_SHARE_PATH,
+    SCREENSHOT_PDF_PATH,
+    SITE_REPORT_PATH,
     TOPUP_PATH,
+    VAULT_PUT_PATH,
     WATCH_PATH,
+    WEBHOOK_BOX_PATH,
 )
 from .marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH
 from .errors import AppError, StateStoreError
@@ -50,10 +55,56 @@ from .x402 import (
     x402_enabled,
 )
 
-# Workflow endpoints never use the free tier: paid from call #1.
-_ALWAYS_PAID_PATHS = frozenset(
-    {PIPELINE_PATH, WATCH_PATH, BATCH_MARKDOWN_PATH, REPORT_SHARE_PATH}
+# Only these four documented light endpoints may use the free tier. Every other
+# endpoint is always paid, including new endpoints not yet listed below.
+_FREE_TIER_PATHS = frozenset(
+    {
+        "/v1/clean-markdown",
+        "/v1/extract-metadata",
+        "/v1/web-search",
+        "/v1/dns-ssl-audit",
+    }
 )
+_MARKETPLACE_CALL_PREFIX = MARKETPLACE_CALL_PREFIX + "/"
+_ALWAYS_PAID_PATHS = frozenset(
+    {
+        "/v1/render-extract",
+        PDF_TO_MARKDOWN_PATH,
+        SITE_REPORT_PATH,
+        SCREENSHOT_PDF_PATH,
+        WEBHOOK_BOX_PATH,
+        FIX_LOOKUP_PATH,
+        AGENT_REPUTATION_PATH,
+        PIPELINE_PATH,
+        WATCH_PATH,
+        BATCH_MARKDOWN_PATH,
+        REPORT_SHARE_PATH,
+        VAULT_PUT_PATH,
+        MARKETPLACE_REGISTER_PATH,
+        f"{_MARKETPLACE_CALL_PREFIX}{{slug}}",
+    }
+)
+
+
+def _is_always_paid_path(path: str) -> bool:
+    """Return True for explicitly classified paid paths and single-slug marketplace calls."""
+    if path in _ALWAYS_PAID_PATHS:
+        return True
+    if path.startswith(_MARKETPLACE_CALL_PREFIX):
+        slug = path[len(_MARKETPLACE_CALL_PREFIX) :]
+        return bool(slug) and "/" not in slug
+    return False
+
+
+def _is_free_tier_path(path: str) -> bool:
+    """Return True only for the explicit free-tier allowlist; unknown paths fail closed."""
+    if path in _FREE_TIER_PATHS:
+        return True
+    if not _is_always_paid_path(path):
+        logger.error("Endpoint path has no free-tier classification; treating it as paid: %s", path)
+    return False
+
+
 _DRY_RUN_CHROMIUM_PATHS = frozenset({"/v1/render-extract", "/v1/screenshot-pdf", PIPELINE_PATH})
 _DRY_RUN_MAX_OUTPUT_BYTES = {
     "/v1/render-extract": 2_097_152,
@@ -525,12 +576,7 @@ class PaidMixin:
             )
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
-        # Marketplace registrations/calls and workflow endpoints are always paid.
-        if (
-            spec.path == MARKETPLACE_REGISTER_PATH
-            or spec.path.startswith(MARKETPLACE_CALL_PREFIX + "/")
-            or spec.path in _ALWAYS_PAID_PATHS
-        ):
+        if not _is_free_tier_path(spec.path):
             if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
@@ -541,7 +587,7 @@ class PaidMixin:
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")
             return
-        if settings.free_calls_per_window <= 0 or spec.path == "/v1/render-extract":
+        if settings.free_calls_per_window <= 0:
             if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")

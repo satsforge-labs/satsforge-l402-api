@@ -847,13 +847,26 @@ def test_escrow_expiry_refunds_locked_amount(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+_DVM_SECRET = 123456789
+
+
 def _dvm_event(tool: str, arguments: dict[str, Any], *, kind: int = 5000, content: str | None = None) -> dict[str, Any]:
+    pubkey = _pubkey_x(_DVM_SECRET)
+    body = content if content is not None else json.dumps({"tool": tool, "arguments": arguments})
+    created_at = 1_700_000_000
+    tags: list[list[str]] = []
+    canonical = json.dumps(
+        [0, pubkey, created_at, kind, tags, body], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    event_id = hashlib.sha256(canonical).hexdigest()
     return {
-        "id": "ab" * 32,
-        "pubkey": "cd" * 32,
+        "id": event_id,
+        "pubkey": pubkey,
+        "created_at": created_at,
         "kind": kind,
-        "content": content if content is not None else json.dumps({"tool": tool, "arguments": arguments}),
-        "tags": [],
+        "tags": tags,
+        "content": body,
+        "sig": _schnorr_sign_digest(_DVM_SECRET, bytes.fromhex(event_id)),
     }
 
 
@@ -879,7 +892,11 @@ def test_dvm_disabled_by_default_and_dry_run_preview_has_no_side_effects(tmp_pat
     assert dry_run_preview(_dvm_event("clean_markdown", {}, content=oversized))["accepted"] is False
     with pytest.raises(AppError):
         parse_job_request({"id": "short", "pubkey": "cd" * 32, "kind": 5000, "content": "{}"})
-    endpoint_event = {"id": "ef" * 32, "pubkey": "cd" * 32, "kind": 5000, "content": json.dumps({"endpoint": "/v1/site-report", "arguments": {"url": "https://example.com"}})}
+    endpoint_event = _dvm_event(
+        "",
+        {},
+        content=json.dumps({"endpoint": "/v1/site-report", "arguments": {"url": "https://example.com"}}),
+    )
     assert parse_job_request(endpoint_event)["tool"] == "site_report"
 
 

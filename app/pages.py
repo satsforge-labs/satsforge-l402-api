@@ -1020,7 +1020,7 @@ def build_landing_page(
       <article class="card">
         <p class="eyebrow">Free tier</p>
         <p class="metric">{free_calls} free light calls / {free_hours}h</p>
-        <p class="muted small">Start with {free_calls} free light calls every {free_hours}h (no signup), per client network. Includes metadata, clean Markdown, DNS/TLS audit and web search. JavaScript rendering is always paid.</p>
+        <p class="muted small">Start with {free_calls} free light calls every {free_hours}h (no signup), per client network. Only clean Markdown, metadata, web search and DNS/TLS audit can use the free tier; every other endpoint is always paid.</p>
       </article>
       <article class="card card-highlight">
         <span class="recommended-tag">Recommended</span>

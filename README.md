@@ -83,8 +83,8 @@ Pipelines never use the free tier: 402 from call #1 and atomic settlement after 
   for each tool, so agents can inspect output without spending their 5 free calls.
 - `POST /v1/url-safety` (0 sats, PoW and rate-limited): local redirect, suspicious-pattern and
   hidden prompt-injection check before an agent visits a URL.
-- Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per 24 hours across
-  metadata, clean Markdown, web search and DNS/TLS audit. Rendering is always paid.
+- Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per 24 hours for the
+  four light endpoints: clean-markdown, extract-metadata, web-search, dns-ssl-audit. All other endpoints and marketplace paths are always paid (`402 missing_authorization`).
 - Free discovery: `/llms.txt`, `/llms-full.txt`, `/SKILL.md` (alias `/skill.md`), `/openapi.json`,
   `/pricing`, `/a2a`, `/.well-known/*`, `/install.sh`, `/claude-desktop.json`, `/cursor.json`,
   `/report/{report_id}` and `GET /public-stats`.

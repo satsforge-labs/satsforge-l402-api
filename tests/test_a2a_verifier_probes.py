@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.a2a import A2A_MESSAGE_SEND_PATH, A2A_PATH, _infer_spec_from_text
 from app.catalog import ENDPOINTS
 from app.config import APP_VERSION
+from app.middleware_paid import _FREE_TIER_PATHS
 from test_suite import (
     PUBLIC_BASE,
     FakeAuditor,
@@ -317,6 +318,7 @@ def test_sealkeeper_fresh_quota_sweep_all_skills_never_returns_schema_error(tmp_
         free_calls_per_window=30,
         free_domain_hourly_limit=0,
         rate_limit_requests=1000,
+        **HIGH_INVOICE_LIMITS,
     )
     app = make_app(
         settings,
@@ -325,7 +327,7 @@ def test_sealkeeper_fresh_quota_sweep_all_skills_never_returns_schema_error(tmp_
         renderer=FakeRenderer(),
         lightning_backend=FakeLightningBackend(),
     )
-    always_paid_tools = {"render_extract", "pipeline", "watch", "batch_markdown", "report_share"}
+    always_paid_tools = {spec.mcp_tool for spec in ENDPOINTS if spec.path not in _FREE_TIER_PATHS}
     with TestClient(app) as client:
         for index, spec in enumerate(ENDPOINTS):
             method = "message/send" if index % 2 == 0 else "tasks/send"
@@ -349,6 +351,7 @@ def test_sealkeeper_fresh_quota_sweep_all_skills_never_returns_schema_error(tmp_
             if spec.mcp_tool in always_paid_tools:
                 data = _assert_auth_required(response, tool=spec.mcp_tool)
                 assert data["endpoint"] == spec.path
+                assert data["reason"] == "missing_authorization"
                 continue
             assert response.status_code == 200, (spec.mcp_tool, response.status_code, response.text)
             result = body["result"]

@@ -241,7 +241,7 @@ def _free_tools(settings: Settings) -> list[dict[str, Any]]:
 def _free_tier_summary(settings: Settings) -> dict[str, Any]:
     return {
         "calls_per_window": settings.free_calls_per_window,
-        "render_calls_per_window": 0,  # render-extract is always paid
+        "render_calls_per_window": 0,
         "global_daily_limit": settings.free_global_daily_limit,
         "web_search_daily_limit": settings.free_web_search_daily_limit,
         "per_domain_hourly_limit": settings.free_domain_hourly_limit,
@@ -353,7 +353,10 @@ def openapi_description(settings: Settings) -> str:
         "clean Markdown from static pages. Use `POST /v1/webhook-box` (20 sats) for a disposable webhook inbox.\n\n"
         "## Free tier\n"
         f"Each client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling "
-        f"{window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Global "
+        f"{window} shared across the four light endpoints only (`/v1/clean-markdown`, `/v1/extract-metadata`, "
+        "`/v1/web-search`, `/v1/dns-ssl-audit`). Every other endpoint, including `POST /v1/render-extract` "
+        "and all marketplace paths, is always paid and returns HTTP 402 `missing_authorization` without valid "
+        "L402 or x402 authorization, regardless of User-Agent. Global "
         "caps protect the service: at most "
         f"{settings.free_global_daily_limit} free calls per 24 hours, {settings.free_web_search_daily_limit} free "
         f"web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain. "
@@ -576,7 +579,13 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     if settings.free_calls_per_window > 0:
         lines.extend(
             [
-                f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} shared across the four light endpoints. `POST /v1/render-extract` is always paid. Calls four and five return `X-L402-Topup-Hint`; response bodies stay free of billing footers.",
+                (
+                    f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} "
+                    "only on `/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/web-search` and `/v1/dns-ssl-audit`. "
+                    "Every other endpoint and all marketplace paths are always paid and return HTTP 402 "
+                    "`missing_authorization` without valid L402 or x402 authorization, regardless of User-Agent. "
+                    "Calls four and five return `X-L402-Topup-Hint`; response bodies stay free of billing footers."
+                ),
                 "- Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.",
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
                 "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
@@ -828,7 +837,8 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "DNS/TLS audit (15 sats), PDF to Markdown (10 sats), Chromium render-extract (35 sats) and a "
             "disposable Webhook Box (20 sats), plus clean Markdown, metadata, web search, Agent Fix Registry, "
             "Agent Reputation and Zero-Knowledge Vault for AI agents and students. "
-            f"{settings.free_calls_per_window} free light calls per network every {window} (render is always paid), "
+            f"{settings.free_calls_per_window} free light calls per network every {window} on the four "
+            "light endpoints only (all other endpoints always paid), "
             "then pay per call with Bitcoin Lightning via L402 or prepaid credit (100 and 500 sats quick start; "
             f"5,000 sats hero bundle: {format_topup_value()}). Zero account, zero API key, zero credit card."
         ),
@@ -843,7 +853,8 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "POST /v1/fix-lookup (10 sats, free when no match), POST /v1/agent-reputation (10 sats, free self-query), "
             "POST /v1/vault/put (5 sats) and free routes /v1/fix-contribute, /v1/vault/get, /v1/vault/delete and "
             "/v1/escrow/* complete the agent ecosystem. Each client network (IPv4 /24, IPv6 /48) gets "
-            f"{settings.free_calls_per_window} free light calls per rolling {window}; render-extract is always paid. "
+            f"{settings.free_calls_per_window} free light calls per rolling {window} on the four light "
+            "endpoints only; every other endpoint, including render-extract, is always paid. "
             "Free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
@@ -902,7 +913,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
         )
     free_line = (
         f"The first {settings.free_calls_per_window} calls per client network (IPv4 /24, IPv6 /48) every {window} "
-        "on the light endpoints are free and need no payment. render-extract is always paid. "
+        "on the four light endpoints are free and need no payment. Every other endpoint, including "
+        "render-extract, is always paid. "
         if settings.free_calls_per_window > 0
         else ""
     )
@@ -1181,7 +1193,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     free_line = (
         f"Free tier: {settings.free_calls_per_window} free light calls per {window} per client network "
         "(IPv4 /24, IPv6 /48) on extract_metadata, clean_markdown, dns_ssl_audit and web_search; "
-        "render_extract is always paid. "
+        "render_extract is always paid; all other endpoints are always paid. "
     )
     bundle_line = (
         f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats at {base}{TOPUP_PATH} "
@@ -1256,7 +1268,10 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
             "schemes": ["L402", "prepaid_l402"],
             "description": (
                 f"{settings.free_calls_per_window} free light calls per {window} per client network "
-                "(IPv4 /24; IPv6 /48). POST /v1/render-extract is always paid. After the free tier, paid "
+                "(IPv4 /24; IPv6 /48) on /v1/clean-markdown, /v1/extract-metadata, /v1/web-search and "
+                "/v1/dns-ssl-audit only. Every other endpoint and marketplace path, including "
+                "POST /v1/render-extract, is always paid with HTTP 402 missing_authorization before any "
+                "free slot regardless of User-Agent. After the free tier, paid "
                 "endpoints answer with HTTP 402 L402 Lightning challenges, or agents can buy prepaid "
                 f"multi-use credit at POST {base}{TOPUP_PATH}. POST {base}{A2A_PATH} (alias POST "
                 f"{base}{A2A_MESSAGE_SEND_PATH}) exposes the same tools through JSON-RPC 2.0 and uses the "

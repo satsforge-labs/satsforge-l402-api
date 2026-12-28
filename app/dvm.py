@@ -8,6 +8,8 @@ never creates invoices and never publishes events.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -18,6 +20,7 @@ from .catalog import ENDPOINTS_BY_PATH
 from .config import Settings
 from .errors import AppError
 from .input_policy import prevalidate_paid_payload
+from .reputation import verify_challenge_signature, verify_schnorr_digest
 
 logger = logging.getLogger("app.dvm")
 
@@ -53,6 +56,47 @@ def _is_hex(value: Any, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and all(ch in "0123456789abcdef" for ch in value)
 
 
+def _verify_event_signature(pubkey: str, job_id: str, signature: str) -> bool:
+    """Verify NIP-01 signatures over the event id digest, with hashed-id compatibility."""
+    if verify_schnorr_digest(pubkey, bytes.fromhex(job_id), signature):
+        return True
+    return verify_challenge_signature(pubkey, job_id, signature)
+
+
+def _verify_signed_event(
+    event: dict[str, Any], *, job_id: str, pubkey: str, kind: int, content: str
+) -> None:
+    """Require a NIP-01 event id and a valid Schnorr signature from the customer pubkey."""
+    signature = event.get("sig")
+    if not _is_hex(signature, 128):
+        raise AppError("DVM job needs a valid 128-hex Schnorr signature.", details={"error": "invalid_job_signature"})
+    created_at = event.get("created_at")
+    if isinstance(created_at, bool) or not isinstance(created_at, int) or created_at < 0:
+        raise AppError("DVM job needs an integer created_at timestamp.", details={"error": "invalid_job_event"})
+    tags = event.get("tags")
+    if not isinstance(tags, list) or any(
+        not isinstance(tag, list) or any(not isinstance(item, str) for item in tag)
+        for tag in tags
+    ):
+        raise AppError("DVM job tags must be a list of string lists.", details={"error": "invalid_job_event"})
+    try:
+        canonical = json.dumps(
+            [0, pubkey, created_at, kind, tags, content],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        raise AppError("DVM job event must contain valid UTF-8 text.", details={"error": "invalid_job_event"}) from None
+    expected_id = hashlib.sha256(canonical).hexdigest()
+    if not hmac.compare_digest(expected_id, job_id):
+        raise AppError("DVM event id does not match the NIP-01 event hash.", details={"error": "invalid_job_id"})
+    if not _verify_event_signature(pubkey, job_id, signature):
+        raise AppError(
+            "Invalid Nostr Schnorr signature for this DVM job event.",
+            details={"error": "invalid_job_signature"},
+        )
+
+
 def parse_job_request(event: Any) -> dict[str, Any]:
     """Validate a NIP-90 job request (kind 5000-5999) and resolve an allowed tool."""
     if not isinstance(event, dict):
@@ -65,7 +109,13 @@ def parse_job_request(event: Any) -> dict[str, Any]:
     if not _is_hex(job_id, 64) or not _is_hex(customer, 64):
         raise AppError("DVM job needs a 64-hex id and pubkey.", details={"error": "invalid_job"})
     content = event.get("content")
-    if not isinstance(content, str) or len(content.encode("utf-8")) > _MAX_JOB_CONTENT_BYTES:
+    if not isinstance(content, str):
+        raise AppError("DVM job content must be JSON text of at most 16 KB.", details={"error": "invalid_job_content"})
+    try:
+        content_bytes = len(content.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise AppError("DVM job content must be valid UTF-8 JSON text.", details={"error": "invalid_job_content"}) from None
+    if content_bytes > _MAX_JOB_CONTENT_BYTES:
         raise AppError("DVM job content must be JSON text of at most 16 KB.", details={"error": "invalid_job_content"})
     try:
         payload = loads_bounded(
@@ -78,6 +128,7 @@ def parse_job_request(event: Any) -> dict[str, Any]:
         raise AppError("DVM job content is not valid JSON.", details={"error": "invalid_job_content"}) from exc
     if not isinstance(payload, dict):
         raise AppError("DVM job content must be a JSON object.", details={"error": "invalid_job_content"})
+    _verify_signed_event(event, job_id=job_id, pubkey=customer, kind=kind, content=content)
     tool = payload.get("tool")
     endpoint = payload.get("endpoint")
     if endpoint is not None:

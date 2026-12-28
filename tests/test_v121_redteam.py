@@ -20,7 +20,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 import test_v119_features as tf
-from app.errors import FetchError, StateStoreError
+from app.catalog import ENDPOINTS
+from app.dvm import dry_run_preview, parse_job_request
+from app.errors import AppError, FetchError, StateStoreError
+from app.marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH, MARKETPLACE_REGISTER_SPEC
+from app.middleware_paid import (
+    _ALWAYS_PAID_PATHS,
+    _FREE_TIER_PATHS,
+    _is_always_paid_path,
+    _is_free_tier_path,
+)
 from app.receipts import RECEIPT_HEADER
 from app.security import FetchedPage, RawResponse, self_host_scope
 from app.state_store import StateStore
@@ -45,6 +54,7 @@ from test_suite import (
     auth_headers,
     db_rows,
     make_app,
+    make_free_settings,
     make_settings,
     paid_post,
     prepaid_session,
@@ -1090,6 +1100,114 @@ def test_bounty_claim_rejects_tampered_receipt_proof_fields(tmp_path: Path) -> N
         tmp_path, "SELECT COUNT(*) AS n FROM integrity_events WHERE table_name = 'receipts'"
     ) == [{"n": 1}]
     assert app.state.store.verify_audit_chain() is False
+
+
+def test_free_tier_allowlist_covers_every_endpoint_and_marketplace_path() -> None:
+    assert _FREE_TIER_PATHS == frozenset(
+        {"/v1/clean-markdown", "/v1/extract-metadata", "/v1/web-search", "/v1/dns-ssl-audit"}
+    )
+    assert _FREE_TIER_PATHS.isdisjoint(_ALWAYS_PAID_PATHS)
+    endpoint_paths = {spec.path for spec in ENDPOINTS}
+    assert endpoint_paths <= (_FREE_TIER_PATHS | _ALWAYS_PAID_PATHS)
+    assert endpoint_paths & _ALWAYS_PAID_PATHS == endpoint_paths - _FREE_TIER_PATHS
+    for path in (
+        "/v1/render-extract",
+        "/v1/screenshot-pdf",
+        "/v1/site-report",
+        "/v1/pdf-to-markdown",
+        "/v1/pipeline",
+        "/v1/watch",
+        "/v1/batch-markdown",
+        "/v1/vault/put",
+        "/v1/webhook-box",
+        "/v1/fix-lookup",
+        "/v1/agent-reputation",
+    ):
+        assert path in _ALWAYS_PAID_PATHS
+    assert MARKETPLACE_REGISTER_PATH in _ALWAYS_PAID_PATHS
+    assert f"{MARKETPLACE_CALL_PREFIX}/{{slug}}" in _ALWAYS_PAID_PATHS
+    assert _is_always_paid_path(MARKETPLACE_REGISTER_PATH)
+    assert _is_always_paid_path(f"{MARKETPLACE_CALL_PREFIX}/example")
+    assert not _is_always_paid_path("/v1/future-unclassified-endpoint")
+    assert not _is_always_paid_path(f"{MARKETPLACE_CALL_PREFIX}/nested/path")
+    assert _is_free_tier_path("/v1/clean-markdown")
+    assert not _is_free_tier_path(f"{MARKETPLACE_CALL_PREFIX}/example")
+    assert not _is_free_tier_path("/v1/future-unclassified-endpoint")
+
+
+def test_free_tier_docs_match_runtime_allowlist() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for name in ("README.md", "SECURITY.md", "THREAT_MODEL.md", "llms.txt", "llms-full.txt"):
+        text = (root / name).read_text(encoding="utf-8")
+        for endpoint in ("clean-markdown", "extract-metadata", "web-search", "dns-ssl-audit"):
+            assert endpoint in text, (name, endpoint)
+        assert "missing_authorization" in text, name
+
+
+def test_free_tier_routes_all_non_light_endpoints_to_missing_authorization(tmp_path: Path) -> None:
+    settings = make_free_settings(
+        tmp_path,
+        free_calls_per_window=20,
+        free_domain_hourly_limit=0,
+        rate_limit_requests=10_000,
+        max_open_invoices_per_ip=100,
+        max_open_invoices_per_network=100,
+        max_invoices_per_ip_per_hour=1000,
+        max_open_invoices_per_prefix=1000,
+        max_invoices_per_prefix_per_hour=5000,
+        max_invoices_global_burst=10_000,
+        max_invoices_global_per_hour=10_000,
+        invoice_paying_reserve_percent=0,
+    )
+    fetcher = FakeFetcher()
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Batch4FreeTierTest/1.0"}
+    with TestClient(app) as client:
+        for spec in ENDPOINTS:
+            if spec.path in _FREE_TIER_PATHS:
+                continue
+            response = client.post(spec.path, json=spec.input_example, headers=headers)
+            assert response.status_code == 402, (spec.path, response.text)
+            body = response.json()
+            assert body.get("reason") == "missing_authorization", (spec.path, body)
+            assert response.headers["www-authenticate"].startswith("L402 ")
+        register = client.post(
+            MARKETPLACE_REGISTER_PATH, json=MARKETPLACE_REGISTER_SPEC.input_example, headers=headers
+        )
+        assert register.status_code == 402, register.text
+        assert register.json().get("reason") == "missing_authorization"
+    assert fetcher.calls == []
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM free_calls") == [{"n": 0}]
+
+
+def test_dvm_rejects_unsigned_and_forged_job_events() -> None:
+    secret = tf._DVM_SECRET
+    event = tf._dvm_event("clean_markdown", {"url": "https://example.com/article"})
+    event_id = event["id"]
+    job = parse_job_request(event)
+    assert job["tool"] == "clean_markdown" and job["endpoint"] == "/v1/clean-markdown"
+    unsigned = {key: value for key, value in event.items() if key != "sig"}
+    with pytest.raises(AppError) as missing_sig:
+        parse_job_request(unsigned)
+    assert missing_sig.value.details.get("error") == "invalid_job_signature"
+    assert dry_run_preview(unsigned)["accepted"] is False
+    forged = {**event, "content": json.dumps({"tool": "site_report", "arguments": {"url": "https://example.com"}})}
+    with pytest.raises(AppError) as bad_hash:
+        parse_job_request(forged)
+    assert bad_hash.value.details.get("error") == "invalid_job_id"
+    with pytest.raises(AppError) as bad_sig:
+        parse_job_request({**event, "sig": "11" * 64})
+    assert bad_sig.value.details.get("error") == "invalid_job_signature"
+    wrong_signer = tf._schnorr_sign_digest(secret + 1, bytes.fromhex(event_id))
+    with pytest.raises(AppError) as wrong_key:
+        parse_job_request({**event, "sig": wrong_signer})
+    assert wrong_key.value.details.get("error") == "invalid_job_signature"
+    with pytest.raises(AppError) as bad_tag_unicode:
+        parse_job_request({**event, "tags": [["p", "\ud800"]]})
+    assert bad_tag_unicode.value.details.get("error") == "invalid_job_event"
+    with pytest.raises(AppError) as bad_content_unicode:
+        parse_job_request({**event, "content": "\ud800"})
+    assert bad_content_unicode.value.details.get("error") == "invalid_job_content"
 
 
 def test_watch_state_hides_claim_internals_and_uses_injected_clock(tmp_path: Path) -> None:

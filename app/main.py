@@ -572,8 +572,9 @@ def create_app(
             settings.rate_limit_window_seconds,
         )
         logger.info(
-            "Free tier: %d free light calls per %d seconds per client network (IPv4 /24, IPv6 /48; "
-            "render always paid); prepaid top-ups: %s sats; revenue goal: EUR %.2f.",
+            "Free tier: %d free light calls per %d seconds per client network (IPv4 /24, IPv6 /48) "
+            "on the four light endpoints only; all other endpoints always paid; prepaid top-ups: %s sats; "
+            "revenue goal: EUR %.2f.",
             settings.free_calls_per_window,
             settings.free_tier_window_seconds,
             ", ".join(str(amount) for amount in TOPUP_AMOUNTS),
@@ -831,7 +832,7 @@ def create_app(
                     "L402 Lightning micropayments pay-per-call endpoints for web metadata extraction, "
                     "clean markdown scraping, JavaScript rendering, web search and DNS/TLS audits for "
                     "autonomous AI agents. Prices are in satoshis; each client network (IPv4 /24, IPv6 /48) "
-                    "gets a free tier before payment starts, and render is always paid."
+                    "gets a free tier on the four light endpoints before payment starts; all other endpoints are always paid."
                 ),
             },
         ],
