@@ -133,6 +133,17 @@ def _is_dry_run(scope: dict[str, Any], headers: Headers) -> bool:
     return any(item.strip().lower() == "true" for item in params.get("dry_run", []))
 
 
+def _fix_lookup_voucher(body: bytes) -> str:
+    try:
+        payload = loads_bounded(body, max_bytes=MAX_JSON_BYTES, max_depth=24)
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get("voucher")
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
     """Return the Fair Billing waiver reason for a JSON response, if any."""
     if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH, BATCH_MARKDOWN_PATH):
@@ -156,7 +167,15 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
                     candidates.append(part_data)
     for candidate in candidates:
         if spec.path == FIX_LOOKUP_PATH and candidate.get("billing_waived") is True:
-            return "fix_voucher" if candidate.get("voucher_applied") is True else "no_fix_match"
+            if candidate.get("voucher_applied") is True:
+                fixes = candidate.get("fixes")
+                if candidate.get("voucher_tier") == "standard" and isinstance(fixes, list):
+                    if any(isinstance(fix, dict) and fix.get("tier") == "deep" for fix in fixes):
+                        return None
+                return "fix_voucher"
+            if candidate.get("matched") is False:
+                return "no_fix_match"
+            return None
         if spec.path == AGENT_REPUTATION_PATH and candidate.get("self_query") is True:
             return "own_reputation"
         if spec.path == BATCH_MARKDOWN_PATH and (
@@ -524,8 +543,9 @@ class PaidMixin:
         dry_run = _is_dry_run(scope, headers)
         has_x402_header = x402_enabled(settings) and any(headers.get(name) for name in X402_HEADER_NAMES)
         dynamic = spec.path in (PIPELINE_PATH, WATCH_PATH)
+        fix_voucher_bypass = spec.path == FIX_LOOKUP_PATH and not authorization and not has_x402_header and not dry_run
         body: bytes | None = None
-        if dynamic or dry_run or has_x402_header:
+        if dynamic or dry_run or has_x402_header or fix_voucher_bypass:
             body = await _read_request_body(receive)
             if body is None:
                 return
@@ -540,6 +560,11 @@ class PaidMixin:
                 await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
                 return
             spec = resolve_priced_spec(spec, body)
+            if fix_voucher_bypass:
+                voucher = _fix_lookup_voucher(body)
+                if voucher:
+                    if await self._handle_fix_voucher_lookup(scope, receive, send, spec, body, voucher):
+                        return
         if dry_run:
             scope["l402_dry_run_body"] = body or b""
             await self._send_dry_run(scope, receive, send, spec)
@@ -551,6 +576,69 @@ class PaidMixin:
             await self._handle_x402_paid(scope, receive, send, spec, body or b"", headers)
             return
         await self._handle_free_or_challenge(scope, receive, send, spec)
+
+    async def _handle_fix_voucher_lookup(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        spec: EndpointSpec,
+        body: bytes,
+        voucher: str,
+    ) -> bool:
+        try:
+            payload = loads_bounded(body, max_bytes=MAX_JSON_BYTES, max_depth=24)
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        error_text = payload.get("error_text")
+        ecosystem = payload.get("ecosystem")
+        try:
+            outcome = await asyncio.to_thread(
+                self._store.fix_lookup_voucher_only,
+                error_text=str(error_text or ""),
+                ecosystem=str(ecosystem) if ecosystem is not None else None,
+                voucher=voucher,
+            )
+        except StateStoreError as exc:
+            logger.error("State store error on %s: %s", spec.path, exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The fix voucher state could not be read. Try again shortly.",
+            )
+            return True
+        status = str(outcome.get("status") or "")
+        if status == "tier_insufficient":
+            if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
+                return True
+            await self._issue_challenge(
+                scope,
+                receive,
+                send,
+                spec=spec,
+                reason="voucher_tier_insufficient",
+                extra_body={
+                    "error": "voucher_tier_insufficient",
+                    "matched": True,
+                    "required_tier": str(outcome.get("required_tier") or "deep"),
+                    "voucher_tier": str(outcome.get("voucher_tier") or "standard"),
+                    "estimated_tokens": int(outcome.get("estimated_tokens") or 0),
+                    "voucher_error": "tier_insufficient",
+                    "voucher_tip": "Pay via L402 or x402 now, or contribute a deep fix (>600 estimated tokens) to earn a deep voucher.",
+                },
+            )
+            return True
+        if status not in ("allowed", "no_match"):
+            return False
+        scope["l402_fix_lookup_voucher_result"] = outcome.get("result")
+        scope["l402_auth"] = "voucher"
+        scope["l402_context"] = "voucher_lookup" if status == "allowed" else "voucher_no_match"
+        await self._call_downstream_app(scope, receive, send)
+        return True
 
     async def _handle_free_or_challenge(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec

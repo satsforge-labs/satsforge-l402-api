@@ -654,20 +654,18 @@ def test_fix_registry_scanner_voucher_match_only_pending_cap_and_approve_rescan(
         fix_id = data["fix_id"]
         store = client.app.state.store
 
-        no_match = paid_post(
-            client,
+        no_match = client.post(
             FIX_LOOKUP_PATH,
-            {"error_text": "zzzzzz qqqqqq vvvvvv", "voucher": voucher},
+            json={"error_text": "zzzzzz qqqqqq vvvvvv", "voucher": voucher},
         )
         assert no_match.status_code == 200, no_match.text
         assert no_match.json()["matched"] is False
         assert no_match.json()["voucher_applied"] is False
         assert no_match.json()["voucher_error"] is None
         assert store.fix_approve(fix_id) is True
-        matched = paid_post(
-            client,
+        matched = client.post(
             FIX_LOOKUP_PATH,
-            {"error_text": "ExampleError widget did not initialize", "ecosystem": "nodejs", "voucher": voucher},
+            json={"error_text": "ExampleError widget did not initialize", "ecosystem": "nodejs", "voucher": voucher},
         )
         assert matched.status_code == 200
         assert matched.json()["matched"] is True

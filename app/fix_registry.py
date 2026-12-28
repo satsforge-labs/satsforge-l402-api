@@ -8,6 +8,8 @@ import re
 import unicodedata
 from typing import Any
 
+FIX_DEEP_TOKEN_THRESHOLD = 600
+
 SEED_FIXES: tuple[dict[str, str], ...] = (
     {
         "ecosystem": "python",
@@ -301,6 +303,23 @@ def normalize_for_scanning(text: str) -> str:
     return "".join(cleaned)
 
 
+def estimate_fix_tokens(error_pattern: str, solution: str) -> int:
+    """Estimate token volume from cleaned error pattern plus solution text."""
+    cleaned = re.sub(
+        r"\s+", " ", normalize_for_scanning(f"{error_pattern}\n{solution}").strip()
+    )
+    return max(1, len(cleaned) // 4)
+
+
+def fix_tier_for_tokens(estimated_tokens: int) -> str:
+    return "deep" if int(estimated_tokens) > FIX_DEEP_TOKEN_THRESHOLD else "standard"
+
+
+def classify_fix(error_pattern: str, solution: str) -> tuple[int, str]:
+    tokens = estimate_fix_tokens(error_pattern, solution)
+    return tokens, fix_tier_for_tokens(tokens)
+
+
 def fingerprint_fix(title: str, solution: str) -> str:
     normalized = re.sub(
         r"\s+", " ", normalize_for_scanning(f"{title} {solution}").strip().lower()
@@ -361,16 +380,21 @@ def match_fixes(rows: list[dict[str, Any]], query: str, ecosystem: str | None, l
             continue
         if score < 2.0:
             continue
+        error_pattern = str(row.get("error_pattern", ""))
+        solution = str(row.get("solution", ""))
+        estimated_tokens, tier = classify_fix(error_pattern, solution)
         scored.append(
             (
                 score,
                 {
                     "id": int(row["id"]),
                     "ecosystem": str(row["ecosystem"]),
-                    "error_pattern": str(row["error_pattern"]),
+                    "error_pattern": error_pattern,
                     "title": str(row["title"]),
-                    "solution": str(row["solution"]),
+                    "solution": solution,
                     "tags": [tag for tag in str(row.get("tags", "")).split() if tag],
+                    "estimated_tokens": estimated_tokens,
+                    "tier": tier,
                     "score": round(score, 2),
                 },
             )

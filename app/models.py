@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
 
 from .catalog import (
+    FIX_SOLUTION_MAX_CHARS,
     MAX_SELECTOR_KEYS,
     MAX_SELECTORS_PER_KEY,
     TOPUP_AMOUNTS,
@@ -395,7 +396,7 @@ class FixContributeRequest(BaseModel):
     error_pattern: str = Field(..., min_length=3, max_length=500)
     ecosystem: str = Field(..., min_length=2, max_length=40)
     title: str = Field(..., min_length=3, max_length=160)
-    solution: str = Field(..., min_length=10, max_length=4000)
+    solution: str = Field(..., min_length=10, max_length=FIX_SOLUTION_MAX_CHARS)
     tags: list[str] = Field(default_factory=list, max_length=6)
 
 

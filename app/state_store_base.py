@@ -402,6 +402,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         contributor_network TEXT NOT NULL DEFAULT '',
         agent_pubkey TEXT NOT NULL DEFAULT '',
         fingerprint TEXT NOT NULL DEFAULT '',
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        tier TEXT NOT NULL DEFAULT 'standard',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
     )
@@ -414,7 +416,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         used_at REAL,
-        fix_id INTEGER
+        fix_id INTEGER,
+        tier TEXT NOT NULL DEFAULT 'standard'
     )
     """,
     """

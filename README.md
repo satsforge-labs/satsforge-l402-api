@@ -13,7 +13,7 @@ endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it a
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
 
-v1.2.1 fixes remote MCP client-IP and header relay, blocks own-host SSRF targets, adds `/v1/try` singleflight locks, books full x402 overpayments, reserves x402 tx hashes before RPC, limits watchdog webhooks and global pipeline concurrency.
+v1.2.1 hardens remote MCP relay, SSRF self-targets, x402 reservations/overpayments and concurrency, and adds standard/deep token tiers for fix vouchers.
 
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
@@ -59,7 +59,7 @@ Copy-paste starters live in [`examples/quickstart/`](examples/quickstart):
 | `POST /v1/dns-ssl-audit` | 15 | DNS records, SPF, DMARC, TLS certificate, findings and score |
 | `POST /v1/pdf-to-markdown` | 10 | Clean Markdown from a public PDF (5 MB, 30 pages) with SHA-256 proof |
 | `POST /v1/clean-markdown` | 10 | Clean LLM-ready Markdown, title and word count |
-| `POST /v1/fix-lookup` | 10 | Verified developer fixes; 0 sats when nothing matches |
+| `POST /v1/fix-lookup` | 10 | Verified developer fixes tiered standard/deep; deep vouchers open both, standard only standard; 0 sats when nothing matches; paid calls open all |
 | `POST /v1/agent-reputation` | 10 | Signed 0-100 trust attestation; free for proven Nostr self-queries |
 | `POST /v1/extract-metadata` | 5 | Title, OpenGraph, JSON-LD, canonical URL, language and links |
 | `POST /v1/vault/put` | 5 | Client-side encrypted blob (64 KB, 50 notes, 30 day TTL) |
@@ -83,8 +83,8 @@ Pipelines never use the free tier: 402 from call #1 and atomic settlement after 
   for each tool, so agents can inspect output without spending their 5 free calls.
 - `POST /v1/url-safety` (0 sats, PoW and rate-limited): local redirect, suspicious-pattern and
   hidden prompt-injection check before an agent visits a URL.
-- Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per 24 hours for the
-  four light endpoints: clean-markdown, extract-metadata, web-search, dns-ssl-audit. All other endpoints and marketplace paths are always paid (`402 missing_authorization`).
+- Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per 24 hours on the four light
+  endpoints only; other endpoints are paid (`402 missing_authorization`) except fix-lookup with a valid voucher.
 - Free discovery: `/llms.txt`, `/llms-full.txt`, `/SKILL.md` (alias `/skill.md`), `/openapi.json`,
   `/pricing`, `/a2a`, `/.well-known/*`, `/install.sh`, `/claude-desktop.json`, `/cursor.json`,
   `/report/{report_id}` and `GET /public-stats`.

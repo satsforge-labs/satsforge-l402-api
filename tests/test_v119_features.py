@@ -512,10 +512,9 @@ def test_fix_contribute_moderation_cooldown_voucher_and_lookup(tmp_path: Path) -
         found_data = found.json()
         assert found_data["matched"] is True and found_data["result_count"] >= 1
         assert found_data["billing_waived"] is False
-        waived = paid_post(
-            client,
+        waived = client.post(
             FIX_LOOKUP_PATH,
-            {"error_text": "TimeoutError: page.waitForSelector: Timeout exceeded", "voucher": voucher},
+            json={"error_text": "TimeoutError: page.waitForSelector: Timeout exceeded", "voucher": voucher},
         )
         assert waived.status_code == 200
         assert waived.json()["voucher_applied"] is True and waived.json()["billing_waived"] is True

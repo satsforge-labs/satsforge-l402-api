@@ -12,7 +12,14 @@ from typing import Any
 from .catalog import ESCROW_CREATE_PATH
 from .errors import StateStoreError
 from .eur import sats_to_eur
-from .fix_registry import SEED_FIXES, fingerprint_fix, match_fixes, sanitize_error_query, scan_contribution
+from .fix_registry import (
+    SEED_FIXES,
+    classify_fix,
+    fingerprint_fix,
+    match_fixes,
+    sanitize_error_query,
+    scan_contribution,
+)
 
 WEBHOOK_MAX_REQUESTS = 25
 WEBHOOK_MAX_BODY_BYTES = 65_536
@@ -33,6 +40,60 @@ VAULT_MAX_TTL_SECONDS = 30 * 86_400
 
 def _sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _fix_lookup_payload(
+    *,
+    matched: bool,
+    fixes: list[dict[str, Any]],
+    query_sanitized: str,
+    voucher_applied: bool,
+    voucher_error: str | None,
+    voucher_tier: str | None,
+    estimated_tokens: int | None,
+    billing_waived: bool,
+    required_tier: str | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "matched": matched,
+        "result_count": len(fixes),
+        "fixes": fixes,
+        "query_sanitized": query_sanitized,
+        "voucher_applied": voucher_applied,
+        "voucher_error": voucher_error,
+        "voucher_tier": voucher_tier,
+        "estimated_tokens": estimated_tokens,
+        "billing_waived": billing_waived,
+    }
+    if required_tier is not None:
+        result["required_tier"] = required_tier
+    return result
+
+
+def _approved_fix_matches(
+    conn: sqlite3.Connection, error_text: str, ecosystem: str | None
+) -> list[dict[str, Any]]:
+    rows = [dict(row) for row in conn.execute("SELECT * FROM fixes WHERE status = 'approved'").fetchall()]
+    return match_fixes(rows, error_text, ecosystem)
+
+
+def _fix_voucher_row(conn: sqlite3.Connection, voucher: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT token_hash, expires_at, used_at, tier FROM fix_vouchers WHERE token_hash = ?",
+        (_sha256_hex(str(voucher or "").strip()),),
+    ).fetchone()
+
+
+def _fix_voucher_tier(voucher_row: sqlite3.Row) -> str:
+    return "deep" if str(voucher_row["tier"] or "standard") == "deep" else "standard"
+
+
+def _consume_fix_voucher(conn: sqlite3.Connection, voucher: str, now: float) -> bool:
+    updated = conn.execute(
+        "UPDATE fix_vouchers SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+        (now, _sha256_hex(str(voucher or "").strip())),
+    )
+    return updated.rowcount == 1
 
 
 def _escrow_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -65,9 +126,11 @@ class V119Mixin:
         if count > 0:
             return
         for seed in SEED_FIXES:
+            estimated_tokens, tier = classify_fix(seed["error_pattern"], seed["solution"])
             conn.execute(
                 "INSERT INTO fixes(ecosystem, error_pattern, title, solution, tags, status, contributor_network, "
-                "agent_pubkey, fingerprint, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'approved', 'seed', '', ?, ?, ?)",
+                "agent_pubkey, fingerprint, estimated_tokens, tier, created_at, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, 'approved', 'seed', '', ?, ?, ?, ?, ?)",
                 (
                     seed["ecosystem"],
                     seed["error_pattern"],
@@ -75,10 +138,55 @@ class V119Mixin:
                     seed["solution"],
                     seed.get("tags", ""),
                     fingerprint_fix(seed["title"], seed["solution"]),
+                    estimated_tokens,
+                    tier,
                     now,
                     now,
                 ),
             )
+
+    def _migrate_fix_registry_in_tx(self, conn: sqlite3.Connection) -> None:
+        fix_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(fixes)").fetchall()
+        }
+        if "estimated_tokens" not in fix_columns:
+            conn.execute("ALTER TABLE fixes ADD COLUMN estimated_tokens INTEGER NOT NULL DEFAULT 0")
+        if "tier" not in fix_columns:
+            conn.execute("ALTER TABLE fixes ADD COLUMN tier TEXT NOT NULL DEFAULT 'standard'")
+        voucher_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(fix_vouchers)").fetchall()
+        }
+        if "tier" not in voucher_columns:
+            conn.execute("ALTER TABLE fix_vouchers ADD COLUMN tier TEXT NOT NULL DEFAULT 'standard'")
+        for fix_row in conn.execute(
+            "SELECT id, error_pattern, solution, estimated_tokens, tier FROM fixes"
+        ).fetchall():
+            tokens, tier = classify_fix(
+                str(fix_row["error_pattern"] or ""), str(fix_row["solution"] or "")
+            )
+            if int(fix_row["estimated_tokens"] or 0) != tokens or str(fix_row["tier"] or "") != tier:
+                conn.execute(
+                    "UPDATE fixes SET estimated_tokens = ?, tier = ? WHERE id = ?",
+                    (tokens, tier, int(fix_row["id"])),
+                )
+        for voucher_row in conn.execute(
+            "SELECT token_hash, fix_id, tier FROM fix_vouchers"
+        ).fetchall():
+            linked = conn.execute(
+                "SELECT tier FROM fixes WHERE id = ?", (voucher_row["fix_id"],)
+            ).fetchone()
+            voucher_tier = (
+                "deep"
+                if linked is not None and str(linked["tier"] or "") == "deep"
+                else "standard"
+            )
+            if str(voucher_row["tier"] or "") != voucher_tier:
+                conn.execute(
+                    "UPDATE fix_vouchers SET tier = ? WHERE token_hash = ?",
+                    (voucher_tier, str(voucher_row["token_hash"])),
+                )
 
     def fixes_list(self, status: str | None = None) -> list[dict[str, Any]]:
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -120,8 +228,17 @@ class V119Mixin:
                     )
                     if accepted >= FIX_MAX_ACCEPTED_PER_NETWORK:
                         return False
+                estimated_tokens, tier = classify_fix(
+                    str(row["error_pattern"] or ""), str(row["solution"] or "")
+                )
                 conn.execute(
-                    "UPDATE fixes SET status = 'approved', updated_at = ? WHERE id = ?", (now, int(fix_id))
+                    "UPDATE fixes SET status = 'approved', estimated_tokens = ?, tier = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (estimated_tokens, tier, now, int(fix_id)),
+                )
+                conn.execute(
+                    "UPDATE fix_vouchers SET tier = ? WHERE fix_id = ?",
+                    (tier, int(fix_id)),
                 )
                 pubkey = str(row["agent_pubkey"] or "")
                 if pubkey:
@@ -135,40 +252,105 @@ class V119Mixin:
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
-                rows = [dict(row) for row in conn.execute("SELECT * FROM fixes WHERE status = 'approved'").fetchall()]
-                matches = match_fixes(rows, error_text, ecosystem)
+                matches = _approved_fix_matches(conn, error_text, ecosystem)
                 matched = bool(matches)
+                fixes = matches
                 voucher_applied = False
                 voucher_error: str | None = None
+                voucher_tier: str | None = None
+                required_tier: str | None = None
+                estimated_tokens = int(matches[0]["estimated_tokens"]) if matched else None
                 cleaned_voucher = str(voucher or "").strip()
                 if cleaned_voucher and matched:
-                    voucher_row = conn.execute(
-                        "SELECT token_hash, expires_at, used_at FROM fix_vouchers WHERE token_hash = ?",
-                        (_sha256_hex(cleaned_voucher),),
-                    ).fetchone()
+                    voucher_row = _fix_voucher_row(conn, cleaned_voucher)
                     if voucher_row is None or voucher_row["used_at"] is not None:
                         voucher_error = "invalid_or_used"
                     elif float(voucher_row["expires_at"]) <= now:
                         voucher_error = "expired"
                     else:
-                        updated = conn.execute(
-                            "UPDATE fix_vouchers SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
-                            (now, _sha256_hex(cleaned_voucher)),
-                        )
-                        voucher_applied = updated.rowcount == 1
-                        if not voucher_applied:
+                        voucher_tier = _fix_voucher_tier(voucher_row)
+                        if voucher_tier == "standard" and matches[0]["tier"] == "deep":
+                            # Paid calls always unlock every match; the voucher is not consumed
+                            # and does not waive the charge when it cannot cover the tier.
+                            voucher_error = "tier_insufficient"
+                            required_tier = "deep"
+                        elif _consume_fix_voucher(conn, cleaned_voucher, now):
+                            voucher_applied = True
+                            if voucher_tier == "standard":
+                                fixes = [fix for fix in matches if fix["tier"] == "standard"]
+                        else:
                             voucher_error = "invalid_or_used"
-                return {
-                    "matched": matched,
-                    "result_count": len(matches),
-                    "fixes": matches,
-                    "query_sanitized": sanitize_error_query(error_text),
-                    "voucher_applied": voucher_applied,
-                    "voucher_error": voucher_error,
-                    "billing_waived": (not matched) or voucher_applied,
-                }
+                return _fix_lookup_payload(
+                    matched=matched,
+                    fixes=fixes,
+                    query_sanitized=sanitize_error_query(error_text),
+                    voucher_applied=voucher_applied,
+                    voucher_error=voucher_error,
+                    voucher_tier=voucher_tier,
+                    estimated_tokens=estimated_tokens,
+                    billing_waived=(not matched) or voucher_applied,
+                    required_tier=required_tier,
+                )
 
         return self._run("look up fixes", op)
+
+    def fix_lookup_voucher_only(
+        self, *, error_text: str, ecosystem: str | None = None, voucher: str
+    ) -> dict[str, Any]:
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                cleaned_voucher = str(voucher or "").strip()
+                voucher_row = _fix_voucher_row(conn, cleaned_voucher)
+                if (
+                    voucher_row is None
+                    or voucher_row["used_at"] is not None
+                    or float(voucher_row["expires_at"]) <= now
+                ):
+                    return {"status": "invalid"}
+                voucher_tier = _fix_voucher_tier(voucher_row)
+                matches = _approved_fix_matches(conn, error_text, ecosystem)
+                if not matches:
+                    return {
+                        "status": "no_match",
+                        "result": _fix_lookup_payload(
+                            matched=False,
+                            fixes=[],
+                            query_sanitized=sanitize_error_query(error_text),
+                            voucher_applied=False,
+                            voucher_error=None,
+                            voucher_tier=voucher_tier,
+                            estimated_tokens=None,
+                            billing_waived=True,
+                        ),
+                    }
+                best = matches[0]
+                if voucher_tier == "standard" and best["tier"] == "deep":
+                    return {
+                        "status": "tier_insufficient",
+                        "voucher_tier": "standard",
+                        "required_tier": "deep",
+                        "estimated_tokens": int(best["estimated_tokens"]),
+                    }
+                fixes = matches if voucher_tier == "deep" else [fix for fix in matches if fix["tier"] == "standard"]
+                if not _consume_fix_voucher(conn, cleaned_voucher, now):
+                    return {"status": "invalid"}
+                return {
+                    "status": "allowed",
+                    "result": _fix_lookup_payload(
+                        matched=True,
+                        fixes=fixes,
+                        query_sanitized=sanitize_error_query(error_text),
+                        voucher_applied=True,
+                        voucher_error=None,
+                        voucher_tier=voucher_tier,
+                        estimated_tokens=int(best["estimated_tokens"]),
+                        billing_waived=True,
+                    ),
+                }
+
+        return self._run("look up fixes with a voucher", op)
 
     def fix_check_cooldown(self, network: str) -> dict[str, Any] | None:
         now = self._now()
@@ -240,6 +422,7 @@ class V119Mixin:
         agent_pubkey: str = "",
     ) -> dict[str, Any]:
         now = self._now()
+        estimated_tokens, tier = classify_fix(error_pattern, solution)
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
@@ -293,7 +476,8 @@ class V119Mixin:
                     return self._record_fix_rejection_in_tx(conn, network, "voucher_limit", now)
                 cursor = conn.execute(
                     "INSERT INTO fixes(ecosystem, error_pattern, title, solution, tags, status, contributor_network, "
-                    "agent_pubkey, fingerprint, created_at, updated_at) VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                    "agent_pubkey, fingerprint, estimated_tokens, tier, created_at, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)",
                     (
                         ecosystem,
                         error_pattern,
@@ -303,6 +487,8 @@ class V119Mixin:
                         network,
                         agent_pubkey,
                         fingerprint,
+                        estimated_tokens,
+                        tier,
                         now,
                         now,
                     ),
@@ -315,15 +501,17 @@ class V119Mixin:
                 voucher = secrets.token_hex(16)
                 expires_at = now + FIX_VOUCHER_TTL_SECONDS
                 conn.execute(
-                    "INSERT INTO fix_vouchers(token_hash, created_at, expires_at, used_at, fix_id) "
-                    "VALUES(?, ?, ?, NULL, ?)",
-                    (_sha256_hex(voucher), now, expires_at, fix_id),
+                    "INSERT INTO fix_vouchers(token_hash, created_at, expires_at, used_at, fix_id, tier) "
+                    "VALUES(?, ?, ?, NULL, ?, ?)",
+                    (_sha256_hex(voucher), now, expires_at, fix_id, tier),
                 )
                 return {
                     "status": "pending",
                     "fix_id": fix_id,
                     "voucher": voucher,
                     "voucher_expires_at": expires_at,
+                    "tier": tier,
+                    "estimated_tokens": estimated_tokens,
                     "cooldown": False,
                 }
 

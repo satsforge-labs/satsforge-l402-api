@@ -38,6 +38,7 @@ REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
 MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
+FIX_SOLUTION_MAX_CHARS = 12_000
 RENDERER_RENDER_PATH = "/internal/render"
 RENDERER_SCREENSHOT_PATH = "/internal/screenshot"
 
@@ -422,8 +423,13 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Searches the SatFetch Agent Fix Registry for verified fixes matching error_text and optional "
             "ecosystem. Personal paths and IP addresses are stripped from the query before lookup. Fair billing: "
-            "when nothing matches, prepaid credit is not deducted. A fix_voucher from a valid contribution makes "
-            "the lookup free. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
+            "when nothing matches, prepaid credit is not deducted. Fixes are classified by estimated_tokens "
+            "(cleaned error_pattern plus solution length / 4): standard <=600 tokens and deep >600 tokens. "
+            "A valid fix_voucher opens a lookup without L402 payment: deep vouchers open standard and deep "
+            "fixes, while standard vouchers open only standard fixes and return HTTP 402 "
+            "voucher_tier_insufficient with L402/x402 payment details when the best match is deep, without "
+            "consuming the voucher. Paid L402, x402 or prepaid calls always open every match. "
+            "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
         ),
         input_field="fix_lookup",
         input_example={"error_text": "SSLCertVerificationError: certificate verify failed", "ecosystem": "python"},
@@ -437,7 +443,18 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "required": ["error_text"],
             "additionalProperties": False,
         },
-        output_fields=("matched", "fixes", "query_sanitized", "voucher_applied", "billing_waived", "result_count"),
+        output_fields=(
+            "matched",
+            "fixes",
+            "query_sanitized",
+            "voucher_applied",
+            "voucher_error",
+            "voucher_tier",
+            "required_tier",
+            "estimated_tokens",
+            "billing_waived",
+            "result_count",
+        ),
         mcp_tool="fix_lookup",
     ),
     EndpointSpec(
@@ -684,7 +701,7 @@ FREE_ROUTE_SPECS: tuple[EndpointSpec, ...] = (
         "fix-contribute",
         FIX_CONTRIBUTE_PATH,
         "Contribute a Fix",
-        "Submit a new fix for review (free) and receive a one-time fix_voucher.",
+        "Submit a new fix for review (free) and receive a one-time fix_voucher tiered standard (<=600 estimated tokens) or deep (>600).",
         "fix_contribute",
         {"error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED", "ecosystem": "python", "title": "Trust the CA bundle", "solution": "Set SSL_CERT_FILE to certifi.where()."},
         "fix_contribute",

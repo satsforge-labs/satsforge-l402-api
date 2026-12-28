@@ -67,6 +67,7 @@ from .catalog import (
     ESCROW_SUBMIT_PATH,
     ESCROW_VERIFY_PATH,
     FIX_CONTRIBUTE_PATH,
+    FIX_SOLUTION_MAX_CHARS,
     FIX_LOOKUP_PATH,
     HERO_TOPUP_SATS,
     PDF_TO_MARKDOWN_PATH,
@@ -2431,11 +2432,16 @@ def create_app(
         FIX_LOOKUP_PATH,
         tags=["paid"],
         summary=f"{fix_lookup_spec.name} ({fix_lookup_spec.price_sats} sats): L402 verified fix registry for autonomous agent tools",
-        description=f"{fix_lookup_spec.description} L402 Lightning micropayments or the free tier for autonomous agent tools.",
+        description=f"{fix_lookup_spec.description} L402 Lightning micropayments, x402 or prepaid credit; also for autonomous agent tools.",
     )
-    async def fix_lookup_endpoint(payload: FixLookupRequest, response: Response) -> dict[str, Any]:
+    async def fix_lookup_endpoint(
+        payload: FixLookupRequest, request: Request, response: Response
+    ) -> dict[str, Any]:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
+        voucher_result = request.scope.get("l402_fix_lookup_voucher_result")
+        if isinstance(voucher_result, dict):
+            return voucher_result
         return await asyncio.to_thread(
             store.fix_lookup,
             error_text=payload.error_text,
@@ -2447,7 +2453,7 @@ def create_app(
         FIX_CONTRIBUTE_PATH,
         tags=["paid"],
         summary="Contribute a fix to the SatFetch Agent Fix Registry (free) for autonomous agent tools",
-        description="Free L402-ecosystem contribution route for autonomous agent tools. New fixes enter pending moderation, are scanned for forbidden patterns and earn a one-time fix_voucher.",
+        description="Free L402-ecosystem contribution route for autonomous agent tools. New fixes enter pending moderation, are scanned for forbidden patterns and earn a one-time fix_voucher with a standard (<=600 estimated tokens) or deep (>600) tier.",
     )
     async def fix_contribute_endpoint(payload: FixContributeRequest, request: Request) -> JSONResponse:
         network = _client_network(request)
@@ -2476,7 +2482,7 @@ def create_app(
             ecosystem=payload.ecosystem.strip().lower()[:40],
             error_pattern=payload.error_pattern.strip()[:500],
             title=payload.title.strip()[:160],
-            solution=payload.solution.strip()[:4000],
+            solution=payload.solution.strip()[:FIX_SOLUTION_MAX_CHARS],
             tags=tags_text.strip()[:300],
             network=network,
             fingerprint=fingerprint_fix(payload.title, payload.solution),

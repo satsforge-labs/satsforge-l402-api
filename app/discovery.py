@@ -280,10 +280,10 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
     "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
     "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
-    "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a fix_voucher).",
+    "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a tiered fix_voucher: standard <=600 estimated tokens opens standard fixes, deep >600 opens both, paid calls open all).",
     "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
     "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
-    "fix_contribute": "Use when an agent wants to submit a new fix for moderation and earn a one-time fix_voucher (free).",
+    "fix_contribute": "Use when an agent wants to submit a new fix for moderation and earn a one-time fix_voucher tiered standard (<=600 estimated tokens) or deep (>600) (free).",
     "vault_get": "Use when an agent wants to read its own encrypted vault note with a signed request (free).",
     "vault_delete": "Use when an agent wants to delete its own encrypted vault note with a signed request (free).",
     "escrow_create": "Use when an agent wants to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
@@ -355,8 +355,8 @@ def openapi_description(settings: Settings) -> str:
         f"Each client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling "
         f"{window} shared across the four light endpoints only (`/v1/clean-markdown`, `/v1/extract-metadata`, "
         "`/v1/web-search`, `/v1/dns-ssl-audit`). Every other endpoint, including `POST /v1/render-extract` "
-        "and all marketplace paths, is always paid and returns HTTP 402 `missing_authorization` without valid "
-        "L402 or x402 authorization, regardless of User-Agent. Global "
+        "and all marketplace paths, is paid and returns HTTP 402 `missing_authorization` without valid "
+        "L402, x402 or (for fix-lookup) a valid fix_voucher, regardless of User-Agent. Global "
         "caps protect the service: at most "
         f"{settings.free_global_daily_limit} free calls per 24 hours, {settings.free_web_search_daily_limit} free "
         f"web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain. "
@@ -527,7 +527,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "4. `POST /v1/pdf-to-markdown` (10 sats): public PDF (max 5 MB, 30 pages) to clean Markdown with SHA-256 proof.",
         "5. `POST /v1/render-extract` (35 sats): sandboxed Chromium JavaScript rendering with optional CSS selectors.",
         "6. `POST /v1/webhook-box` (20 sats): disposable webhook inbox for 1 hour, max 25 requests, live inspector.",
-        "7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).",
+        "7. Also: `POST /v1/clean-markdown` (10), `POST /v1/extract-metadata` (5), `POST /v1/web-search` (20), `POST /v1/fix-lookup` (10; free when no match or with a tiered fix_voucher; paid calls open all tiers), `POST /v1/agent-reputation` (10; free self-query) and `POST /v1/vault/put` (5).",
         "8. 1-call pipelines: `POST /v1/pipeline` (75 sats `domain_deep_dive`, 110 sats `research_brief`), `POST /v1/watch` (50 sats / 7 days, 150 sats / 30 days; `GET /v1/watch/{id}` free with read_token; webhooks: 900 s cooldown, 50 max per watch), `POST /v1/batch-markdown` (40 sats for up to 5 URLs, 0 sats when all fail) and `POST /v1/report/share` (15 sats, public `GET /report/{id}`). Pipelines and batch Markdown share a global 8-slot fetch/render limiter.",
         "9. Free zero-wallet tools: `GET/POST /v1/try/{tool}` (cached sample output) and `POST /v1/url-safety` (PoW + rate limit). Free `X-Dry-Run: true` or `?dry_run=true` validates any paid `/v1/*` call with cost estimate and no quota use.",
         "10. Free agent routes: `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
@@ -582,8 +582,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 (
                     f"- Every client network (IPv4 /24, IPv6 /48) gets {settings.free_calls_per_window} free calls per rolling {window} "
                     "only on `/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/web-search` and `/v1/dns-ssl-audit`. "
-                    "Every other endpoint and all marketplace paths are always paid and return HTTP 402 "
-                    "`missing_authorization` without valid L402 or x402 authorization, regardless of User-Agent. "
+                    "Every other endpoint and all marketplace paths are paid and return HTTP 402 "
+                    "`missing_authorization` without valid L402, x402 or (for fix-lookup) a valid fix_voucher, regardless of User-Agent. "
                     "Calls four and five return `X-L402-Topup-Hint`; response bodies stay free of billing footers."
                 ),
                 "- Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.",
@@ -636,7 +636,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                         "- DataPart data is a flat object such as `{\"tool\":\"clean_markdown\",\"url\":\"https://example.com\"}`; TextPart `text` is that JSON object as a string. `tools/call` also accepts `{\"name\":\"clean_markdown\",\"arguments\":{...}}`.",
             "- The bridge runs the same paid services, free tier, Fair Billing, validation and L402 middleware as `/v1/*`; prices stay 5/10/15/20/35/50 sats. Free responses keep `X-Free-Calls-Remaining` and return a completed A2A Task with a DataPart artifact. Response bodies stay free of billing footers.",
             "- HTTP 402 keeps `WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\"` and returns a JSON-RPC error `-32002` with `macaroon`, `invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup`, `payment_options` and a `/topup` page link. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
-            "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is always paid through A2A too. HTTP 429/503 JSON-RPC errors include `error.data.retry_after` and `error.data.retryable`.",
+            "- Invalid envelopes and tool arguments use strict `extra=forbid`, reject duplicate keys, null bytes and control characters, and count toward the fuzzing cooldown. `render_extract` is paid through A2A too, and `fix_lookup` also accepts a valid tiered fix_voucher. HTTP 429/503 JSON-RPC errors include `error.data.retry_after` and `error.data.retryable`.",
             "",
             "## Recommended AI-agent workflow",
             "",
@@ -838,7 +838,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "disposable Webhook Box (20 sats), plus clean Markdown, metadata, web search, Agent Fix Registry, "
             "Agent Reputation and Zero-Knowledge Vault for AI agents and students. "
             f"{settings.free_calls_per_window} free light calls per network every {window} on the four "
-            "light endpoints only (all other endpoints always paid), "
+            "light endpoints only (all other endpoints paid; fix-lookup also accepts a valid tiered fix_voucher), "
             "then pay per call with Bitcoin Lightning via L402 or prepaid credit (100 and 500 sats quick start; "
             f"5,000 sats hero bundle: {format_topup_value()}). Zero account, zero API key, zero credit card."
         ),
@@ -850,11 +850,11 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "(10 sats) converts a public PDF to Markdown; POST /v1/render-extract (35 sats) renders JavaScript in "
             "sandboxed Chromium; POST /v1/webhook-box (20 sats) creates a disposable webhook inbox; POST /v1/clean-markdown "
             "(10 sats), POST /v1/extract-metadata (5 sats) and POST /v1/web-search (20 sats) cover static pages and search; "
-            "POST /v1/fix-lookup (10 sats, free when no match), POST /v1/agent-reputation (10 sats, free self-query), "
+            "POST /v1/fix-lookup (10 sats, free when no match or with a standard/deep fix_voucher; paid calls open all), POST /v1/agent-reputation (10 sats, free self-query), "
             "POST /v1/vault/put (5 sats) and free routes /v1/fix-contribute, /v1/vault/get, /v1/vault/delete and "
             "/v1/escrow/* complete the agent ecosystem. Each client network (IPv4 /24, IPv6 /48) gets "
             f"{settings.free_calls_per_window} free light calls per rolling {window} on the four light "
-            "endpoints only; every other endpoint, including render-extract, is always paid. "
+            "endpoints only; every other endpoint, including render-extract, is paid, and fix-lookup also accepts a valid tiered fix_voucher. "
             "Free responses include X-Free-Calls-Remaining. After that, every paid endpoint requires "
             "L402 payment: call it to receive HTTP 402 with WWW-Authenticate: L402 macaroon=\"...\", invoice=\"...\", "
             "pay the BOLT-11 invoice, then retry with Authorization: L402 <macaroon>:<preimage>. Tokens are single-use. "
@@ -914,7 +914,7 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
     free_line = (
         f"The first {settings.free_calls_per_window} calls per client network (IPv4 /24, IPv6 /48) every {window} "
         "on the four light endpoints are free and need no payment. Every other endpoint, including "
-        "render-extract, is always paid. "
+        "render-extract, is paid; fix-lookup also accepts a valid tiered fix_voucher. "
         if settings.free_calls_per_window > 0
         else ""
     )
@@ -1193,7 +1193,7 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
     free_line = (
         f"Free tier: {settings.free_calls_per_window} free light calls per {window} per client network "
         "(IPv4 /24, IPv6 /48) on extract_metadata, clean_markdown, dns_ssl_audit and web_search; "
-        "render_extract is always paid; all other endpoints are always paid. "
+        "render_extract is always paid; other endpoints are paid except fix_lookup with a valid tiered fix_voucher. "
     )
     bundle_line = (
         f"Recommended prepaid bundle: {HERO_TOPUP_SATS:,} sats at {base}{TOPUP_PATH} "
@@ -1270,8 +1270,8 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 f"{settings.free_calls_per_window} free light calls per {window} per client network "
                 "(IPv4 /24; IPv6 /48) on /v1/clean-markdown, /v1/extract-metadata, /v1/web-search and "
                 "/v1/dns-ssl-audit only. Every other endpoint and marketplace path, including "
-                "POST /v1/render-extract, is always paid with HTTP 402 missing_authorization before any "
-                "free slot regardless of User-Agent. After the free tier, paid "
+                "POST /v1/render-extract, is paid with HTTP 402 missing_authorization before any "
+                "free slot regardless of User-Agent, except POST /v1/fix-lookup with a valid tiered fix_voucher. After the free tier, paid "
                 "endpoints answer with HTTP 402 L402 Lightning challenges, or agents can buy prepaid "
                 f"multi-use credit at POST {base}{TOPUP_PATH}. POST {base}{A2A_PATH} (alias POST "
                 f"{base}{A2A_MESSAGE_SEND_PATH}) exposes the same tools through JSON-RPC 2.0 and uses the "

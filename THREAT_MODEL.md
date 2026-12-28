@@ -109,9 +109,19 @@ Free-tier access is a strict allowlist limited to `/v1/clean-markdown`, `/v1/ext
 `/v1/web-search` and `/v1/dns-ssl-audit`. Every other catalog endpoint (including render-extract,
 screenshot-pdf, site-report, pdf-to-markdown, pipeline, watch, batch-markdown, vault/put,
 webhook-box, fix-lookup and agent-reputation) and every marketplace path is classified as always
-paid and returns `402 missing_authorization` without valid L402 or x402 authorization,
-regardless of `User-Agent`; unclassified paths fail closed as paid. An invariant test enforces
-that every catalog and marketplace endpoint is classified.
+paid and returns `402 missing_authorization` without valid L402, x402 or (for fix-lookup) a
+valid fix voucher, regardless of `User-Agent`; unclassified paths fail closed as paid. An
+invariant test enforces that every catalog and marketplace endpoint is classified.
+Fix Registry vouchers are tiered by a deterministic token estimate: cleaned `error_pattern`
+plus `solution` length divided by 4 (minimum 1), with `standard` at <=600 tokens and `deep`
+above 600. Voucher-only `/v1/fix-lookup` validates and consumes the voucher atomically before
+returning a match; `deep` vouchers open both tiers, `standard` vouchers open only standard
+fixes, and a standard voucher on a deep best match returns `402 voucher_tier_insufficient` with
+`required_tier`, `voucher_tier`, `estimated_tokens` and normal L402/x402 challenge fields
+without consuming the voucher or releasing the solution. Valid no-match lookups never consume
+a voucher and paid L402/x402/prepaid calls always return every approved match regardless of
+tier. The free-tier allowlist stays strict: fix-lookup without auth returns `402
+missing_authorization` unless a valid fix voucher passes the tier check.
 
 ### Renderer isolation
 Chromium runs in a separate container behind `renderer_gateway.py` with a half-closed socket

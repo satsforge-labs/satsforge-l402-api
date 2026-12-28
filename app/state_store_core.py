@@ -665,6 +665,7 @@ class CoreMixin:
                                     )
                         for statement in _STATE_SCHEMA_STATEMENTS:
                             conn.execute(statement)
+                        self._migrate_fix_registry_in_tx(conn)
                         self._seed_fix_registry_in_tx(conn, self._now())
                         self._select_existing_ledger_key(conn)
                         prepaid_columns = {

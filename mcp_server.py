@@ -1061,7 +1061,7 @@ mcp = MCPServer(
         "pdf_to_markdown converts public PDFs (10 sats), site_report bundles a full audit (50 sats), "
         "screenshot_pdf captures PNG or PDF (50 sats) and webhook_box creates a disposable webhook inbox "
         "(20 sats). Also clean_markdown (10 sats), extract_metadata (5 sats) and web_search (20 sats). "
-        "fix_lookup finds verified fixes (10 sats, free when nothing matches), fix_contribute is free, "
+        "fix_lookup finds verified fixes (10 sats, free when nothing matches or with a standard/deep fix_voucher; paid calls open all tiers), fix_contribute is free and returns tier plus estimated_tokens, "
         "agent_reputation issues signed trust attestations, vault_put stores encrypted notes (5 sats), "
         "vault_get and vault_delete are free, and escrow_create/submit/verify settle agent tasks. "
         "Every client network (IPv4 /24, IPv6 /48) gets 5 free light calls per rolling 24 hours; "
@@ -1233,7 +1233,7 @@ async def webhook_inspect(box_id: str, read_token: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def fix_lookup(error_text: str, ecosystem: str | None = None, voucher: str | None = None) -> dict[str, Any]:
-    """Look up verified developer fixes for an error message (10 sats via L402; free when nothing matches or with a fix_voucher)."""
+    """Look up verified developer fixes for an error message (10 sats via L402/x402; free when nothing matches or with a tiered fix_voucher: standard opens standard fixes, deep opens both, paid calls open all)."""
     payload: dict[str, Any] = {"error_text": error_text}
     if ecosystem is not None:
         payload["ecosystem"] = ecosystem
@@ -1244,7 +1244,7 @@ async def fix_lookup(error_text: str, ecosystem: str | None = None, voucher: str
 
 @mcp.tool()
 async def fix_contribute(error_pattern: str, ecosystem: str, title: str, solution: str) -> dict[str, Any]:
-    """Contribute a new fix for review (free) and receive a one-time fix_voucher for a free fix_lookup."""
+    """Contribute a new fix for review (free) and receive a one-time fix_voucher tiered standard (<=600 estimated tokens) or deep (>600) with tier and estimated_tokens."""
     return await _call_public(
         "/v1/fix-contribute",
         {"error_pattern": error_pattern, "ecosystem": ecosystem, "title": title, "solution": solution},

@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import test_v119_features as tf
-from app.catalog import ENDPOINTS
+from app.catalog import ENDPOINTS, FIX_CONTRIBUTE_PATH, FIX_LOOKUP_PATH
 from app.dvm import dry_run_preview, parse_job_request
 from app.errors import AppError, FetchError, StateStoreError
 from app.marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH, MARKETPLACE_REGISTER_SPEC
@@ -1493,3 +1493,479 @@ def test_global_renderer_concurrency_is_bounded_across_pipelines() -> None:
     assert render_calls == 12
     assert 2 <= max_active <= 8
     assert max_active == 8
+
+
+def _contribute_fix(
+    client: TestClient,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    tier: str,
+    min_tokens: int,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    response = client.post(FIX_CONTRIBUTE_PATH, json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["tier"] == tier and len(data["voucher"]) == 32
+    assert data["estimated_tokens"] >= min_tokens
+    if max_tokens is not None:
+        assert data["estimated_tokens"] <= max_tokens
+    return data
+
+
+def _approve_fixes(client: TestClient, *fix_ids: int) -> None:
+    store = client.app.state.store
+    for fix_id in fix_ids:
+        assert store.fix_approve(fix_id) is True
+
+
+def _voucher_used(state_dir: Path, voucher: str) -> Any:
+    token_hash = hashlib.sha256(voucher.encode()).hexdigest()
+    conn = sqlite3.connect(str(state_dir / "api_state.db"))
+    try:
+        row = conn.execute(
+            "SELECT used_at FROM fix_vouchers WHERE token_hash = ?", (token_hash,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else row[0]
+
+
+def _short_fix_payload(index: int) -> dict[str, Any]:
+    solution = (
+        f"TinyPluginError runbook {index}: inspect the pending timer flag, clear stale callback handles "
+        "and schedule one fresh interval check after configuration loads. Confirm the worker registers "
+        "the callback before the first tick, then verify the retry counter starts at zero and increments "
+        "once per attempt. Write a short diagnostic line with the timer state and interval so the next "
+        "operator can confirm the recovery path."
+    )
+    while len(solution) < 760:
+        solution += " Verify the timer state again and record the retry count for the next check."
+    return {
+        "error_pattern": f"TinyPluginError: retry timer did not start for job {index}",
+        "ecosystem": "python",
+        "title": f"Restart the tiny plugin retry timer {index}",
+        "solution": solution,
+        "tags": ["tinyplugin", "timer", "retry"],
+    }
+
+
+def _deep_fix_payload(index: int) -> dict[str, Any]:
+    steps = (
+        "Inspect the quasar widget generation counter, confirm active worker leases and freeze new writes "
+        "for the affected namespace before changing any configuration value. Drain the stalled namespace "
+        "by marking its generation counter obsolete, waiting for in-flight readers to release leases and "
+        "recording each pending batch identifier in the recovery log. Rebuild the index in bounded batches, "
+        "calculate checksum values for every batch and compare the final manifest with the source catalog "
+        "before enabling traffic. Verify that retry queues are empty, that stale locks are cleared through "
+        "the supported maintenance path and that the health probe reports ready on every node. Roll the fix "
+        "forward to one node first, observe latency and error counters for ten minutes, then continue with "
+        "the remaining nodes while preserving the recovery log for the post incident review. "
+    )
+    solution = steps
+    while len(solution) < 5400:
+        solution += steps
+    return {
+        "error_pattern": f"QuasarWidgetError: retry timer cache namespace invalidation lock stalled for shard {index}",
+        "ecosystem": "python",
+        "title": f"Recover the quasar widget cache lock {index}",
+        "solution": solution,
+        "tags": ["quasarwidget", "cache", "lock"],
+    }
+
+
+def test_fix_voucher_standard_tier_cannot_open_deep_without_spending_voucher(tmp_path: Path) -> None:
+    with tf._client(tmp_path) as client:
+        headers = {"User-Agent": "fix-redteam/1.0"}
+        short = _short_fix_payload(1)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        standard_voucher = short_data["voucher"]
+        deep = _deep_fix_payload(1)
+        deep_data = _contribute_fix(client, headers, deep, tier="deep", min_tokens=601)
+        rows = db_rows(
+            tmp_path,
+            "SELECT f.tier, f.estimated_tokens, v.tier AS voucher_tier FROM fixes f "
+            "JOIN fix_vouchers v ON v.fix_id = f.id WHERE f.id = ?",
+            (short_data["fix_id"],),
+        )
+        assert rows == [
+            {
+                "tier": "standard",
+                "estimated_tokens": short_data["estimated_tokens"],
+                "voucher_tier": "standard",
+            }
+        ]
+        deep_rows = db_rows(
+            tmp_path,
+            "SELECT f.tier, f.estimated_tokens, v.tier AS voucher_tier FROM fixes f "
+            "JOIN fix_vouchers v ON v.fix_id = f.id WHERE f.id = ?",
+            (deep_data["fix_id"],),
+        )
+        assert deep_rows[0]["tier"] == "deep" and deep_rows[0]["voucher_tier"] == "deep"
+        _approve_fixes(client, short_data["fix_id"], deep_data["fix_id"])
+
+        def voucher_unused() -> bool:
+            return _voucher_used(tmp_path, standard_voucher) is None
+
+        mixed = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": short["error_pattern"],
+                "ecosystem": "python",
+                "voucher": deep_data["voucher"],
+            },
+        )
+        assert mixed.status_code == 200, mixed.text
+        mixed_body = mixed.json()
+        assert mixed_body["voucher_tier"] == "deep"
+        mixed_ids = {fix["id"] for fix in mixed_body["fixes"]}
+        assert {short_data["fix_id"], deep_data["fix_id"]} <= mixed_ids
+
+        no_match = client.post(
+            FIX_LOOKUP_PATH,
+            json={"error_text": "zzzzzz qqqqqq vvvvvv", "voucher": standard_voucher},
+        )
+        assert no_match.status_code == 200, no_match.text
+        assert no_match.json()["matched"] is False
+        assert no_match.json()["voucher_applied"] is False
+        assert no_match.json()["billing_waived"] is True
+        assert voucher_unused()
+
+        blocked = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": deep["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert blocked.status_code == 402, blocked.text
+        blocked_body = blocked.json()
+        assert blocked_body["error"] == "voucher_tier_insufficient"
+        assert blocked_body["reason"] == "voucher_tier_insufficient"
+        assert blocked_body["required_tier"] == "deep"
+        assert blocked_body["voucher_tier"] == "standard"
+        assert blocked_body["estimated_tokens"] == deep_data["estimated_tokens"]
+        assert blocked_body["macaroon"] and blocked_body["invoice"] and blocked_body["payment_hash"]
+        assert blocked.headers["www-authenticate"].startswith('L402 macaroon="')
+        assert "fixes" not in blocked_body
+        assert deep["solution"][:80] not in blocked.text
+        assert voucher_unused()
+
+        blocked_again = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": deep["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert blocked_again.status_code == 402
+        assert blocked_again.json()["error"] == "voucher_tier_insufficient"
+        assert voucher_unused()
+
+        opened = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": short["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert opened.status_code == 200, opened.text
+        opened_data = opened.json()
+        assert opened_data["matched"] is True
+        assert opened_data["voucher_applied"] is True
+        assert opened_data["billing_waived"] is True
+        assert opened_data["voucher_tier"] == "standard"
+        assert opened_data["fixes"]
+        assert all(fix["tier"] == "standard" for fix in opened_data["fixes"])
+        assert any(fix["id"] == short_data["fix_id"] for fix in opened_data["fixes"])
+        assert all(fix["id"] != deep_data["fix_id"] for fix in opened_data["fixes"])
+        assert not voucher_unused()
+
+        reused = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": short["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert reused.status_code == 402
+        assert reused.json()["error"] != "voucher_tier_insufficient"
+        assert reused.json()["reason"] == "missing_authorization"
+        assert reused.headers["www-authenticate"].startswith('L402 macaroon="')
+
+
+def test_expired_fix_voucher_falls_back_to_generic_402(tmp_path: Path) -> None:
+    with tf._client(tmp_path) as client:
+        headers = {"User-Agent": "fix-redteam/1.0"}
+        short = _short_fix_payload(11)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        _approve_fixes(client, short_data["fix_id"])
+        voucher = short_data["voucher"]
+        conn = sqlite3.connect(str(tmp_path / "api_state.db"))
+        try:
+            conn.execute(
+                "UPDATE fix_vouchers SET expires_at = 1 WHERE token_hash = ?",
+                (hashlib.sha256(voucher.encode()).hexdigest(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        expired = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": short["error_pattern"],
+                "ecosystem": "python",
+                "voucher": voucher,
+            },
+        )
+        assert expired.status_code == 402
+        assert expired.json()["error"] != "voucher_tier_insufficient"
+        assert expired.json()["reason"] == "missing_authorization"
+        assert expired.headers["www-authenticate"].startswith('L402 macaroon="')
+        assert _voucher_used(tmp_path, voucher) is None
+
+
+def test_fix_voucher_deep_tier_opens_standard_and_deep_fixes(tmp_path: Path) -> None:
+    with tf._client(tmp_path) as client:
+        headers = {"User-Agent": "fix-redteam/1.0"}
+        deep_one = _deep_fix_payload(2)
+        deep_one_data = _contribute_fix(client, headers, deep_one, tier="deep", min_tokens=601)
+        deep_voucher = deep_one_data["voucher"]
+        short = _short_fix_payload(2)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        _approve_fixes(client, deep_one_data["fix_id"], short_data["fix_id"])
+
+        opened_deep = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": deep_one["error_pattern"],
+                "ecosystem": "python",
+                "voucher": deep_voucher,
+            },
+        )
+        assert opened_deep.status_code == 200, opened_deep.text
+        deep_body = opened_deep.json()
+        assert deep_body["matched"] is True
+        assert deep_body["voucher_applied"] is True
+        assert deep_body["billing_waived"] is True
+        assert deep_body["voucher_tier"] == "deep"
+        deep_fixes = [fix for fix in deep_body["fixes"] if fix["id"] == deep_one_data["fix_id"]]
+        assert deep_fixes and deep_fixes[0]["tier"] == "deep"
+        assert deep_fixes[0]["estimated_tokens"] > 600
+
+        deep_two = _deep_fix_payload(3)
+        deep_two_data = _contribute_fix(client, headers, deep_two, tier="deep", min_tokens=601)
+        second_deep_voucher = deep_two_data["voucher"]
+        _approve_fixes(client, deep_two_data["fix_id"])
+
+        opened_standard = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": short["error_pattern"],
+                "ecosystem": "python",
+                "voucher": second_deep_voucher,
+            },
+        )
+        assert opened_standard.status_code == 200, opened_standard.text
+        standard_body = opened_standard.json()
+        assert standard_body["matched"] is True
+        assert standard_body["voucher_applied"] is True
+        assert standard_body["billing_waived"] is True
+        assert standard_body["voucher_tier"] == "deep"
+        standard_fixes = [fix for fix in standard_body["fixes"] if fix["id"] == short_data["fix_id"]]
+        assert standard_fixes and standard_fixes[0]["tier"] == "standard"
+        assert standard_fixes[0]["estimated_tokens"] <= 600
+
+
+def test_fix_lookup_paid_l402_and_x402_open_deep_regardless_of_tier(tmp_path: Path) -> None:
+    l402_dir = tmp_path / "l402"
+    with tf._client(l402_dir) as client:
+        headers = {"User-Agent": "fix-redteam/1.0"}
+        deep = _deep_fix_payload(4)
+        deep_data = _contribute_fix(client, headers, deep, tier="deep", min_tokens=601)
+        short = _short_fix_payload(4)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        standard_voucher = short_data["voucher"]
+        _approve_fixes(client, deep_data["fix_id"])
+
+        paid_without_voucher = paid_post(
+            client,
+            FIX_LOOKUP_PATH,
+            {"error_text": deep["error_pattern"], "ecosystem": "python"},
+        )
+        assert paid_without_voucher.status_code == 200, paid_without_voucher.text
+        paid_body = paid_without_voucher.json()
+        assert paid_body["matched"] is True
+        assert paid_body["billing_waived"] is False
+        assert paid_body["voucher_applied"] is False
+        assert any(
+            fix["id"] == deep_data["fix_id"] and fix["tier"] == "deep"
+            for fix in paid_body["fixes"]
+        )
+
+        paid_with_standard_voucher = paid_post(
+            client,
+            FIX_LOOKUP_PATH,
+            {
+                "error_text": deep["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert paid_with_standard_voucher.status_code == 200, paid_with_standard_voucher.text
+        voucher_paid_body = paid_with_standard_voucher.json()
+        assert voucher_paid_body["matched"] is True
+        assert voucher_paid_body["voucher_applied"] is False
+        assert voucher_paid_body["voucher_error"] == "tier_insufficient"
+        assert voucher_paid_body["billing_waived"] is False
+        assert any(
+            fix["id"] == deep_data["fix_id"] and fix["tier"] == "deep"
+            for fix in voucher_paid_body["fixes"]
+        )
+        assert _voucher_used(l402_dir, standard_voucher) is None
+
+    x402_dir = tmp_path / "x402"
+    rate = 60_000.0
+    fetcher = ReceiptFetcher()
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(10, rate))]
+    settings = _x402_settings(x402_dir, rate)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    with TestClient(app) as client:
+        headers = {"User-Agent": "fix-redteam/1.0"}
+        deep = _deep_fix_payload(5)
+        deep_data = _contribute_fix(client, headers, deep, tier="deep", min_tokens=601)
+        short = _short_fix_payload(5)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        standard_voucher = short_data["voucher"]
+        _approve_fixes(client, deep_data["fix_id"])
+        x402_challenge = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": deep["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+        )
+        assert x402_challenge.status_code == 402, x402_challenge.text
+        x402_challenge_body = x402_challenge.json()
+        assert x402_challenge_body["error"] == "voucher_tier_insufficient"
+        assert isinstance(x402_challenge_body.get("accepts"), list) and x402_challenge_body["accepts"]
+        assert isinstance(x402_challenge_body.get("x402"), dict)
+        first_tx = "0x" + "f5" * 32
+        paid_x402 = client.post(
+            FIX_LOOKUP_PATH,
+            json={"error_text": deep["error_pattern"], "ecosystem": "python"},
+            headers={"X-PAYMENT": first_tx},
+        )
+        assert paid_x402.status_code == 200, paid_x402.text
+        x402_body = paid_x402.json()
+        assert x402_body["matched"] is True
+        assert x402_body["billing_waived"] is False
+        assert x402_body["voucher_applied"] is False
+        assert any(
+            fix["id"] == deep_data["fix_id"] and fix["tier"] == "deep"
+            for fix in x402_body["fixes"]
+        )
+
+        second_tx = "0x" + "f6" * 32
+        paid_x402_voucher = client.post(
+            FIX_LOOKUP_PATH,
+            json={
+                "error_text": deep["error_pattern"],
+                "ecosystem": "python",
+                "voucher": standard_voucher,
+            },
+            headers={"X-PAYMENT": second_tx},
+        )
+        assert paid_x402_voucher.status_code == 200, paid_x402_voucher.text
+        x402_voucher_body = paid_x402_voucher.json()
+        assert x402_voucher_body["matched"] is True
+        assert x402_voucher_body["voucher_applied"] is False
+        assert x402_voucher_body["voucher_error"] == "tier_insufficient"
+        assert x402_voucher_body["billing_waived"] is False
+        assert any(
+            fix["id"] == deep_data["fix_id"] and fix["tier"] == "deep"
+            for fix in x402_voucher_body["fixes"]
+        )
+        assert fetcher.rpc_calls == 2
+        assert _voucher_used(x402_dir, standard_voucher) is None
+
+
+def test_a2a_fix_lookup_voucher_only_enforces_tiers(tmp_path: Path) -> None:
+    def a2a_request(error_text: str, voucher: str) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "id": "fix-a2a-1",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "kind": "message",
+                    "role": "user",
+                    "messageId": "m-fix-a2a",
+                    "parts": [
+                        {
+                            "kind": "data",
+                            "data": {
+                                "tool": "fix_lookup",
+                                "error_text": error_text,
+                                "ecosystem": "python",
+                                "voucher": voucher,
+                            },
+                        }
+                    ],
+                }
+            },
+        }
+
+    with tf._client(tmp_path) as client:
+        headers = {"User-Agent": "a2a-client-agent/1.0"}
+        short = _short_fix_payload(6)
+        short_data = _contribute_fix(
+            client, headers, short, tier="standard", min_tokens=1, max_tokens=600
+        )
+        deep = _deep_fix_payload(6)
+        deep_data = _contribute_fix(client, headers, deep, tier="deep", min_tokens=601)
+        _approve_fixes(client, short_data["fix_id"], deep_data["fix_id"])
+
+        blocked = client.post(
+            "/a2a",
+            json=a2a_request(deep["error_pattern"], short_data["voucher"]),
+            headers=headers,
+        )
+        assert blocked.status_code == 402, blocked.text
+        error = blocked.json()["error"]
+        assert error["code"] == -32002
+        data = error["data"]
+        assert data["error"] == "voucher_tier_insufficient"
+        assert data["required_tier"] == "deep" and data["voucher_tier"] == "standard"
+        assert data["estimated_tokens"] == deep_data["estimated_tokens"]
+        assert data["macaroon"] and data["invoice"]
+        assert _voucher_used(tmp_path, short_data["voucher"]) is None
+
+        opened = client.post(
+            "/a2a",
+            json=a2a_request(short["error_pattern"], short_data["voucher"]),
+            headers=headers,
+        )
+        assert opened.status_code == 200, opened.text
+        result = opened.json()["result"]
+        artifact = result["artifacts"][0]["parts"][0]["data"]
+        assert artifact["matched"] is True and artifact["voucher_applied"] is True
+        assert artifact["voucher_tier"] == "standard"
+        assert all(fix["tier"] == "standard" for fix in artifact["fixes"])
+        assert _voucher_used(tmp_path, short_data["voucher"]) is not None

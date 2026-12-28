@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from .catalog import MAX_SELECTOR_KEYS, MAX_SELECTORS_PER_KEY, TOPUP_AMOUNTS
+from .catalog import FIX_SOLUTION_MAX_CHARS, MAX_SELECTOR_KEYS, MAX_SELECTORS_PER_KEY, TOPUP_AMOUNTS
 from .errors import AppError, InvalidDomainError, InvalidURLError, SSRFBlockedError
 
 ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
@@ -556,7 +556,7 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
             ("error_pattern", 3, 500),
             ("ecosystem", 2, 40),
             ("title", 3, 160),
-            ("solution", 10, 4000),
+            ("solution", 10, FIX_SOLUTION_MAX_CHARS),
         ):
             value = payload.get(key)
             if not isinstance(value, str) or not low <= len(value.strip()) <= high:
