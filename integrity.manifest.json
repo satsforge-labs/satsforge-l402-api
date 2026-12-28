@@ -6,7 +6,7 @@
     "app/accounting.py": "01e61fffb38264149fbda999edd36a562e8dbdb83895fad84708198c43367d87",
     "app/agent_errors.py": "9f1c198d12fa68776e91cc9bac8c0ec3aec7dc553bba9fdb7c1587aaa7db3b61",
     "app/alerts.py": "b60e3af771755b8e485e4347e1c0e3e5b4e44e4ce98e40b9aa8048384d8fcbd3",
-    "app/app_page.py": "a9482ccdf740c7d2d7695d070194c519d704750195521afd74b47a6b6b840b8e",
+    "app/app_page.py": "8f94f70c34247cae061f3851ef8a6e6fd9acac4b5d15817f7ead8a2833dbe0ca",
     "app/badge.py": "490977e4a22627e3ce54a4d80685c6a26ceb2716dff8e35e4e1010c848c0be17",
     "app/billing.py": "e69b180c03bf4011885783d348209257dff5f5921ef305904d979b656812a858",
     "app/bolt11.py": "b8a17a15faa99a9fd84a91f252d0562bdd2029ea360fc40f39f49b56554371c5",
@@ -27,13 +27,13 @@
     "app/extractor.py": "bcce859beffeba2d21562b73a1a5177246e8839061de8d3675b89ac198521dc0",
     "app/fix_registry.py": "54b90a6fc41a8ab103a5ee45f7051b5b9bd2c5d5c3f9cf46ca57fb054d6c7fda",
     "app/html_utils.py": "22fef16d35772cd6655da1084be6db9f1b8a660b95786c1fe52a1cb8f77550ff",
-    "app/http_guards.py": "332c9e129bb274f7797f0c4b7f8866b1377f5ca378bdc3311233a2d249ac177a",
+    "app/http_guards.py": "2f6fe6af96d06ecfee340e25b21f533aad9aa445c54d193d965fd5bc742d5b1c",
     "app/input_policy.py": "745e2c2feadb67a4a6e908099cfa0cdcecef4fcc78924ca1cfeae3cc9cd2396c",
     "app/integrity.py": "3ad8d69dcb44645df31bcc6b1b55cdd40b2781e1d00a10882a691005950143c8",
     "app/l402.py": "56ed6e054c495d3550ec07c038091a73de03f40c85891524d8d275b489974285",
     "app/ledger.py": "1f805687e6e2eccfc7c0a44299794c3a0548b04153fb95af3696bb68c5389aea",
     "app/lightning.py": "4cef8b30bc3dfaa21f60b17dd639e2da82233508a102144eb444fe32cdd3c504",
-    "app/main.py": "ce067ea6de235f93eea99cac1fe5f989cdf5a8460a6004262293215542092fc3",
+    "app/main.py": "52ffa99aace417774e51368cdfed15977122c7ce48ec163910053fdefc800d1d",
     "app/markdown_service.py": "293cf70de138988dd720de6c6640684affa2b44fcf724f9d7aa431e41be68234",
     "app/marketplace.py": "3852ab53c4e3c2ca1c5aa536b70f555f961bf922b2c81b50701ddb13ad486d3c",
     "app/metadata_service.py": "6c9e34b1142e2da00e05a502766d0fde9255aa6836eda6c9b4f050b9ebaf4524",
@@ -88,6 +88,6 @@
     "app/x402.py": "93c6f7a77412102b38cf63c0d458a015f317a1d51080983b4ca775d9e8d053e8",
     "mcp_server.py": "81aaa3b8b6c65ac74129e2f2d803ccb1dcef981111ac0fa674a173c2a5123308"
   },
-  "signature": "753425f696a268d2f6c113c5e8547504bb20fe5e92c315114b352f56a3e62acf",
+  "signature": "fcb4d4740dc640494c4939e3568a4063e8498164ba44224cc36b49c7c0e1fdad",
   "version": 1
 }

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import html as html_lib
 import re
 from pathlib import Path
 
@@ -79,16 +82,22 @@ def test_design_system_has_required_contrast_pairs() -> None:
         assert needle in DESIGN_CSS, needle
 
 
-def test_every_dark_and_light_css_surface_rule_keeps_safe_text_contrast() -> None:
-    rules = _css_rules(DESIGN_CSS)
+def _assert_css_contrast(css: str) -> int:
+    rules = _css_rules(css)
     checked = 0
+    dark_scoped = ("hero", "hero-stat", "checklist", "terminal-", "dark-panel", ".beta-bar", "bonus-strip")
     for selector, declarations in rules:
-        color = declarations.get("color")
-        if not color or not color.startswith("#"):
+        color = declarations.get("color", "")
+        if not color.startswith("#"):
             continue
-        background = declarations.get("background-color") or declarations.get("background") or ""
+        background = declarations.get("background-color") or declarations.get("background", "")
         if not background.startswith("#"):
             background = ""
+        if background:
+            # Every explicit foreground/background pair in the design system, including
+            # buttons, badges, status boxes, stat cards and form controls.
+            assert _contrast(color, background) >= 4.5, (selector, color, background)
+            checked += 1
         if selector.startswith(".surface-dark") or " .surface-dark " in f" {selector} ":
             bg = background or "#0B1120"
             assert _contrast(color, bg) >= 4.5, (selector, color, bg)
@@ -97,11 +106,55 @@ def test_every_dark_and_light_css_surface_rule_keeps_safe_text_contrast() -> Non
             bg = background or "#F8FAFC"
             assert _contrast(color, bg) >= 4.5, (selector, color, bg)
             checked += 1
-    assert checked >= 25
-    # No dark surface may inherit a dark-text-only color without an explicit safe override.
+        elif not background:
+            if _contrast(color, "#F8FAFC") < 4.5:
+                # Light-on-dark utility rules must be scoped to a dark surface component.
+                assert any(token in selector for token in dark_scoped), (selector, color)
+                checked += 1
+            else:
+                checked += 1
+    return checked
+
+
+def test_every_dark_and_light_css_surface_rule_keeps_safe_text_contrast() -> None:
+    checked = _assert_css_contrast(DESIGN_CSS)
+    assert checked >= 45
     assert "color: #0F172A" not in "\n".join(
-        body for selector, decls in rules if selector.startswith(".surface-dark") for body in [decls.get("color", "")]
+        body for selector, decls in _css_rules(DESIGN_CSS) if selector.startswith(".surface-dark") for body in [decls.get("color", "")]
     )
+    docs = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    docs_css = "\n".join(re.findall(r"<style[^>]*>(.*?)</style>", docs, re.DOTALL | re.IGNORECASE))
+    assert _assert_css_contrast(docs_css) >= 45
+
+
+def test_docs_index_static_page_is_served_with_hashed_csp(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())
+    static = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    with TestClient(app) as client:
+        response = client.get("/docs/index.html", headers={"Accept": "text/html"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.text == static
+    assert "const API_BASE" in response.text
+    assert "surface-dark" in response.text
+    soup = BeautifulSoup(response.text, "html.parser")
+    assert not soup.select("[style]")
+    assert soup.select(".surface-dark") and soup.select(".surface-light")
+    meta = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', static)
+    assert meta is not None
+    expected_csp = html_lib.unescape(meta.group(1))
+    csp = response.headers["content-security-policy"]
+    assert csp == expected_csp
+    assert csp.startswith("default-src 'none'") and "unsafe-inline" not in csp
+    style_blocks = re.findall(r"<style[^>]*>(.*?)</style>", static, re.DOTALL | re.IGNORECASE)
+    script_blocks = re.findall(r"<script[^>]*>(.*?)</script>", static, re.DOTALL | re.IGNORECASE)
+    assert re.findall(r"'sha256-([^']+)'", next(p for p in csp.split(";") if p.strip().startswith("style-src"))) == [
+        base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in style_blocks
+    ]
+    assert re.findall(r"'sha256-([^']+)'", next(p for p in csp.split(";") if p.strip().startswith("script-src"))) == [
+        base64.b64encode(hashlib.sha256(block.encode("utf-8")).digest()).decode("ascii") for block in script_blocks
+    ]
 
 
 def test_all_public_html_pages_use_only_safe_color_contracts_and_no_inline_styles(tmp_path: Path) -> None:

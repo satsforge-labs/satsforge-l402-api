@@ -200,6 +200,28 @@ def test_free_try_tools_and_pow_url_safety(tmp_path: Path) -> None:
         assert data["price_if_paid_sats"] == 5
         again = client.get("/v1/try/extract-metadata")
         assert again.status_code == 200 and again.json()["cached"] is True
+        for tool in (
+            "clean-markdown",
+            "dns-ssl-audit",
+            "site-report",
+            "render-extract",
+            "screenshot-pdf",
+            "web-search",
+            "pdf-to-markdown",
+            "webhook-box",
+            "marketplace",
+        ):
+            sample_response = client.get(f"/v1/try/{tool}")
+            assert sample_response.status_code == 200, (tool, sample_response.text)
+            body = sample_response.json()
+            assert body["sample"] is True and body["free"] is True and body["tool"] == tool
+        shot = client.get("/v1/try/screenshot-pdf").json()
+        shot_bytes = base64.b64decode(shot["content_base64"])
+        assert shot_bytes.startswith(b"\x89PNG\r\n\x1a\n") and shot["height_px"] == 360
+        rendered = client.get("/v1/try/render-extract").json()
+        assert "Example Domain" in rendered["markdown"] and rendered["rendered"] is True
+        marketplace = client.get("/v1/try/marketplace").json()
+        assert marketplace["tools"][0]["sample"] is True
         unknown = client.get("/v1/try/not-a-tool")
         assert unknown.status_code == 404 and unknown.json()["fault_source"] == "client_input"
 

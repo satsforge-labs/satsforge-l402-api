@@ -222,6 +222,7 @@ def build_app_page(settings: "Settings") -> str:
         <a class="btn" href="{base}/llms.txt">API guide for makers</a>
         <a class="btn" href="{base}/about">About the marketplace</a>
       </div>
+      <div id="marketplace-result" aria-live="polite"></div>
       <div id="marketplace-list" aria-live="polite"><p class="muted">Marketplace loading...</p></div>
     </div>
   </section>
@@ -331,9 +332,26 @@ _SAMPLE_SCRIPT = r"""
     marketplaceSample.addEventListener("click", function () {
       var tab = byId("tab-marketplace");
       if (tab) { tab.click(); }
-      var refresh = byId("marketplace-refresh");
-      if (refresh) { refresh.click(); }
-      setGlobalStatus("Loading free Community Marketplace tools (0 sats).", "info");
+      var target = byId("marketplace-result");
+      setGlobalStatus("Loading free Community Marketplace sample (0 sats)...", "info");
+      if (target) {
+        clearNode(target);
+        target.appendChild(make("p", "Loading free sample...", "muted"));
+      }
+      fetch("/v1/try/marketplace", { method: "GET", headers: { "Accept": "application/json" } })
+        .then(function (res) { return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
+        .then(function (result) {
+          if (!result.ok) {
+            renderSample("marketplace-result", "Community Marketplace", result.data || { error: "HTTP " + String(result.status) });
+            setGlobalStatus("Free sample failed (HTTP " + String(result.status) + ").", "error");
+            return;
+          }
+          renderSample("marketplace-result", "Community Marketplace", result.data);
+          setGlobalStatus("Free Community Marketplace sample loaded (0 sats, no wallet needed).", "ok");
+        })
+        .catch(function () {
+          setGlobalStatus("Network error while loading free Community Marketplace sample.", "error");
+        });
     });
   }
 })();
@@ -852,23 +870,23 @@ _APP_SCRIPT = r"""
     var grade = gradeFromAudit(data);
     var header = el("div", null, [
       el("p", { className: "grade", text: String(grade.grade) + "/10" }),
-      el("p", { className: "muted", text: "Heuristiek: " + String(grade.score) + "/100" })
+      el("p", { className: "muted", text: "Heuristic score: " + String(grade.score) + "/100" })
     ]);
     var badgeRow = el("div");
     grade.badges.forEach(function (b) { badgeRow.appendChild(el("span", { className: "badge " + b.kind, text: b.label })); });
     target.appendChild(header);
     target.appendChild(badgeRow);
     if (options && options.sample) {
-      target.appendChild(el("p", { className: "muted", text: "Voorbeeldrapport: gratis, geen API-call en geen sats." }));
+      target.appendChild(el("p", { className: "muted", text: "Free sample: cached 0-sat response, no wallet needed." }));
     }
     target.appendChild(responseMeta(data));
     target.appendChild(el("div", { className: "row" }, [
       el("button", { type: "button", className: "btn btn-small", text: "Download Markdown", click: function () {
-        var name = "security-report-" + String(data.domain || "voorbeeld").replace(/[^a-zA-Z0-9.-]/g, "_") + ".md";
+        var name = "security-report-" + String(data.domain || "example").replace(/[^a-zA-Z0-9.-]/g, "_") + ".md";
         downloadBlob(name, auditMarkdown(data), "text/markdown;charset=utf-8");
       } }),
-      el("button", { type: "button", className: "btn btn-small", text: "Kopieer JSON", click: function () {
-        copyText(JSON.stringify(data, null, 2)).then(function (ok) { setStatus(ok ? "JSON gekopieerd." : "Kopieren niet toegestaan door de browser.", ok ? "ok" : "error"); });
+      el("button", { type: "button", className: "btn btn-small", text: "Copy JSON", click: function () {
+        copyText(JSON.stringify(data, null, 2)).then(function (ok) { setStatus(ok ? "JSON copied." : "Copy was blocked by the browser.", ok ? "ok" : "error"); });
       } })
     ]));
     var findings = Array.isArray(data.findings) ? data.findings : [];
@@ -880,31 +898,12 @@ _APP_SCRIPT = r"""
           el("p", { text: String(f.message || "") })
         ]));
       });
-      target.appendChild(el("h3", { text: "Bevindingen" }));
+      target.appendChild(el("h3", { text: "Findings" }));
       target.appendChild(list);
     } else {
-      target.appendChild(el("p", { text: "Geen bevindingen." }));
+      target.appendChild(el("p", { text: "No findings." }));
     }
     target.appendChild(textBlock("Volledige JSON", data));
-  }
-
-  function sampleReport() {
-    return {
-      domain: "voorbeeld.nl",
-      ascii_domain: "voorbeeld.nl",
-      audited_at: "2026-12-26T12:00:00Z",
-      fetched_at_utc: "2026-12-26T12:00:00Z",
-      source_url: "https://voorbeeld.nl",
-      content_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      score: 82,
-      findings_summary: { critical: 0, high: 0, medium: 1, low: 1, info: 2 },
-      findings: [
-        { severity: "medium", code: "DMARC_POLICY_NONE", message: "DMARC staat op p=none. Zet hem op quarantine om misbruik te blokkeren." },
-        { severity: "low", code: "HSTS_MISSING", message: "Strict-Transport-Security ontbreekt." }
-      ],
-      dns: { SPF: { present: true }, DMARC: { present: true } },
-      tls: { valid: true, issuer: "Voorbeeld CA", tls_version: "TLSv1.3" }
-    };
   }
 
   /* ---------- Reader ---------- */
@@ -1141,8 +1140,29 @@ _APP_SCRIPT = r"""
 
     byId("sample-report-btn").addEventListener("click", function () {
       showTab("report");
-      renderAudit(sampleReport(), byId("report-result"), { sample: true });
-      setStatus("Gratis voorbeeldrapport getoond. Geen API-call en geen sats gebruikt.", "ok");
+      var target = byId("report-result");
+      setStatus("Loading free Website Security Audit sample (0 sats)...", "info");
+      if (target) {
+        clearNode(target);
+        target.appendChild(el("p", { className: "muted", text: "Loading free sample..." }));
+      }
+      fetch("/v1/try/dns-ssl-audit", { method: "GET", headers: { "Accept": "application/json" } })
+        .then(function (res) { return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, status: res.status, data: data }; }); })
+        .then(function (result) {
+          if (!result.ok) {
+            if (target) {
+              clearNode(target);
+              target.appendChild(el("p", { className: "muted", text: "Free sample failed (HTTP " + String(result.status) + ")." }));
+            }
+            setStatus("Free sample failed (HTTP " + String(result.status) + ").", "error");
+            return;
+          }
+          renderAudit(result.data, target, { sample: true });
+          setStatus("Free Website Security Audit sample loaded (0 sats, no wallet needed).", "ok");
+        })
+        .catch(function () {
+          setStatus("Network error while loading free Website Security Audit sample.", "error");
+        });
     });
 
     byId("report-run").addEventListener("click", function () {

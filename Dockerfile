@@ -82,6 +82,7 @@ WORKDIR /app
 COPY --from=builder --chown=root:root /opt/venv /opt/venv
 
 COPY --chown=root:root app /app/app
+COPY --chown=root:root docs /app/docs
 COPY --chown=root:root mcp_server.py /app/mcp_server.py
 COPY --chown=root:root integrity.manifest.json /app/integrity.manifest.json
 COPY --chown=root:root requirements.txt /app/requirements.txt

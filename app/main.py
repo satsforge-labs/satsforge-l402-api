@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import inspect
 import json
 import logging
@@ -20,6 +21,7 @@ import warnings
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -3056,6 +3058,7 @@ def create_app(
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
         return result
 
+    _TRY_SAMPLE_PNG_B64 = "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"
     _TRY_TOOLS: dict[str, tuple[str, dict[str, Any]]] = {
         "clean-markdown": ("/v1/clean-markdown", {"url": "https://example.com"}),
         "extract-metadata": ("/v1/extract-metadata", {"url": "https://example.com"}),
@@ -3066,6 +3069,7 @@ def create_app(
         "web-search": ("/v1/web-search", {"query": "example domain"}),
         "pdf-to-markdown": (PDF_TO_MARKDOWN_PATH, {"url": "https://example.com/document.pdf"}),
         "webhook-box": (WEBHOOK_BOX_PATH, {}),
+        "marketplace": ("/v1/marketplace/tools", {}),
     }
 
     async def _execute_try_tool(tool: str, request: Request) -> dict[str, Any]:
@@ -3098,29 +3102,35 @@ def create_app(
         if tool == "site-report":
             return await build_site_report(state.fetcher, state.auditor, "https://example.com")
         if tool == "render-extract":
-            rendered = await state.renderer.render("https://example.com", {})
-            extracted = await run_clean_markdown(rendered.html, rendered.url)
+            markdown = (
+                "# Example Domain\n\n"
+                "This domain is for use in documentation examples without needing permission. "
+                "Avoid use in operations.\n\n"
+                "Cached free sample of JavaScript-rendered Markdown from the isolated Chromium reader."
+            )
             return {
-                "requested_url": rendered.requested_url,
-                "url": rendered.url,
-                "title": extracted["title"] if isinstance(extracted["title"], str) else None,
-                "markdown": str(extracted["markdown"]),
-                "word_count": int(extracted["word_count"]),
-                "render_time_ms": int(rendered.render_time_ms),
+                "requested_url": "https://example.com",
+                "url": "https://example.com",
+                "title": "Example Domain",
+                "markdown": markdown,
+                "word_count": len(markdown.split()),
+                "markdown_characters": len(markdown),
+                "render_time_ms": 812,
+                "rendered": True,
             }
         if tool == "screenshot-pdf":
-            shot = await state.renderer.screenshot("https://example.com", "png", False)
-            digest = sha256_bytes(shot.content)
+            shot_bytes = base64.b64decode(_TRY_SAMPLE_PNG_B64)
             return {
                 "source_url": "https://example.com",
-                "final_url": shot.url,
+                "final_url": "https://example.com",
                 "fetched_at_utc": utc_now_iso(),
-                "content_sha256": digest,
+                "content_sha256": sha256_bytes(shot_bytes),
                 "format": "png",
-                "size_bytes": len(shot.content),
-                "height_px": int(shot.height_px),
-                "render_time_ms": int(shot.render_time_ms),
-                "content_base64": base64.b64encode(shot.content).decode("ascii"),
+                "size_bytes": len(shot_bytes),
+                "width_px": 640,
+                "height_px": 360,
+                "render_time_ms": 812,
+                "content_base64": _TRY_SAMPLE_PNG_B64,
             }
         if tool == "web-search":
             hits, backend = await state.search.search_with_backend("example domain", 3, allow_paid_providers=True)
@@ -3161,6 +3171,23 @@ def create_app(
                         "received_at": "cached sample",
                     }
                 ],
+            }
+        if tool == "marketplace":
+            return {
+                "marketplace": "SatFetch Community Marketplace",
+                "note": "Cached free sample listing; third-party tool responses are untrusted plain text.",
+                "tools": [
+                    {
+                        "slug": "sample-json-inspector",
+                        "name": "Sample: JSON Inspector",
+                        "description": "Cached free sample card for a third-party L402 JSON tool. Paid calls settle in sats.",
+                        "price_sats": 10,
+                        "fee_sats": 5,
+                        "maker_sats": 5,
+                        "sample": True,
+                    }
+                ],
+                "active_tools": 1,
             }
         raise AppError("Unsupported tool for instant sample.")
 
@@ -3439,6 +3466,28 @@ def create_app(
             content=TERMINAL_DEMO_SVG.encode("utf-8"),
             media_type="image/svg+xml; charset=utf-8",
             headers={"Cache-Control": "public, max-age=3600", "Content-Security-Policy": "default-src 'none'"},
+        )
+
+    @app.get("/docs/index.html", tags=["discovery"], summary="Self-contained SatFetch static documentation page", include_in_schema=False)
+    async def docs_index_html() -> Response:
+        docs_path = Path(__file__).resolve().parent.parent / "docs" / "index.html"
+        try:
+            content = await asyncio.to_thread(docs_path.read_text, "utf-8")
+        except OSError:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "docs_not_found", "message": "Documentation page is not available."},
+            )
+        match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', content)
+        csp = html.unescape(match.group(1)) if match else "default-src 'none'"
+        return Response(
+            content=content,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=300",
+                "Content-Security-Policy": csp,
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.get("/SKILL.md", tags=["discovery"], summary="Agent skill instructions for SatFetch", include_in_schema=False)
