@@ -60,6 +60,7 @@ from .catalog import (
     TRY_PREFIX,
     URL_SAFETY_PATH,
     WATCH_DURATIONS,
+    WATCH_MAX_CHECKS,
     WATCH_PATH,
     WATCH_PRICES,
     WATCH_TLS_EXPIRY_WARN_DAYS,
@@ -744,32 +745,45 @@ def create_app(
 
         async def _watch_loop() -> None:
             sleep_seconds = min(300.0, max(30.0, float(settings.watch_interval_seconds)))
+            semaphore = asyncio.Semaphore(3)
+
+            async def _check_watch(watch: dict[str, Any]) -> None:
+                async with semaphore:
+                    with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
+                        result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
+                updated = await asyncio.to_thread(
+                    store.record_watch_check,
+                    watch_id=str(watch["watch_id"]),
+                    checked_at=float(result["checked_at"]),
+                    next_check_at=float(result["checked_at"]) + float(settings.watch_interval_seconds),
+                    http_status=result.get("http_status"),
+                    content_sha256=result.get("content_sha256"),
+                    tls_days_remaining=result.get("tls_days_remaining"),
+                    changed=bool(result.get("changed")),
+                    error=str(result.get("error") or ""),
+                    expected_content_sha256=watch.get("last_content_sha256"),
+                    expected_http_status=watch.get("last_status"),
+                    expected_tls_days=watch.get("last_tls_days"),
+                )
+                if result.get("changed") and updated.get("updated"):
+                    await _notify_watch_change(watch, result)
+
+            async def _check_watch_safely(watch: dict[str, Any]) -> None:
+                try:
+                    await _check_watch(watch)
+                except StateStoreError as exc:
+                    logger.warning("Watch check state error for %s: %s", watch.get("watch_id"), exc)
+                except Exception as exc:  # pragma: no cover - defensive background task
+                    logger.warning("Watch check failed for %s: %s", watch.get("watch_id"), type(exc).__name__)
+
             while True:
                 await asyncio.sleep(sleep_seconds)
                 if not lease_state["active"]:
                     continue
                 try:
                     await asyncio.to_thread(store.expire_watches)
-                    due = await asyncio.to_thread(store.due_watches, limit=20)
-                    for watch in due:
-                        with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
-                            result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
-                            updated = await asyncio.to_thread(
-                                store.record_watch_check,
-                                watch_id=str(watch["watch_id"]),
-                                checked_at=float(result["checked_at"]),
-                                next_check_at=float(result["checked_at"]) + float(settings.watch_interval_seconds),
-                                http_status=result.get("http_status"),
-                                content_sha256=result.get("content_sha256"),
-                                tls_days_remaining=result.get("tls_days_remaining"),
-                                changed=bool(result.get("changed")),
-                                error=str(result.get("error") or ""),
-                                expected_content_sha256=watch.get("last_content_sha256"),
-                                expected_http_status=watch.get("last_status"),
-                                expected_tls_days=watch.get("last_tls_days"),
-                            )
-                            if result.get("changed") and updated.get("updated"):
-                                await _notify_watch_change(watch, result)
+                    due = await asyncio.to_thread(store.due_watches, limit=25)
+                    await asyncio.gather(*(_check_watch_safely(watch) for watch in due))
                 except StateStoreError as exc:
                     logger.warning("Watchdog cycle failed: %s", exc)
                 except Exception as exc:  # pragma: no cover - defensive background task
@@ -1698,6 +1712,11 @@ def create_app(
             maker_token_hash=hashlib.sha256(maker_token.encode("utf-8")).hexdigest(),
         )
         if not registered.get("ok"):
+            if registered.get("error") == "invalid_price":
+                raise AppError(
+                    "Marketplace price_sats must be between 10 and 2000.",
+                    details={"error": "invalid_price"},
+                )
             if registered.get("error") == "slug_taken":
                 raise ConflictError("This marketplace slug is already registered.")
             raise MarketplaceLimitError("The marketplace has reached its limit of 100 active tools.")
@@ -2947,21 +2966,39 @@ def create_app(
         summary="SatFetch 1-Call Pipeline (75 or 110 sats)",
         description="One-call workflows (domain_deep_dive and research_brief) paid with L402 Lightning micropayments for autonomous agent tools.",
     )
-    async def pipeline_endpoint(payload: PipelineRequest, request: Request, response: Response) -> dict[str, Any]:
+    async def pipeline_endpoint(payload: PipelineRequest, request: Request, response: Response) -> Any:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
         state = request.app.state
-        result = await run_pipeline(
-            mode=payload.mode,
-            auditor=state.auditor,
-            fetcher=state.fetcher,
-            renderer=state.renderer,
-            search_service=state.search,
-            domain=payload.domain,
-            url=payload.url,
-            query=payload.query,
-            max_concurrency=settings.fetch_max_concurrency,
-        )
+        try:
+            result = await run_pipeline(
+                mode=payload.mode,
+                auditor=state.auditor,
+                fetcher=state.fetcher,
+                renderer=state.renderer,
+                search_service=state.search,
+                domain=payload.domain,
+                url=payload.url,
+                query=payload.query,
+                max_concurrency=settings.fetch_max_concurrency,
+            )
+        except FetchError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "pipeline_failed",
+                    "mode": payload.mode,
+                    "message": exc.message,
+                    "charged_sats": 0,
+                },
+                headers={
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Fair-Billing": "all_parts_failed",
+                },
+            )
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
         return result
 
@@ -3003,6 +3040,9 @@ def create_app(
             "last_change_at": _watch_iso(row.get("last_change_at")),
             "last_error": row.get("last_error") or None,
             "check_count": int(row.get("check_count") or 0),
+            "checks_completed": int(row.get("checks_completed") or 0),
+            "max_checks": int(row.get("max_checks") or 0),
+            "consecutive_failures": int(row.get("consecutive_failures") or 0),
             "check_interval_hours": round(settings.watch_interval_seconds / 3600.0, 2),
             "tls_expiry_warning_days": WATCH_TLS_EXPIRY_WARN_DAYS,
             "recent_checks": checks,
@@ -3041,6 +3081,7 @@ def create_app(
             "domain": (target.host or "").lower(),
             "duration_days": 30 if payload.duration == "30d" else 7,
             "price_sats": int(WATCH_PRICES[payload.duration]),
+            "max_checks": int(WATCH_MAX_CHECKS[payload.duration]),
             "notify": payload.notify,
             "webhook_url": webhook_url,
             "nostr_npub": payload.nostr_npub or "",
@@ -3050,6 +3091,17 @@ def create_app(
         try:
             await asyncio.to_thread(store.create_watch, watch)
         except StateStoreError as exc:
+            if "watch_domain_limit_reached" in str(exc):
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "watch_domain_limit_reached",
+                        "message": "At most 3 active watches are allowed per domain.",
+                        "max_active_watches_per_domain": 3,
+                        "retryable": True,
+                    },
+                    headers={"Retry-After": "3600"},
+                )
             if "watch_limit_reached" in str(exc):
                 return JSONResponse(
                     status_code=429,
@@ -3071,6 +3123,9 @@ def create_app(
             "duration": payload.duration,
             "duration_days": watch["duration_days"],
             "price_sats": watch["price_sats"],
+            "max_checks": watch["max_checks"],
+            "checks_completed": 0,
+            "consecutive_failures": 0,
             "notify": payload.notify,
             "created_at": _watch_iso(now_epoch),
             "expires_at": _watch_iso(expires_at),
@@ -3101,7 +3156,7 @@ def create_app(
     )
     async def batch_markdown_endpoint(
         payload: BatchMarkdownRequest, request: Request, response: Response
-    ) -> dict[str, Any]:
+    ) -> Any:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
         result = await run_batch_markdown(
@@ -3110,6 +3165,18 @@ def create_app(
             max_concurrency=settings.fetch_max_concurrency,
             max_urls=BATCH_MARKDOWN_MAX_URLS,
         )
+        if int(result.get("succeeded") or 0) == 0:
+            return JSONResponse(
+                status_code=502,
+                content={**result, "error": "all_urls_failed", "charged_sats": 0},
+                headers={
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Fair-Billing": "all_urls_failed",
+                },
+            )
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
         return result
 
@@ -3247,6 +3314,11 @@ def create_app(
         raise AppError("Unsupported tool for instant sample.")
 
     _try_locks = _KeyedAsyncLocks()
+    _TRY_CACHE_TTL_SECONDS = 86_400.0
+    _TRY_NEGATIVE_TTL_SECONDS = 60.0
+    _TRY_REFRESH_COOLDOWN_SECONDS = 60.0
+    _TRY_RATE_LIMIT = 15
+    _TRY_RATE_WINDOW_SECONDS = 60.0
 
     @app.get(
         TRY_PREFIX + "{tool}",
@@ -3263,6 +3335,38 @@ def create_app(
     async def try_tool_endpoint(tool: str, request: Request, response: Response) -> Any:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
+        client_ip = get_client_ip(
+            request.scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+            trusted_proxy_ips=settings.trusted_proxy_ips,
+        )
+        network = normalize_network_ip(client_ip) or client_ip or "unknown"
+        try:
+            rate = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"try_tools:{network}",
+                limit=_TRY_RATE_LIMIT,
+                window_seconds=_TRY_RATE_WINDOW_SECONDS,
+            )
+        except StateStoreError:
+            rate = None
+        if rate is not None and not rate.allowed:
+            retry = max(1, math.ceil(rate.retry_after_seconds))
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "rate_limit_exceeded",
+                    "message": "Too many instant sample requests from this client network.",
+                    "retry_after_seconds": retry,
+                },
+                headers={
+                    "Retry-After": str(retry),
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                },
+            )
         entry = _TRY_TOOLS.get(tool)
         if entry is None:
             return JSONResponse(
@@ -3276,42 +3380,107 @@ def create_app(
         path, sample_input = entry
         spec = ENDPOINTS_BY_PATH.get(path)
 
-        async def read_cache() -> dict[str, Any] | None:
+        def make_payload(result: dict[str, Any], cached: bool, cache_header: str | None) -> dict[str, Any]:
+            payload = dict(result)
+            payload.update(
+                {
+                    "tool": tool,
+                    "endpoint": path,
+                    "sample": True,
+                    "cached": bool(cached),
+                    "free": True,
+                    "price_if_paid_sats": int(spec.price_sats) if spec is not None else 0,
+                    "input": sample_input,
+                    "content_trust": "untrusted",
+                    "note": "Fixed cached example.com sample; 0 sats and no free-tier quota used.",
+                }
+            )
+            if cache_header == "stale":
+                payload["stale"] = True
+                response.headers["X-Try-Cache"] = "stale"
+            return payload
+
+        def negative_response() -> JSONResponse:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "try_tool_unavailable",
+                    "message": "The live sample is temporarily unavailable. Retry shortly.",
+                    "tool": tool,
+                    "retry_after_seconds": int(_TRY_NEGATIVE_TTL_SECONDS),
+                },
+                headers={
+                    "Retry-After": str(int(_TRY_NEGATIVE_TTL_SECONDS)),
+                    "X-Try-Cache": "negative",
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        async def read_state() -> dict[str, Any] | None:
             try:
-                payload = await asyncio.to_thread(store.get_try_cache, tool)
+                return await asyncio.to_thread(
+                    store.get_try_cache_state, tool, max_age_seconds=_TRY_CACHE_TTL_SECONDS
+                )
             except StateStoreError:
                 return None
-            if isinstance(payload, dict) and isinstance(payload.get("result"), dict):
-                return dict(payload["result"])
+
+        def resolve_cached(state: dict[str, Any] | None) -> tuple[str, dict[str, Any], bool, str | None] | None:
+            if not isinstance(state, dict):
+                return None
+            current = float(state.get("now") or time.time())
+            payload = state.get("payload")
+            previous = dict(payload["result"]) if isinstance(payload, dict) and isinstance(payload.get("result"), dict) else None
+            if previous is not None and state.get("fresh"):
+                return ("ok", previous, True, None)
+            if previous is not None and float(state.get("refresh_after") or 0) > current:
+                return ("ok", previous, True, "stale")
+            if float(state.get("negative_until") or 0) > current:
+                return ("negative", {}, False, None)
             return None
 
-        result = await read_cache()
-        cached = result is not None
-        if result is None:
-            async with _try_locks.hold((tool, "sample")):
-                result = await read_cache()
-                cached = result is not None
-                if result is None:
-                    result = await _execute_try_tool(tool, request)
+        state = await read_state()
+        resolved = resolve_cached(state)
+        if resolved is not None:
+            kind, result, cached, cache_header = resolved
+            return negative_response() if kind == "negative" else make_payload(result, cached, cache_header)
+        async with _try_locks.hold((tool, "sample")):
+            state = await read_state()
+            resolved = resolve_cached(state)
+            if resolved is not None:
+                kind, result, cached, cache_header = resolved
+                return negative_response() if kind == "negative" else make_payload(result, cached, cache_header)
+            previous_payload = state.get("payload") if isinstance(state, dict) else None
+            previous_result = (
+                dict(previous_payload["result"])
+                if isinstance(previous_payload, dict) and isinstance(previous_payload.get("result"), dict)
+                else None
+            )
+            try:
+                result = await _execute_try_tool(tool, request)
+            except Exception as exc:
+                if previous_result is not None:
                     try:
-                        await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
+                        await asyncio.to_thread(
+                            store.set_try_refresh_cooldown,
+                            tool,
+                            ttl_seconds=_TRY_REFRESH_COOLDOWN_SECONDS,
+                        )
                     except StateStoreError:
                         pass
-        payload = dict(result)
-        payload.update(
-            {
-                "tool": tool,
-                "endpoint": path,
-                "sample": True,
-                "cached": bool(cached),
-                "free": True,
-                "price_if_paid_sats": int(spec.price_sats) if spec is not None else 0,
-                "input": sample_input,
-                "content_trust": "untrusted",
-                "note": "Fixed cached example.com sample; 0 sats and no free-tier quota used.",
-            }
-        )
-        return payload
+                    return make_payload(previous_result, True, "stale")
+                try:
+                    await asyncio.to_thread(
+                        store.set_try_negative, tool, type(exc).__name__, ttl_seconds=_TRY_NEGATIVE_TTL_SECONDS
+                    )
+                except StateStoreError:
+                    pass
+                return negative_response()
+            try:
+                await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
+            except StateStoreError:
+                pass
+        return make_payload(result, False, None)
 
     def _pow_sign(challenge_seed: str) -> str:
         key = hashlib.sha256(b"satfetch-url-safety-pow-v1:" + settings.l402_secret_key.get_secret_value().encode("utf-8")).digest()
@@ -3647,6 +3816,7 @@ def create_app(
         "WWW-Authenticate",
         "Retry-After",
     )
+    _mcp_locks = _KeyedAsyncLocks()
 
     def _mcp_error(request_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
         error: dict[str, Any] = {"code": int(code), "message": message}
@@ -3657,6 +3827,18 @@ def create_app(
     @app.post(MCP_REMOTE_PATH, tags=["paid"], summary="Remote Streamable HTTP MCP endpoint (JSON-RPC 2.0, L402 supported)")
     async def remote_mcp_endpoint(request: Request) -> Response:
         raw = await request.body()
+        original_receive = request.scope.get("_satfetch_body_receive")
+        probe = (
+            Request(request.scope, original_receive)
+            if callable(original_receive)
+            else request
+        )
+        if await probe.is_disconnected():
+            return JSONResponse(
+                status_code=499,
+                content=_mcp_error(None, -32800, "Client disconnected before the tool call started."),
+                headers={"Cache-Control": "no-store"},
+            )
         if len(raw) > 262_144:
             return JSONResponse(status_code=413, content=_mcp_error(None, -32600, "MCP request body is too large."))
         try:
@@ -3747,51 +3929,158 @@ def create_app(
             values = [part.strip() for part in request.headers.getlist(header_name) if part.strip()]
             if values:
                 forward_headers[header_name] = ", ".join(values)
+        idempotency_key = (request.headers.get("idempotency-key") or "").strip()
+        if len(idempotency_key) > 200:
+            return JSONResponse(
+                status_code=400,
+                content=_mcp_error(request_id, -32600, "Idempotency-Key is too long."),
+                headers={"Cache-Control": "no-store"},
+            )
+        idempotency_storage_key = ""
+        request_hash = ""
+        if idempotency_key:
+            idempotency_storage_key = hashlib.sha256(
+                idempotency_key.encode("utf-8")
+            ).hexdigest()
+            fingerprint = {
+                "id": request_id,
+                "path": path,
+                "method": http_method,
+                "arguments": arguments,
+            }
+            request_hash = hashlib.sha256(
+                json.dumps(
+                    fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+            ).hexdigest()
         raw_client = request.scope.get("client")
         client_addr = tuple(raw_client) if raw_client else ("127.0.0.1", 0)
-        try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=request.app, client=client_addr),
-                base_url=settings.public_base_url,
-                timeout=60.0,
-            ) as client:
-                inner = await client.request(http_method, path, json=arguments, headers=forward_headers)
-        except Exception as exc:
-            logger.warning("Remote MCP internal call failed: %s", type(exc).__name__)
-            return JSONResponse(status_code=200, content=_mcp_error(request_id, -32603, "Internal tool call failed."), headers={"Cache-Control": "no-store"})
-        try:
-            inner_json = inner.json()
-        except ValueError:
-            inner_json = None
 
-        def relay_headers() -> dict[str, str]:
+        async def perform_tool_call() -> tuple[int, dict[str, Any], dict[str, str]]:
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=request.app, client=client_addr),
+                    base_url=settings.public_base_url,
+                    timeout=60.0,
+                ) as client:
+                    inner = await client.request(
+                        http_method, path, json=arguments, headers=forward_headers
+                    )
+            except Exception as exc:
+                logger.warning("Remote MCP internal call failed: %s", type(exc).__name__)
+                return (
+                    200,
+                    _mcp_error(request_id, -32603, "Internal tool call failed."),
+                    {"Cache-Control": "no-store"},
+                )
+            try:
+                inner_json = inner.json()
+            except ValueError:
+                inner_json = None
             headers_out: dict[str, str] = {"Cache-Control": "no-store"}
             for header_name in _MCP_RELAY_HEADERS:
                 header_value = inner.headers.get(header_name)
                 if header_value:
                     headers_out[header_name] = header_value
-            return headers_out
-
-        if inner.status_code >= 400:
-            message = "Payment required" if inner.status_code == 402 else "Tool call failed"
-            code = -32002 if inner.status_code == 402 else -32000
-            data = inner_json if inner_json is not None else {"message": inner.text[:500]}
-            return JSONResponse(
-                status_code=inner.status_code,
-                content=_mcp_error(request_id, code, message, data),
-                headers=relay_headers(),
+            if inner.status_code >= 400:
+                message = "Payment required" if inner.status_code == 402 else "Tool call failed"
+                code = -32002 if inner.status_code == 402 else -32000
+                data = inner_json if inner_json is not None else {"message": inner.text[:500]}
+                return (
+                    int(inner.status_code),
+                    _mcp_error(request_id, code, message, data),
+                    headers_out,
+                )
+            result_payload: dict[str, Any] = {
+                "content": [{"type": "text", "text": inner.text}],
+                "isError": False,
+            }
+            if isinstance(inner_json, dict):
+                result_payload["structuredContent"] = inner_json
+            return (
+                200,
+                {"jsonrpc": "2.0", "id": request_id, "result": result_payload},
+                headers_out,
             )
-        text_body = inner.text
-        result_payload: dict[str, Any] = {
-            "content": [{"type": "text", "text": text_body}],
-            "isError": False,
-        }
-        if isinstance(inner_json, dict):
-            result_payload["structuredContent"] = inner_json
-        return JSONResponse(
-            content={"jsonrpc": "2.0", "id": request_id, "result": result_payload},
-            headers=relay_headers(),
-        )
+
+        async def perform_and_cache() -> tuple[int, dict[str, Any], dict[str, str]]:
+            if idempotency_key:
+                cached = await asyncio.to_thread(
+                    store.get_mcp_idempotency, idempotency_storage_key
+                )
+                if cached is not None:
+                    if cached["request_hash"] != request_hash:
+                        return (
+                            409,
+                            _mcp_error(
+                                request_id,
+                                -32600,
+                                "Idempotency-Key was already used with a different request.",
+                            ),
+                            {"Cache-Control": "no-store"},
+                        )
+                    return int(cached["status_code"]), cached["content"], cached["headers"]
+            status_code, content, headers_out = await perform_tool_call()
+            if idempotency_key and 200 <= status_code < 300:
+                try:
+                    await asyncio.to_thread(
+                        store.set_mcp_idempotency,
+                        idempotency_storage_key,
+                        request_hash=request_hash,
+                        status_code=status_code,
+                        content=content,
+                        headers=headers_out,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not cache MCP idempotency response: %s", type(exc).__name__
+                    )
+            return status_code, content, headers_out
+
+        async def run_operation() -> tuple[int, dict[str, Any], dict[str, str]]:
+            if not idempotency_key:
+                return await perform_and_cache()
+            async with _mcp_locks.hold((idempotency_storage_key, "remote_mcp")):
+                return await perform_and_cache()
+
+        operation = asyncio.create_task(run_operation())
+        outcome: tuple[int, dict[str, Any], dict[str, str]] | None = None
+        failure: Exception | None = None
+        cancelled = False
+        try:
+            while True:
+                try:
+                    outcome = await asyncio.shield(operation)
+                    break
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if operation.done():
+                        break
+                except Exception as exc:
+                    failure = exc
+                    break
+        finally:
+            while not operation.done():
+                try:
+                    await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+        if cancelled:
+            raise asyncio.CancelledError()
+        if failure is not None or outcome is None:
+            logger.warning(
+                "Remote MCP internal call failed: %s",
+                type(failure).__name__ if failure is not None else "UnknownError",
+            )
+            return JSONResponse(
+                status_code=200,
+                content=_mcp_error(request_id, -32603, "Internal tool call failed."),
+                headers={"Cache-Control": "no-store"},
+            )
+        status_code, content, headers_out = outcome
+        return JSONResponse(status_code=status_code, content=content, headers=headers_out)
 
     # ------------------------------------------------------------------
     # OpenAPI customisation: public server URL, L402 scheme, 402 metadata

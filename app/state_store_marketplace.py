@@ -8,9 +8,12 @@ import secrets
 import sqlite3
 from typing import Any
 
+from .errors import StateStoreError
 from .marketplace import (
     MARKETPLACE_FEE_MIN_SATS,
     MARKETPLACE_MAX_ACTIVE_TOOLS,
+    MARKETPLACE_MAX_PRICE_SATS,
+    MARKETPLACE_MIN_PRICE_SATS,
     MARKETPLACE_PAYOUT_MIN_SATS,
     marketplace_fee,
 )
@@ -61,6 +64,9 @@ class MarketplaceMixin:
         maker_token_hash: str,
     ) -> dict[str, Any]:
         now = self._now()
+        price = int(price_sats)
+        if price < MARKETPLACE_MIN_PRICE_SATS or price > MARKETPLACE_MAX_PRICE_SATS:
+            return {"ok": False, "error": "invalid_price"}
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
@@ -106,36 +112,117 @@ class MarketplaceMixin:
             self._bump_mutation()
         return result
 
-    def marketplace_record_call(self, slug: str, price_sats: int) -> dict[str, Any]:
+    def _credit_marketplace_call_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        slug: str,
+        price_sats: int,
+        payment_id: str,
+        tx_hash: str,
+        now: float,
+    ) -> dict[str, Any]:
+        """Insert a paid call and credit the maker inside the caller's transaction."""
+        price = int(price_sats)
+        if price < MARKETPLACE_MIN_PRICE_SATS:
+            return {"ok": False, "error": "invalid_price"}
+        fee, maker = marketplace_fee(price)
+        if fee + maker != price:
+            return {"ok": False, "error": "fee_invariant_violation"}
+        row = conn.execute(
+            "SELECT price_sats, status FROM marketplace_tools WHERE slug = ?", (str(slug),)
+        ).fetchone()
+        if row is None or str(row["status"]) != "active":
+            return {"ok": False, "error": "not_found"}
+        if int(row["price_sats"]) != price:
+            return {"ok": False, "error": "price_changed"}
+        payment_ref = str(payment_id or "")
+        tx_ref = str(tx_hash or "").lower()
+        existing = None
+        for column, value, error in (
+            ("payment_id", payment_ref, "payment_id_already_used"),
+            ("tx_hash", tx_ref, "tx_hash_already_used"),
+        ):
+            if not value:
+                continue
+            existing = conn.execute(
+                "SELECT slug, price_sats, fee_sats, maker_sats FROM marketplace_calls "
+                f"WHERE {column} = ?",
+                (value,),
+            ).fetchone()
+            if existing is None:
+                continue
+            if str(existing["slug"]) == str(slug) and int(existing["price_sats"]) == price:
+                return {
+                    "ok": True,
+                    "replay": True,
+                    "fee_sats": int(existing["fee_sats"]),
+                    "maker_sats": int(existing["maker_sats"]),
+                    "payment_id": payment_ref,
+                    "tx_hash": tx_ref,
+                }
+            return {"ok": False, "error": error}
+        conn.execute(
+            "INSERT INTO marketplace_calls(slug, price_sats, fee_sats, maker_sats, payment_id, "
+            "tx_hash, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (str(slug), price, fee, maker, payment_ref, tx_ref, now),
+        )
+        cursor = conn.execute(
+            "UPDATE marketplace_earnings SET total_earned_sats = total_earned_sats + ?, "
+            "available_sats = available_sats + ?, total_calls = total_calls + 1, updated_at = ? "
+            "WHERE slug = ?",
+            (maker, maker, now, str(slug)),
+        )
+        if int(cursor.rowcount or 0) != 1:
+            raise StateStoreError("Marketplace earnings row is missing.")
+        return {
+            "ok": True,
+            "fee_sats": fee,
+            "maker_sats": maker,
+            "payment_id": str(payment_id or ""),
+            "tx_hash": str(tx_hash or "").lower(),
+        }
+
+    def marketplace_record_call(
+        self,
+        slug: str,
+        price_sats: int,
+        *,
+        payment_id: str = "",
+        tx_hash: str = "",
+    ) -> dict[str, Any]:
         now = self._now()
-        fee, maker = marketplace_fee(int(price_sats))
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
-                row = conn.execute(
-                    "SELECT price_sats, status FROM marketplace_tools WHERE slug = ?", (slug,)
-                ).fetchone()
-                if row is None or str(row["status"]) != "active":
-                    return {"ok": False, "error": "not_found"}
-                if int(row["price_sats"]) != int(price_sats):
-                    return {"ok": False, "error": "price_changed"}
-                conn.execute(
-                    "INSERT INTO marketplace_calls(slug, price_sats, fee_sats, maker_sats, created_at) "
-                    "VALUES(?, ?, ?, ?, ?)",
-                    (slug, int(price_sats), int(fee), int(maker), now),
+                return self._credit_marketplace_call_in_tx(
+                    conn,
+                    slug=slug,
+                    price_sats=price_sats,
+                    payment_id=payment_id,
+                    tx_hash=tx_hash,
+                    now=now,
                 )
-                conn.execute(
-                    "UPDATE marketplace_earnings SET total_earned_sats = total_earned_sats + ?, "
-                    "available_sats = available_sats + ?, total_calls = total_calls + 1, updated_at = ? "
-                    "WHERE slug = ?",
-                    (int(maker), int(maker), now, slug),
-                )
-            return {"ok": True, "fee_sats": int(fee), "maker_sats": int(maker)}
 
         result = self._run("record a marketplace call", op)
         if result.get("ok"):
             self._bump_mutation()
         return result
+
+    @staticmethod
+    def _debit_maker_balance_in_tx(
+        conn: sqlite3.Connection, slug: str, amount_sats: int, now: float
+    ) -> bool:
+        """Debit a maker balance with one conditional UPDATE guarded against overdraw."""
+        amount = int(amount_sats)
+        if amount <= 0:
+            return False
+        cursor = conn.execute(
+            "UPDATE marketplace_earnings SET available_sats = available_sats - ?, updated_at = ? "
+            "WHERE slug = ? AND available_sats >= ?",
+            (amount, now, str(slug), amount),
+        )
+        return int(cursor.rowcount or 0) == 1
 
     def marketplace_verify_maker(
         self,
@@ -243,11 +330,13 @@ class MarketplaceMixin:
                 else:
                     target_type = "prepaid_macaroon_key"
                     target = "on-file"
-                conn.execute(
-                    "UPDATE marketplace_earnings SET available_sats = available_sats - ?, updated_at = ? "
-                    "WHERE slug = ?",
-                    (available, now, slug),
-                )
+                if not self._debit_maker_balance_in_tx(conn, slug, available, now):
+                    return {
+                        "ok": False,
+                        "error": "insufficient_balance",
+                        "available_sats": 0,
+                        "min_payout_sats": MARKETPLACE_PAYOUT_MIN_SATS,
+                    }
                 conn.execute(
                     "INSERT INTO marketplace_payouts(payout_id, slug, amount_sats, target_type, target, "
                     "status, created_at) VALUES(?, ?, ?, ?, ?, 'pending', ?)",

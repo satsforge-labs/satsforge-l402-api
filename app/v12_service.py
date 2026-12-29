@@ -100,9 +100,15 @@ async def run_domain_deep_dive(
             "fetched_at_utc": utc_now_iso(),
         }
 
-    audit_result, report_result, proof_result = await asyncio.gather(
-        audit_task, report_task, _proof()
-    )
+    gathered = await asyncio.gather(audit_task, report_task, _proof(), return_exceptions=True)
+    for result in gathered:
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, BaseException) or not isinstance(result, dict):
+            raise FetchError("Domain deep dive requires all three parts to succeed.") from (
+                result if isinstance(result, BaseException) else None
+            )
+    audit_result, report_result, proof_result = gathered
     return {
         "mode": "domain_deep_dive",
         "price_sats": 75,

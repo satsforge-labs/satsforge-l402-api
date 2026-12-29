@@ -217,6 +217,8 @@ class PaymentsMixin:
         *,
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
+        charged_sats: int | None = None,
+        marketplace: dict[str, Any] | None = None,
     ) -> SettlementResult | None:
         """Mark a reserved token as spent and book the payment exactly once."""
         rate = self._resolve_rate(btc_eur_rate)
@@ -238,7 +240,10 @@ class PaymentsMixin:
                     (now, payment_id),
                 )
                 nonlocal settled_endpoint
-                amount_sats = int(row["amount_sats"])
+                reserved_sats = int(row["amount_sats"])
+                amount_sats = reserved_sats if charged_sats is None else int(charged_sats)
+                if amount_sats <= 0 or amount_sats > reserved_sats:
+                    raise StateStoreError("Charged amount exceeds the reserved token amount.")
                 endpoint = str(row["endpoint"])
                 settled_endpoint = endpoint
                 amount_eur = sats_to_eur(amount_sats, rate)
@@ -269,6 +274,19 @@ class PaymentsMixin:
                         row_hash,
                     ),
                 )
+                if marketplace:
+                    credited = self._credit_marketplace_call_in_tx(
+                        conn,
+                        slug=str(marketplace.get("slug") or ""),
+                        price_sats=int(marketplace.get("price_sats") or 0),
+                        payment_id=payment_id,
+                        tx_hash="",
+                        now=now,
+                    )
+                    if not credited.get("ok"):
+                        raise StateStoreError(
+                            f"Marketplace settlement failed: {credited.get('error')}"
+                        )
                 self._refresh_ledger_revision_in_tx(conn)
                 self._record_paid_network_in_tx(
                     conn, payment_id, now, str(row["provider"] or "")
@@ -575,8 +593,10 @@ class PaymentsMixin:
         *,
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
+        charged_sats: int | None = None,
+        marketplace: dict[str, Any] | None = None,
     ) -> PrepaidChargeResult | None:
-        """Deduct a held price after a successful call and extend the sliding expiry."""
+        """Settle a hold, charging the fair amount and releasing any pro-rata refund."""
         rate = self._resolve_rate(btc_eur_rate)
         charged_endpoint = ""
 
@@ -592,7 +612,10 @@ class PaymentsMixin:
                     return None
                 nonlocal charged_endpoint
                 payment_id = str(hold["payment_id"])
-                amount = int(hold["amount_sats"])
+                reserved = int(hold["amount_sats"])
+                amount = reserved if charged_sats is None else int(charged_sats)
+                if amount <= 0 or amount > reserved:
+                    raise StateStoreError("Charged amount exceeds the prepaid hold amount.")
                 endpoint = str(hold["endpoint"])
                 charged_endpoint = endpoint
                 cursor = conn.execute(
@@ -605,7 +628,7 @@ class PaymentsMixin:
                     "WHERE payment_id = ?",
                     (payment_id,),
                 ).fetchone()
-                if row is None or int(row["balance_sats"]) < amount:
+                if row is None or int(row["balance_sats"]) < reserved:
                     return None
                 if row["expires_at"] is not None and int(now) >= int(row["expires_at"]):
                     return None
@@ -636,6 +659,19 @@ class PaymentsMixin:
                     "btc_eur_rate, eur_amount, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                     (payment_id, endpoint, amount, now, rate, exact_eur, prev_hash, row_hash),
                 )
+                if marketplace:
+                    credited = self._credit_marketplace_call_in_tx(
+                        conn,
+                        slug=str(marketplace.get("slug") or ""),
+                        price_sats=int(marketplace.get("price_sats") or 0),
+                        payment_id=f"{payment_id}:{hold_id}",
+                        tx_hash="",
+                        now=now,
+                    )
+                    if not credited.get("ok"):
+                        raise StateStoreError(
+                            f"Marketplace settlement failed: {credited.get('error')}"
+                        )
                 self._refresh_ledger_revision_in_tx(conn)
                 realized_sats, realized_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return PrepaidChargeResult(

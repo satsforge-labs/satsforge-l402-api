@@ -462,30 +462,30 @@ def test_x402_opt_in_verification_replay_and_bonus(tmp_path: Path) -> None:
         fetcher.status = "0x1"
         fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(40, rate))]
         fetcher.error = RuntimeError("simulated upstream failure")
-        waiver_tx = "0x" + "13" * 32
-        waived = client.post(
+        failed_tx = "0x" + "13" * 32
+        failed = client.post(
             "/v1/batch-markdown",
             json={"urls": ["https://example.com/a"]},
-            headers={"X-PAYMENT": waiver_tx},
+            headers={"X-PAYMENT": failed_tx},
         )
-        assert waived.status_code == 200, waived.text
-        assert waived.headers.get("x-l402-charged-sats") == "0"
-        assert waived.headers.get("x-l402-billing-waiver") == "all_urls_failed"
-        waiver_token = waived.headers.get("x-l402-prepaid-token", "")
-        assert waiver_token and waived.headers.get("x-l402-balance-remaining") == "40"
-        waived_replay = client.post(
-            "/v1/batch-markdown",
-            json={"urls": ["https://example.com/a"]},
-            headers={"X-PAYMENT": waiver_tx},
-        )
-        assert waived_replay.status_code in (402, 409)
+        assert failed.status_code == 502, failed.text
+        assert failed.headers.get("x-l402-charged-sats") == "0"
+        assert failed.headers.get("x-l402-fair-billing") == "all_urls_failed"
+        assert "x-l402-prepaid-token" not in failed.headers
         fetcher.error = None
-        use_waiver = client.post(
-            "/v1/extract-metadata",
-            json={"url": "https://example.com"},
-            headers={"Authorization": "L402 " + waiver_token},
+        recovered = client.post(
+            "/v1/batch-markdown",
+            json={"urls": ["https://example.com/a"]},
+            headers={"X-PAYMENT": failed_tx},
         )
-        assert use_waiver.status_code == 200 and use_waiver.headers.get("x-l402-paid-sats") == "5"
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.headers.get("x-l402-charged-sats") == "40"
+        recovered_replay = client.post(
+            "/v1/batch-markdown",
+            json={"urls": ["https://example.com/a"]},
+            headers={"X-PAYMENT": failed_tx},
+        )
+        assert recovered_replay.status_code in (402, 409)
 
 
 def test_bounty_claim_and_public_stats(tmp_path: Path) -> None:

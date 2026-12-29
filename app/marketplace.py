@@ -1,6 +1,6 @@
 """Community Marketplace: third-party L402 tools with a 10% platform fee.
 
-All money values are integer satoshis. SatFetch keeps ``max(5, floor(price * 10%))``
+All money values are integer satoshis. SatFetch keeps ``max(5, ceil(price * 10%))``
 and credits the rest to the maker's withdrawable SQLite balance.
 """
 
@@ -87,11 +87,9 @@ def same_marketplace_host(url: str, base_url: str, extra_hosts: str = "") -> boo
 
 
 def marketplace_fee(price_sats: int) -> tuple[int, int]:
-    """Return ``(platform_fee_sats, maker_sats)`` for a tool price."""
+    """Return ``(platform_fee_sats, maker_sats)`` with an exact integer split."""
     price = int(price_sats)
-    fee = max(MARKETPLACE_FEE_MIN_SATS, (price * MARKETPLACE_FEE_PERCENT) // 100)
-    if fee >= price:
-        fee = max(0, price - 1)
+    fee = max(MARKETPLACE_FEE_MIN_SATS, (price * 10 + 99) // 100)
     return fee, price - fee
 
 

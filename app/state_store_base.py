@@ -262,7 +262,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         notify TEXT NOT NULL DEFAULT 'none',
         webhook_url TEXT NOT NULL DEFAULT '',
         nostr_npub TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'paused')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'paused', 'suspended_failing')),
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         next_check_at REAL NOT NULL,
@@ -277,7 +277,10 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         webhook_last_sent_at REAL,
         webhook_delivery_count INTEGER NOT NULL DEFAULT 0,
         webhook_claim_id TEXT NOT NULL DEFAULT '',
-        webhook_claim_expires_at REAL NOT NULL DEFAULT 0
+        webhook_claim_expires_at REAL NOT NULL DEFAULT 0,
+        max_checks INTEGER NOT NULL DEFAULT 0 CHECK (max_checks >= 0),
+        checks_completed INTEGER NOT NULL DEFAULT 0 CHECK (checks_completed >= 0),
+        consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_watches_due ON watches(status, next_check_at)",
@@ -322,7 +325,10 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS try_cache (
         tool TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL,
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        negative_until REAL NOT NULL DEFAULT 0,
+        negative_error TEXT NOT NULL DEFAULT '',
+        refresh_after REAL NOT NULL DEFAULT 0
     )
     """,
     """
@@ -519,10 +525,10 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS marketplace_earnings (
         slug TEXT PRIMARY KEY REFERENCES marketplace_tools(slug) ON DELETE CASCADE,
-        total_earned_sats INTEGER NOT NULL DEFAULT 0,
-        total_calls INTEGER NOT NULL DEFAULT 0,
-        available_sats INTEGER NOT NULL DEFAULT 0,
-        paid_out_sats INTEGER NOT NULL DEFAULT 0,
+        total_earned_sats INTEGER NOT NULL DEFAULT 0 CHECK (total_earned_sats >= 0),
+        total_calls INTEGER NOT NULL DEFAULT 0 CHECK (total_calls >= 0),
+        available_sats INTEGER NOT NULL DEFAULT 0 CHECK (available_sats >= 0),
+        paid_out_sats INTEGER NOT NULL DEFAULT 0 CHECK (paid_out_sats >= 0),
         updated_at REAL NOT NULL
     )
     """,
@@ -530,13 +536,28 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS marketplace_calls (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         slug TEXT NOT NULL,
-        price_sats INTEGER NOT NULL CHECK (price_sats > 0),
+        price_sats INTEGER NOT NULL CHECK (price_sats >= 10),
         fee_sats INTEGER NOT NULL CHECK (fee_sats > 0),
         maker_sats INTEGER NOT NULL CHECK (maker_sats >= 0),
-        created_at REAL NOT NULL
+        payment_id TEXT NOT NULL DEFAULT '',
+        tx_hash TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        CHECK (fee_sats + maker_sats = price_sats)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_marketplace_calls_slug ON marketplace_calls(slug, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS mcp_idempotency (
+        idempotency_key TEXT PRIMARY KEY,
+        request_hash TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        content_json TEXT NOT NULL,
+        headers_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_mcp_idempotency_expiry ON mcp_idempotency(expires_at)",
     """
     CREATE TABLE IF NOT EXISTS marketplace_payouts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

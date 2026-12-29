@@ -1080,6 +1080,7 @@ class BodySizeLimitMiddleware:
                 return {"type": "http.request", "body": body, "more_body": False}
             return {"type": "http.disconnect"}
 
+        scope["_satfetch_body_receive"] = receive
         await self.app(scope, replay_receive, send)
 
 

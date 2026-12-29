@@ -146,16 +146,17 @@ def _fix_lookup_voucher(body: bytes) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
-    """Return the Fair Billing waiver reason for a JSON response, if any."""
-    if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH, BATCH_MARKDOWN_PATH):
-        return None
+def _response_json_candidates(response_body: bytes) -> list[dict[str, Any]]:
     try:
-        data = loads_bounded(response_body, max_bytes=min(len(response_body), 262_144), max_depth=24)
+        data = loads_bounded(
+            response_body,
+            max_bytes=min(len(response_body), 4_000_000),
+            max_depth=24,
+        )
     except (UnicodeDecodeError, ValueError):
-        return None
+        return []
     if not isinstance(data, dict):
-        return None
+        return []
     candidates: list[dict[str, Any]] = [data]
     result = data.get("result")
     if isinstance(result, dict):
@@ -167,7 +168,14 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
                 part_data = parts[0].get("data")
                 if isinstance(part_data, dict):
                     candidates.append(part_data)
-    for candidate in candidates:
+    return candidates
+
+
+def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
+    """Return the Fair Billing waiver reason for a JSON response, if any."""
+    if spec.path not in (FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH):
+        return None
+    for candidate in _response_json_candidates(response_body):
         if spec.path == FIX_LOOKUP_PATH and candidate.get("billing_waived") is True:
             if candidate.get("voucher_applied") is True:
                 fixes = candidate.get("fixes")
@@ -180,35 +188,73 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
             return None
         if spec.path == AGENT_REPUTATION_PATH and candidate.get("self_query") is True:
             return "own_reputation"
-        if spec.path == BATCH_MARKDOWN_PATH and (
-            candidate.get("all_failed") is True or candidate.get("succeeded") == 0
-        ):
-            return "all_urls_failed"
     return None
+
+
+def _fair_billing(spec: EndpointSpec, response_body: bytes) -> tuple[int, str | None, int]:
+    """Return (charged_sats, fair_billing_reason, refund_sats) for partial success."""
+    price = max(1, int(spec.price_sats))
+    if spec.path not in (BATCH_MARKDOWN_PATH, PIPELINE_PATH):
+        return price, None, 0
+    for candidate in _response_json_candidates(response_body):
+        if spec.path == BATCH_MARKDOWN_PATH:
+            if "succeeded" not in candidate or "total" not in candidate:
+                continue
+            total = int(candidate.get("total") or 0)
+            succeeded = int(candidate.get("succeeded") or 0)
+            if total > 0 and 0 < succeeded < total:
+                charged = max(1, (price * succeeded) // total)
+                return charged, "partial_pro_rata", price - charged
+            return price, None, 0
+        if candidate.get("mode") != "research_brief" and "source_count" not in candidate:
+            continue
+        total = int(candidate.get("source_count") or 0)
+        succeeded = int(candidate.get("succeeded") or 0)
+        if total > 0 and 0 < succeeded < total:
+            charged = max(1, (price * succeeded) // total)
+            return charged, "partial_pro_rata", price - charged
+        return price, None, 0
+    return price, None, 0
 
 
 class PaidMixin:
     """Free-tier, single-use token and prepaid paid-call handlers."""
 
-    async def _record_marketplace_settlement_safely(self, spec: Any) -> None:
-        """Credit the maker only after the L402 or prepaid payment settled."""
+    @staticmethod
+    def _marketplace_context(spec: Any) -> dict[str, Any] | None:
         prefix = MARKETPLACE_CALL_PREFIX + "/"
         if not spec.path.startswith(prefix):
-            return
-        slug = spec.path[len(prefix):]
+            return None
+        slug = spec.path[len(prefix) :]
+        if not slug or "/" in slug:
+            return None
+        return {"slug": slug, "price_sats": int(spec.price_sats)}
+
+    async def _commit_paid_quota_before_settlement(self, reservation_id: str) -> bool:
         try:
-            recorded = await asyncio.to_thread(
-                self._store.marketplace_record_call, slug, int(spec.price_sats)
-            )
-        except Exception:
-            logger.exception(
-                "Failed to record a settled marketplace call: endpoint=%s", spec.path
-            )
+            await asyncio.to_thread(self._store.commit_paid_quota, reservation_id)
+            return True
+        except StateStoreError as exc:
+            logger.error("Could not commit paid usage: %s", exc)
+            return False
+
+    async def _release_billing_on_exit(
+        self, release_reservations: Any, state: BillingState
+    ) -> None:
+        if state.finalized:
             return
-        if not isinstance(recorded, dict) or not recorded.get("ok"):
-            logger.error(
-                "Settled marketplace call could not be credited to the maker: slug=%s", slug
-            )
+        cleanup = asyncio.create_task(release_reservations())
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                logger.warning("Billing reservation cleanup failed", exc_info=True)
+                break
+        if cancelled:
+            raise asyncio.CancelledError()
 
     # ------------------------------------------------------------------
     # Paid endpoints
@@ -357,7 +403,7 @@ class PaidMixin:
 
         try:
             usd_rate = await self._usd_rate()
-        except Exception:
+        except BaseException:
             await release_tx_reservation()
             raise
         required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
@@ -383,6 +429,9 @@ class PaidMixin:
                 headers={"Cache-Control": "no-store"},
             )
             return
+        except BaseException:
+            await release_tx_reservation()
+            raise
         if not verification.get("ok"):
             error = str(verification.get("error") or "x402_payment_invalid")
             message = str(verification.get("message") or "The on-chain payment is not sufficient.")
@@ -446,10 +495,13 @@ class PaidMixin:
             return
         paid_micro = int(verification.get("paid_micro_usdc") or 0)
         paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
-        leftover_sats = max(0, paid_sats_equivalent - int(spec.price_sats))
-        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
-            scope, receive, send, spec, body, token_id="x402:" + tx_hash[2:34]
-        )
+        try:
+            quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
+                scope, receive, send, spec, body, token_id="x402:" + tx_hash[2:34]
+            )
+        except BaseException:
+            await release_tx_reservation()
+            raise
         if not quota_ok:
             await release_tx_reservation()
             return
@@ -499,27 +551,26 @@ class PaidMixin:
                     "X-L402-Balance-Remaining": str(credited_waiver),
                     "X-L402-Prepaid-Token": str(minted_waiver["token"]),
                 }
-            try:
-                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
-            except StateStoreError as exc:
-                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+            if not await self._commit_paid_quota_before_settlement(quota_reservation_id):
                 return None
-            received_sats = max(int(spec.price_sats), int(paid_sats_equivalent))
+            charged_sats, fair_reason, refunded_sats = _fair_billing(spec, response_body)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
-                sats_charged=int(spec.price_sats),
+                sats_charged=charged_sats,
             )
+            received_sats = max(charged_sats, int(paid_sats_equivalent))
+            overpayment_sats = max(0, int(paid_sats_equivalent) - charged_sats)
             leftover = None
             prepaid_token = ""
-            if leftover_sats > 0:
+            if overpayment_sats > 0:
                 minted = self._service.create_prepaid_token(caveat_amount_sats=100)
                 leftover = {
                     "payment_id": minted["payment_id"],
                     "payment_hash": minted["payment_hash"],
-                    "amount_sats": int(leftover_sats),
-                    "balance_sats": int(leftover_sats),
+                    "amount_sats": int(overpayment_sats),
+                    "balance_sats": int(overpayment_sats),
                     "expires_at": int(minted["expires_at"]),
                 }
                 prepaid_token = str(minted["token"])
@@ -531,7 +582,7 @@ class PaidMixin:
                     payer=str(verification.get("payer") or ""),
                     paid_micro_usdc=paid_micro,
                     endpoint=spec.path,
-                    amount_sats=int(spec.price_sats),
+                    amount_sats=charged_sats,
                     received_sats=received_sats,
                     btc_eur_rate=btc_eur_rate,
                     receipt=receipt_store_fields(
@@ -543,6 +594,7 @@ class PaidMixin:
                     ),
                     leftover=leftover,
                     claim_token=claim_token,
+                    marketplace=self._marketplace_context(spec),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -555,8 +607,8 @@ class PaidMixin:
                 return None
             reservation_active = False
             response_headers = {
-                "X-L402-Paid-Sats": str(spec.price_sats),
-                "X-L402-Charged-Sats": str(spec.price_sats),
+                "X-L402-Paid-Sats": str(charged_sats),
+                "X-L402-Charged-Sats": str(charged_sats),
                 "X-PAYMENT-RESPONSE": base64.b64encode(
                     json.dumps(
                         {"success": True, "tx_hash": tx_hash, "network": "eip155:8453", "rail": "x402_base_usdc"},
@@ -565,16 +617,20 @@ class PaidMixin:
                 ).decode("ascii"),
                 RECEIPT_HEADER: receipt_token,
             }
+            if fair_reason:
+                response_headers["X-L402-Fair-Billing"] = fair_reason
+                if refunded_sats > 0:
+                    response_headers["X-L402-Refunded-Sats"] = str(refunded_sats)
             if prepaid_token:
                 response_headers["X-L402-Prepaid-Token"] = prepaid_token
-                response_headers["X-L402-Balance-Remaining"] = str(leftover_sats)
+                response_headers["X-L402-Balance-Remaining"] = str(overpayment_sats)
             if settled.get("milestone_reached_now"):
                 response_headers["X-Revenue-Milestone"] = (
                     f"level-1-{self._service.settings.revenue_goal_eur:.2f}-eur"
                 )
             logger.info(
                 "x402 payment accepted: endpoint=%s amount_sats=%d received_sats=%d paid_micro_usdc=%d tx=%s",
-                spec.path, int(spec.price_sats), received_sats, paid_micro, tx_hash[:18],
+                spec.path, charged_sats, received_sats, paid_micro, tx_hash[:18],
             )
             return response_headers
 
@@ -612,8 +668,7 @@ class PaidMixin:
         try:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
-            if not state.finalized:
-                await release_reservations()
+            await self._release_billing_on_exit(release_reservations, state)
 
     async def _handle_paid(self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec) -> None:
         headers = Headers(scope=scope)
@@ -976,9 +1031,13 @@ class PaidMixin:
             return
         # Guard after a successful token reservation so replayed credentials cannot burn
         # a domain's hourly quota; a 429 releases the reservation without charging.
-        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
-            scope, receive, send, spec, body, token_id=payment_id
-        )
+        try:
+            quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
+                scope, receive, send, spec, body, token_id=payment_id
+            )
+        except BaseException:
+            await self._release_token_safely(payment_id)
+            raise
         if not quota_ok:
             await self._release_token_safely(payment_id)
             return
@@ -1000,16 +1059,14 @@ class PaidMixin:
                     "X-L402-Charged-Sats": "0",
                     "X-L402-Billing-Waiver": waiver,
                 }
-            try:
-                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
-            except StateStoreError as exc:
-                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+            if not await self._commit_paid_quota_before_settlement(quota_reservation_id):
                 return None
+            charged_sats, fair_reason, _refunded_sats = _fair_billing(spec, response_body)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
-                sats_charged=spec.price_sats,
+                sats_charged=charged_sats,
             )
             btc_eur_rate = await self._converter.get_rate()
             try:
@@ -1022,6 +1079,8 @@ class PaidMixin:
                         payment_hash=token.payment_hash or "",
                         agent_npub=agent_npub,
                     ),
+                    charged_sats=charged_sats,
+                    marketplace=self._marketplace_context(spec),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1029,21 +1088,22 @@ class PaidMixin:
             if settled is None:
                 await self._rollback_paid_quota_safely(quota_reservation_id)
                 return None
-            await self._record_marketplace_settlement_safely(spec)
             if spec.path == AGENT_REPUTATION_PATH:
                 await self._record_agent_payment_safely(body)
             headers = {
-                "X-L402-Paid-Sats": str(spec.price_sats),
-                "X-L402-Charged-Sats": str(spec.price_sats),
+                "X-L402-Paid-Sats": str(charged_sats),
+                "X-L402-Charged-Sats": str(charged_sats),
                 "X-L402-Topup-Hint": f"{settings.public_base_url}{TOPUP_PATH}",
                 RECEIPT_HEADER: receipt_token,
             }
+            if fair_reason:
+                headers["X-L402-Fair-Billing"] = fair_reason
             if settled.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
             logger.info(
                 "L402 payment accepted: endpoint=%s amount_sats=%d provider=%s total_sats=%d",
                 spec.path,
-                spec.price_sats,
+                charged_sats,
                 self._service.backend.provider_name,
                 settled.total_sats,
             )
@@ -1076,8 +1136,7 @@ class PaidMixin:
         try:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
-            if not state.finalized:
-                await release_reservations()
+            await self._release_billing_on_exit(release_reservations, state)
 
     async def _handle_prepaid_paid(
         self, scope: dict[str, Any], receive: Any, send: Any, spec: EndpointSpec, token: ParsedToken
@@ -1183,9 +1242,13 @@ class PaidMixin:
             return
 
         hold_id = reservation.hold_id or ""
-        quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
-            scope, receive, send, spec, body, token_id=payment_id
-        )
+        try:
+            quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
+                scope, receive, send, spec, body, token_id=payment_id
+            )
+        except BaseException:
+            await self._release_prepaid_hold_safely(hold_id)
+            raise
         if not quota_ok:
             await self._release_prepaid_hold_safely(hold_id)
             return
@@ -1206,16 +1269,14 @@ class PaidMixin:
                     "X-L402-Balance-Remaining": str(balance),
                     "X-L402-Billing-Waiver": waiver,
                 }
-            try:
-                await asyncio.to_thread(self._store.commit_paid_quota, quota_reservation_id)
-            except StateStoreError as exc:
-                logger.error("Could not commit paid usage on %s: %s", spec.path, exc)
+            if not await self._commit_paid_quota_before_settlement(quota_reservation_id):
                 return None
+            charged_sats, fair_reason, refunded_sats = _fair_billing(spec, response_body)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
-                sats_charged=spec.price_sats,
+                sats_charged=charged_sats,
             )
             btc_eur_rate = await self._converter.get_rate()
             try:
@@ -1228,6 +1289,8 @@ class PaidMixin:
                         payment_hash=token.payment_hash or "",
                         agent_npub=agent_npub,
                     ),
+                    charged_sats=charged_sats,
+                    marketplace=self._marketplace_context(spec),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1235,21 +1298,24 @@ class PaidMixin:
             if charge is None:
                 await self._rollback_paid_quota_safely(quota_reservation_id)
                 return None
-            await self._record_marketplace_settlement_safely(spec)
             if spec.path == AGENT_REPUTATION_PATH:
                 await self._record_agent_payment_safely(body)
             logger.info(
                 "Prepaid L402 charge accepted: endpoint=%s amount_sats=%d balance_sats=%d",
                 spec.path,
-                spec.price_sats,
+                charged_sats,
                 charge.balance_sats,
             )
             headers = {
-                "X-L402-Paid-Sats": str(spec.price_sats),
-                "X-L402-Charged-Sats": str(spec.price_sats),
+                "X-L402-Paid-Sats": str(charged_sats),
+                "X-L402-Charged-Sats": str(charged_sats),
                 "X-L402-Balance-Remaining": str(charge.balance_sats),
                 RECEIPT_HEADER: receipt_token,
             }
+            if fair_reason:
+                headers["X-L402-Fair-Billing"] = fair_reason
+                if refunded_sats > 0:
+                    headers["X-L402-Refunded-Sats"] = str(refunded_sats)
             if charge.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = (
                     f"level-1-{self._service.settings.revenue_goal_eur:.2f}-eur"
@@ -1283,5 +1349,4 @@ class PaidMixin:
         try:
             await self._call_downstream_app(scope, _replay_body(body), send_wrapper)
         finally:
-            if not state.finalized:
-                await release_reservations()
+            await self._release_billing_on_exit(release_reservations, state)

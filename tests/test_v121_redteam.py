@@ -770,6 +770,8 @@ def test_create_watch_limit_is_atomic_and_cleans_expired_watches(tmp_path: Path)
 
     def create(index: int) -> str:
         watch = _watch_record(f"w_{index:016x}")
+        watch["url"] = f"https://w{index}.example.com/"
+        watch["domain"] = f"w{index}.example.com"
         watch["notify"] = "none"
         watch["webhook_url"] = ""
         try:
@@ -788,6 +790,8 @@ def test_create_watch_limit_is_atomic_and_cleans_expired_watches(tmp_path: Path)
         conn.execute("UPDATE watches SET expires_at = 1 WHERE watch_id = ?", ("w_0000000000000000",))
         conn.commit()
     replacement = _watch_record("w_ffffffffffffffff")
+    replacement["url"] = "https://replacement.example.com/"
+    replacement["domain"] = "replacement.example.com"
     replacement["notify"] = "none"
     replacement["webhook_url"] = ""
     store.create_watch(replacement)

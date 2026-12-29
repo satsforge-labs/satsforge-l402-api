@@ -127,7 +127,7 @@ def _register(client: TestClient, payload: dict[str, Any] | None = None) -> dict
 def test_marketplace_fee_formula() -> None:
     assert marketplace_fee(10) == (5, 5)
     assert marketplace_fee(50) == (5, 45)
-    assert marketplace_fee(51) == (5, 46)
+    assert marketplace_fee(51) == (6, 45)
     assert marketplace_fee(100) == (10, 90)
     assert marketplace_fee(2000) == (200, 1800)
 

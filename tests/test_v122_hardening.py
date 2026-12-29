@@ -13,16 +13,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.accounting import verify_accounting_invariant
-from app.errors import StateStoreError
+from app.catalog import MAX_ACTIVE_WATCHES_PER_DOMAIN, WATCH_MAX_CHECKS
+from app.errors import FetchError, StateStoreError
+from app.marketplace import marketplace_fee
 from app.state_store import StateStore
 from app.x402 import X402_USDC_CONTRACT, usdc_micro_for_sats, verify_usdc_transfer
-from test_suite import FakeAuditor, FakeFetcher, FakeRenderer, db_rows, make_app, make_settings
-from test_v120_release import ADDR, usdc_log
+from test_suite import (
+    FakeAuditor,
+    FakeFetcher,
+    FakeRenderer,
+    auth_headers,
+    db_rows,
+    make_app,
+    make_settings,
+    prepaid_session,
+)
+from test_v120_release import ADDR, FakeSearch, FakeX402Fetcher, usdc_log
 
 
 class BatchRpcFetcher(FakeFetcher):
@@ -602,3 +614,494 @@ def test_compose_env_and_config_share_base_mainnet_rpc_url(tmp_path: Path) -> No
         make_settings(tmp_path, x402_min_confirmations=0)
     with pytest.raises(ValidationError):
         make_settings(tmp_path, x402_min_confirmations=65)
+
+
+def _watch_payload(
+    watch_id: str,
+    *,
+    domain: str = "example.com",
+    duration_days: int = 30,
+    price_sats: int = 150,
+) -> dict[str, Any]:
+    return {
+        "watch_id": watch_id,
+        "read_token_hash": "hash-" + watch_id,
+        "url": f"https://{domain}/",
+        "domain": domain,
+        "duration_days": duration_days,
+        "price_sats": price_sats,
+        "notify": "none",
+        "webhook_url": "",
+        "nostr_npub": "",
+        "expires_at": time.time() + 10_000_000.0,
+        "payment_rail": "lightning_l402",
+    }
+
+
+def test_watch_domain_cap_and_max_checks_budgets(tmp_path: Path) -> None:
+    assert MAX_ACTIVE_WATCHES_PER_DOMAIN == 3
+    store = StateStore(tmp_path / "api_state.db", 15.0, fallback_btc_eur_rate=75_000.0)
+    store.initialize()
+    first_ids = ["w_" + format(index, "016x") for index in range(4)]
+    created = store.create_watch(_watch_payload(first_ids[0], duration_days=7, price_sats=50))
+    assert created["max_checks"] == WATCH_MAX_CHECKS["7d"] == 28
+    store.create_watch(_watch_payload(first_ids[1]))
+    store.create_watch(_watch_payload(first_ids[2]))
+    with pytest.raises(StateStoreError, match="watch_domain_limit_reached"):
+        store.create_watch(_watch_payload(first_ids[3]))
+    other = store.create_watch(
+        _watch_payload("w_" + "f" * 16, domain="other.example", duration_days=30)
+    )
+    assert other["max_checks"] == WATCH_MAX_CHECKS["30d"] == 120
+    rows = db_rows(tmp_path, "SELECT watch_id, max_checks FROM watches WHERE domain = 'example.com'")
+    assert {row["watch_id"]: row["max_checks"] for row in rows} == {
+        first_ids[0]: 28,
+        first_ids[1]: 120,
+        first_ids[2]: 120,
+    }
+    with closing(sqlite3.connect(tmp_path / "api_state.db")) as conn:
+        conn.execute("UPDATE watches SET expires_at = 1 WHERE watch_id = ?", (first_ids[0],))
+        conn.commit()
+    store.create_watch(_watch_payload(first_ids[3]))
+    expired = db_rows(
+        tmp_path, "SELECT status FROM watches WHERE watch_id = ?", (first_ids[0],)
+    )
+    assert expired == [{"status": "expired"}]
+
+
+def _record_watch_result(
+    store: StateStore,
+    tmp_path: Path,
+    watch_id: str,
+    *,
+    checked_at: float,
+    error: str = "",
+    http_status: int | None = 200,
+    content_sha256: str | None = "a" * 64,
+) -> dict[str, Any]:
+    row = db_rows(
+        tmp_path,
+        "SELECT last_content_sha256, last_status, last_tls_days FROM watches WHERE watch_id = ?",
+        (watch_id,),
+    )[0]
+    return store.record_watch_check(
+        watch_id=watch_id,
+        checked_at=checked_at,
+        next_check_at=checked_at + 60.0,
+        http_status=http_status,
+        content_sha256=content_sha256,
+        tls_days_remaining=60,
+        changed=False,
+        error=error,
+        expected_content_sha256=row["last_content_sha256"],
+        expected_http_status=row["last_status"],
+        expected_tls_days=row["last_tls_days"],
+    )
+
+
+def test_watch_max_checks_exhaustion_expires_permanently(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "api_state.db", 15.0, fallback_btc_eur_rate=75_000.0)
+    store.initialize()
+    watch_id = "w_" + "1" * 16
+    store.create_watch(_watch_payload(watch_id, duration_days=7, price_sats=50))
+    base = time.time()
+    last: dict[str, Any] = {}
+    for index in range(27):
+        last = _record_watch_result(store, tmp_path, watch_id, checked_at=base + index)
+        assert last["status"] == "active"
+    exhausted = _record_watch_result(store, tmp_path, watch_id, checked_at=base + 27)
+    assert exhausted["status"] == "expired"
+    assert exhausted["checks_completed"] == 28
+    row = db_rows(
+        tmp_path,
+        "SELECT status, checks_completed, max_checks FROM watches WHERE watch_id = ?",
+        (watch_id,),
+    )
+    assert row == [{"status": "expired", "checks_completed": 28, "max_checks": 28}]
+    assert store.due_watches(now=base + 10_000) == []
+    late = _record_watch_result(store, tmp_path, watch_id, checked_at=base + 28)
+    assert late.get("updated") is False
+    assert db_rows(
+        tmp_path, "SELECT status FROM watches WHERE watch_id = ?", (watch_id,)
+    ) == [{"status": "expired"}]
+
+
+def test_watch_circuit_breaker_suspends_after_five_consecutive_failures(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "api_state.db", 15.0, fallback_btc_eur_rate=75_000.0)
+    store.initialize()
+    watch_id = "w_" + "2" * 16
+    store.create_watch(_watch_payload(watch_id))
+    base = time.time()
+    for index in range(5):
+        last = _record_watch_result(
+            store,
+            tmp_path,
+            watch_id,
+            checked_at=base + index,
+            error="upstream_timeout",
+            http_status=None,
+            content_sha256=None,
+        )
+    assert last["status"] == "suspended_failing"
+    assert last["consecutive_failures"] == 5
+    row = db_rows(
+        tmp_path,
+        "SELECT status, consecutive_failures FROM watches WHERE watch_id = ?",
+        (watch_id,),
+    )
+    assert row == [{"status": "suspended_failing", "consecutive_failures": 5}]
+    assert store.due_watches(now=base + 10_000) == []
+    with closing(sqlite3.connect(tmp_path / "api_state.db")) as conn:
+        conn.execute("UPDATE watches SET expires_at = 1 WHERE watch_id = ?", (watch_id,))
+        conn.commit()
+    assert store.expire_watches() == 1
+    assert db_rows(
+        tmp_path, "SELECT status FROM watches WHERE watch_id = ?", (watch_id,)
+    ) == [{"status": "expired"}]
+
+    reset_id = "w_" + "3" * 16
+    store.create_watch(_watch_payload(reset_id, domain="reset.example"))
+    for index in range(4):
+        _record_watch_result(
+            store,
+            tmp_path,
+            reset_id,
+            checked_at=base + index,
+            error="temporary",
+            http_status=None,
+            content_sha256=None,
+        )
+    recovered = _record_watch_result(store, tmp_path, reset_id, checked_at=base + 4)
+    assert recovered["status"] == "active" and recovered["consecutive_failures"] == 0
+    for index in range(5):
+        last_reset = _record_watch_result(
+            store,
+            tmp_path,
+            reset_id,
+            checked_at=base + 5 + index,
+            error="temporary",
+            http_status=None,
+            content_sha256=None,
+        )
+        if index < 4:
+            assert last_reset["status"] == "active"
+    assert last_reset["status"] == "suspended_failing"
+
+
+def test_try_negative_cache_blocks_retries_and_rate_limits(tmp_path: Path) -> None:
+    fetcher = FakeFetcher(error=RuntimeError("renderer crashed"))
+    settings = make_settings(tmp_path, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    with TestClient(app) as client:
+        first = client.get("/v1/try/clean-markdown")
+        assert first.status_code == 503, first.text
+        assert first.headers.get("retry-after") == "60"
+        assert first.headers.get("x-try-cache") == "negative"
+        assert len(fetcher.calls) == 1
+        second = client.get("/v1/try/clean-markdown")
+        assert second.status_code == 503
+        assert second.headers.get("x-try-cache") == "negative"
+        assert len(fetcher.calls) == 1
+        for _ in range(13):
+            allowed = client.get("/v1/try/clean-markdown")
+            assert allowed.status_code == 503
+        blocked = client.get("/v1/try/clean-markdown")
+        assert blocked.status_code == 429, blocked.text
+        assert blocked.json()["error"] == "rate_limit_exceeded"
+        assert blocked.headers.get("retry-after")
+        assert len(fetcher.calls) == 1
+
+
+def test_try_stale_fallback_serves_previous_sample_with_cooldown(tmp_path: Path) -> None:
+    fetcher = FakeFetcher()
+    settings = make_settings(tmp_path, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    with TestClient(app) as client:
+        warm = client.get("/v1/try/extract-metadata")
+        assert warm.status_code == 200 and warm.json()["cached"] is False
+        assert len(fetcher.calls) == 1
+        with closing(sqlite3.connect(tmp_path / "api_state.db")) as conn:
+            conn.execute(
+                "UPDATE try_cache SET created_at = created_at - 90000 WHERE tool = 'extract-metadata'"
+            )
+            conn.commit()
+        fetcher.error = RuntimeError("upstream down")
+        stale = client.get("/v1/try/extract-metadata")
+        assert stale.status_code == 200, stale.text
+        assert stale.headers.get("x-try-cache") == "stale"
+        assert stale.json()["cached"] is True and stale.json().get("stale") is True
+        assert len(fetcher.calls) == 2
+        cooldown = client.get("/v1/try/extract-metadata")
+        assert cooldown.status_code == 200
+        assert cooldown.headers.get("x-try-cache") == "stale"
+        assert len(fetcher.calls) == 2
+
+
+class _SlowX402Fetcher(FakeX402Fetcher):
+    def __init__(self, delay: float = 0.25) -> None:
+        super().__init__()
+        self.delay = delay
+        self.started = asyncio.Event()
+
+    async def fetch(self, url: str, *, require_html: bool = True):
+        self.started.set()
+        await asyncio.sleep(self.delay)
+        return await super().fetch(url, require_html=require_html)
+
+
+def test_remote_mcp_abort_is_shielded_and_idempotent(tmp_path: Path) -> None:
+    rate = 60_000.0
+    fetcher = _SlowX402Fetcher()
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(40, rate))]
+    settings = make_settings(
+        tmp_path,
+        x402_receiving_address=ADDR,
+        fallback_btc_usd_rate=rate,
+        rate_limit_requests=1000,
+        free_calls_per_window=0,
+    )
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    body = {
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {"name": "extract_metadata", "arguments": {"url": "https://example.com"}},
+    }
+    headers = {
+        "Accept": "application/json",
+        "X-PAYMENT": "0x" + "41" * 32,
+        "Idempotency-Key": "mcp-abort-key-1234",
+    }
+
+    async def scenario() -> tuple[Any, Any, list[int]]:
+        await asyncio.to_thread(app.state.store.initialize)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            first = asyncio.create_task(client.post("/mcp", json=body, headers=headers))
+            await asyncio.wait_for(fetcher.started.wait(), timeout=2.0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            with closing(sqlite3.connect(tmp_path / "ephemeral.db")) as conn:
+                pending_quota = conn.execute(
+                    "SELECT COUNT(*) FROM paid_quota_reservations"
+                ).fetchone()[0]
+            assert pending_quota == 0
+            assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+            assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM x402_tx_reservations") == [{"n": 0}]
+            assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM x402_payments") == [{"n": 1}]
+            retry_headers = {key: value for key, value in headers.items() if key != "X-PAYMENT"}
+            retry = await client.post("/mcp", json=body, headers=retry_headers)
+            return retry, len(fetcher.calls), [len(fetcher.calls)]
+
+    retry, calls_after_retry, call_marks = asyncio.run(scenario())
+    assert calls_after_retry == 1 and call_marks == [1]
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["result"]["isError"] is False
+    assert retry.json()["result"]["structuredContent"]["title"]
+    assert retry.headers.get("x-l402-receipt")
+    assert retry.headers.get("x-l402-prepaid-token")
+    assert retry.headers.get("x-l402-balance-remaining") == "35"
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM x402_payments") == [{"n": 1}]
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM mcp_idempotency") == [{"n": 1}]
+
+
+def test_remote_mcp_pre_disconnect_returns_499_without_touching_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings(tmp_path, rate_limit_requests=1000)
+    app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())
+    body = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "extract_metadata", "arguments": {"url": "https://example.com"}},
+    }
+    with TestClient(app) as client:
+        challenge, payment_id = prepaid_session(client, 100)
+
+        async def _disconnected(self: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(
+            "starlette.requests.Request.is_disconnected", _disconnected
+        )
+        response = client.post(
+            "/mcp",
+            json=body,
+            headers={**auth_headers(challenge), "Accept": "application/json"},
+        )
+        assert response.status_code == 499, response.text
+        assert app.state.store.prepaid_balance(payment_id) == 100
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_charges") == [{"n": 0}]
+
+
+def test_marketplace_fee_invariant_and_parallel_payouts_never_overdraw(tmp_path: Path) -> None:
+    for price in (10, 25, 51, 100, 1234, 2000):
+        fee, maker = marketplace_fee(price)
+        assert fee == max(5, (price * 10 + 99) // 100)
+        assert fee + maker == price
+    store = StateStore(tmp_path / "api_state.db", 15.0, fallback_btc_eur_rate=75_000.0)
+    store.initialize()
+    assert store.marketplace_register(
+        slug="bad-price",
+        name="Bad Price",
+        description="Invalid low price tool.",
+        target_url="https://tool.example.com/api",
+        price_sats=9,
+        maker_token_hash="hash-bad",
+    ).get("error") == "invalid_price"
+    registered = store.marketplace_register(
+        slug="demo-tool",
+        name="Demo Tool",
+        description="Parallel payout test tool.",
+        target_url="https://tool.example.com/api",
+        price_sats=2000,
+        payout_lightning_address="maker@example.com",
+        maker_token_hash="hash-demo",
+    )
+    assert registered["ok"] is True
+    recorded = store.marketplace_record_call("demo-tool", 2000, payment_id="pay-demo-1")
+    assert recorded["ok"] is True
+    assert recorded["fee_sats"] == 200 and recorded["maker_sats"] == 1800
+    calls = db_rows(tmp_path, "SELECT payment_id, tx_hash FROM marketplace_calls")
+    assert calls == [{"payment_id": "pay-demo-1", "tx_hash": ""}]
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(lambda _: store.marketplace_request_payout("demo-tool"), range(12)))
+    successes = [result for result in results if result.get("ok")]
+    assert len(successes) == 1
+    assert successes[0]["amount_sats"] == 1800
+    earnings = store.marketplace_earnings("demo-tool")
+    assert earnings is not None and earnings["available_sats"] == 0
+    assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM marketplace_payouts") == [{"n": 1}]
+    with closing(sqlite3.connect(tmp_path / "api_state.db")) as conn:
+        schema = str(
+            conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'marketplace_earnings'"
+            ).fetchone()[0]
+        ).lower()
+        assert "check (available_sats >= 0)" in schema
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE marketplace_earnings SET available_sats = -1 WHERE slug = 'demo-tool'"
+            )
+        conn.rollback()
+
+
+class _PartialFailFetcher(FakeFetcher):
+    def __init__(self, fail_fragments: tuple[str, ...]) -> None:
+        super().__init__()
+        self.fail_fragments = fail_fragments
+
+    async def fetch(self, url: str, *, require_html: bool = True):
+        self.calls.append({"url": url, "require_html": require_html})
+        if any(fragment in url for fragment in self.fail_fragments):
+            raise FetchError("simulated upstream failure")
+        return await super().fetch(url, require_html=require_html)
+
+
+def test_batch_partial_pro_rata_refund_and_all_failed_returns_502(tmp_path: Path) -> None:
+    fetcher = _PartialFailFetcher(("https://example.com/fail",))
+    settings = make_settings(tmp_path, rate_limit_requests=1000, free_calls_per_window=0)
+    app = make_app(settings, fetcher=fetcher, auditor=FakeAuditor(), renderer=FakeRenderer())
+    with TestClient(app) as client:
+        challenge, payment_id = prepaid_session(client, 100)
+        headers = auth_headers(challenge)
+        partial = client.post(
+            "/v1/batch-markdown",
+            json={"urls": ["https://example.com/ok", "https://example.com/fail"]},
+            headers=headers,
+        )
+        assert partial.status_code == 200, partial.text
+        assert partial.json()["succeeded"] == 1 and partial.json()["total"] == 2
+        assert partial.headers.get("x-l402-charged-sats") == "20"
+        assert partial.headers.get("x-l402-fair-billing") == "partial_pro_rata"
+        assert partial.headers.get("x-l402-balance-remaining") == "80"
+        assert store_balance(tmp_path) == 80
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        failed = client.post(
+            "/v1/batch-markdown",
+            json={"urls": ["https://example.com/fail"]},
+            headers=headers,
+        )
+        assert failed.status_code == 502, failed.text
+        assert failed.headers.get("x-l402-charged-sats") == "0"
+        assert failed.headers.get("x-l402-fair-billing") == "all_urls_failed"
+        assert store_balance(tmp_path) == 80
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        charges = db_rows(
+            tmp_path,
+            "SELECT amount_sats FROM prepaid_charges WHERE payment_id = ?",
+            (payment_id,),
+        )
+        assert charges == [{"amount_sats": 20}]
+
+
+def test_fair_billing_parses_large_partial_responses() -> None:
+    from app.catalog import BATCH_MARKDOWN_PATH, ENDPOINTS_BY_PATH
+    from app.middleware_paid import _fair_billing
+
+    payload = json.dumps(
+        {"total": 2, "succeeded": 1, "results": [{"markdown": "x" * 300_000}]}
+    ).encode("utf-8")
+    spec = ENDPOINTS_BY_PATH[BATCH_MARKDOWN_PATH]
+    assert _fair_billing(spec, payload) == (20, "partial_pro_rata", 20)
+
+
+def store_balance(tmp_path: Path) -> int:
+    rows = db_rows(tmp_path, "SELECT balance_sats FROM prepaid_macaroons LIMIT 1")
+    return int(rows[0]["balance_sats"])
+
+
+def test_pipeline_partial_research_refund_and_deep_dive_all_or_nothing(tmp_path: Path) -> None:
+    fetcher = _PartialFailFetcher(("https://example.com/2",))
+    settings = make_settings(tmp_path, rate_limit_requests=1000, free_calls_per_window=0)
+    app = make_app(
+        settings,
+        fetcher=fetcher,
+        auditor=FakeAuditor(),
+        renderer=FakeRenderer(),
+        search_service=FakeSearch(),
+    )
+    with TestClient(app) as client:
+        challenge, payment_id = prepaid_session(client, 500)
+        headers = auth_headers(challenge)
+        brief = client.post(
+            "/v1/pipeline",
+            json={"mode": "research_brief", "query": "example domain"},
+            headers=headers,
+        )
+        assert brief.status_code == 200, brief.text
+        assert brief.json()["succeeded"] == 2 and brief.json()["source_count"] == 3
+        assert brief.headers.get("x-l402-charged-sats") == "73"
+        assert brief.headers.get("x-l402-fair-billing") == "partial_pro_rata"
+        assert brief.headers.get("x-l402-balance-remaining") == "452"
+        assert store_balance(tmp_path) == 452
+        assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        charges = db_rows(
+            tmp_path,
+            "SELECT amount_sats FROM prepaid_charges WHERE payment_id = ?",
+            (payment_id,),
+        )
+        assert charges == [{"amount_sats": 73}]
+
+    failing_app = make_app(
+        make_settings(tmp_path / "deep", rate_limit_requests=1000, free_calls_per_window=0),
+        fetcher=FakeFetcher(),
+        auditor=FakeAuditor(error=RuntimeError("dns down")),
+        renderer=FakeRenderer(),
+    )
+    with TestClient(failing_app) as client:
+        challenge, _payment_id = prepaid_session(client, 100)
+        failed = client.post(
+            "/v1/pipeline",
+            json={"mode": "domain_deep_dive", "domain": "example.com"},
+            headers=auth_headers(challenge),
+        )
+        assert failed.status_code == 502, failed.text
+        assert failed.headers.get("x-l402-charged-sats") == "0"
+        assert failed.headers.get("x-l402-fair-billing") == "all_parts_failed"
+        assert store_balance(tmp_path / "deep") == 100
+        assert db_rows(tmp_path / "deep", "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
+        assert db_rows(tmp_path / "deep", "SELECT COUNT(*) AS n FROM prepaid_charges") == [{"n": 0}]

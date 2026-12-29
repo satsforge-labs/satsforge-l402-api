@@ -716,6 +716,84 @@ class CoreMixin:
                     ),
                 )
             )
+        earnings_sql = table_sql("marketplace_earnings")
+        if earnings_sql and "check (available_sats >= 0)" not in earnings_sql:
+            rebuilds.append(
+                (
+                    "marketplace_earnings",
+                    (
+                        "slug",
+                        "total_earned_sats",
+                        "total_calls",
+                        "available_sats",
+                        "paid_out_sats",
+                        "updated_at",
+                    ),
+                )
+            )
+        calls_sql = table_sql("marketplace_calls")
+        if calls_sql and (
+            "check (fee_sats + maker_sats = price_sats)" not in calls_sql
+            or "payment_id" not in calls_sql
+            or "tx_hash" not in calls_sql
+        ):
+            rebuilds.append(
+                (
+                    "marketplace_calls",
+                    (
+                        "id",
+                        "slug",
+                        "price_sats",
+                        "fee_sats",
+                        "maker_sats",
+                        "payment_id",
+                        "tx_hash",
+                        "created_at",
+                    ),
+                )
+            )
+        watches_sql = table_sql("watches")
+        if watches_sql and (
+            "suspended_failing" not in watches_sql
+            or "max_checks" not in watches_sql
+            or "checks_completed" not in watches_sql
+            or "consecutive_failures" not in watches_sql
+        ):
+            rebuilds.append(
+                (
+                    "watches",
+                    (
+                        "watch_id",
+                        "read_token_hash",
+                        "url",
+                        "domain",
+                        "duration_days",
+                        "price_sats",
+                        "notify",
+                        "webhook_url",
+                        "nostr_npub",
+                        "status",
+                        "created_at",
+                        "expires_at",
+                        "next_check_at",
+                        "last_checked_at",
+                        "last_status",
+                        "last_content_sha256",
+                        "last_tls_days",
+                        "last_change_at",
+                        "last_error",
+                        "check_count",
+                        "payment_rail",
+                        "webhook_last_sent_at",
+                        "webhook_delivery_count",
+                        "webhook_claim_id",
+                        "webhook_claim_expires_at",
+                        "max_checks",
+                        "checks_completed",
+                        "consecutive_failures",
+                    ),
+                )
+            )
         if not rebuilds:
             return
         for table, columns in rebuilds:
@@ -891,7 +969,6 @@ class CoreMixin:
                                 "ALTER TABLE escrows ADD COLUMN funded_sats INTEGER NOT NULL DEFAULT 0"
                             )
                             conn.execute("UPDATE escrows SET funded_sats = amount_sats")
-                        self._migrate_v122_constraints_in_tx(conn)
                         watch_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(watches)").fetchall()
@@ -901,11 +978,57 @@ class CoreMixin:
                             ("webhook_delivery_count", "INTEGER NOT NULL DEFAULT 0"),
                             ("webhook_claim_id", "TEXT NOT NULL DEFAULT ''"),
                             ("webhook_claim_expires_at", "REAL NOT NULL DEFAULT 0"),
+                            ("max_checks", "INTEGER NOT NULL DEFAULT 0"),
+                            ("checks_completed", "INTEGER NOT NULL DEFAULT 0"),
+                            ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
                         ):
                             if column_name not in watch_columns:
                                 conn.execute(
                                     f"ALTER TABLE watches ADD COLUMN {column_name} {column_definition}"
                                 )
+                        conn.execute(
+                            "UPDATE watches SET max_checks = CASE WHEN max_checks <= 0 THEN "
+                            "CASE WHEN duration_days <= 7 THEN 28 ELSE 120 END ELSE max_checks END"
+                        )
+                        conn.execute(
+                            "UPDATE watches SET checks_completed = check_count "
+                            "WHERE checks_completed = 0 AND check_count > 0"
+                        )
+                        conn.execute(
+                            "UPDATE watches SET status = 'expired' WHERE status = 'active' "
+                            "AND max_checks > 0 AND checks_completed >= max_checks"
+                        )
+                        try_cache_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(try_cache)").fetchall()
+                        }
+                        for column_name, column_definition in (
+                            ("negative_until", "REAL NOT NULL DEFAULT 0"),
+                            ("negative_error", "TEXT NOT NULL DEFAULT ''"),
+                            ("refresh_after", "REAL NOT NULL DEFAULT 0"),
+                        ):
+                            if column_name not in try_cache_columns:
+                                conn.execute(
+                                    f"ALTER TABLE try_cache ADD COLUMN {column_name} {column_definition}"
+                                )
+                        marketplace_call_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(marketplace_calls)").fetchall()
+                        }
+                        for column_name in ("payment_id", "tx_hash"):
+                            if column_name not in marketplace_call_columns:
+                                conn.execute(
+                                    f"ALTER TABLE marketplace_calls ADD COLUMN {column_name} TEXT NOT NULL DEFAULT ''"
+                                )
+                        self._migrate_v122_constraints_in_tx(conn)
+                        conn.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_calls_payment_id "
+                            "ON marketplace_calls(payment_id) WHERE payment_id != ''"
+                        )
+                        conn.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_calls_tx_hash "
+                            "ON marketplace_calls(tx_hash) WHERE tx_hash != ''"
+                        )
                         charge_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(prepaid_charges)").fetchall()
