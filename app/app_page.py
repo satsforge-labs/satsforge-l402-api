@@ -85,6 +85,7 @@ def build_app_page(settings: "Settings") -> str:
     p50 = _price_triplet(50, usd_rate, eur_rate)
     p25 = _price_triplet(25, usd_rate, eur_rate)
     p30 = _price_triplet(30, usd_rate, eur_rate)
+    p45 = _price_triplet(45, usd_rate, eur_rate)
     p100 = _price_triplet(100, usd_rate, eur_rate)
     p500 = _price_triplet(500, usd_rate, eur_rate)
     p525 = _price_triplet(525, usd_rate, eur_rate)
@@ -118,10 +119,10 @@ def build_app_page(settings: "Settings") -> str:
 
   <section class="card" id="new-agent-tools" aria-labelledby="new-tools-title">
     <div class="section-head">
-      <div><p class="eyebrow">New in v1.2.2</p><h2 id="new-tools-title">Commercial AI-Agent Tools — Always Paid</h2></div>
+      <div><p class="eyebrow">New in v1.2.2</p><h2 id="new-tools-title">AI-Native Tools &mdash; Schema, Diff, Compaction &amp; Proof</h2></div>
       <span class="badge badge-blue">USDC on Base (x402) + Lightning (L402)</span>
     </div>
-    <p class="muted">Three new always-paid endpoints for autonomous agents. Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Diff Monitor {p20}; AI-Readiness &amp; GEO Audit {p30}.</p>
+    <p class="muted">Four AI-native capabilities for autonomous agents. Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Semantic Diff and Diff Monitor {p20} static or {p45} render_js; AI-Readiness &amp; GEO Audit {p30}; schema extraction on Clean Markdown is 25 sats and always paid.</p>
     <div class="grid">
       <article class="card">
         <p class="eyebrow">25 sats &middot; always paid</p>
@@ -146,6 +147,24 @@ def build_app_page(settings: "Settings") -> str:
         <p><code>POST /v1/llms-audit</code></p>
         <p class="small">{p30} &middot; USDC on Base (x402) or Lightning L402</p>
         <p><a href="{base}/tools/llms-audit">LLMs Audit guide</a> &middot; <a href="{base}/llms.txt">API reference</a></p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">20 sats &middot; 45 sats render_js &middot; always paid</p>
+        <h3>Semantic Diff</h3>
+        <p class="muted">Noise-aware deterministic diff at <code>POST /v1/diff</code>: filters timestamps, relative times, UUIDs, hex nonces and cookie/footer noise, then reports changed, added_sections, removed_sections and numeric_changes.</p>
+        <p class="small">{p20} static &middot; {p45} render_js &middot; USDC on Base (x402) or Lightning L402</p>
+        <p><a href="{base}/tools/diff">Semantic Diff guide</a></p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">Deterministic &middot; LLM-free</p>
+        <h3>Context Compaction &amp; Zero-Hallucination Schema</h3>
+        <p class="muted">Token-budget compaction with max_tokens and focus_query works on clean-markdown, render-extract, pdf-to-markdown and batch-markdown. Schema extraction on clean-markdown and render-extract returns value + found for every requested field and never guesses; schema mode on clean-markdown is 25 sats and always paid.</p>
+        <p class="small">{p25} schema on Clean Markdown &middot; USDC on Base (x402) or Lightning L402</p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">Free verification &middot; escrow binding</p>
+        <h3>Web Proof Oracle Attestations</h3>
+        <p class="muted">Every paid 2xx receipt carries a signed observation_attestation with HMAC-SHA256, BIP-340 Schnorr, url_commitment, content_sha256 and fetched_at_utc. Verify free at <code>POST /v1/verify-receipt</code> or bind atomically to an escrow at <code>POST /v1/escrow/verify</code>.</p>
       </article>
     </div>
   </section>

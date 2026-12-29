@@ -25,8 +25,10 @@ from .catalog import (
     WATCH_PATH,
     WEBHOOK_BOX_PATH,
     STRUCTURED_EXTRACT_PATH,
+    DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
+    CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
     topup_credited_sats,
 )
 from .marketplace import (
@@ -90,6 +92,7 @@ _ALWAYS_PAID_PATHS = frozenset(
         REPORT_SHARE_PATH,
         VAULT_PUT_PATH,
         STRUCTURED_EXTRACT_PATH,
+        DIFF_PATH,
         DIFF_MONITOR_PATH,
         LLMS_AUDIT_PATH,
         MARKETPLACE_REGISTER_PATH,
@@ -686,7 +689,13 @@ class PaidMixin:
         authorization = headers.get("authorization")
         dry_run = _is_dry_run(scope, headers)
         has_x402_header = x402_enabled(settings) and any(headers.get(name) for name in X402_HEADER_NAMES)
-        dynamic = spec.path in (PIPELINE_PATH, WATCH_PATH)
+        dynamic = spec.path in (
+            PIPELINE_PATH,
+            WATCH_PATH,
+            "/v1/clean-markdown",
+            DIFF_PATH,
+            DIFF_MONITOR_PATH,
+        )
         fix_voucher_bypass = spec.path == FIX_LOOKUP_PATH and not authorization and not has_x402_header and not dry_run
         body: bytes | None = None
         if dynamic or dry_run or has_x402_header or fix_voucher_bypass:
@@ -809,7 +818,7 @@ class PaidMixin:
             )
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
-        if not _is_free_tier_path(spec.path):
+        if spec.paid_only or not _is_free_tier_path(spec.path):
             if not await self._enforce_paid_cost_guards(scope, receive, send, spec, body):
                 return
             await self._issue_challenge(scope, receive, send, spec=spec, reason="missing_authorization")

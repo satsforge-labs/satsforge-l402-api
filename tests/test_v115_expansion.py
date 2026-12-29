@@ -759,7 +759,7 @@ def test_terms_economics_and_discovery_state_12_month_expiry() -> None:
     assert "12 months after the last activity" in llms
     assert "uvx satsforge-mcp" in llms
     card = build_agent_card(settings)
-    assert card["action_triggers"] and len(card["action_triggers"]) == 23
+    assert card["action_triggers"] and len(card["action_triggers"]) == 25
     for skill in card["skills"]:
         assert skill["action_trigger"]
     assert card["badge"].endswith("/badge/sustainability.svg")
@@ -1189,8 +1189,10 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
         "escrow_verify",
         "webhook_inspect",
         "structured_extract",
+        "semantic_diff",
         "diff_monitor",
         "llms_audit",
+        "verify_receipt",
     }
 
 

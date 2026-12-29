@@ -41,9 +41,18 @@ Bitcoin Lightning (L402) or USDC on Base (x402, when enabled).
 - `POST /v1/batch-markdown`: up to 5 URLs in parallel for 40 sats (0 sats if all fail).
 - `POST /v1/report/share`: shareable public proof report for 15 sats at `GET /report/{{report_id}}`.
 - Commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats, typed JSON
-  from a 1-25 field schema with optional selectors and render_js), `POST /v1/diff-monitor` (20 sats,
-  stateless clean Markdown diff with previous_markdown/previous_sha256) and `POST /v1/llms-audit`
-  (30 sats, AI-readiness & GEO score 0-100 with optional share report).
+  from a 1-25 field schema with optional selectors and render_js), `POST /v1/diff` (20 sats static /
+  45 sats render_js, noise-aware semantic diff with baseline_markdown/baseline_sha256) and
+  `POST /v1/diff-monitor` (shared stateless diff engine), plus `POST /v1/llms-audit` (30 sats,
+  AI-readiness & GEO score 0-100 with optional share report).
+- Token-budget compaction (`max_tokens` 250-16000, `focus_query` up to 256 printable chars) works on
+  clean-markdown, render-extract, pdf-to-markdown and batch-markdown and returns `full_content_sha256`,
+  `returned_tokens` and `truncated`. Zero-hallucination `schema` extraction (1-25 typed fields) works
+  on clean-markdown (25 sats, always paid) and render-extract, returning `{{value, found}}` per field.
+- Every paid 2xx receipt carries a signed Web Proof Oracle `observation_attestation` (HMAC-SHA256 +
+  BIP-340 Schnorr, private `url_commitment`, `content_sha256`, `fetched_at_utc`). Verify it free at
+  `POST /v1/verify-receipt` with optional `expected_url`; bind it atomically to an escrow at
+  `POST /v1/escrow/verify`.
 - `POST /v1/clean-markdown` (10), `extract-metadata` (5), `render-extract` (35),
   `dns-ssl-audit` (15), `site-report` (50), `screenshot-pdf` (50), `web-search` (20),
   `pdf-to-markdown` (10), `fix-lookup` (10), `agent-reputation` (10), `vault/put` (5).

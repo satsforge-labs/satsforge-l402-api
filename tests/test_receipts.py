@@ -102,6 +102,7 @@ def test_single_use_paid_call_emits_anchored_verifiable_receipt(tmp_path: Path) 
             "sats_charged",
             "ts",
             "kid",
+            "observation_attestation",
         }
         assert payload["v"] == 1
         assert re.fullmatch(r"[0-9a-f]{16}", payload["receipt_id"])
@@ -128,7 +129,11 @@ def test_single_use_paid_call_emits_anchored_verifiable_receipt(tmp_path: Path) 
             "sats_charged": 5,
             "ts": payload["ts"],
             "ledger_anchored": True,
+            "attestation_verified": True,
+            "observation_attestation": payload["observation_attestation"],
         }
+        assert payload["observation_attestation"]["content_sha256"] == payload["response_sha256"]
+        assert re.fullmatch(r"[0-9a-f]{64}", payload["observation_attestation"]["url_commitment"])
         assert verified.headers["content-security-policy"].startswith("default-src 'none'")
         assert verified.headers["cache-control"] == "no-store"
 

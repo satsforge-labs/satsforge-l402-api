@@ -507,6 +507,14 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_escrows_status ON escrows(status, expires_at)",
     """
+    CREATE TABLE IF NOT EXISTS escrow_attestations (
+        attestation_id TEXT PRIMARY KEY,
+        escrow_id TEXT NOT NULL,
+        bound_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_escrow_attestations_escrow ON escrow_attestations(escrow_id)",
+    """
     CREATE TABLE IF NOT EXISTS vault_notes (
         pubkey TEXT NOT NULL,
         note_id TEXT NOT NULL,

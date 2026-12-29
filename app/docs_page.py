@@ -110,6 +110,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   <nav class="docs-nav" aria-label="Documentation sections">
     <a href="#docs-quickstart">Quickstart</a>
     <a href="#docs-flow">How L402 works</a>
+    <a href="#docs-ai-native">AI-native tools</a>
     <a href="#docs-endpoints">Endpoints &amp; pricing</a>
     <a href="#docs-marketplace">Submit a tool</a>
     <a href="#docs-security">Security &amp; CSP</a>
@@ -132,6 +133,16 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <div class="value-card"><strong>Prepaid credit</strong><span class="muted small">100 sats ($0.0800 / ~€0.0750) quick start, 500 sats &rarr; 525 sats (+5%), 5,000 sats &rarr; 5,500 sats (+10%; approx. $4.00 / ~€3.75). Valid 12 months after the last activity. Pay with Lightning L402 or USDC on Base x402.</span></div>
       <div class="value-card"><strong>Free tier</strong><span class="muted small">5 free light calls/day per client network: metadata, clean Markdown, DNS/TLS audit and web search.</span></div>
       <div class="value-card"><strong>Agent transports</strong><span class="muted small">MCP stdio via <code>uvx satsforge-mcp</code>, remote MCP, A2A JSON-RPC, plain HTTP 402, Lightning L402 and USDC on Base (x402).</span></div>
+    </div>
+  </section>
+  <section class="card" id="docs-ai-native">
+    <p class="eyebrow">New in v1.2.2</p>
+    <h2>AI-native tools: compaction, semantic diff, schema extraction and Observation Attestations</h2>
+    <div class="docs-grid">
+      <div class="value-card"><strong>Token-budget compaction</strong><span class="muted small">Add optional <code>max_tokens</code> (250&ndash;16000) and <code>focus_query</code> (max 256 printable characters, no regex) to <code>/v1/clean-markdown</code>, <code>/v1/render-extract</code>, <code>/v1/pdf-to-markdown</code> or <code>/v1/batch-markdown</code>. Deterministic BM25 section selection adds <code>full_content_sha256</code>, <code>returned_tokens</code> and <code>truncated</code> with a 250 ms deadline.</span></div>
+      <div class="value-card"><strong>Noise-aware semantic diff</strong><span class="muted small"><code>POST /v1/diff</code> costs 20 sats static ($0.0160 USDC on Base / ~€0.0150) or 45 sats with <code>render_js</code> ($0.0360 / ~€0.0338), always paid. It shares one stateless engine with <code>/v1/diff-monitor</code> and filters timestamps, relative times, UUIDs, hex nonces and cookie/footer noise before reporting added/removed sections, numeric changes and <code>current_sha256</code>.</span></div>
+      <div class="value-card"><strong>Zero-hallucination schema</strong><span class="muted small"><code>schema</code> + <code>selectors</code> (1&ndash;25 fields: string, number, boolean, array or url) works on <code>/v1/render-extract</code> and <code>/v1/clean-markdown</code>. Every field returns <code>{{'value': ..., 'found': true}}</code> or <code>{{'value': null, 'found': false}}</code> and is never guessed; schema mode on clean-markdown is 25 sats and always paid.</span></div>
+      <div class="value-card"><strong>Web Proof Oracle attestations</strong><span class="muted small">Every paid 2xx <code>X-L402-Receipt</code> carries a signed <code>observation_attestation</code> (HMAC-SHA256 + BIP-340 Schnorr, <code>kid</code>, <code>url_commitment</code>, <code>content_sha256</code>, <code>fetched_at_utc</code>). Verify free at <code>POST /v1/verify-receipt</code> with optional <code>expected_url</code>; bind one attestation atomically to an escrow at <code>POST /v1/escrow/verify</code>.</span></div>
     </div>
   </section>
   <section class="card" id="docs-endpoints">

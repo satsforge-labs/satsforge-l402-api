@@ -104,6 +104,22 @@ def _markdown_diff_job(current_markdown: str, previous_markdown: str | None) -> 
     return compute_markdown_diff(current_markdown, previous_markdown)
 
 
+def _semantic_diff_job(
+    current_markdown: str,
+    baseline_markdown: str | None,
+    ignore_noise: bool,
+    baseline_sha256: str | None,
+) -> dict[str, Any]:
+    from .semantic_diff import compute_semantic_diff
+
+    return compute_semantic_diff(
+        current_markdown,
+        baseline_markdown,
+        ignore_noise=ignore_noise,
+        baseline_sha256=baseline_sha256,
+    )
+
+
 def _llms_audit_job(
     html: str,
     status_code: int,
@@ -357,6 +373,23 @@ async def run_schema_extract(
 async def run_markdown_diff(current_markdown: str, previous_markdown: str | None) -> dict[str, Any]:
     """Run the bounded line diff in the extraction worker."""
     return await _run(_markdown_diff_job, current_markdown, previous_markdown)
+
+
+async def run_semantic_diff(
+    current_markdown: str,
+    baseline_markdown: str | None,
+    *,
+    ignore_noise: bool = False,
+    baseline_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Run the shared stateless semantic diff engine in the bounded worker pool."""
+    return await _run(
+        _semantic_diff_job,
+        current_markdown,
+        baseline_markdown,
+        bool(ignore_noise),
+        baseline_sha256,
+    )
 
 
 async def run_llms_audit(

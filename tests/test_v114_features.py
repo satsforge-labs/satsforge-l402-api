@@ -112,6 +112,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/tools/disposable-webhook",
         f"{PUBLIC_BASE}/tools/agent-memory-escrow",
         f"{PUBLIC_BASE}/tools/structured-extract",
+        f"{PUBLIC_BASE}/tools/diff",
         f"{PUBLIC_BASE}/tools/diff-monitor",
         f"{PUBLIC_BASE}/tools/llms-audit",
         f"{PUBLIC_BASE}/submit",

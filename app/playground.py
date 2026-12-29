@@ -402,6 +402,8 @@ def build_playground_page(settings: Settings) -> str:
     p25_eur = _format_eur(sats_to_eur(25, eur_rate))
     p30_usd = _format_usd(sats_to_usd(30, usd_rate))
     p30_eur = _format_eur(sats_to_eur(30, eur_rate))
+    p45_usd = _format_usd(sats_to_usd(45, usd_rate))
+    p45_eur = _format_eur(sats_to_eur(45, eur_rate))
     bundle_usd = _format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate))
     bundle_eur = _format_eur(sats_to_eur(HERO_TOPUP_SATS, eur_rate))
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
@@ -550,8 +552,8 @@ def build_playground_page(settings: Settings) -> str:
   </section>
   <section class="card" id="new-agent-tools">
     <p class="eyebrow">New commercial AI-agent endpoints (always paid)</p>
-    <h2>Structured Extract, Diff Monitor and LLMs Audit</h2>
-    <p class="muted">These three endpoints are always paid and work through the API, MCP stdio tools (<code>structured_extract</code>, <code>diff_monitor</code>, <code>llms_audit</code>), remote MCP and A2A JSON-RPC. Pay with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats.</p>
+    <h2>AI-Native Tools: Structured Extract, Semantic Diff, Compaction, Schema &amp; LLMs Audit</h2>
+    <p class="muted">Always-paid commercial tools work through the API, MCP stdio tools (<code>structured_extract</code>, <code>semantic_diff</code>, <code>diff_monitor</code>, <code>llms_audit</code>), remote MCP and A2A JSON-RPC. Pay with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Token-budget compaction (max_tokens + focus_query) is available on clean-markdown, render-extract, pdf-to-markdown and batch-markdown; zero-hallucination schema works on clean-markdown (25 sats, always paid) and render-extract; every paid receipt carries a verifiable Web Proof Oracle observation_attestation.</p>
     <div class="grid">
       <article class="card">
         <h3>Structured Extract &mdash; 25 sats</h3>
@@ -570,6 +572,18 @@ def build_playground_page(settings: Settings) -> str:
         <p class="muted small">30 sats / {p30_usd} USDC on Base (x402) / {p30_eur} per call. Deterministic 0&ndash;100 score for llms.txt, robots.txt AI crawlers, JSON-LD, clean Markdown, agent/MCP discovery and security headers.</p>
         <p><code>POST /v1/llms-audit</code></p>
         <p><a href="{base}/tools/llms-audit">Open LLMs Audit guide</a></p>
+      </article>
+      <article class="card">
+        <h3>Semantic Diff &mdash; 20 sats / {p45_usd} USDC on Base render_js</h3>
+        <p class="muted small">20 sats / {p20_usd} USDC on Base (x402) / {p20_eur} static, or 45 sats / {p45_usd} / {p45_eur} with render_js. Noise-aware sections and numeric/price changes via the shared stateless diff engine.</p>
+        <p><code>POST /v1/diff</code></p>
+        <p><a href="{base}/tools/diff">Open Semantic Diff guide</a></p>
+      </article>
+      <article class="card">
+        <h3>Compaction, Schema &amp; Proof Attestations</h3>
+        <p class="muted small">LLM-free BM25 compaction with full_content_sha256, schema extraction returning value + found for every field, and signed observation_attestation receipts verified free at <code>POST /v1/verify-receipt</code>.</p>
+        <p><code>POST /v1/verify-receipt</code></p>
+        <p><a href="{base}/tools/diff-monitor">Diff Monitor guide</a></p>
       </article>
     </div>
   </section>

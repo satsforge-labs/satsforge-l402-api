@@ -1749,6 +1749,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/batch-markdown": 40,
             "/v1/report/share": 15,
             "/v1/structured-extract": 25,
+            "/v1/diff": 20,
             "/v1/diff-monitor": 20,
             "/v1/llms-audit": 30,
         }
@@ -1821,6 +1822,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/batch-markdown": 40,
             "/v1/report/share": 15,
     "/v1/structured-extract": 25,
+            "/v1/diff": 20,
             "/v1/diff-monitor": 20,
             "/v1/llms-audit": 30,
         }
@@ -1852,6 +1854,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "batch_markdown",
             "report_share",
             "structured_extract",
+            "semantic_diff",
             "diff_monitor",
             "llms_audit",
         ])
@@ -1874,6 +1877,7 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "batch_markdown": 40,
             "report_share": 15,
             "structured_extract": 25,
+            "semantic_diff": 20,
             "diff_monitor": 20,
             "llms_audit": 30,
         }
@@ -2990,6 +2994,7 @@ async def test_mcp_server_exposes_five_tools_with_prices() -> None:
     by_name = {tool.name: tool for tool in tools}
     assert set(by_name) == {
         "agent_reputation",
+        "batch_markdown",
         "check_balance",
         "clean_markdown",
         "dns_ssl_audit",
@@ -3004,8 +3009,10 @@ async def test_mcp_server_exposes_five_tools_with_prices() -> None:
         "screenshot_pdf",
         "site_report",
         "structured_extract",
+        "semantic_diff",
         "diff_monitor",
         "llms_audit",
+        "verify_receipt",
         "vault_delete",
         "vault_get",
         "vault_put",
@@ -5999,6 +6006,7 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
         "batch_markdown": ("/v1/batch-markdown", 40),
         "report_share": ("/v1/report/share", 15),
         "structured_extract": ("/v1/structured-extract", 25),
+        "semantic_diff": ("/v1/diff", 20),
         "diff_monitor": ("/v1/diff-monitor", 20),
         "llms_audit": ("/v1/llms-audit", 30),
     }
@@ -6058,6 +6066,7 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         "/v1/batch-markdown": 40,
         "/v1/report/share": 15,
         "/v1/structured-extract": 25,
+        "/v1/diff": 20,
         "/v1/diff-monitor": 20,
         "/v1/llms-audit": 30,
     }
@@ -6254,7 +6263,7 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
     data = models_data
     assert data["object"] == "list"
     entries = data["data"]
-    assert len(entries) == 19
+    assert len(entries) == 20
     by_id = {entry["id"]: entry for entry in entries}
     expected = {
         "render_extract": ("/v1/render-extract", 35),
@@ -6274,6 +6283,7 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
         "batch_markdown": ("/v1/batch-markdown", 40),
         "report_share": ("/v1/report/share", 15),
         "structured_extract": ("/v1/structured-extract", 25),
+        "semantic_diff": ("/v1/diff", 20),
         "diff_monitor": ("/v1/diff-monitor", 20),
         "llms_audit": ("/v1/llms-audit", 30),
     }
@@ -9212,6 +9222,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         "/v1/batch-markdown": 40,
         "/v1/report/share": 15,
         "/v1/structured-extract": 25,
+        "/v1/diff": 20,
         "/v1/diff-monitor": 20,
         "/v1/llms-audit": 30,
     }
@@ -9302,6 +9313,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
             "agent_reputation": 10,
             "vault_put": 5,
             "structured_extract": 25,
+            "semantic_diff": 20,
             "diff_monitor": 20,
             "llms_audit": 30,
         }

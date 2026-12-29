@@ -91,6 +91,67 @@ def verify_schnorr_digest(pubkey_hex: str, message_digest: bytes, signature_hex:
         return False
 
 
+def _normalize_schnorr_seckey(seckey: bytes | bytearray | str | int) -> int:
+    if isinstance(seckey, int):
+        scalar = seckey
+    elif isinstance(seckey, (bytes, bytearray)):
+        if len(seckey) != 32:
+            raise ValueError("Schnorr secret keys must be 32 bytes.")
+        scalar = int.from_bytes(bytes(seckey), "big")
+    elif isinstance(seckey, str):
+        try:
+            raw = bytes.fromhex(seckey)
+        except ValueError as exc:
+            raise ValueError("Schnorr secret key must be 64 hex characters.") from exc
+        if len(raw) != 32:
+            raise ValueError("Schnorr secret keys must be 32 bytes.")
+        scalar = int.from_bytes(raw, "big")
+    else:
+        raise TypeError("Unsupported Schnorr secret key type.")
+    if not 1 <= scalar < _CURVE_N:
+        raise ValueError("Schnorr secret key is outside the secp256k1 scalar range.")
+    return scalar
+
+
+def schnorr_public_key(seckey: bytes | bytearray | str | int) -> str:
+    """Return the 32-byte x-only BIP-340 public key hex for a secret key."""
+    scalar = _normalize_schnorr_seckey(seckey)
+    point = _point_mul(_GENERATOR, scalar)
+    if point is None:
+        raise ValueError("Invalid Schnorr secret key.")
+    return point[0].to_bytes(32, "big").hex()
+
+
+def schnorr_sign_digest(
+    seckey: bytes | bytearray | str | int, message_digest: bytes
+) -> str:
+    """Deterministically sign a 32-byte digest with BIP-340 Schnorr (x-only key)."""
+    if not isinstance(message_digest, (bytes, bytearray)) or len(message_digest) != 32:
+        raise ValueError("Schnorr signing requires a 32-byte message digest.")
+    d0 = _normalize_schnorr_seckey(seckey)
+    point = _point_mul(_GENERATOR, d0)
+    if point is None:
+        raise ValueError("Invalid Schnorr secret key.")
+    d = d0 if point[1] % 2 == 0 else _CURVE_N - d0
+    pubkey_x = point[0].to_bytes(32, "big")
+    aux = _tagged_hash("BIP0340/aux", b"\x00" * 32)
+    t = (d ^ int.from_bytes(aux, "big")).to_bytes(32, "big")
+    nonce_hash = _tagged_hash("BIP0340/nonce", t + pubkey_x + bytes(message_digest))
+    k0 = int.from_bytes(nonce_hash, "big") % _CURVE_N
+    if k0 == 0:
+        raise ValueError("Schnorr nonce was zero; retry with different input.")
+    nonce_point = _point_mul(_GENERATOR, k0)
+    if nonce_point is None:
+        raise ValueError("Invalid Schnorr nonce point.")
+    k = k0 if nonce_point[1] % 2 == 0 else _CURVE_N - k0
+    r_bytes = nonce_point[0].to_bytes(32, "big")
+    challenge = int.from_bytes(
+        _tagged_hash("BIP0340/challenge", r_bytes + pubkey_x + bytes(message_digest)), "big"
+    ) % _CURVE_N
+    signature = r_bytes + ((k + challenge * d) % _CURVE_N).to_bytes(32, "big")
+    return signature.hex()
+
+
 def challenge_digest(challenge: str) -> bytes:
     return hashlib.sha256(str(challenge).encode("utf-8")).digest()
 
@@ -195,6 +256,33 @@ def build_attestation(
             "status": "hmac-sha256-active",
         },
     }
+
+
+def decode_nostr_nsec(nsec: str) -> str | None:
+    """Decode a bech32 nsec1... secret key to 64 lowercase hex, or accept raw hex."""
+    value = str(nsec or "").strip()
+    if len(value) == 64:
+        try:
+            bytes.fromhex(value)
+        except ValueError:
+            return None
+        return value.lower()
+    lowered = value.lower()
+    if not lowered.startswith("nsec1") or len(lowered) > 128:
+        return None
+    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    data_part = lowered[5:]
+    if len(data_part) < 12 or any(ch not in charset for ch in data_part):
+        return None
+    values = [charset.index(ch) for ch in data_part]
+    hrp_expanded = [ord(ch) >> 5 for ch in "nsec"] + [0] + [ord(ch) & 31 for ch in "nsec"]
+    if _bech32_polymod(hrp_expanded + values) != 1:
+        return None
+    payload = values[:-6]
+    converted = _convertbits(payload, 5, 8, False)
+    if converted is None or len(converted) != 32:
+        return None
+    return bytes(converted).hex()
 
 
 def require_public_key(value: str) -> str:

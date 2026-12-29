@@ -14,8 +14,10 @@ from .catalog import (
     BATCH_MARKDOWN_MAX_URLS,
     WATCH_TLS_EXPIRY_WARN_DAYS,
 )
+from .compaction import compact_markdown
 from .errors import AppError, FetchError
 from .extraction import run_clean_markdown
+from .markdown_service import count_words
 from .prompt_guard import analyze_untrusted_content, has_prompt_injection_signal
 from .provenance import sha256_bytes, sha256_text, utc_now_iso
 from .security import parse_and_validate_url
@@ -233,6 +235,8 @@ async def run_batch_markdown(
     urls: list[str],
     max_concurrency: int = 4,
     max_urls: int = BATCH_MARKDOWN_MAX_URLS,
+    max_tokens: int | None = None,
+    focus_query: str | None = None,
 ) -> dict[str, Any]:
     """Fetch up to 5 URLs concurrently and return clean Markdown with content hashes."""
     targets = [str(item).strip() for item in urls][: int(max_urls)]
@@ -245,7 +249,11 @@ async def run_batch_markdown(
                 async with _global_subfetch_slot():
                     page = await fetcher.fetch(target, require_html=True)
                     extracted = await run_clean_markdown(page.text, page.url)
-            markdown = str(extracted.get("markdown") or "")
+            full_markdown = str(extracted.get("markdown") or "")
+            compacted = compact_markdown(
+                full_markdown, max_tokens=max_tokens, focus_query=focus_query
+            )
+            markdown = str(compacted["markdown"])
             findings = extracted.get("prompt_injection_findings")
             entry.update(
                 {
@@ -253,8 +261,11 @@ async def run_batch_markdown(
                     "url": page.url,
                     "title": extracted.get("title") if isinstance(extracted.get("title"), str) else None,
                     "markdown": markdown,
-                    "word_count": int(extracted.get("word_count") or 0),
+                    "word_count": count_words(markdown),
                     "content_sha256": sha256_text(page.text),
+                    "full_content_sha256": str(compacted["full_content_sha256"]),
+                    "returned_tokens": int(compacted["returned_tokens"]),
+                    "truncated": bool(compacted["truncated"]),
                     "fetched_at_utc": utc_now_iso(),
                     "prompt_injection_findings": findings if isinstance(findings, list) else [],
                 }

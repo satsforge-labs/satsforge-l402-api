@@ -872,8 +872,10 @@ def test_bounty_claim_accepts_l402_preimage_and_verify_receipt_hides_secrets(tmp
         assert verified.status_code == 200
         body = verified.json()
         assert set(body) == {
-            "valid", "receipt_id", "endpoint", "sats_charged", "ts", "ledger_anchored"
+            "valid", "receipt_id", "endpoint", "sats_charged", "ts", "ledger_anchored",
+            "attestation_verified", "observation_attestation",
         }
+        assert body["attestation_verified"] is True
         payment_hash = hashlib.sha256(bytes.fromhex(TEST_PREIMAGE)).hexdigest()
         for forbidden in (TEST_PREIMAGE, challenge["macaroon"], payment_hash):
             assert forbidden not in verified.text

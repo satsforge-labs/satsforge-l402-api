@@ -21,6 +21,7 @@ from .catalog import (
     VAULT_PUT_PATH,
     WEBHOOK_BOX_PATH,
     STRUCTURED_EXTRACT_PATH,
+    DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
 )
@@ -44,7 +45,7 @@ class SeoMeta:
     priority: str
 
 
-CHANGELOG_LASTMOD = "2026-12-28T00:00:00Z"
+CHANGELOG_LASTMOD = "2026-12-29T00:00:00Z"
 
 SEO_ROUTES: dict[str, SeoMeta] = {
     "/": SeoMeta(
@@ -200,6 +201,7 @@ TOOL_SLUGS: tuple[str, ...] = (
     "disposable-webhook",
     "agent-memory-escrow",
     "structured-extract",
+    "diff",
     "diff-monitor",
     "llms-audit",
 )
@@ -279,6 +281,17 @@ _TOOL_META: dict[str, SeoMeta] = {
             "$0.002–$0.05 or ~€0.002–€0.04 per call."
         ),
         label="Structured Extract API",
+        changefreq="weekly",
+        priority="0.8",
+    ),
+    "diff": SeoMeta(
+        title="Semantic Diff API — Noise-Aware Page Change Detection with USDC & L402",
+        description=(
+            "Deterministically diff a public page against a baseline with noise filtering, changed sections and "
+            "numeric/price changes. 20 sats static / 45 sats render_js, or $0.0160-$0.0360 USDC on Base (x402) / "
+            "~€0.0150-€0.0338 via Lightning L402; always paid and stateless."
+        ),
+        label="Semantic Diff API",
         changefreq="weekly",
         priority="0.8",
     ),
@@ -859,6 +872,77 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         ],
         "related": [
             ("Clean Markdown", "/tools/js-web-scraper", "Extract the Markdown snapshot that Diff Monitor compares."),
+            ("Full API reference", "/llms.txt", "Exact payloads, limits and MCP tool descriptions."),
+            ("Pricing", "/pricing", "All dual-rail prices in sats, USDC, USD and EUR."),
+        ],
+    },
+    "diff": {
+        "slug": "diff",
+        "eyebrow": "NOISE-AWARE SEMANTIC DIFF — ALWAYS PAID",
+        "h1": "Semantic Diff API: Deterministic Page Changes for AI Agents",
+        "lead": (
+            "Compare a live public page against a baseline and get changed, added_sections, removed_sections, "
+            "numeric_changes and current_sha256. ignore_noise filters timestamps, relative times, UUIDs, hex nonces "
+            "and footer/cookie noise deterministically. 20 sats / $0.0160 USDC on Base (x402) / ~€0.0150 static, "
+            "or 45 sats / $0.0360 / ~€0.0338 with render_js=true."
+        ),
+        "endpoint": DIFF_PATH,
+        "price_sats": 20,
+        "price_label": "20 sats static / 45 sats render_js",
+        "app_tab": "reader",
+        "features": [
+            (
+                "Shared stateless engine",
+                "POST /v1/diff and POST /v1/diff-monitor use the same deterministic semantic diff engine; "
+                "nothing is stored server-side and baseline_markdown is capped at 100,000 characters.",
+            ),
+            (
+                "Noise filtering",
+                "With ignore_noise=true ISO timestamps, relative times such as 2 hours ago, UUIDs, hex nonces and "
+                "standard cookie/footer lines are filtered before comparison.",
+            ),
+            (
+                "Structured changes",
+                "Returns changed, added_sections, removed_sections, numeric_changes, current_sha256, bounded "
+                "line diffs and X-Content-Trust: untrusted.",
+            ),
+        ],
+        "steps": [
+            "Send POST /v1/diff with url, baseline_markdown or baseline_sha256, and ignore_noise=true.",
+            "Pay 20 sats static or 45 sats render_js via L402, x402 USDC on Base, or prepaid credit.",
+            "Apply the structured section and numeric_changes report in your agent workflow.",
+        ],
+        "example_body": {
+            "url": "https://example.com/pricing",
+            "baseline_markdown": "# Pricing\nStarter plan: $9/month",
+            "ignore_noise": True,
+            "render_js": False,
+        },
+        "example_note": "Example request body for POST /v1/diff",
+        "faq": [
+            (
+                "How is /v1/diff different from /v1/diff-monitor?",
+                "They share the same stateless engine and response fields. /v1/diff is the semantic diff entry point "
+                "with ignore_noise defaulting to true and baseline_* names; diff-monitor keeps previous_* aliases.",
+            ),
+            (
+                "How much does Semantic Diff cost?",
+                "20 sats / $0.0160 USDC on Base (x402) / ~€0.0150 for a static fetch, or 45 sats / $0.0360 / "
+                "~€0.0338 when render_js is true. Failed calls cost 0 sats.",
+            ),
+            (
+                "Does noise filtering hide real changes?",
+                "No. Only ISO timestamps, relative times, UUIDs, long hex nonces and standard cookie/footer lines are "
+                "normalized; section text and numeric/price changes remain visible.",
+            ),
+            (
+                "Is the baseline stored on your servers?",
+                "No. /v1/diff is stateless: send baseline_markdown or baseline_sha256 on every call. We do not store "
+                "baselines, and baseline_markdown is capped at 100,000 characters.",
+            ),
+        ],
+        "related": [
+            ("Diff Monitor", "/tools/diff-monitor", "Legacy previous_* aliases on the same stateless engine."),
             ("Full API reference", "/llms.txt", "Exact payloads, limits and MCP tool descriptions."),
             ("Pricing", "/pricing", "All dual-rail prices in sats, USDC, USD and EUR."),
         ],

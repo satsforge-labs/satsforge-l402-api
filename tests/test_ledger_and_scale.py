@@ -1132,6 +1132,12 @@ def test_x_content_trust_header_and_json_contract_on_scrape_endpoints(tmp_path: 
             "markdown",
             "word_count",
             "markdown_characters",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
+            "fields",
+            "missing_fields",
+            "sources",
         }
 
         meta = client.post("/v1/extract-metadata", json=url_payload, headers=headers)
@@ -1163,6 +1169,12 @@ def test_x_content_trust_header_and_json_contract_on_scrape_endpoints(tmp_path: 
             "structured",
             "wait_until",
             "render_time_ms",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
+            "fields",
+            "missing_fields",
+            "sources",
         }
         assert len(rendered.json()["metadata"]["external_links"]) <= MAX_EXTERNAL_LINKS
 

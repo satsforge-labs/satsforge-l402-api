@@ -25,6 +25,7 @@ from .catalog import (
     REPOSITORY_URL,
     PUBLIC_BETA_BADGE,
     SERVICE_TAGLINE,
+    VERIFY_RECEIPT_SCHEMA,
     TOPUP_AMOUNTS,
     TOPUP_BONUS_PERCENT,
     TOPUP_PAGE_PATH,
@@ -97,6 +98,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/tools/disposable-webhook",
     "/tools/agent-memory-escrow",
     "/tools/structured-extract",
+    "/tools/diff",
     "/tools/diff-monitor",
     "/tools/llms-audit",
     "/docs",
@@ -110,7 +112,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     SECURITY_TXT_PATH,
 )
 CRAWLER_DISALLOW_PATHS: tuple[str, ...] = ("/hook/", "/v1/", "/topup/status", "/report/")
-SITEMAP_LASTMOD = "2026-12-28T00:00:00Z"
+SITEMAP_LASTMOD = "2026-12-29T00:00:00Z"
 FREE_LIGHT_PATHS: tuple[str, ...] = (
     "/v1/clean-markdown",
     "/v1/extract-metadata",
@@ -153,6 +155,7 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/tools/disposable-webhook",
     "/tools/agent-memory-escrow",
     "/tools/structured-extract",
+    "/tools/diff",
     "/tools/diff-monitor",
     "/tools/llms-audit",
     "/docs",
@@ -345,6 +348,29 @@ def _free_tools(settings: Settings) -> list[dict[str, Any]]:
             "output_fields": ["box_id", "requests", "count", "expires_at", "created_at"],
         }
     )
+    tools.append(
+        {
+            "name": "verify_receipt",
+            "title": "Verify Receipt",
+            "description": _ACTION_TRIGGERS["verify_receipt"],
+            "price_sats": 0,
+            "endpoint": f"{base}/v1/verify-receipt",
+            "method": "POST",
+            "a2a_method": "verify_receipt",
+            "input_schema": VERIFY_RECEIPT_SCHEMA,
+            "input_example": {"tool": "verify_receipt", "receipt": "<receipt-token>"},
+            "output_fields": [
+                "valid",
+                "receipt_id",
+                "endpoint",
+                "sats_charged",
+                "ts",
+                "ledger_anchored",
+                "observation_attestation",
+                "attestation_verified",
+            ],
+        }
+    )
     return tools
 
 
@@ -382,8 +408,9 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
 
 _ACTION_TRIGGERS: dict[str, str] = {
     "render_extract": "Use when a page needs JavaScript rendering (React, Next.js, SPA) or you need structured values extracted with CSS selectors. Returns clean Markdown, metadata and optional selected fields; 35 sats per call and always paid.",
-    "structured_extract": "Use when an agent needs typed JSON fields from a public web page using a strict field schema (1-25 fields: string, number, boolean, array, url) with optional CSS selectors and render_js. Deterministic extraction from JSON-LD, OpenGraph/meta tags, selectors, tables/lists and clean text with content_sha256; 25 sats and always paid.",
-    "diff_monitor": "Use when an agent must check whether a public page changed since the previous snapshot. Stateless Markdown diff with previous_sha256, current_sha256, bounded added/removed lines and change_ratio; 20 sats and always paid, no server-side storage.",
+    "structured_extract": "Use when an agent needs typed JSON fields from a public web page using a strict field schema (1-25 fields: string, number, boolean, array, url) with optional CSS selectors and render_js. Deterministic extraction from JSON-LD, OpenGraph/meta tags, selectors, tables/lists and clean text with content_sha256; 25 sats and always paid. The same schema contract is also available on clean_markdown (25 sats, always paid) and render_extract with {'value': ..., 'found': bool} wrappers.",
+    "semantic_diff": "Use when an agent needs a deterministic, noise-aware semantic diff against a baseline: changed, added_sections, removed_sections, numeric_changes, current_sha256 and bounded lines. 20 sats static or 45 sats render_js; always paid and stateless.",
+    "diff_monitor": "Use when an agent must check whether a public page changed since the previous snapshot. Stateless Markdown diff with previous_sha256 or baseline_sha256, current_sha256, added_sections, removed_sections, numeric_changes, ignore_noise, render_js and bounded added/removed lines; 20 sats static or 45 sats render_js and always paid, no server-side storage.",
     "llms_audit": "Use when auditing how discoverable and usable a site is for AI agents and LLM search engines. Checks /llms.txt, robots.txt AI crawlers, JSON-LD, clean markdown, agent/MCP discovery and HTTPS security headers with a deterministic 0-100 ai_readiness_score, recommendations and optional public share report; 30 sats and always paid.",
     "dns_ssl_audit": "Use when you need a security report for a public domain: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 heuristic score (15 sats).",
     "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 content proof from a public PDF up to 5 MB and 30 pages (10 sats).",
@@ -404,10 +431,12 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases the escrowed sats to the executor or refunds them. Free route; authenticate with verifier_token or a BIP-340 Schnorr signature from verifier_pubkey over the signed escrow verify action.",
     "check_balance": "Use when an agent wants to check its remaining prepaid L402 balance, expiry and per-tool call counts without spending credit (free).",
     "webhook_inspect": "Use when you need to read captured requests from a disposable webhook inbox created by webhook_box (free). Send the 16-character hex box_id in the path and the secret read_token as the X-Read-Token header.",
+    "verify_receipt": "Use to verify a paid L402 receipt and its signed observation attestation free of charge: checks the receipt HMAC, ledger anchor, optional response_sha256, key rotation/revocation, HMAC-SHA256 plus BIP-340 Schnorr attestation signatures, content_sha256 and optional expected_url against the private url_commitment without echoing the URL.",
 }
 _SKILL_NATURAL_EXAMPLES: dict[str, str] = {
     "render_extract": "Test Render & Extract for https://example.com/app and extract the .price selector",
     "structured_extract": "Run a structured extract for https://example.com with schema title as string and price as number",
+    "semantic_diff": "Run a noise-aware semantic diff for https://example.com against my baseline markdown",
     "diff_monitor": "Run a page diff monitor check for https://example.com against my previous snapshot",
     "llms_audit": "Run an llms audit of AI readiness and llms.txt for https://example.com",
     "dns_ssl_audit": "Check DNS and SSL for example.com",
@@ -446,8 +475,15 @@ def openapi_description(settings: Settings) -> str:
         "(20 sats) for a temporary webhook inbox. Also available: clean Markdown, metadata, live web "
         "search, Agent Fix Registry, Agent Reputation, Zero-Knowledge Vault, Fix Contribute, Vault Get/Delete "
         "and Agent Escrow routes. Always-paid commercial AI-agent tools: `POST /v1/structured-extract` "
-        "(25 sats) for schema-driven JSON extraction, `POST /v1/diff-monitor` (20 sats) for stateless "
-        "page change detection and `POST /v1/llms-audit` (30 sats) for AI-readiness and GEO audits.\n\n"
+        "(25 sats) for schema-driven JSON extraction, `POST /v1/diff` and `POST /v1/diff-monitor` "
+        "(20 sats static, 45 sats render_js) for the shared stateless noise-aware semantic diff engine "
+        "with changed sections and numeric/price changes, and `POST /v1/llms-audit` (30 sats) for "
+        "AI-readiness and GEO audits. Token-budgeted LLM-free compaction (`max_tokens` + `focus_query`) "
+        "is available on `/v1/clean-markdown`, `/v1/render-extract`, `/v1/pdf-to-markdown` and "
+        "`/v1/batch-markdown`; zero-hallucination `schema` extraction is available on `/v1/clean-markdown` "
+        "(25 sats, always paid) and `/v1/render-extract`. Every paid 2xx receipt carries a signed Web Proof "
+        "Oracle `observation_attestation` (HMAC-SHA256 + BIP-340 Schnorr, URL commitments) verifiable free "
+        "at `POST /v1/verify-receipt` and bindable atomically to an escrow in `POST /v1/escrow/verify`.\n\n"
         "Autonomous AI-agent tools over an L402 M2M API: Lightning micropayments, web metadata extraction, "
         "clean Markdown scraping, live web search, JavaScript rendering, PDF extraction, all-in-1 site "
         "reports, sandboxed screenshots/PDFs, disposable webhook inboxes and DNS/TLS audits.\n\n"
@@ -470,8 +506,11 @@ def openapi_description(settings: Settings) -> str:
         "`{\"tool\":\"clean_markdown\",\"url\":\"...\"}`; TextPart text is the same JSON object as a string. "
         "Requests call the same services, free tier, fair billing, validation and L402 middleware as "
         "`/v1/*`; fixed prices are 5, 10, 15, 20, 25, 30, 35, 40, 50 and 75 sats. New commercial "
-        "AI-agent endpoints: `POST /v1/structured-extract` (25 sats), `POST /v1/diff-monitor` (20 sats) "
-        "and `POST /v1/llms-audit` (30 sats, optional public share report). Free routes (fix-contribute, vault get/delete, "
+        "AI-agent endpoints: `POST /v1/structured-extract` (25 sats), `POST /v1/diff` and "
+        "`POST /v1/diff-monitor` (20 sats static, 45 sats render_js), `POST /v1/llms-audit` (30 sats, "
+        "optional public share report), compaction on clean/render/PDF/batch Markdown, schema extraction "
+        "on clean-markdown (25 sats, always paid) and render-extract, and signed observation attestations "
+        "verifiable free at `POST /v1/verify-receipt`. Free routes (fix-contribute, vault get/delete, "
         "escrow) are also exposed as A2A tools. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
         "`invoice`, `price_sats`, `topup` (5,000 sats recommended), `quick_topup` and `payment_options`; retry "
         "the same request with `Authorization: L402 <macaroon>:<preimage>`.\n\n"
@@ -656,9 +695,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"Skill: `{base}/SKILL.md` (alias `/skill.md`). Install: `{base}/install.sh`. IDE configs: `{base}/claude-desktop.json`, `{base}/cursor.json`.",
         f"Quickstarts: `examples/quickstart/python_self_funding.py`, `examples/quickstart/ts_mcp_agent.ts`, `examples/quickstart/curl_l402.sh`.",
         "",
-        "## Start here: strongest tools (weapons first)",
+        "## Start here: strongest tools (weapons first): `POST /v1/site-report` (50 sats) for an all-in-1 Site Audit and `POST /v1/screenshot-pdf` (50 sats) for a sandboxed PNG/PDF.",
         "",
-        "0. New commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats) extracts typed JSON fields from a strict 1-25 field schema with optional CSS selectors and render_js; `POST /v1/diff-monitor` (20 sats) statelessly diffs live clean Markdown against previous_markdown/previous_sha256 with bounded 200-line output; `POST /v1/llms-audit` (30 sats) scores AI-readiness 0-100 (llms_txt, robots_ai_crawlers, schema_json_ld, clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers) with recommendations and optional public /report/{id}.",
+        "0. New commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats) extracts typed JSON fields from a strict 1-25 field schema with optional CSS selectors and render_js; `POST /v1/diff` (20 sats static, 45 sats render_js) and `POST /v1/diff-monitor` share a stateless semantic diff engine with ignore_noise filtering, added_sections/removed_sections, numeric_changes, baseline_markdown/baseline_sha256 (previous_* aliases) and bounded 200-line output; `POST /v1/llms-audit` (30 sats) scores AI-readiness 0-100 (llms_txt, robots_ai_crawlers, schema_json_ld, clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers) with recommendations and optional public /report/{id}. Token-budgeted compaction uses max_tokens (250-16000) and focus_query with deterministic BM25 selection, full_content_sha256, returned_tokens and truncated on clean-markdown, render-extract, pdf-to-markdown and batch-markdown. Zero-hallucination schema extraction on clean-markdown (25 sats, always paid) and render-extract returns {'value': ..., 'found': true|false} per field and never guesses. Every paid 2xx receipt carries a signed observation_attestation (HMAC-SHA256 + BIP-340 Schnorr) with url_commitment, content_sha256 and fetched_at_utc; verify free at POST /v1/verify-receipt (optional expected_url) and bind atomically to an escrow at POST /v1/escrow/verify.",
         "1. `POST /v1/site-report` (50 sats): all-in-1 Site Audit - DNS/TLS, metadata, clean Markdown, security headers and links.",
         "2. `POST /v1/screenshot-pdf` (50 sats): sandboxed full-page PNG screenshot or PDF with SHA-256 and preview.",
         "3. `POST /v1/dns-ssl-audit` (15 sats): Security Report with a 0-100 score, findings, SPF, DMARC and TLS facts.",
@@ -908,7 +947,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         [
             "## MCP server (for AI agents)",
             "",
-            "The repository ships `mcp_server.py` (MCP over stdio) with paid tools `site_report` (50), `screenshot_pdf` (50), `dns_ssl_audit` (15), `pdf_to_markdown` (10), `render_extract` (35), `webhook_box` (20), `clean_markdown` (10), `extract_metadata` (5), `web_search` (20), `fix_lookup` (10), `agent_reputation` (10) and `vault_put` (5), plus free tools `webhook_inspect`, `fix_contribute`, `vault_get`, `vault_delete`, `escrow_create`, `escrow_submit`, `escrow_verify` and the free read-only `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
+            "The repository ships `mcp_server.py` (MCP over stdio) with paid tools `site_report` (50), `screenshot_pdf` (50), `dns_ssl_audit` (15), `pdf_to_markdown` (10), `render_extract` (35), `webhook_box` (20), `clean_markdown` (10, optional max_tokens/focus_query/schema), `extract_metadata` (5), `web_search` (20), `fix_lookup` (10), `agent_reputation` (10), `vault_put` (5), `structured_extract` (25), `semantic_diff` (20 static / 45 render_js), `diff_monitor` (20 static / 45 render_js), `llms_audit` (30), `batch_markdown` (40), and `verify_receipt` (free) plus free tools `webhook_inspect`, `fix_contribute`, `vault_get`, `vault_delete`, `escrow_create`, `escrow_submit`, `escrow_verify` and the free read-only `check_balance` (also available via A2A method `check_balance` and `POST /v1/prepaid/balance`).",
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
@@ -925,7 +964,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "- More than 5 upstream HTTP 502/504 responses from one client network in 10 minutes trigger an exponential HTTP 429 cooldown (15 seconds up to 300 seconds).",
             "- Domain audits accept bare public domain names only (no URL, port or IP address).",
             "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48). Honeypot paths (`/.env`, `/.git/config`, `/wp-login.php`, `/xmlrpc.php`) return 404 and block that /24 or /48 network from the free tier for 24 hours; paid calls still work.",
-            "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata`, `POST /v1/web-search`, `POST /v1/pdf-to-markdown`, `POST /v1/site-report`, `POST /v1/diff-monitor` and `POST /v1/llms-audit` do not execute JavaScript; pages are fetched as HTML and parsed server-side. `POST /v1/structured-extract` and `POST /v1/render-extract` use the isolated Chromium renderer only when render_js is true, and `POST /v1/screenshot-pdf` always renders. `POST /v1/structured-extract`, `POST /v1/diff-monitor` and `POST /v1/llms-audit` are always paid (25, 20 and 30 sats), validate input with extra=forbid, block SSRF/self-host targets, and return X-Content-Trust: untrusted with Cache-Control: no-store. `POST /v1/llms-audit` uses only the SafeFetcher with asyncio.Semaphore(4), at most four same-origin discovery probes and refuses cross-origin redirects before any egress.",
+            "- `POST /v1/clean-markdown`, `POST /v1/extract-metadata`, `POST /v1/web-search`, `POST /v1/pdf-to-markdown`, `POST /v1/site-report`, `POST /v1/diff`, `POST /v1/diff-monitor` and `POST /v1/llms-audit` do not execute JavaScript unless render_js is explicitly true on diff/diff-monitor; pages are fetched as HTML and parsed server-side. `POST /v1/structured-extract` and `POST /v1/render-extract` use the isolated Chromium renderer only when render_js is true, and `POST /v1/screenshot-pdf` always renders. `POST /v1/structured-extract`, `POST /v1/diff`, `POST /v1/diff-monitor`, `POST /v1/llms-audit` and schema-mode `POST /v1/clean-markdown` are always paid (25, 20/45, 20/45, 30 and 25 sats), validate input with extra=forbid, block SSRF/self-host targets, and return X-Content-Trust: untrusted with Cache-Control: no-store. Compaction on clean-markdown, render-extract, pdf-to-markdown and batch-markdown is deterministic and LLM-free with max_tokens 250-16000, focus_query max 256 printable chars without regex and a 250 ms deadline. Every paid 2xx receipt carries an observation_attestation signed with HMAC-SHA256 and BIP-340 Schnorr; raw URLs are never included, only HMAC-SHA256 url_commitment with the server secret. `POST /v1/verify-receipt` verifies attestations free with optional expected_url, and `POST /v1/escrow/verify` verifies and atomically binds an attestation_id to one escrow under BEGIN IMMEDIATE to block replay. `POST /v1/llms-audit` uses only the SafeFetcher with asyncio.Semaphore(4), at most four same-origin discovery probes and refuses cross-origin redirects before any egress.",
             "- `POST /v1/render-extract` is always paid. It uses a pooled warm sandboxed headless Chromium browser with a fresh, isolated BrowserContext per request, a hard 6-second deadline, at most 2 parallel renders, a 2-second queue timeout (HTTP 503 + `Retry-After: 5`), image/media/font aborts and a hard per-session proxy byte cap (`RENDER_MAX_SESSION_BYTES`). In Docker the renderer is attached only to the internal `internal_renderer` network with no direct internet route and chains browser egress through the controlled `renderer-egress` validating proxy. WebSockets, WebRTC (UDP), SharedWorker, page workers, sendBeacon, prefetch links, blob/filesystem/javascript/mailto/tel schemes, `file://` and other non-http(s) schemes are blocked. Selectors are limited to 5 keys and 3 selectors per key (15 total), at most 6 combinator segments and 3 attribute brackets per selector. External-data responses (`clean-markdown`, `extract-metadata`, `render-extract`, `web-search`, `dns-ssl-audit`) carry `X-Content-Trust: untrusted`, and the MCP client and examples wrap them with an explicit `[UNTRUSTED EXTERNAL CONTENT]` marker.",
             "- `POST /v1/web-search` tries the configured providers in order (Tavily, Brave Search, DuckDuckGo Lite, DuckDuckGo HTML) through the SSRF-safe fetcher, automatically falls back on HTTP 429/5xx, timeouts or bot challenges, rejects control characters in queries and drops result URLs that are not public http/https URLs. Free-tier searches use DuckDuckGo only. Titles and snippets are sanitized before truncation.",
             "- Payments, ledger, tokens, prepaid balances, webhook boxes, fixes, reputation, escrow and vault notes are stored in state.db; rate limits, free calls, metrics and abuse tables live in ephemeral.db (both WAL mode). Only the worker holding the meta leader lease runs integrity, maintenance and backup loops; verified backups keep the last 50 and recovery drill summaries go into alerts. Archived records in `archive.sqlite3` older than 30 days are purged (with `VACUUM`) during startup and periodic leader maintenance. Live mode (or `INTEGRITY_ENFORCE=true`) verifies the HMAC-SHA256 `integrity.manifest.json` over all `app/**/*.py` files and `mcp_server.py` at startup and exits with status 1 on any hash mismatch, missing file, added `.py` file or manifest signature mismatch; sign after every source edit with `python -m app.integrity --sign` (`INTEGRITY_SECRET` falls back to `L402_SECRET_KEY`), and `.gitattributes` pins `*.py` to LF so hashes match clean Linux and Windows checkouts. Preimages and secrets are never stored or logged.",
@@ -1049,7 +1088,7 @@ def build_ai_plugin(settings: Settings) -> dict[str, Any]:
             "(10 sats) converts a public PDF to Markdown; POST /v1/render-extract (35 sats) renders JavaScript in "
             "sandboxed Chromium; POST /v1/webhook-box (20 sats) creates a disposable webhook inbox; POST /v1/clean-markdown "
             "(10 sats), POST /v1/extract-metadata (5 sats) and POST /v1/web-search (20 sats) cover static pages and search; "
-            "commercial AI-agent tools (always paid): POST /v1/structured-extract (25 sats) returns typed JSON fields from a 1-25 field schema, POST /v1/diff-monitor (20 sats) statelessly diffs clean Markdown against your previous snapshot or hash, and POST /v1/llms-audit (30 sats) scores AI-readiness and GEO discoverability 0-100 with optional public share report; "
+            "commercial AI-agent tools (always paid): POST /v1/structured-extract (25 sats) returns typed JSON fields from a 1-25 field schema, POST /v1/diff (20 sats static, 45 sats render_js) and POST /v1/diff-monitor share a stateless semantic diff with ignore_noise filtering, sections and numeric/price changes, and POST /v1/llms-audit (30 sats) scores AI-readiness and GEO discoverability 0-100 with optional public share report. Token-budgeted compaction (max_tokens + focus_query) is available on clean-markdown, render-extract, pdf-to-markdown and batch-markdown; schema extraction on clean-markdown costs 25 sats and is always paid. Every paid 2xx receipt includes an observation_attestation verifiable free at POST /v1/verify-receipt and bindable to escrow; "
             "POST /v1/fix-lookup (10 sats, free when no match or with a standard/deep fix_voucher; paid calls open all), POST /v1/agent-reputation (10 sats, free self-query), "
             "POST /v1/vault/put (5 sats) and free routes /v1/fix-contribute, /v1/vault/get, /v1/vault/delete and "
             "/v1/escrow/* complete the agent ecosystem. Each client network (IPv4 /24, IPv6 /48) gets "

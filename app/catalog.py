@@ -21,6 +21,7 @@ class EndpointSpec:
     output_fields: tuple[str, ...]
     mcp_tool: str
     kind: str = "single"  # "single" = one endpoint and one price; "prepaid" = top-up credit
+    paid_only: bool = False  # dynamic pricing can force an otherwise free-tier path to always be paid
 
 
 BRAND_NAME = "SatFetch"
@@ -83,6 +84,80 @@ RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
     ),
 }
 
+_COMPACTION_SCHEMA_PROPERTIES: dict[str, Any] = {
+    "max_tokens": {
+        "type": "integer",
+        "minimum": 250,
+        "maximum": 16000,
+        "description": "Optional token budget for deterministic LLM-free Markdown compaction (250-16000).",
+    },
+    "focus_query": {
+        "type": "string",
+        "maxLength": 256,
+        "description": "Optional BM25 relevance hint (max 256 printable characters); no control characters.",
+    },
+}
+_STRUCTURED_SCHEMA_PROPERTY: dict[str, Any] = {
+    "type": "object",
+    "minProperties": 1,
+    "maxProperties": 25,
+    "additionalProperties": {"type": "string", "enum": ["string", "number", "boolean", "array", "url"]},
+    "description": "Optional 1-25 field schema mapped to string, number, boolean, array or url; each field returns value + found.",
+}
+_STRUCTURED_SELECTORS_PROPERTY: dict[str, Any] = {
+    "type": "object",
+    "maxProperties": 25,
+    "additionalProperties": {"type": "string", "maxLength": 256},
+    "description": "Optional safe CSS selector (max 256 chars) per schema field name.",
+}
+VERIFY_RECEIPT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Verify a paid L402 receipt and its signed Web Proof Oracle observation attestation for free.",
+    "properties": {
+        "receipt": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 4096,
+            "description": "Receipt token from the X-L402-Receipt header of a paid 2xx response.",
+        },
+        "response_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Optional SHA-256 of the response body to compare with the receipt.",
+        },
+        "expected_url": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 2048,
+            "description": "Optional URL to verify against the signed url_commitment without revealing the URL.",
+        },
+    },
+    "required": ["receipt"],
+    "additionalProperties": False,
+}
+_DIFF_FIELDS_PROPERTIES: dict[str, Any] = {
+    "baseline_sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "Optional SHA-256 (64 lowercase hex) of the baseline clean markdown snapshot.",
+    },
+    "baseline_markdown": {
+        "type": "string",
+        "maxLength": 100000,
+        "description": "Optional baseline clean markdown snapshot (maximum 100,000 characters).",
+    },
+    "ignore_noise": {
+        "type": "boolean",
+        "default": True,
+        "description": "Deterministically filter ISO timestamps, relative times, UUIDs/hex nonces and footer/cookie noise before comparison.",
+    },
+    "render_js": {
+        "type": "boolean",
+        "default": False,
+        "description": "Render in isolated Chromium first (45 sats instead of 20 sats).",
+    },
+}
+
 _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
     EndpointSpec(
         id="clean-markdown",
@@ -94,10 +169,15 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Fetches a public web page through an SSRF-protected fetcher, removes navigation, "
             "ads, cookie banners, scripts and other boilerplate, and returns clean Markdown, "
-            "the page title and the word count. JavaScript is not executed."
+            "the page title and the word count. JavaScript is not executed. Supports optional "
+            "token-budgeted context compaction with max_tokens (250-16000) and focus_query "
+            "(BM25 section selection; returns full_content_sha256, returned_tokens and truncated). "
+            "Supports optional zero-hallucination schema extraction (1-25 typed fields) with "
+            "selectors; when schema is supplied the price is 25 sats, always paid, and each field "
+            "returns {'value': ..., 'found': true|false} without guessing."
         ),
         input_field="url",
-        input_example={"url": "https://example.com/article"},
+        input_example={"url": "https://example.com/article", "max_tokens": 1000, "focus_query": "pricing API"},
         input_schema={
             "type": "object",
             "properties": {
@@ -106,12 +186,28 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "format": "uri",
                     "maxLength": 2048,
                     "description": "Public http:// or https:// URL on the standard port (80 or 443).",
-                }
+                },
+                "schema": _STRUCTURED_SCHEMA_PROPERTY,
+                "selectors": _STRUCTURED_SELECTORS_PROPERTY,
+                **_COMPACTION_SCHEMA_PROPERTIES,
             },
             "required": ["url"],
             "additionalProperties": False,
         },
-        output_fields=("requested_url", "url", "title", "markdown", "word_count", "markdown_characters"),
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "markdown",
+            "word_count",
+            "markdown_characters",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
+            "fields",
+            "missing_fields",
+            "sources",
+        ),
         mcp_tool="clean_markdown",
     ),
     EndpointSpec(
@@ -163,8 +259,11 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Loads a public web page in a sandboxed headless Chromium browser until the network is idle, "
             "so client-side rendered React, Next.js and SPA pages return their real content. Returns clean "
-            "Markdown, rendered metadata and an optional 'selectors' map that extracts structured values "
-            "from the rendered DOM. Every browser request is checked against the SSRF blocklist."
+            "Markdown, rendered metadata and an optional legacy 'selectors' map that extracts structured "
+            "values from the rendered DOM. Also supports zero-hallucination schema extraction (1-25 typed "
+            "fields with safe selectors, returning {'value': ..., 'found': bool} per field) and "
+            "token-budgeted context compaction with max_tokens (250-16000) and focus_query. Every "
+            "browser request is checked against the SSRF blocklist."
         ),
         input_field="render",
         input_example={"url": "https://example.com/app", "selectors": {"price": ".price", "titles": ["h2.title"]}},
@@ -177,7 +276,9 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "maxLength": 2048,
                     "description": "Public http:// or https:// URL on the standard port (80 or 443).",
                 },
+                "schema": _STRUCTURED_SCHEMA_PROPERTY,
                 "selectors": RENDER_SELECTORS_SCHEMA,
+                **_COMPACTION_SCHEMA_PROPERTIES,
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -191,6 +292,12 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "markdown_characters",
             "metadata",
             "structured",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
+            "fields",
+            "missing_fields",
+            "sources",
             "wait_until",
             "render_time_ms",
         ),
@@ -303,8 +410,12 @@ VAULT_PUT_PATH = "/v1/vault/put"
 VAULT_GET_PATH = "/v1/vault/get"
 VAULT_DELETE_PATH = "/v1/vault/delete"
 STRUCTURED_EXTRACT_PATH = "/v1/structured-extract"
+DIFF_PATH = "/v1/diff"
 DIFF_MONITOR_PATH = "/v1/diff-monitor"
 LLMS_AUDIT_PATH = "/v1/llms-audit"
+SEMANTIC_DIFF_PRICE_SATS = 20
+SEMANTIC_DIFF_RENDER_JS_PRICE_SATS = 45
+CLEAN_MARKDOWN_SCHEMA_PRICE_SATS = 25
 HOOK_PATH_PREFIX = "/hook/"
 
 
@@ -395,16 +506,20 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         price_sats=20,
         summary="Statelessly monitor a public page and diff its clean Markdown against your previous snapshot or hash.",
         description=(
-            "Fetches the live page through the SSRF-protected SafeFetcher, converts it to clean Markdown "
-            "and compares it with an optional previous_markdown snapshot (maximum 100,000 characters) and "
-            "previous_sha256. Returns changed, previous_sha256, current_sha256, added_lines, removed_lines "
-            "(capped at 200 diff lines), change_ratio and content_sha256. Fully stateless: nothing is stored "
-            "server-side. Always paid (20 sats)."
+            "Fetches the live page through the SSRF-protected SafeFetcher (or the isolated l402-renderer "
+            "when render_js is true), converts it to clean Markdown and compares it with an optional "
+            "baseline_markdown (or legacy previous_markdown, maximum 100,000 characters) and "
+            "baseline_sha256/previous_sha256 using the shared stateless semantic diff engine. When "
+            "ignore_noise is true it deterministically filters ISO timestamps, relative times, UUIDs, "
+            "hex nonces and footer/cookie boilerplate before comparison. Returns changed, added_sections, "
+            "removed_sections, numeric_changes, current_sha256, content_sha256 and bounded line diff "
+            "(capped at 200 lines). Fully stateless. Always paid: 20 sats static, 45 sats render_js."
         ),
         input_field="diff_monitor",
         input_example={
             "url": "https://example.com/pricing",
-            "previous_sha256": "0" * 64,
+            "baseline_sha256": "0" * 64,
+            "ignore_noise": True,
         },
         input_schema={
             "type": "object",
@@ -415,17 +530,7 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "maxLength": 2048,
                     "description": "Public http:// or https:// URL on the standard port (80 or 443).",
                 },
-                "previous_sha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$",
-                    "maxLength": 64,
-                    "description": "Optional SHA-256 of the previous clean markdown snapshot (64 lowercase hex).",
-                },
-                "previous_markdown": {
-                    "type": "string",
-                    "maxLength": 100000,
-                    "description": "Optional previous clean markdown snapshot; maximum 100,000 characters.",
-                },
+                **_DIFF_FIELDS_PROPERTIES,
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -437,6 +542,7 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "changed",
             "hash_matched",
             "previous_sha256",
+            "baseline_sha256",
             "current_sha256",
             "content_sha256",
             "fetched_at_utc",
@@ -448,8 +554,78 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "diff_truncated",
             "word_count",
             "cache_hint",
+            "added_sections",
+            "removed_sections",
+            "changed_sections",
+            "numeric_changes",
+            "ignore_noise",
+            "render_js",
         ),
         mcp_tool="diff_monitor",
+    ),
+    EndpointSpec(
+        id="diff",
+        path=DIFF_PATH,
+        method="POST",
+        name="Semantic Diff",
+        price_sats=SEMANTIC_DIFF_PRICE_SATS,
+        summary="Deterministically diff a live page against a baseline and report changed sections and numeric/price changes.",
+        description=(
+            "Stateless noise-aware semantic diff for agents. Fetches a public page through the "
+            "SSRF-protected SafeFetcher (20 sats) or the isolated l402-renderer when render_js is true "
+            "(45 sats, always paid, no free tier). Accepts baseline_sha256 (64 lowercase hex), "
+            "baseline_markdown (maximum 100,000 characters), ignore_noise (default true) and render_js. "
+            "With ignore_noise=true, ISO timestamps, relative times like '2 hours ago', UUIDs, hex nonces "
+            "and standard footer/cookie noise lines are filtered deterministically before comparison. "
+            "Returns changed, added_sections, removed_sections, numeric_changes, current_sha256, bounded "
+            "line diff and X-Content-Trust: untrusted. Uses the same stateless engine as /v1/diff-monitor."
+        ),
+        input_field="url",
+        input_example={
+            "url": "https://example.com/pricing",
+            "baseline_markdown": "# Pricing\nStarter plan: $9/month",
+            "ignore_noise": True,
+            "render_js": False,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                **_DIFF_FIELDS_PROPERTIES,
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "changed",
+            "hash_matched",
+            "baseline_sha256",
+            "current_sha256",
+            "content_sha256",
+            "fetched_at_utc",
+            "added_sections",
+            "removed_sections",
+            "changed_sections",
+            "numeric_changes",
+            "added_lines",
+            "removed_lines",
+            "added_count",
+            "removed_count",
+            "change_ratio",
+            "diff_truncated",
+            "word_count",
+            "ignore_noise",
+            "render_js",
+        ),
+        mcp_tool="semantic_diff",
     ),
     EndpointSpec(
         id="llms-audit",
@@ -515,12 +691,27 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Fetches a public PDF through the SSRF-protected fetcher, verifies the application/pdf "
             "content type and %PDF- signature, caps the download at 5 MB and 30 pages, and extracts "
-            "structured Markdown with pure Python pypdf. Returns source_url, final_url, fetched_at_utc "
+            "structured Markdown with pure Python pypdf. Supports deterministic token-budgeted "
+            "context compaction (max_tokens 250-16000, focus_query) returning full_content_sha256, "
+            "returned_tokens and truncated. Returns source_url, final_url, fetched_at_utc "
             "and content_sha256. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
         ),
         input_field="url",
-        input_example={"url": "https://example.com/report.pdf"},
-        input_schema=_url_schema("Public URL of a PDF file on port 80 or 443."),
+        input_example={"url": "https://example.com/report.pdf", "max_tokens": 1200},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public URL of a PDF file on port 80 or 443.",
+                },
+                **_COMPACTION_SCHEMA_PROPERTIES,
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
         output_fields=(
             "source_url",
             "final_url",
@@ -531,6 +722,9 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "markdown",
             "word_count",
             "markdown_characters",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
         ),
         mcp_tool="pdf_to_markdown",
     ),
@@ -773,14 +967,16 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         method="POST",
         name="Batch Markdown",
         price_sats=40,
-        summary="Extract clean Markdown and content_sha256 for up to 5 public URLs in parallel.",
+        summary="Extract clean Markdown and content_sha256 for up to 5 public URLs in parallel with optional token-budget compaction.",
         description=(
             "Fetches up to 5 public URLs concurrently (bounded by FETCH_MAX_CONCURRENCY), extracts "
-            "clean Markdown for each and returns content_sha256 per URL. Results are untrusted "
-            "source content. Charges 0 sats when every URL fails."
+            "clean Markdown for each and returns content_sha256 per URL. Supports deterministic "
+            "LLM-free token-budget compaction with max_tokens (250-16000) and focus_query per URL "
+            "(adds full_content_sha256, returned_tokens and truncated per result). Results are "
+            "untrusted source content. Charges 0 sats when every URL fails."
         ),
         input_field="batch",
-        input_example={"urls": ["https://example.com", "https://example.org"]},
+        input_example={"urls": ["https://example.com", "https://example.org"], "max_tokens": 1000},
         input_schema={
             "type": "object",
             "properties": {
@@ -789,12 +985,21 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "items": {"type": "string", "format": "uri", "maxLength": 2048},
                     "minItems": 1,
                     "maxItems": 5,
-                }
+                },
+                **_COMPACTION_SCHEMA_PROPERTIES,
             },
             "required": ["urls"],
             "additionalProperties": False,
         },
-        output_fields=("results", "succeeded", "failed", "charged_sats"),
+        output_fields=(
+            "results",
+            "succeeded",
+            "failed",
+            "charged_sats",
+            "full_content_sha256",
+            "returned_tokens",
+            "truncated",
+        ),
         mcp_tool="batch_markdown",
     ),
     EndpointSpec(
@@ -873,6 +1078,7 @@ _WEAPON_ORDER = (
     AGENT_REPUTATION_PATH,
     VAULT_PUT_PATH,
     STRUCTURED_EXTRACT_PATH,
+    DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
 )
@@ -1013,6 +1219,10 @@ BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "render_extract",
     "site_report",
     "screenshot_pdf",
+    "structured_extract",
+    "semantic_diff",
+    "diff_monitor",
+    "llms_audit",
 )
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
@@ -1134,7 +1344,8 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "batch_markdown": "batch markdown calls (40 sats)",
         "report_share": "shareable proof reports (15 sats)",
         "structured_extract": "structured schema extractions (25 sats)",
-        "diff_monitor": "stateless diff monitor calls (20 sats)",
+        "semantic_diff": "noise-aware semantic diffs (20 sats static / 45 sats render_js)",
+        "diff_monitor": "stateless diff monitor calls (20 sats static / 45 sats render_js)",
         "llms_audit": "AI-readiness GEO audits (30 sats)",
     }
     calls = topup_value_breakdown(amount_sats)
@@ -1225,9 +1436,11 @@ SERVICE_TAGLINE = (
     "and developers. Site Audit (50 sats / $0.0400 / ~€0.0375), Screenshot/PDF (50 sats), "
     "DNS/TLS Security Report (15 sats), PDF to Markdown (10 sats), Chromium render-extract "
     "(35 sats), Webhook Box (20 sats) and agent ecosystem tools: USDC on Base $0.002 to $0.05 "
-    "per call, EUR ~€0.002 to €0.04 per call, or 5–75 sats via Lightning L402. Five free light "
-    "calls per client network (IPv4 /24, IPv6 /48) every 24 hours, then prepaid credit "
-    "(5,000 sats recommended; 100 and 500 sats for a quick start)."
+    "per call, EUR ~€0.002 to €0.04 per call, or 5–75 sats via Lightning L402. AI-native tools: "
+    "noise-aware Semantic Diff (20 sats static / 45 sats render_js), zero-hallucination schema "
+    "extraction (25 sats on Clean Markdown), token-budget compaction and signed observation "
+    "attestations. Five free light calls per client network (IPv4 /24, IPv6 /48) every 24 hours, "
+    "then prepaid credit (5,000 sats recommended; 100 and 500 sats for a quick start)."
 )
 
 
@@ -1240,7 +1453,14 @@ _SCHEMA_FIELD_HINTS: dict[str, str] = {
     "query": "Search query text with the keywords, topic or question to look up on the live web.",
     "max_results": "Maximum number of ranked search results to return, from 1 to 10; default 5.",
     "selectors": "Optional map of output keys to CSS selectors (max 5 keys, 3 selectors per key, 200 chars each) for structured extraction; on structured_extract use one selector per schema field (max 256 chars each).",
-    "schema": "Field schema for structured_extract: 1-25 field names mapped to one of string, number, boolean, array or url.",
+    "schema": "Field schema for structured_extract, clean_markdown and render_extract: 1-25 field names mapped to one of string, number, boolean, array or url. Each requested field returns {'value': ..., 'found': true|false}.",
+    "max_tokens": "Optional deterministic token budget (250-16000) for LLM-free Markdown compaction; len(text) // 4 is the token estimate.",
+    "focus_query": "Optional BM25 relevance hint (max 256 printable characters, no control characters) for token-budget compaction; never uses regex.",
+    "ignore_noise": "Deterministically filter ISO timestamps, relative times, UUIDs, hex nonces and footer/cookie noise before semantic diffing.",
+    "baseline_sha256": "Optional 64-lowercase-hex SHA-256 of the baseline clean markdown snapshot.",
+    "baseline_markdown": "Optional baseline clean markdown snapshot, capped at 100,000 characters.",
+    "previous_sha256": "Legacy alias for baseline_sha256 on diff endpoints.",
+    "previous_markdown": "Legacy alias for baseline_markdown on diff endpoints.",
     "render_js": "Set true to render the page in the isolated l402-renderer before structured extraction; default false.",
     "previous_sha256": "Optional SHA-256 (64 lowercase hex) of the previous clean markdown snapshot for diff_monitor.",
     "previous_markdown": "Optional previous clean markdown snapshot for diff_monitor, at most 100,000 characters.",

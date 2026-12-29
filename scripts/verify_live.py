@@ -49,8 +49,10 @@ NEW_PATHS = (
     "/v1/escrow/submit",
     "/v1/escrow/verify",
     "/v1/structured-extract",
+    "/v1/diff",
     "/v1/diff-monitor",
     "/v1/llms-audit",
+    "/v1/verify-receipt",
     "/app",
 )
 PAID_402_PROBES: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -58,8 +60,10 @@ PAID_402_PROBES: tuple[tuple[str, dict[str, Any]], ...] = (
     ("/v1/site-report", {"url": "https://example.com"}),
     ("/v1/screenshot-pdf", {"url": "https://example.com", "format": "png", "full_page": False}),
     ("/v1/structured-extract", {"url": "https://example.com", "schema": {"title": "string"}}),
+    ("/v1/diff", {"url": "https://example.com", "baseline_markdown": "# Old", "ignore_noise": True}),
     ("/v1/diff-monitor", {"url": "https://example.com", "previous_markdown": "# Old"}),
     ("/v1/llms-audit", {"url": "https://example.com", "share": False}),
+    ("/v1/clean-markdown", {"url": "https://example.com", "schema": {"title": "string"}}),
 )
 FORBIDDEN_PAGE_TOKENS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
 REQUIRED_SECURITY_HEADERS = (
@@ -166,7 +170,18 @@ def check_openapi(client: Client) -> dict[str, Any]:
 def check_discovery(client: Client) -> None:
     llms, _headers = client.text("/llms.txt")
     llms_lower = llms.lower()
-    for needle in ("site-report", "screenshot-pdf", "pdf-to-markdown", "webhook-box", "dns-ssl-audit", "uvx satsforge-mcp"):
+    for needle in (
+        "site-report",
+        "screenshot-pdf",
+        "pdf-to-markdown",
+        "webhook-box",
+        "dns-ssl-audit",
+        "uvx satsforge-mcp",
+        "/v1/diff",
+        "max_tokens",
+        "focus_query",
+        "observation_attestation",
+    ):
         if needle not in llms_lower:
             raise CheckFailure(f"/llms.txt is missing {needle}")
     if llms_lower.index("site-report") > llms_lower.index("clean-markdown"):
@@ -192,9 +207,24 @@ def check_discovery(client: Client) -> None:
     if server.get("command") != "uvx" or server.get("args") != ["satsforge-mcp"]:
         raise CheckFailure("MCP manifest primary command is not uvx satsforge-mcp")
     tool_names = {tool.get("name") for tool in mcp.get("tools", [])}
-    for name in ("site_report", "screenshot_pdf", "pdf_to_markdown", "webhook_box", "fix_lookup", "agent_reputation", "vault_put"):
+    for name in (
+        "site_report",
+        "screenshot_pdf",
+        "pdf_to_markdown",
+        "webhook_box",
+        "fix_lookup",
+        "agent_reputation",
+        "vault_put",
+        "structured_extract",
+        "semantic_diff",
+        "diff_monitor",
+        "llms_audit",
+    ):
         if name not in tool_names:
             raise CheckFailure(f"MCP manifest is missing tool {name}")
+    free_tool_names = {tool.get("name") for tool in mcp.get("free_tools", [])}
+    if "verify_receipt" not in free_tool_names:
+        raise CheckFailure("MCP manifest is missing free tool verify_receipt")
 
     about = client.json("/about")
     for key in ("zero_payload_logging", "public_web_only", "post_quantum_security_posture", "manifest_sha256", "components"):
@@ -321,7 +351,7 @@ def check_pages(client: Client) -> None:
         if needle not in topup:
             raise CheckFailure(f"/topup is missing {needle}")
 
-    for path in ("/", "/playground"):
+    for path in ("/", "/playground", "/tools/diff"):
         status, headers, body = client.request(path, accept="text/html")
         if status != 200:
             raise CheckFailure(f"GET {path} returned HTTP {status}")

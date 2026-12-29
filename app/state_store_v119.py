@@ -1115,7 +1115,7 @@ class V119Mixin:
             ).fetchone()
             if row is None:
                 expired = conn.execute(
-                    "SELECT status FROM escrows WHERE escrow_id = ? AND expires_at <= ?", (escrow_id, now)
+                    "SELECT status, created_at FROM escrows WHERE escrow_id = ? AND expires_at <= ?", (escrow_id, now)
                 ).fetchone()
                 if expired is not None:
                     return {
@@ -1127,6 +1127,7 @@ class V119Mixin:
                         "result_sha256": None,
                         "client_payment_id": "",
                         "executor_payment_id": None,
+                        "created_at": float(expired["created_at"]),
                     }
                 return None
             return {
@@ -1138,9 +1139,63 @@ class V119Mixin:
                 "result_sha256": row["result_sha256"],
                 "client_payment_id": str(row["client_payment_id"]),
                 "executor_payment_id": row["executor_payment_id"],
+                "created_at": float(row["created_at"]),
             }
 
         return self._run("read escrow verification info", op)
+
+    def escrow_bind_attestation(self, *, escrow_id: str, attestation_id: str) -> dict[str, Any]:
+        """Atomically bind one observation attestation id to one escrow inside BEGIN IMMEDIATE."""
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT status, expires_at FROM escrows WHERE escrow_id = ?", (escrow_id,)
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "error": "escrow_not_found"}
+                if float(row["expires_at"]) <= now:
+                    return {"ok": False, "error": "escrow_expired"}
+                if str(row["status"]) != "submitted":
+                    return {"ok": False, "error": "escrow_not_submitted", "status": str(row["status"])}
+                existing = conn.execute(
+                    "SELECT escrow_id FROM escrow_attestations WHERE attestation_id = ?",
+                    (attestation_id,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["escrow_id"]) == str(escrow_id):
+                        return {"ok": True, "already_bound": True, "escrow_id": str(escrow_id)}
+                    return {"ok": False, "error": "attestation_already_bound"}
+                try:
+                    conn.execute(
+                        "INSERT INTO escrow_attestations(attestation_id, escrow_id, bound_at) VALUES (?, ?, ?)",
+                        (attestation_id, escrow_id, now),
+                    )
+                except sqlite3.IntegrityError:
+                    return {"ok": False, "error": "attestation_already_bound"}
+                return {"ok": True, "already_bound": False, "escrow_id": str(escrow_id)}
+
+        result = self._run("bind observation attestation to escrow", op)
+        if result.get("ok") and not result.get("already_bound"):
+            self._bump_mutation()
+        return result
+
+    def escrow_unbind_attestation(self, *, escrow_id: str, attestation_id: str) -> dict[str, Any]:
+        """Remove a just-created binding when the escrow resolution itself fails."""
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                cursor = conn.execute(
+                    "DELETE FROM escrow_attestations WHERE attestation_id = ? AND escrow_id = ?",
+                    (attestation_id, escrow_id),
+                )
+                return {"ok": True, "removed": int(cursor.rowcount or 0)}
+
+        result = self._run("unbind observation attestation from escrow", op)
+        if result.get("ok") and int(result.get("removed") or 0) > 0:
+            self._bump_mutation()
+        return result
 
     # ------------------------------------------------------------------
     # Zero-knowledge vault

@@ -18,8 +18,14 @@ from .bounded_json import MAX_JSON_BYTES, MAX_JSON_DEPTH, BoundedJSONError, load
 from dataclasses import replace
 
 from .catalog import (
+    CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
+    DIFF_MONITOR_PATH,
+    DIFF_PATH,
+    PDF_TO_MARKDOWN_PATH,
     PIPELINE_PATH,
     PIPELINE_PRICES,
+    SEMANTIC_DIFF_PRICE_SATS,
+    SEMANTIC_DIFF_RENDER_JS_PRICE_SATS,
     WATCH_PATH,
     WATCH_PRICES,
     EndpointSpec,
@@ -31,7 +37,10 @@ from .security import ensure_not_self_host, parse_and_validate_url, validate_tar
 from .models import (
     AgentReputationRequest,
     BatchMarkdownRequest,
+    CleanMarkdownRequest,
+    DiffRequest,
     DomainRequest,
+    PdfToMarkdownRequest,
     PipelineRequest,
     WatchRequest,
     FixLookupRequest,
@@ -157,6 +166,18 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         # Malformed syntax and invalid constants keep the existing 422 validation path.
         if exc.reason not in ("invalid_json", "invalid_constant"):
             raise
+    if spec.path == "/v1/clean-markdown":
+        parsed_clean = CleanMarkdownRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_clean.url)
+        return
+    if spec.path == PDF_TO_MARKDOWN_PATH:
+        parsed_pdf = PdfToMarkdownRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_pdf.url)
+        return
+    if spec.path == DIFF_PATH:
+        parsed_diff_new = DiffRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_diff_new.url)
+        return
     if spec.input_field == "url":
         _check_semantics(spec, UrlRequest.model_validate_json(body))
         return
@@ -258,4 +279,23 @@ def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
         parsed_watch = WatchRequest.model_validate_json(body)
         price = WATCH_PRICES[parsed_watch.duration]
         return replace(spec, price_sats=price, name=f"{spec.name} ({parsed_watch.duration})")
+    if spec.path == "/v1/clean-markdown":
+        parsed_clean = CleanMarkdownRequest.model_validate_json(body)
+        if parsed_clean.schema_ is not None:
+            return replace(
+                spec,
+                price_sats=CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
+                name=f"{spec.name} (schema)",
+                paid_only=True,
+            )
+        return spec
+    if spec.path == DIFF_PATH:
+        parsed_diff = DiffRequest.model_validate_json(body)
+        price = SEMANTIC_DIFF_RENDER_JS_PRICE_SATS if parsed_diff.render_js else SEMANTIC_DIFF_PRICE_SATS
+        return replace(spec, price_sats=price, name=f"{spec.name} ({'render_js' if parsed_diff.render_js else 'static'})")
+    if spec.path == DIFF_MONITOR_PATH:
+        parsed_monitor = DiffMonitorRequest.model_validate_json(body)
+        if parsed_monitor.render_js:
+            return replace(spec, price_sats=SEMANTIC_DIFF_RENDER_JS_PRICE_SATS, name=f"{spec.name} (render_js)")
+        return spec
     return spec

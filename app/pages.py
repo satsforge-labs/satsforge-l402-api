@@ -146,7 +146,7 @@ def _page_shell(
 _DOC_PAGE_META = {
     "/about": (
         "About SatFetch",
-        "Pay-per-call web tools for AI agents with zero accounts, zero API keys, zero credit cards and zero monthly subscriptions.",
+        "Pay-per-call web tools for AI agents with zero accounts, zero API keys, zero credit cards and zero monthly subscriptions. Includes deterministic token-budget compaction, zero-hallucination schema extraction, semantic diff and signed Web Proof Oracle observation attestations.",
     ),
 "/economics": (
         "Economics & transparency",

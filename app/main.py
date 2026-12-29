@@ -90,6 +90,7 @@ from .catalog import (
     VAULT_PUT_PATH,
     WEBHOOK_BOX_PATH,
     STRUCTURED_EXTRACT_PATH,
+    DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
     format_topup_amounts,
@@ -187,6 +188,9 @@ from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
 from .prompt_guard import injection_summary
 from .new_weapons import audit_findings
+from .compaction import compact_markdown
+from .markdown_service import count_words
+from .escrow import bind_observation_attestation, verify_escrow_observation_attestation
 from .provenance import sha256_bytes, sha256_text, utc_now_iso
 from .reputation import (
     build_attestation,
@@ -205,6 +209,7 @@ from .extraction import (
     run_extract_metadata,
     run_schema_extract,
     run_markdown_diff,
+    run_semantic_diff,
     run_llms_audit,
 )
 from .l402 import L402Service
@@ -303,6 +308,7 @@ from .models import (
     AgentReputationRequest,
     BatchMarkdownRequest,
     BountyClaimRequest,
+    CleanMarkdownRequest,
     CleanMarkdownResponse,
     DnsSslReport,
     DomainRequest,
@@ -316,6 +322,7 @@ from .models import (
     MarketplaceRegisterRequest,
     EmptyRequest,
     PageMetadata,
+    PdfToMarkdownRequest,
     PipelineRequest,
     RenderExtractRequest,
     RenderExtractResponse,
@@ -332,6 +339,7 @@ from .models import (
     WebSearchResponse,
     StructuredExtractRequest,
     StructuredExtractResponse,
+    DiffRequest,
     DiffMonitorRequest,
     DiffMonitorResponse,
     LlmsAuditRequest,
@@ -2125,6 +2133,31 @@ def create_app(
             )
         if not receipt_matches_record(verified, record):
             return invalid
+        attestation = verified.get("observation_attestation")
+        attestation_verified = False
+        if isinstance(attestation, dict):
+            if not receipts.verify_observation_attestation(
+                attestation,
+                expected_endpoint=str(verified["endpoint"]),
+                expected_content_sha256=str(verified["response_sha256"]),
+                expected_url=payload.expected_url,
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_observation_attestation",
+                        "message": "The observation attestation signature, content hash or expected_url is invalid.",
+                    },
+                )
+            attestation_verified = True
+        elif payload.expected_url is not None:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_observation_attestation",
+                    "message": "This receipt has no observation attestation to verify expected_url against.",
+                },
+            )
         return {
             "valid": True,
             "receipt_id": str(verified["receipt_id"]),
@@ -2132,6 +2165,8 @@ def create_app(
             "sats_charged": int(verified["sats_charged"]),
             "ts": int(verified["ts"]),
             "ledger_anchored": True,
+            "observation_attestation": attestation if isinstance(attestation, dict) else None,
+            "attestation_verified": attestation_verified,
         }
 
     @app.post(
@@ -2163,6 +2198,32 @@ def create_app(
 
     clean_spec = ENDPOINTS_BY_PATH["/v1/clean-markdown"]
 
+    async def _schema_field_wrappers(
+        html: str,
+        final_url: str,
+        schema: dict[str, str] | None,
+        selectors: dict[str, str] | None,
+        markdown: str,
+    ) -> tuple[dict[str, dict[str, Any]] | None, list[str] | None, dict[str, str] | None, str | None]:
+        if schema is None:
+            return None, None, None, None
+        result = await run_schema_extract(html, final_url, dict(schema), dict(selectors or {}), markdown)
+        raw_fields = result.get("fields") if isinstance(result.get("fields"), dict) else {}
+        raw_sources = result.get("sources") if isinstance(result.get("sources"), dict) else {}
+        fields: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        sources: dict[str, str] = {}
+        for field_name in schema:
+            if field_name in raw_fields and raw_fields.get(field_name) is not None:
+                fields[field_name] = {"value": raw_fields[field_name], "found": True}
+                if field_name in raw_sources:
+                    sources[field_name] = str(raw_sources[field_name])
+            else:
+                fields[field_name] = {"value": None, "found": False}
+                missing.append(field_name)
+        title_value = result.get("title")
+        return fields, missing, sources, title_value if isinstance(title_value, str) else None
+
     @app.post(
         clean_spec.path,
         tags=["paid"],
@@ -2177,20 +2238,37 @@ def create_app(
         response_model=CleanMarkdownResponse,
     )
     async def clean_markdown_endpoint(
-        payload: UrlRequest, request: Request, response: Response
+        payload: CleanMarkdownRequest, request: Request, response: Response
     ) -> CleanMarkdownResponse:
         response.headers["X-Content-Trust"] = "untrusted"
         page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
         extracted = await run_clean_markdown(page.text, page.url)
         response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
-        markdown = str(extracted["markdown"])
+        full_markdown = str(extracted["markdown"])
+        compacted = compact_markdown(
+            full_markdown, max_tokens=payload.max_tokens, focus_query=payload.focus_query
+        )
+        markdown = str(compacted["markdown"])
+        fields, missing_fields, sources, _schema_title = await _schema_field_wrappers(
+            page.text,
+            page.url,
+            payload.schema_,
+            payload.selectors if payload.schema_ is not None else None,
+            full_markdown,
+        )
         return CleanMarkdownResponse(
             requested_url=page.requested_url,
             url=page.url,
             title=extracted["title"] if isinstance(extracted["title"], str) else None,
             markdown=markdown,
-            word_count=int(extracted["word_count"]),
+            word_count=count_words(markdown),
             markdown_characters=len(markdown),
+            full_content_sha256=str(compacted["full_content_sha256"]),
+            returned_tokens=int(compacted["returned_tokens"]),
+            truncated=bool(compacted["truncated"]),
+            fields=fields,
+            missing_fields=missing_fields,
+            sources=sources,
         )
 
     metadata_spec = ENDPOINTS_BY_PATH["/v1/extract-metadata"]
@@ -2244,17 +2322,29 @@ def create_app(
         payload: RenderExtractRequest, request: Request, response: Response
     ) -> RenderExtractResponse:
         response.headers["X-Content-Trust"] = "untrusted"
-        rendered = await request.app.state.renderer.render(payload.url, payload.selectors)
+        legacy_selectors = None if payload.schema_ is not None else payload.selectors
+        rendered = await request.app.state.renderer.render(payload.url, legacy_selectors)
         extracted = await run_clean_markdown(rendered.html, rendered.url)
         response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
         metadata = await run_extract_metadata(rendered.html, rendered.url)
-        markdown = str(extracted["markdown"])
+        full_markdown = str(extracted["markdown"])
+        compacted = compact_markdown(
+            full_markdown, max_tokens=payload.max_tokens, focus_query=payload.focus_query
+        )
+        markdown = str(compacted["markdown"])
+        fields, missing_fields, sources, _schema_title = await _schema_field_wrappers(
+            rendered.html,
+            rendered.url,
+            payload.schema_,
+            payload.selectors if payload.schema_ is not None else None,
+            full_markdown,
+        )
         return RenderExtractResponse(
             requested_url=rendered.requested_url,
             url=rendered.url,
             title=extracted["title"] if isinstance(extracted["title"], str) else None,
             markdown=markdown,
-            word_count=int(extracted["word_count"]),
+            word_count=count_words(markdown),
             markdown_characters=len(markdown),
             metadata=PageMetadata(
                 title=metadata["title"],
@@ -2264,7 +2354,13 @@ def create_app(
                 json_ld=metadata["json_ld"],
                 external_links=metadata["external_links"],
             ),
-            structured=rendered.structured,
+            structured=rendered.structured if payload.schema_ is None else None,
+            full_content_sha256=str(compacted["full_content_sha256"]),
+            returned_tokens=int(compacted["returned_tokens"]),
+            truncated=bool(compacted["truncated"]),
+            fields=fields,
+            missing_fields=missing_fields,
+            sources=sources,
             wait_until=settings.render_wait_until,
             render_time_ms=int(rendered.render_time_ms),
         )
@@ -2400,13 +2496,85 @@ def create_app(
             word_count=word_count,
         )
 
+    async def _execute_diff(
+        payload: DiffRequest | DiffMonitorRequest, request: Request, response: Response
+    ) -> DiffMonitorResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_clean_markdown(html, final_url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        current_sha256 = sha256_text(markdown)
+        baseline_markdown = payload.baseline_markdown
+        baseline_sha256 = payload.baseline_sha256
+        if baseline_sha256 is None and baseline_markdown is not None:
+            baseline_sha256 = sha256_text(baseline_markdown)
+        semantic = await run_semantic_diff(
+            markdown,
+            baseline_markdown,
+            ignore_noise=bool(payload.ignore_noise),
+            baseline_sha256=baseline_sha256 if baseline_markdown is None else None,
+        )
+        diff = semantic.get("line_diff") if isinstance(semantic.get("line_diff"), dict) else {}
+        hash_matched = bool(
+            baseline_sha256 is not None and hmac.compare_digest(baseline_sha256, current_sha256)
+        )
+        title_value = extracted.get("title")
+        title = title_value if isinstance(title_value, str) else None
+        return DiffMonitorResponse(
+            requested_url=requested_url,
+            url=final_url,
+            title=title,
+            changed=bool(semantic.get("changed")),
+            hash_matched=hash_matched,
+            previous_sha256=baseline_sha256,
+            baseline_sha256=baseline_sha256,
+            current_sha256=current_sha256,
+            content_sha256=sha256_text(html),
+            fetched_at_utc=utc_now_iso(),
+            added_lines=[str(line) for line in (diff.get("added_lines") or [])][:200],
+            removed_lines=[str(line) for line in (diff.get("removed_lines") or [])][:200],
+            added_count=int(diff.get("added_count") or 0),
+            removed_count=int(diff.get("removed_count") or 0),
+            change_ratio=max(0.0, min(1.0, float(diff.get("change_ratio") or 0.0))),
+            diff_truncated=bool(diff.get("diff_truncated")),
+            word_count=word_count,
+            cache_hint=(
+                "Stateless: store current_sha256 and/or the clean markdown on your side and send it as "
+                "baseline_sha256 or baseline_markdown (previous_sha256 and previous_markdown are accepted "
+                "legacy aliases) on your next diff call; SatFetch stores no snapshots for this endpoint."
+            ),
+            baseline_state=str(semantic.get("baseline_state") or "missing"),
+            baseline_sha256_matched=(
+                semantic.get("hash_matched") if isinstance(semantic.get("hash_matched"), bool) else None
+            ),
+            ignore_noise=bool(payload.ignore_noise),
+            render_js=bool(payload.render_js),
+            added_sections=[str(item) for item in (semantic.get("added_sections") or [])],
+            removed_sections=[str(item) for item in (semantic.get("removed_sections") or [])],
+            changed_sections=[str(item) for item in (semantic.get("changed_sections") or [])],
+            numeric_changes=[item for item in (semantic.get("numeric_changes") or []) if isinstance(item, dict)],
+        )
+
     diff_spec = ENDPOINTS_BY_PATH[DIFF_MONITOR_PATH]
 
     @app.post(
         DIFF_MONITOR_PATH,
         tags=["paid"],
         summary=(
-            f"{diff_spec.name} ({diff_spec.price_sats} sats): stateless page diff monitoring "
+            f"{diff_spec.name} ({diff_spec.price_sats} sats): stateless semantic page diff monitoring "
             "for AI agents"
         ),
         description=(
@@ -2418,65 +2586,27 @@ def create_app(
     async def diff_monitor_endpoint(
         payload: DiffMonitorRequest, request: Request, response: Response
     ) -> DiffMonitorResponse:
-        response.headers["X-Content-Trust"] = "untrusted"
-        response.headers["Cache-Control"] = "no-store"
-        parse_and_validate_url(payload.url)
-        page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
-        extracted = await run_clean_markdown(page.text, page.url)
-        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
-        markdown = str(extracted.get("markdown") or "")
-        word_count = int(extracted.get("word_count") or 0)
-        current_sha256 = sha256_text(markdown)
-        previous_markdown = payload.previous_markdown
-        previous_sha256 = payload.previous_sha256
-        if previous_sha256 is None and previous_markdown is not None:
-            previous_sha256 = sha256_text(previous_markdown)
-        hash_matched = previous_sha256 is not None and previous_sha256 == current_sha256
-        if previous_markdown is not None:
-            diff = await run_markdown_diff(markdown, previous_markdown)
-            lines_differ = markdown.splitlines() != previous_markdown.splitlines()
-        elif previous_sha256 is not None:
-            diff = {
-                "added_lines": [],
-                "removed_lines": [],
-                "added_count": 0,
-                "removed_count": 0,
-                "change_ratio": 1.0 if hash_matched else 0.0,
-                "diff_truncated": False,
-            }
-            lines_differ = False
-        else:
-            diff = await run_markdown_diff(markdown, None)
-            lines_differ = bool(diff.get("added_count") or diff.get("removed_count"))
-        if previous_sha256 is not None:
-            changed = (not hash_matched) or lines_differ
-        else:
-            changed = lines_differ
-        title_value = extracted.get("title")
-        title = title_value if isinstance(title_value, str) else None
-        return DiffMonitorResponse(
-            requested_url=page.requested_url,
-            url=page.url,
-            title=title,
-            changed=bool(changed),
-            hash_matched=bool(hash_matched),
-            previous_sha256=previous_sha256,
-            current_sha256=current_sha256,
-            content_sha256=sha256_text(page.text),
-            fetched_at_utc=utc_now_iso(),
-            added_lines=[str(line) for line in (diff.get("added_lines") or [])][:200],
-            removed_lines=[str(line) for line in (diff.get("removed_lines") or [])][:200],
-            added_count=int(diff.get("added_count") or 0),
-            removed_count=int(diff.get("removed_count") or 0),
-            change_ratio=max(0.0, min(1.0, float(diff.get("change_ratio") or 0.0))),
-            diff_truncated=bool(diff.get("diff_truncated")),
-            word_count=word_count,
-            cache_hint=(
-                "Stateless: store current_sha256 and/or the clean markdown on your side and send it as "
-                "previous_sha256 or previous_markdown on your next diff_monitor call; SatFetch stores "
-                "no snapshots for this endpoint."
-            ),
-        )
+        return await _execute_diff(payload, request, response)
+
+    diff_endpoint_spec = ENDPOINTS_BY_PATH[DIFF_PATH]
+
+    @app.post(
+        DIFF_PATH,
+        tags=["paid"],
+        summary=(
+            f"{diff_endpoint_spec.name} ({diff_endpoint_spec.price_sats} sats static / 45 sats render_js): "
+            "noise-aware deterministic semantic diff for AI agents"
+        ),
+        description=(
+            f"{diff_endpoint_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+        response_model=DiffMonitorResponse,
+    )
+    async def diff_endpoint(
+        payload: DiffRequest, request: Request, response: Response
+    ) -> DiffMonitorResponse:
+        return await _execute_diff(payload, request, response)
 
     llms_spec = ENDPOINTS_BY_PATH[LLMS_AUDIT_PATH]
 
@@ -2663,11 +2793,24 @@ def create_app(
             "returns cryptographic source verification for autonomous agent tools."
         ),
     )
-    async def pdf_to_markdown_endpoint(payload: UrlRequest, request: Request, response: Response) -> dict[str, Any]:
+    async def pdf_to_markdown_endpoint(payload: PdfToMarkdownRequest, request: Request, response: Response) -> dict[str, Any]:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
         result = await convert_pdf_to_markdown(request.app.state.fetcher, payload.url)
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        full_markdown = str(result.get("markdown") or "")
+        compacted = compact_markdown(
+            full_markdown, max_tokens=payload.max_tokens, focus_query=payload.focus_query
+        )
+        compacted_markdown = str(compacted["markdown"])
+        result["markdown"] = compacted_markdown
+        result["full_content_sha256"] = str(compacted["full_content_sha256"])
+        result["returned_tokens"] = int(compacted["returned_tokens"])
+        result["truncated"] = bool(compacted["truncated"])
+        if "word_count" in result:
+            result["word_count"] = len(compacted_markdown.split())
+        if "markdown_characters" in result:
+            result["markdown_characters"] = len(compacted_markdown)
         return result
 
     site_report_spec = ENDPOINTS_BY_PATH[SITE_REPORT_PATH]
@@ -3226,15 +3369,67 @@ def create_app(
                 return JSONResponse(status_code=403, content={"error": "verifier_required", "message": "This escrow has no verifier; it resolves on hash match or expiry."}, headers={"Cache-Control": "no-store"})
         if not verified:
             return JSONResponse(status_code=401, content={"error": "invalid_verifier", "message": "The verifier approval proof is missing or invalid."}, headers={"Cache-Control": "no-store"})
+        bound_attestation_id: str | None = None
+        binding_created = False
+        if payload.observation_attestation is not None or payload.expected_url is not None or payload.expected_content_sha256 is not None:
+            if payload.observation_attestation is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "invalid_observation_attestation", "message": "observation_attestation is required when expected_url or expected_content_sha256 is supplied."},
+                    headers={"Cache-Control": "no-store"},
+                )
+            receipts_service = request.app.state.receipts
+            attestation_ok, attestation_error, attestation_message = await asyncio.to_thread(
+                verify_escrow_observation_attestation,
+                receipts_service,
+                payload.observation_attestation,
+                escrow_info=info,
+                expected_url=payload.expected_url,
+                expected_content_sha256=payload.expected_content_sha256,
+            )
+            if not attestation_ok:
+                status_code = 400
+                return JSONResponse(
+                    status_code=status_code,
+                    content={"error": attestation_error or "invalid_observation_attestation", "message": attestation_message or "The observation attestation is invalid."},
+                    headers={"Cache-Control": "no-store"},
+                )
+            bound_attestation_id = str(payload.observation_attestation.get("attestation_id") or "")
+            binding = await asyncio.to_thread(
+                bind_observation_attestation, store, payload.escrow_id, bound_attestation_id
+            )
+            if not binding.get("ok"):
+                bind_error = str(binding.get("error") or "attestation_bind_failed")
+                status_code = 409 if bind_error in ("attestation_already_bound", "escrow_not_submitted") else 404 if bind_error == "escrow_not_found" else 410 if bind_error == "escrow_expired" else 400
+                return JSONResponse(
+                    status_code=status_code,
+                    content={"error": bind_error, "message": "This observation attestation cannot be bound to this escrow."},
+                    headers={"Cache-Control": "no-store"},
+                )
+            binding_created = not bool(binding.get("already_bound"))
         result = await asyncio.to_thread(store.escrow_resolve, escrow_id=payload.escrow_id, approve=payload.approve)
         if not result.get("ok"):
+            if binding_created and bound_attestation_id is not None:
+                await asyncio.to_thread(
+                    store.escrow_unbind_attestation,
+                    escrow_id=payload.escrow_id,
+                    attestation_id=bound_attestation_id,
+                )
             error = str(result.get("error"))
             status_code = 404 if error == "escrow_not_found" else 410 if error == "escrow_expired" else 409
             return JSONResponse(status_code=status_code, content={"error": error, "status": result.get("status")}, headers={"Cache-Control": "no-store"})
         escrow_data = result["escrow"]
+        response_content: dict[str, Any] = {
+            **escrow_data,
+            "released": escrow_data["status"] == "released",
+            "refunded": escrow_data["status"] == "refunded",
+        }
+        if bound_attestation_id is not None:
+            response_content["attestation_id"] = bound_attestation_id
+            response_content["attestation_bound"] = True
         return JSONResponse(
             status_code=200,
-            content={**escrow_data, "released": escrow_data["status"] == "released", "refunded": escrow_data["status"] == "refunded"},
+            content=response_content,
             headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
         )
 
@@ -3609,6 +3804,8 @@ def create_app(
             urls=list(payload.urls),
             max_concurrency=settings.fetch_max_concurrency,
             max_urls=BATCH_MARKDOWN_MAX_URLS,
+            max_tokens=payload.max_tokens,
+            focus_query=payload.focus_query,
         )
         if int(result.get("succeeded") or 0) == 0:
             return JSONResponse(

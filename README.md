@@ -3,7 +3,6 @@ mcp-name: io.github.satsforge-labs/satsforge-l402-api
 **Public Beta (`v1.2.2`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
 
 ![SatFetch 15-second L402 terminal demo](https://satsforge.tail55ceab.ts.net/demo-terminal.svg)
-
 Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402.
 
 [![SatFetch v1.2.2](https://img.shields.io/badge/version-1.2.2-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
@@ -13,9 +12,10 @@ endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it a
 `Authorization: L402 <macaroon>:<preimage>`. Failed paid calls cost 0 sats (Fair Billing).
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
-v1.2.2 adds three always-paid AI-agent endpoints (`structured-extract`, `diff-monitor`,
-`llms-audit`), EVM wallet ownership proofs for x402, atomic signature replay protection,
-stricter TTLs/SSRF checks, CGNAT/XFF hardening, MCP schema upgrades and an automated release workflow.
+v1.2.2 adds four AI-native capabilities: token-budget compaction (`max_tokens` + `focus_query`),
+noise-aware semantic diff (`/v1/diff`, 20 sats static / 45 sats `render_js`), signed Web Proof Oracle
+attestations with escrow binding, and zero-hallucination `schema` extraction (25 sats on clean-markdown);
+plus `structured-extract`, `diff-monitor`, `llms-audit`, EVM ownership proofs, replay guards and SSRF hardening.
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
 Streamable HTTP endpoint at `POST <PUBLIC_BASE_URL>/mcp` (L402 via `Authorization: L402 ...`).
@@ -55,13 +55,14 @@ Copy-paste starters live in [`examples/quickstart/`](examples/quickstart):
 | `POST /v1/screenshot-pdf` | 50 | Full-page PNG or PDF from isolated Chromium with SHA-256 proof |
 | `POST /v1/llms-audit` | 30 sats | AI-Readiness & GEO audit 0-100; optional public share report (always paid) |
 | `POST /v1/structured-extract` | 25 sats | Typed JSON from a 1-25 field schema + optional selectors (always paid) |
+| `POST /v1/diff` | 20/45 sats | Noise-aware semantic diff: sections, numeric changes, `ignore_noise`, `render_js` 45 sats (always paid) |
 | `POST /v1/diff-monitor` | 20 sats | Stateless Markdown hash/line diff, 100,000-char snapshot, max 200 lines (always paid) |
 | `POST /v1/render-extract` | 35 sats | Rendered Markdown, metadata and optional `selectors` JSON (always paid) |
 | `POST /v1/webhook-box` | 20 sats | Disposable webhook inbox: 25 requests, 64 KB, 1 hour, `read_token` |
 | `POST /v1/web-search` | 20 sats | Ranked live results with title, URL, snippet and rank |
 | `POST /v1/dns-ssl-audit` | 15 | DNS records, SPF, DMARC, TLS certificate, findings and score |
 | `POST /v1/pdf-to-markdown` | 10 | Clean Markdown from a public PDF (5 MB, 30 pages) with SHA-256 proof |
-| `POST /v1/clean-markdown` | 10 | Clean LLM-ready Markdown, title and word count |
+| `POST /v1/clean-markdown` | 10 / 25 | Clean LLM-ready Markdown with optional compaction; `schema` mode 25 sats, always paid |
 | `POST /v1/fix-lookup` | 10 | Verified developer fixes tiered standard/deep; deep vouchers open both, standard only standard; 0 sats when nothing matches; paid calls open all |
 | `POST /v1/agent-reputation` | 10 | Signed 0-100 trust attestation; free for proven Nostr self-queries |
 | `POST /v1/extract-metadata` | 5 | Title, OpenGraph, JSON-LD, canonical URL, language and links |
@@ -155,7 +156,7 @@ invalid ownership returns `403 receipt_not_owned`, reuse `409 receipt_already_us
   public http/https on ports 80 and 443 only, DNS pinning per hop, redirect checks, NAT64 and
   private/loopback/link-local blocking, bounded JSON depth, decompression and PDF limits.
 - The ledger is an HMAC-SHA256 hash chain written under `BEGIN IMMEDIATE`; every paid 2xx returns
-  a signed `X-L402-Receipt`, verifiable free at `POST /v1/verify-receipt`.
+  a signed `X-L402-Receipt` with an `observation_attestation` (HMAC + BIP-340 Schnorr, URL commitment), verifiable free at `POST /v1/verify-receipt`.
 - `integrity.manifest.json` signs every `app/**/*.py` file and `mcp_server.py`. Run
   `python -m app.integrity --sign` after source edits; live startup fails closed on mismatch.
 - API-only CORS (`Access-Control-Allow-Origin: *`, no credentials) applies to `/v1/*`,

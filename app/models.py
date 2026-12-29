@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from bs4 import BeautifulSoup
-from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationInfo, field_validator, model_validator
 
 from .catalog import (
     FIX_SOLUTION_MAX_CHARS,
@@ -31,6 +31,177 @@ def _validate_css_selector(selector: str, key: str, *, max_length: int = 200) ->
     except Exception as exc:
         raise ValueError(f"Selector for '{key}' is not a valid CSS selector.") from exc
     return cleaned
+
+
+def _valid_schema_field_name(key: Any) -> bool:
+    return (
+        isinstance(key, str)
+        and 1 <= len(key) <= 64
+        and key == key.strip()
+        and all(ord(ch) >= 32 and ord(ch) != 127 for ch in key)
+    )
+
+
+def _validate_schema_map(value: dict[str, str] | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not 1 <= len(value) <= 25:
+        raise ValueError("schema must contain 1 to 25 fields.")
+    for key, field_type in value.items():
+        if not _valid_schema_field_name(key):
+            raise ValueError(
+                "schema field names must be 1-64 printable characters without leading or trailing whitespace."
+            )
+        if field_type not in ("string", "number", "boolean", "array", "url"):
+            raise ValueError("schema field types must be string, number, boolean, array or url.")
+    return value
+
+
+def _validate_structured_selectors(value: dict[str, Any] | None) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if len(value) > 25:
+        raise ValueError("selectors may contain at most 25 entries.")
+    cleaned: dict[str, str] = {}
+    for key, selector in value.items():
+        if not _valid_schema_field_name(key):
+            raise ValueError(
+                "Selector keys must be 1-64 printable characters without leading or trailing whitespace."
+            )
+        if not isinstance(selector, str):
+            raise ValueError("Structured schema selectors must be single CSS selector strings.")
+        cleaned[key] = _validate_css_selector(selector, key, max_length=256)
+    return cleaned
+
+
+def _check_selectors_subset(schema: dict[str, str] | None, selectors: dict[str, Any] | None) -> None:
+    if schema is not None and selectors:
+        unknown = sorted(set(selectors) - set(schema))
+        if unknown:
+            raise ValueError(
+                "selectors keys must also be present in schema: " + ", ".join(unknown[:5])
+            )
+    if schema is None and selectors:
+        raise ValueError("selectors requires schema.")
+
+
+class _CompactionFieldsMixin(BaseModel):
+    """Optional deterministic context-compaction controls shared by four endpoints."""
+
+    max_tokens: int | None = Field(
+        default=None,
+        strict=True,
+        ge=250,
+        le=16_000,
+        description=(
+            "Optional token budget for deterministic Markdown compaction (250-16000 tokens, "
+            "estimated as len(text) // 4). Omit to return the full Markdown."
+        ),
+    )
+    focus_query: str | None = Field(
+        default=None,
+        max_length=256,
+        description=(
+            "Optional relevance hint (maximum 256 characters, no control characters) used by "
+            "deterministic BM25 section selection when max_tokens is set."
+        ),
+    )
+
+    @field_validator("focus_query", mode="before")
+    @classmethod
+    def _strip_focus_query(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, "The focus_query")
+            return value.strip()
+        return value
+
+
+class CleanMarkdownRequest(_CompactionFieldsMixin):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/article",
+                    "max_tokens": 1000,
+                    "focus_query": "pricing API",
+                    "schema": {"title": "string", "price": "number"},
+                }
+            ]
+        },
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    share: bool = Field(default=False, description="Reserved compatibility flag; clean-markdown does not store share reports.")
+    schema_: dict[str, Literal["string", "number", "boolean", "array", "url"]] | None = Field(
+        default=None,
+        alias="schema",
+        min_length=1,
+        max_length=25,
+        description=(
+            "Optional typed field schema (1-25 fields: string, number, boolean, array or url). "
+            "When supplied, clean-markdown costs 25 sats, is always paid (no free tier), and returns "
+            "each field as {'value': ..., 'found': true|false} without guessing."
+        ),
+    )
+    selectors: dict[str, str] | None = Field(
+        default=None,
+        description="Optional map of schema field names to safe CSS selectors (max 256 chars each).",
+        json_schema_extra={"maxProperties": 25, "additionalProperties": {"type": "string", "maxLength": 256}},
+    )
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("schema_", mode="after")
+    @classmethod
+    def _validate_schema(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_schema_map(value)
+
+    @field_validator("selectors", mode="after")
+    @classmethod
+    def _validate_selectors(cls, value: dict[str, Any] | None) -> dict[str, str] | None:
+        return _validate_structured_selectors(value)
+
+    @model_validator(mode="after")
+    def _selectors_match_schema(self) -> "CleanMarkdownRequest":
+        _check_selectors_subset(self.schema_, self.selectors)
+        return self
+
+
+class PdfToMarkdownRequest(_CompactionFieldsMixin):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"url": "https://example.com/document.pdf", "max_tokens": 1200}]},
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL of a PDF file on port 80 or 443.",
+    )
+    share: bool = Field(default=False, description="Reserved compatibility flag; PDF conversion does not store share reports.")
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
 
 
 class UrlRequest(BaseModel):
@@ -101,7 +272,7 @@ class TopupRequest(BaseModel):
     )
 
 
-class RenderExtractRequest(BaseModel):
+class RenderExtractRequest(_CompactionFieldsMixin):
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={
@@ -119,6 +290,16 @@ class RenderExtractRequest(BaseModel):
         min_length=8,
         max_length=2048,
         description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    schema_: dict[str, Literal["string", "number", "boolean", "array", "url"]] | None = Field(
+        default=None,
+        alias="schema",
+        min_length=1,
+        max_length=25,
+        description=(
+            "Optional typed field schema (1-25 fields: string, number, boolean, array or url) with the "
+            "same strict contract as /v1/structured-extract. Each field returns {'value': ..., 'found': bool}."
+        ),
     )
     selectors: dict[str, str | list[str]] | None = Field(
         default=None,
@@ -147,11 +328,20 @@ class RenderExtractRequest(BaseModel):
             return value.strip()
         return value
 
+    @field_validator("schema_", mode="after")
+    @classmethod
+    def _validate_schema(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_schema_map(value)
+
     @field_validator("selectors", mode="after")
     @classmethod
-    def _validate_selectors(cls, value: dict[str, str | list[str]] | None) -> dict[str, str | list[str]] | None:
+    def _validate_selectors(
+        cls, value: dict[str, str | list[str]] | None, info: ValidationInfo
+    ) -> dict[str, str | list[str]] | None:
         if value is None:
             return None
+        if info.data.get("schema_") is not None:
+            return _validate_structured_selectors(value)  # type: ignore[return-value]
         if len(value) > _MAX_SELECTORS:
             raise ValueError(f"At most {_MAX_SELECTORS} selectors are allowed.")
         cleaned: dict[str, str | list[str]] = {}
@@ -171,6 +361,18 @@ class RenderExtractRequest(BaseModel):
             else:
                 raise ValueError(f"Selector for '{key}' must be a string or a list of strings.")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_render_schema_selectors(self) -> "RenderExtractRequest":
+        if self.schema_ is not None:
+            # Re-validate selectors under the stricter schema contract when schema is present.
+            if self.selectors is not None:
+                for value in self.selectors.values():
+                    if isinstance(value, list):
+                        raise ValueError("When schema is supplied, selectors must map field names to single selector strings.")
+                _validate_structured_selectors(self.selectors)
+            _check_selectors_subset(self.schema_, self.selectors)
+        return self
 
 
 class WebSearchRequest(BaseModel):
@@ -208,6 +410,16 @@ class CleanMarkdownResponse(BaseModel):
     markdown: str = Field(description="Clean Markdown without navigation, ads, scripts or boilerplate.")
     word_count: int = Field(ge=0, description="Number of words in the returned Markdown.")
     markdown_characters: int = Field(ge=0)
+    full_content_sha256: str | None = Field(
+        default=None, description="SHA-256 of the full uncompacted Markdown before token-budget compaction."
+    )
+    returned_tokens: int = Field(default=0, ge=0, description="Estimated tokens in the returned Markdown (len // 4).")
+    truncated: bool = Field(default=False, description="True when token-budget compaction shortened the Markdown.")
+    fields: dict[str, dict[str, Any]] | None = Field(
+        default=None, description="Schema extraction wrappers {'value': ..., 'found': bool} when schema was requested."
+    )
+    missing_fields: list[str] | None = Field(default=None, description="Requested schema fields with no verified value.")
+    sources: dict[str, str] | None = Field(default=None, description="Evidence layer for each found schema field.")
 
 
 class ExternalLink(BaseModel):
@@ -262,8 +474,18 @@ class RenderExtractResponse(BaseModel):
     metadata: PageMetadata = Field(description="Metadata extracted from the rendered DOM.")
     structured: dict[str, str | list[str] | None] | None = Field(
         default=None,
-        description="Structured values for the requested 'selectors' map, or null when no selectors were sent.",
+        description="Structured values for the legacy 'selectors' map, or null when no selectors were sent.",
     )
+    full_content_sha256: str | None = Field(
+        default=None, description="SHA-256 of the full uncompacted Markdown before token-budget compaction."
+    )
+    returned_tokens: int = Field(default=0, ge=0, description="Estimated tokens in the returned Markdown (len // 4).")
+    truncated: bool = Field(default=False, description="True when token-budget compaction shortened the Markdown.")
+    fields: dict[str, dict[str, Any]] | None = Field(
+        default=None, description="Schema extraction wrappers {'value': ..., 'found': bool} when schema was requested."
+    )
+    missing_fields: list[str] | None = Field(default=None, description="Requested schema fields with no verified value.")
+    sources: dict[str, str] | None = Field(default=None, description="Evidence layer for each found schema field.")
     wait_until: str = Field(description="Page load condition used by the headless browser.")
     render_time_ms: int = Field(ge=0, description="Time spent rendering the page in milliseconds.")
 
@@ -378,20 +600,7 @@ class StructuredExtractRequest(BaseModel):
         return self
 
 
-class DiffMonitorRequest(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        json_schema_extra={
-            "examples": [
-                {
-                    "url": "https://example.com/pricing",
-                    "previous_sha256": "0" * 64,
-                    "previous_markdown": "# Old pricing\nStarter plan: $9/month",
-                }
-            ]
-        },
-    )
-
+class _DiffFieldsMixin(BaseModel):
     url: str = Field(
         ...,
         min_length=8,
@@ -409,6 +618,17 @@ class DiffMonitorRequest(BaseModel):
         max_length=100_000,
         description="Optional previous clean markdown snapshot (maximum 100,000 characters).",
     )
+    baseline_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        max_length=64,
+        description="Optional SHA-256 (64 lowercase hex chars) of the baseline clean markdown snapshot.",
+    )
+    baseline_markdown: str | None = Field(
+        default=None,
+        max_length=100_000,
+        description="Optional baseline clean markdown snapshot (maximum 100,000 characters).",
+    )
 
     @field_validator("url", mode="before")
     @classmethod
@@ -418,11 +638,76 @@ class DiffMonitorRequest(BaseModel):
             return value.strip()
         return value
 
-    @field_validator("previous_markdown", mode="after")
+    @field_validator("previous_markdown", "baseline_markdown", mode="after")
     @classmethod
-    def _validate_previous_markdown(cls, value: str | None) -> str | None:
+    def _validate_baseline_markdown(cls, value: str | None) -> str | None:
         if value is not None and "\x00" in value:
-            raise ValueError("previous_markdown must not contain NUL characters.")
+            raise ValueError("markdown snapshot must not contain NUL characters.")
+        return value
+
+    @model_validator(mode="after")
+    def _sync_diff_aliases(self) -> "_DiffFieldsMixin":
+        if self.previous_sha256 is None and self.baseline_sha256 is not None:
+            self.previous_sha256 = self.baseline_sha256
+        elif self.baseline_sha256 is None and self.previous_sha256 is not None:
+            self.baseline_sha256 = self.previous_sha256
+        if self.previous_markdown is None and self.baseline_markdown is not None:
+            self.previous_markdown = self.baseline_markdown
+        elif self.baseline_markdown is None and self.previous_markdown is not None:
+            self.baseline_markdown = self.previous_markdown
+        return self
+
+
+class DiffMonitorRequest(_DiffFieldsMixin):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "baseline_markdown": "# Old pricing\nStarter plan: $9/month",
+                    "ignore_noise": True,
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    ignore_noise: bool = Field(default=False, description="Filter dynamic noise before comparison when true.")
+    render_js: bool = Field(default=False, description="Render JavaScript in isolated Chromium before diffing (45 sats).")
+
+    @field_validator("ignore_noise", "render_js", mode="before")
+    @classmethod
+    def _strict_diff_bools(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("ignore_noise and render_js must be JSON booleans.")
+        return value
+
+
+class DiffRequest(_DiffFieldsMixin):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "baseline_sha256": "0" * 64,
+                    "baseline_markdown": "# Old pricing\nStarter plan: $9/month",
+                    "ignore_noise": True,
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    ignore_noise: bool = Field(default=True, description="Filter dynamic noise before comparison (default true for /v1/diff).")
+    render_js: bool = Field(default=False, description="Render JavaScript in isolated Chromium before diffing (45 sats).")
+
+    @field_validator("ignore_noise", "render_js", mode="before")
+    @classmethod
+    def _strict_diff_bools(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("ignore_noise and render_js must be JSON booleans.")
         return value
 
 
@@ -480,9 +765,10 @@ class DiffMonitorResponse(BaseModel):
     requested_url: str
     url: str = Field(description="Final URL after redirects.")
     title: str | None = Field(default=None)
-    changed: bool = Field(description="True when current markdown differs from the previous snapshot or hash.")
-    hash_matched: bool = Field(description="True when previous_sha256 equals current_sha256.")
+    changed: bool = Field(description="True when current markdown differs from the baseline snapshot or hash.")
+    hash_matched: bool = Field(description="True when the baseline hash equals current_sha256.")
     previous_sha256: str | None = Field(default=None)
+    baseline_sha256: str | None = Field(default=None)
     current_sha256: str = Field(description="SHA-256 of the current clean markdown.")
     content_sha256: str = Field(description="SHA-256 of the fetched source HTML.")
     fetched_at_utc: str
@@ -490,10 +776,20 @@ class DiffMonitorResponse(BaseModel):
     removed_lines: list[str] = Field(description="Removed lines from the unified diff, capped at 200 total diff lines.")
     added_count: int = Field(ge=0)
     removed_count: int = Field(ge=0)
-    change_ratio: float = Field(ge=0.0, le=1.0, description="SequenceMatcher similarity ratio between previous and current lines.")
+    change_ratio: float = Field(ge=0.0, le=1.0, description="SequenceMatcher similarity ratio between baseline and current lines.")
     diff_truncated: bool = Field(description="True when more than 200 diff lines were available.")
     word_count: int = Field(ge=0)
-    cache_hint: str = Field(description="Stateless recomputation hint for the next diff monitor call.")
+    cache_hint: str = Field(description="Stateless recomputation hint for the next diff call.")
+    baseline_state: str = Field(default="missing", description="missing, hash_only or provided.")
+    baseline_sha256_matched: bool | None = Field(default=None)
+    ignore_noise: bool = Field(default=False, description="True when deterministic dynamic-noise filtering was applied.")
+    render_js: bool = Field(default=False, description="True when isolated Chromium rendered the page.")
+    added_sections: list[str] = Field(default_factory=list, description="Section headings present only in the current page.")
+    removed_sections: list[str] = Field(default_factory=list, description="Section headings present only in the baseline.")
+    changed_sections: list[str] = Field(default_factory=list, description="Sections present on both sides with changed content.")
+    numeric_changes: list[dict[str, Any]] = Field(
+        default_factory=list, description="Structured numeric and price changes between baseline and current markdown."
+    )
 
 
 class LlmsAuditResponse(BaseModel):
@@ -705,6 +1001,25 @@ class EscrowVerifyRequest(BaseModel):
     approve: bool
     verifier_token: str | None = Field(default=None, max_length=200)
     signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{128}$")
+    observation_attestation: dict[str, Any] | None = Field(
+        default=None, description="Signed Web Proof Oracle observation attestation to verify and bind to this escrow."
+    )
+    expected_url: str | None = Field(
+        default=None, min_length=8, max_length=2048, description="Optional URL to verify against the attestation url_commitment."
+    )
+    expected_content_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", description="Optional expected SHA-256 of observed content."
+    )
+
+    @field_validator("expected_url", mode="before")
+    @classmethod
+    def _clean_escrow_expected_url(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, "The expected_url")
+            return value.strip()
+        return value
 
 
 class MarketplaceRegisterRequest(BaseModel):
@@ -895,7 +1210,7 @@ class WatchRequest(BaseModel):
         return self
 
 
-class BatchMarkdownRequest(BaseModel):
+class BatchMarkdownRequest(_CompactionFieldsMixin):
     """Extract clean Markdown for up to 5 public URLs."""
 
     model_config = ConfigDict(

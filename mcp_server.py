@@ -2,16 +2,19 @@
 """MCP stdio server and L402 client for the L402 Web Tools API.
 
 Tools exposed to MCP clients:
-- render_extract(url, selectors=None)
+- render_extract(url, selectors=None, schema=None, max_tokens=None, focus_query=None)
 - structured_extract(url, schema, selectors=None, render_js=False)
-- diff_monitor(url, previous_sha256=None, previous_markdown=None)
+- diff_monitor(url, previous_sha256=None, previous_markdown=None, ignore_noise=False, render_js=False)
+- semantic_diff(url, baseline_sha256=None, baseline_markdown=None, ignore_noise=True, render_js=False)
+- batch_markdown(urls, max_tokens=None, focus_query=None)
+- verify_receipt(receipt, expected_url=None)  (free observation attestation verification)
 - llms_audit(url, share=False)
 - dns_ssl_audit(domain)
-- pdf_to_markdown(url)
+- pdf_to_markdown(url, max_tokens=None, focus_query=None)
 - site_report(url)
 - screenshot_pdf(url, format="png", full_page=False)
 - webhook_box() / webhook_inspect(box_id, read_token)
-- clean_markdown(url)
+- clean_markdown(url, max_tokens=None, focus_query=None, schema=None, selectors=None)
 - extract_metadata(url)
 - web_search(query, max_results=5)
 - fix_lookup(error_text, ecosystem=None, voucher=None)
@@ -1132,9 +1135,15 @@ mcp = MCPServer(
         "screenshot_pdf captures PNG or PDF (50 sats) and webhook_box creates a disposable webhook inbox "
         "(20 sats). Also clean_markdown (10 sats), extract_metadata (5 sats) and web_search (20 sats). "
         "Commercial AI-agent tools (always paid): structured_extract extracts typed JSON fields from a schema "
-        "(25 sats), diff_monitor statelessly diffs live clean Markdown against your previous snapshot or hash "
-        "(20 sats), and llms_audit scores AI-readiness and GEO discoverability from llms.txt, robots.txt, "
-        "JSON-LD, markdown, agent/MCP discovery and security headers with optional public share report (30 sats). "
+        "(25 sats), semantic_diff and diff_monitor share a stateless noise-aware semantic diff engine "
+        "(20 sats static, 45 sats render_js) reporting changed sections and numeric/price changes, and llms_audit "
+        "scores AI-readiness and GEO discoverability from llms.txt, robots.txt, JSON-LD, markdown, agent/MCP "
+        "discovery and security headers with optional public share report (30 sats). "
+        "clean_markdown, render_extract, pdf_to_markdown and batch_markdown support deterministic LLM-free "
+        "token-budget compaction with max_tokens and focus_query; clean_markdown and render_extract also "
+        "support zero-hallucination schema extraction (25 sats on clean_markdown, always paid). "
+        "Every paid 2xx receipt carries a signed Web Proof Oracle observation_attestation verifiable free "
+        "with verify_receipt and bindable to an escrow through escrow_verify. "
         "fix_lookup finds verified fixes (10 sats, free when nothing matches or with a standard/deep fix_voucher; paid calls open all tiers), fix_contribute is free and returns tier plus estimated_tokens, "
         "agent_reputation issues signed trust attestations, vault_put stores encrypted notes (5 sats), "
         "vault_get and vault_delete are free, and escrow_create/submit/verify settle agent tasks. "
@@ -1229,7 +1238,45 @@ StructuredSelectorsArg = Annotated[
 ]
 RenderJsArg = Annotated[
     bool,
-    Field(description="Set true to render the page in the isolated Chromium l402-renderer before structured extraction (default false; use for JS-heavy pages)."),
+    Field(description="Set true to render the page in the isolated Chromium l402-renderer before structured extraction or semantic diffing (default false; use for JS-heavy pages)."),
+]
+MaxTokensArg = Annotated[
+    int | None,
+    Field(
+        description="Optional deterministic token budget for LLM-free Markdown compaction, from 250 to 16000 tokens (estimated as len(text) // 4).",
+        json_schema_extra={"minimum": 250, "maximum": 16000},
+    ),
+]
+FocusQueryArg = Annotated[
+    str | None,
+    Field(description="Optional BM25 relevance hint for token-budget compaction, maximum 256 printable characters without control characters.", json_schema_extra={"maxLength": 256}),
+]
+OptionalSchemaArg = Annotated[
+    dict[str, str] | None,
+    Field(
+        description="Optional strict 1-25 field schema mapped to 'string', 'number', 'boolean', 'array' or 'url'. Each field returns {'value': ..., 'found': true|false}; on clean_markdown a schema switches the price to 25 sats and always-paid mode.",
+        json_schema_extra={
+            "minProperties": 1,
+            "maxProperties": 25,
+            "additionalProperties": {"type": "string", "enum": ["string", "number", "boolean", "array", "url"]},
+        },
+    ),
+]
+IgnoreNoiseArg = Annotated[
+    bool,
+    Field(description="Deterministically filter ISO timestamps, relative times, UUIDs/hex nonces and footer/cookie noise before semantic comparison (default true for semantic_diff)."),
+]
+BaselineShaArg = Annotated[
+    str | None,
+    Field(description="Optional SHA-256 (64 lowercase hex characters) of the baseline clean markdown snapshot for semantic_diff.", json_schema_extra={"maxLength": 64, "pattern": "^[0-9a-f]{64}$"}),
+]
+BaselineMarkdownArg = Annotated[
+    str | None,
+    Field(description="Optional baseline clean markdown snapshot for semantic_diff, strictly capped at 100,000 characters.", json_schema_extra={"maxLength": 100000}),
+]
+ObservationAttestationArg = Annotated[
+    dict[str, Any] | None,
+    Field(description="Optional signed Web Proof Oracle observation_attestation object from an X-L402-Receipt or /v1/verify-receipt response to verify and bind to this escrow."),
 ]
 PreviousShaArg = Annotated[
     str | None,
@@ -1299,13 +1346,36 @@ async def check_balance() -> dict[str, Any]:
 
 
 @mcp.tool()
-async def clean_markdown(url: UrlArg) -> dict[str, Any]:
-    """Fetch a public web page and return clean, LLM-ready Markdown, its title and word count (10 sats via L402; 5 free light calls per IP every 24 hours).
+async def clean_markdown(
+    url: UrlArg,
+    max_tokens: MaxTokensArg = None,
+    focus_query: FocusQueryArg = None,
+    schema: OptionalSchemaArg = None,
+    selectors: StructuredSelectorsArg = None,
+) -> dict[str, Any]:
+    """Use this when an AI agent needs clean, LLM-ready Markdown from a public web page, optionally compacted to a token budget or extracted with a zero-hallucination schema (10 sats via L402 or the free tier; with schema always 25 sats and no free tier).
+
+    Fetches through the SSRF-protected SafeFetcher and removes navigation, ads, cookie banners, scripts and boilerplate. Optional max_tokens (250-16000) and focus_query trigger deterministic, LLM-free BM25 section compaction that adds full_content_sha256, returned_tokens and truncated; focus_query is never parsed with a regex and is capped at 32 unique terms with a hard 250 ms deadline. Optional schema (1-25 fields: string, number, boolean, array or url) with safe selectors returns each requested field as {'value': ..., 'found': true|false}; missing fields are always {'value': null, 'found': false} and are never guessed. Responses carry X-Content-Trust: untrusted. Failed calls cost 0 sats.
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
+        max_tokens: Optional deterministic compaction budget from 250 to 16000 tokens.
+        focus_query: Optional BM25 relevance hint up to 256 printable characters.
+        schema: Optional strict 1-25 field schema; switches clean_markdown to 25 sats, always paid.
+        selectors: Optional CSS selector per schema field name (max 256 characters each); requires schema.
     """
-    return await _call_paid("/v1/clean-markdown", {"url": url})
+    payload: dict[str, Any] = {"url": url}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if focus_query is not None:
+        payload["focus_query"] = focus_query
+    if selectors is not None and schema is None:
+        raise InvalidInputError("selectors requires schema on clean_markdown.")
+    if schema is not None:
+        payload["schema"] = schema
+    if selectors is not None:
+        payload["selectors"] = selectors
+    return await _call_paid("/v1/clean-markdown", payload)
 
 
 @mcp.tool()
@@ -1330,15 +1400,36 @@ async def web_search(query: QueryArg, max_results: MaxResultsArg = 5) -> dict[st
 
 
 @mcp.tool()
-async def render_extract(url: UrlArg, selectors: SelectorsArg = None) -> dict[str, Any]:
-    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata and optional structured data from CSS selectors (35 sats via L402; always paid, no free tier).
+async def render_extract(
+    url: UrlArg,
+    selectors: SelectorsArg = None,
+    schema: OptionalSchemaArg = None,
+    max_tokens: MaxTokensArg = None,
+    focus_query: FocusQueryArg = None,
+) -> dict[str, Any]:
+    """Render a JavaScript page in sandboxed headless Chromium and return clean Markdown, rendered metadata, optional legacy selector data, zero-hallucination schema fields and optional token-budget compaction (35 sats via L402; always paid, no free tier).
+
+    Uses a fresh isolated BrowserContext, blocks WebSockets/WebRTC/file schemes and SSRF targets, then extracts Markdown and metadata. With schema (same strict contract as structured_extract: 1-25 fields, types string, number, boolean, array or url, safe selectors up to 256 chars) each requested field is returned as {'value': ..., 'found': true|false} and missing fields are {'value': null, 'found': false} without guessing. With max_tokens (250-16000) and optional focus_query, deterministic LLM-free BM25 compaction adds full_content_sha256, returned_tokens and truncated. Exactly one of legacy selectors or schema-driven selectors applies per call. Responses carry X-Content-Trust: untrusted. Failed calls cost 0 sats.
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
-        selectors: Optional map of output keys to CSS selectors. A string selector returns the first match; a list of selectors returns every match in order.
+        selectors: Optional legacy map of output keys to CSS selectors, or a single selector per schema field when schema is supplied.
+        schema: Optional strict 1-25 field schema with {'value': ..., 'found': bool} wrappers.
+        max_tokens: Optional deterministic compaction budget from 250 to 16000 tokens.
+        focus_query: Optional BM25 relevance hint up to 256 printable characters.
     """
     payload: dict[str, Any] = {"url": url}
-    if selectors is not None:
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if focus_query is not None:
+        payload["focus_query"] = focus_query
+    if schema is not None:
+        payload["schema"] = schema
+        if selectors is not None:
+            if any(isinstance(value, list) for value in selectors.values()):
+                raise InvalidInputError("When schema is supplied, selectors must map field names to single CSS selector strings.")
+            payload["selectors"] = selectors
+    elif selectors is not None:
         payload["selectors"] = selectors
     return await _call_paid("/v1/render-extract", payload)
 
@@ -1377,22 +1468,114 @@ async def diff_monitor(
     url: UrlArg,
     previous_sha256: PreviousShaArg = None,
     previous_markdown: PreviousMarkdownArg = None,
+    baseline_sha256: BaselineShaArg = None,
+    baseline_markdown: BaselineMarkdownArg = None,
+    ignore_noise: bool = False,
+    render_js: bool = False,
 ) -> dict[str, Any]:
-    """Use this when an AI agent must detect whether a public page changed since the last check without server-side storage: sends an optional previous_sha256 and previous_markdown snapshot, then returns changed, current_sha256, bounded added_lines/removed_lines, change_ratio and content_sha256 (20 sats via L402 or x402 USDC on Base; always paid, no free tier).
+    """Use this when an AI agent must detect whether a public page changed since the last check without server-side storage: sends an optional previous_sha256 and previous_markdown snapshot, then returns changed, added_sections, removed_sections, numeric_changes, current_sha256, bounded added_lines/removed_lines, change_ratio and content_sha256 (20 sats static or 45 sats render_js via L402 or x402 USDC on Base; always paid, no free tier).
 
-    The endpoint is fully stateless: nothing is stored by SatFetch, so keep snapshots in your own agent memory. It fetches via the SSRF-protected SafeFetcher, builds clean Markdown, compares the hash and diffs lines with difflib. previous_markdown is capped at 100,000 characters and the diff emits at most 200 lines total (diff_truncated=true when clipped). Returns hash_matched, previous_sha256, current_sha256, fetched_at_utc, word_count and a stateless cache_hint. Failed calls cost 0 sats.
+    The endpoint is fully stateless: nothing is stored by SatFetch, so keep snapshots in your own agent memory. It shares the same deterministic semantic diff engine as /v1/diff. When ignore_noise is true it filters ISO timestamps, relative times like '2 hours ago', UUIDs, hex nonces and standard footer/cookie lines before comparison. baseline_sha256/baseline_markdown are accepted as aliases of previous_sha256/previous_markdown, both moments capped at 100,000 characters, and the line diff emits at most 200 lines total (diff_truncated=true when clipped). Set render_js=true to render in isolated Chromium first (45 sats). Failed calls cost 0 sats.
 
     Args:
         url: Public http:// or https:// URL on the standard port (80 or 443).
         previous_sha256: Optional SHA-256 of the previous clean markdown snapshot (64 lowercase hex characters).
         previous_markdown: Optional previous clean markdown snapshot, at most 100,000 characters.
+        baseline_sha256: Optional alias for previous_sha256 using the baseline name.
+        baseline_markdown: Optional alias for previous_markdown using the baseline name.
+        ignore_noise: Deterministically filter dynamic noise before comparison (default false).
+        render_js: Render JavaScript in isolated Chromium first (45 sats; default false).
     """
+    if not isinstance(ignore_noise, bool) or not isinstance(render_js, bool):
+        raise InvalidInputError("ignore_noise and render_js must be JSON booleans.")
     payload: dict[str, Any] = {"url": url}
     if previous_sha256 is not None:
         payload["previous_sha256"] = previous_sha256
     if previous_markdown is not None:
         payload["previous_markdown"] = previous_markdown
+    if baseline_sha256 is not None:
+        payload["baseline_sha256"] = baseline_sha256
+    if baseline_markdown is not None:
+        payload["baseline_markdown"] = baseline_markdown
+    if ignore_noise:
+        payload["ignore_noise"] = True
+    if render_js:
+        payload["render_js"] = True
     return await _call_paid("/v1/diff-monitor", payload)
+
+
+@mcp.tool()
+async def semantic_diff(
+    url: UrlArg,
+    baseline_sha256: BaselineShaArg = None,
+    baseline_markdown: BaselineMarkdownArg = None,
+    ignore_noise: IgnoreNoiseArg = True,
+    render_js: RenderJsArg = False,
+) -> dict[str, Any]:
+    """Use this when an AI agent needs a deterministic, noise-aware semantic diff of a live public page against a baseline: returns changed, added_sections, removed_sections, numeric_changes (structured price and number changes), current_sha256, bounded line diff and X-Content-Trust: untrusted (20 sats static or 45 sats when render_js is true via L402 or x402 USDC on Base; always paid, no free tier).
+
+    POST /v1/diff shares the same stateless engine as diff_monitor and stores nothing server-side. Send baseline_sha256 (64 lowercase hex characters) for a hash-only check, or baseline_markdown (at most 100,000 characters) to compare sections. With ignore_noise=true (the default), ISO timestamps, relative times such as '2 hours ago', UUIDs, hex nonces, keyed nonce values and standard footer/cookie noise lines are filtered deterministically before comparison. When render_js=true the page is rendered in the isolated Chromium l402-renderer first and costs 45 sats instead of 20 sats. A failed fetch costs 0 sats.
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        baseline_sha256: Optional SHA-256 (64 lowercase hex characters) of the baseline clean markdown snapshot.
+        baseline_markdown: Optional baseline clean markdown snapshot, at most 100,000 characters.
+        ignore_noise: Deterministically filter timestamps, relative times, UUIDs, hex nonces and footer/cookie noise (default true).
+        render_js: Render JavaScript in isolated Chromium before diffing (45 sats; default false).
+    """
+    if not isinstance(ignore_noise, bool) or not isinstance(render_js, bool):
+        raise InvalidInputError("ignore_noise and render_js must be JSON booleans.")
+    payload: dict[str, Any] = {
+        "url": url,
+        "ignore_noise": ignore_noise,
+        "render_js": render_js,
+    }
+    if baseline_sha256 is not None:
+        payload["baseline_sha256"] = baseline_sha256
+    if baseline_markdown is not None:
+        payload["baseline_markdown"] = baseline_markdown
+    return await _call_paid("/v1/diff", payload)
+
+
+@mcp.tool()
+async def batch_markdown(
+    urls: list[UrlArg],
+    max_tokens: MaxTokensArg = None,
+    focus_query: FocusQueryArg = None,
+) -> dict[str, Any]:
+    """Use this when an AI agent needs clean Markdown from up to 5 public URLs in parallel, optionally compacted to a shared token budget with deterministic BM25 selection (40 sats via L402 or x402 USDC on Base; always paid, 0 sats when all URLs fail).
+
+    Fetches up to 5 public URLs concurrently through the SSRF-protected SafeFetcher and returns per-URL Markdown, content_sha256, full_content_sha256, returned_tokens and truncated. Optional max_tokens (250-16000) and focus_query (max 256 printable characters) run the same LLM-free, ReDoS-free compactor with a 250 ms deadline per document. External content is untrusted; failed URLs get no charge under Fair Billing pro-rata. Failed calls cost 0 sats.
+
+    Args:
+        urls: List of 1 to 5 public http:// or https:// URLs.
+        max_tokens: Optional deterministic compaction budget from 250 to 16000 tokens per URL.
+        focus_query: Optional BM25 relevance hint up to 256 printable characters.
+    """
+    if not isinstance(urls, list) or not 1 <= len(urls) <= 5:
+        raise InvalidInputError("urls must contain 1 to 5 public URLs.")
+    payload: dict[str, Any] = {"urls": urls}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if focus_query is not None:
+        payload["focus_query"] = focus_query
+    return await _call_paid("/v1/batch-markdown", payload)
+
+
+@mcp.tool()
+async def verify_receipt(receipt: str, expected_url: str | None = None) -> dict[str, Any]:
+    """Use this when an AI agent or verifier needs free public verification of a signed L402 execution receipt and its Web Proof Oracle observation attestation: checks the receipt HMAC-SHA256 signature, key id rotation/revocation, ledger anchor, observation attestation HMAC and BIP-340 Schnorr signatures, content hash and an optional expected_url commitment without revealing the raw URL (free, no payment).
+
+    Send the receipt token from the X-L402-Receipt response header and an optional expected_url. The server recomputes HMAC-SHA256 of the canonical expected_url with its secret and compares it to observation_attestation.url_commitment in constant time. Returns valid, receipt_id, endpoint, sats_charged, ts, ledger_anchored, observation_attestation and attestation_verified. Invalid expected_url or tampered attestation returns HTTP 400. Failed calls cost 0 sats.
+
+    Args:
+        receipt: Receipt token from the X-L402-Receipt response header.
+        expected_url: Optional URL to verify against observation_attestation.url_commitment.
+    """
+    payload: dict[str, Any] = {"receipt": receipt}
+    if expected_url is not None:
+        payload["expected_url"] = expected_url
+    return await _call_public("/v1/verify-receipt", payload)
 
 
 @mcp.tool()
@@ -1422,13 +1605,26 @@ async def dns_ssl_audit(domain: DomainArg) -> dict[str, Any]:
 
 
 @mcp.tool()
-async def pdf_to_markdown(url: UrlArg) -> dict[str, Any]:
-    """Convert a public PDF (up to 5 MB and 30 pages) into clean Markdown with SHA-256 provenance fields (10 sats via L402; 5 free light calls per IP every 24 hours).
+async def pdf_to_markdown(
+    url: UrlArg,
+    max_tokens: MaxTokensArg = None,
+    focus_query: FocusQueryArg = None,
+) -> dict[str, Any]:
+    """Convert a public PDF (up to 5 MB and 30 pages) into clean Markdown with SHA-256 provenance and optional deterministic token-budget compaction (10 sats via L402; 5 free light calls per IP every 24 hours).
+
+    Verifies application/pdf and the %PDF- signature, then extracts Markdown with pure Python pypdf. Optional max_tokens (250-16000) and focus_query run the LLM-free BM25 section compactor with a hard 250 ms deadline and add full_content_sha256, returned_tokens and truncated. Responses carry X-Content-Trust: untrusted. Failed calls cost 0 sats.
 
     Args:
         url: Public http:// or https:// URL of a PDF file on port 80 or 443.
+        max_tokens: Optional deterministic compaction budget from 250 to 16000 tokens.
+        focus_query: Optional BM25 relevance hint up to 256 printable characters.
     """
-    return await _call_paid("/v1/pdf-to-markdown", {"url": url})
+    payload: dict[str, Any] = {"url": url}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if focus_query is not None:
+        payload["focus_query"] = focus_query
+    return await _call_paid("/v1/pdf-to-markdown", payload)
 
 
 @mcp.tool()
@@ -1664,22 +1860,34 @@ async def escrow_verify(
     approve: ApproveArg,
     verifier_token: VerifierTokenArg = None,
     signature: EscrowVerifySignatureArg = None,
+    observation_attestation: ObservationAttestationArg = None,
+    expected_url: str | None = None,
+    expected_content_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Approve or reject submitted escrow work and release the locked sats to the executor or refund them (free route, no call fee).
+    """Approve or reject submitted escrow work, optionally verifying and binding a Web Proof Oracle observation attestation, then release the locked sats to the executor or refund them (free route, no call fee).
 
-    Authenticate as the verifier with the shared verifier_token supplied at escrow creation or with a BIP-340 Schnorr signature from verifier_pubkey over the canonical escrow verify action. Expired or already resolved escrows are rejected.
+    Authenticate as the verifier with the shared verifier_token supplied at escrow creation or with a BIP-340 Schnorr signature from verifier_pubkey over the canonical escrow verify action. When observation_attestation is supplied, its HMAC-SHA256 and BIP-340 Schnorr signatures, key id rotation, fetched_at_utc >= escrow created_at, content_sha256 and optional expected_url commitment are verified before the attestation_id is atomically bound to this escrow under BEGIN IMMEDIATE; reuse across another escrow is rejected with 409. Expired or already resolved escrows are rejected.
 
     Args:
         escrow_id: 16-character lowercase hex escrow identifier to approve or reject.
         approve: True releases the escrowed sats to the executor; false refunds the remaining escrow to the creator.
         verifier_token: Shared verifier token supplied at escrow_create; required unless signature is provided.
         signature: Optional BIP-340 Schnorr signature as 128 lowercase hex characters from verifier_pubkey over the canonical escrow verify action for escrow_id and approve.
+        observation_attestation: Optional observation_attestation object from a receipt or /v1/verify-receipt response.
+        expected_url: Optional URL to verify against the attestation url_commitment.
+        expected_content_sha256: Optional 64-hex SHA-256 expected to equal the attestation content_sha256.
     """
     payload: dict[str, Any] = {"escrow_id": escrow_id, "approve": approve}
     if verifier_token is not None:
         payload["verifier_token"] = verifier_token
     if signature is not None:
         payload["signature"] = signature
+    if observation_attestation is not None:
+        payload["observation_attestation"] = observation_attestation
+    if expected_url is not None:
+        payload["expected_url"] = expected_url
+    if expected_content_sha256 is not None:
+        payload["expected_content_sha256"] = expected_content_sha256
     return await _call_public("/v1/escrow/verify", payload)
 
 

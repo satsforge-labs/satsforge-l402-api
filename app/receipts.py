@@ -21,20 +21,49 @@ import hmac
 import json
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import EndpointSpec
 from .config import Settings
+from .input_policy import reject_control_chars
+from .reputation import (
+    decode_nostr_nsec,
+    schnorr_public_key,
+    schnorr_sign_digest,
+    verify_schnorr_digest,
+)
 from .x402 import recover_evm_address
 
 RECEIPT_HEADER = "X-L402-Receipt"
 RECEIPT_VERSION = 1
 VERIFY_RECEIPT_PATH = "/v1/verify-receipt"
-MAX_RECEIPT_LENGTH = 2048
+MAX_RECEIPT_LENGTH = 4096
+OBSERVATION_ATTESTATION_SCHEME = "hmac-sha256+bip340-schnorr"
+_ATTESTATION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+_ATTESTATION_SIGNED_KEYS = (
+    "attestation_id",
+    "kid",
+    "endpoint",
+    "url_commitment",
+    "content_sha256",
+    "fetched_at_utc",
+)
+_ATTESTATION_KEYS = frozenset(
+    {
+        *_ATTESTATION_SIGNED_KEYS,
+        "scheme",
+        "hmac_sha256",
+        "schnorr_signature",
+        "schnorr_pubkey",
+    }
+)
 _RECEIPT_KEY_DOMAIN = b"satsforge-l402-receipt-key-v1\x00"
 _SIGNATURE_DOMAIN = b"satsforge-l402-receipt-sig-v1\x00"
 _KID_DOMAIN = b"l402-kid-v1"
@@ -43,7 +72,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _X402_TX_RE = re.compile(r"^0x[0-9a-f]{64}$", re.IGNORECASE)
 _KID_RE = re.compile(r"^[0-9a-f]{8}$")
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,1024}\.[A-Za-z0-9_-]{1,128}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,3072}\.[A-Za-z0-9_-]{1,128}$")
 _PAYLOAD_KEYS = frozenset(
     {
         "v",
@@ -56,6 +85,7 @@ _PAYLOAD_KEYS = frozenset(
         "kid",
     }
 )
+_PAYLOAD_KEYS_WITH_ATTESTATION = _PAYLOAD_KEYS | {"observation_attestation"}
 
 
 class VerifyReceiptRequest(BaseModel):
@@ -73,6 +103,25 @@ class VerifyReceiptRequest(BaseModel):
         pattern=r"^[0-9a-f]{64}$",
         description="Optional SHA-256 of the response body to compare with the receipt.",
     )
+    expected_url: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=2048,
+        description=(
+            "Optional URL to verify against the observation attestation url_commitment; "
+            "the server recomputes HMAC-SHA256 with its secret and never echoes the URL."
+        ),
+    )
+
+    @field_validator("expected_url", mode="before")
+    @classmethod
+    def _clean_expected_url(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            reject_control_chars(value, "The expected_url")
+            return value.strip()
+        return value
 
 
 class VerifyReceiptResponse(BaseModel):
@@ -82,6 +131,8 @@ class VerifyReceiptResponse(BaseModel):
     sats_charged: int
     ts: int
     ledger_anchored: bool
+    observation_attestation: dict[str, Any] | None = None
+    attestation_verified: bool = False
 
 
 def key_id(secret: str) -> str:
@@ -130,7 +181,13 @@ def normalized_request_target(spec: EndpointSpec, body: bytes) -> str:
         return ""
     if not isinstance(payload, dict):
         return ""
-    if spec.input_field in ("url", "render") and isinstance(payload.get("url"), str):
+    if spec.input_field in (
+        "url",
+        "render",
+        "structured_extract",
+        "diff_monitor",
+        "llms_audit",
+    ) and isinstance(payload.get("url"), str):
         text = payload["url"].strip()
         try:
             parsed = urlsplit(text)
@@ -148,6 +205,80 @@ def normalized_request_target(spec: EndpointSpec, body: bytes) -> str:
         if isinstance(amount, int) and not isinstance(amount, bool):
             return f"amount_sats={amount}"
     return ""
+
+
+def canonical_url_for_commitment(url: str) -> str:
+    """Canonical URL form used for privacy-preserving HMAC URL commitments."""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not scheme or not host:
+            return text
+        port = parsed.port
+        port_part = ""
+        if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+            port_part = f":{port}"
+        path = parsed.path or "/"
+        query = parsed.query
+        return f"{scheme}://{host}{port_part}{path}" + (f"?{query}" if query else "")
+    except ValueError:
+        return text
+
+
+def url_commitment(url: str, secret: str | bytes) -> str:
+    """HMAC-SHA256 of the canonical URL; never exposes the raw URL in an attestation."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    canonical = canonical_url_for_commitment(url).encode("utf-8", errors="ignore")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def verify_url_commitment(url: str, commitment: str, secret: str | bytes) -> bool:
+    """Recompute the URL commitment from a verifier-supplied URL in constant time."""
+    if not isinstance(commitment, str) or not _HEX64_RE.fullmatch(commitment):
+        return False
+    expected = url_commitment(url, secret)
+    return hmac.compare_digest(expected, commitment)
+
+
+def _canonical_attestation_bytes(attestation: dict[str, Any]) -> bytes:
+    core = {key: attestation[key] for key in _ATTESTATION_SIGNED_KEYS}
+    return json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def valid_observation_attestation_shape(value: Any) -> bool:
+    if not isinstance(value, dict) or set(value.keys()) != _ATTESTATION_KEYS:
+        return False
+    if not _is_hex(value.get("attestation_id"), _ATTESTATION_ID_RE):
+        return False
+    if not _is_hex(value.get("kid"), _KID_RE):
+        return False
+    endpoint = value.get("endpoint")
+    if not isinstance(endpoint, str) or not endpoint.startswith("/") or len(endpoint) > 128:
+        return False
+    if not _is_hex(value.get("url_commitment"), _HEX64_RE):
+        return False
+    if not _is_hex(value.get("content_sha256"), _HEX64_RE):
+        return False
+    fetched_at = value.get("fetched_at_utc")
+    if not isinstance(fetched_at, str) or not _ISO_UTC_RE.fullmatch(fetched_at):
+        return False
+    try:
+        datetime.strptime(fetched_at, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    if value.get("scheme") != OBSERVATION_ATTESTATION_SCHEME:
+        return False
+    if not _is_hex(value.get("hmac_sha256"), _HEX64_RE):
+        return False
+    if not _is_hex(value.get("schnorr_signature"), _HEX128_RE):
+        return False
+    if not _is_hex(value.get("schnorr_pubkey"), _HEX64_RE):
+        return False
+    return True
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -174,7 +305,14 @@ def _is_hex(value: Any, regex: re.Pattern[str]) -> bool:
 
 
 def _valid_payload(payload: Any) -> bool:
-    if not isinstance(payload, dict) or set(payload.keys()) != _PAYLOAD_KEYS:
+    if not isinstance(payload, dict) or set(payload.keys()) not in (
+        _PAYLOAD_KEYS,
+        _PAYLOAD_KEYS_WITH_ATTESTATION,
+    ):
+        return False
+    if "observation_attestation" in payload and not valid_observation_attestation_shape(
+        payload.get("observation_attestation")
+    ):
         return False
     if type(payload.get("v")) is not int or payload["v"] != RECEIPT_VERSION:
         return False
@@ -212,6 +350,110 @@ class ReceiptService:
         self._revoked_kids = parse_key_id_list(settings.l402_revoked_key_ids)
         self.primary_kid = self._kids[0]
         self._signing_key = self._keys[0]
+        self._secret_by_kid: dict[str, str] = {}
+        for secret, kid, legacy_kid in zip(self._secrets, self._kids, self._legacy_kids):
+            self._secret_by_kid[kid] = secret
+            self._secret_by_kid.setdefault(legacy_kid, secret)
+        self._nostr_seed: bytes | None = None
+        nsec_value = settings.nostr_dvm_nsec.get_secret_value().strip()
+        if nsec_value:
+            nsec_hex = decode_nostr_nsec(nsec_value)
+            if nsec_hex:
+                self._nostr_seed = bytes.fromhex(nsec_hex)
+
+    def _schnorr_seed_for_secret(self, secret: str) -> bytes:
+        if self._nostr_seed is not None:
+            return self._nostr_seed
+        digest = hmac.new(
+            secret.encode("utf-8"), b"satsforge-observation-schnorr-v1", hashlib.sha256
+        ).digest()
+        scalar = int.from_bytes(digest, "big") % (
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 - 1
+        ) + 1
+        return scalar.to_bytes(32, "big")
+
+    def _attestation_secret(self, kid: str) -> str | None:
+        if not isinstance(kid, str) or kid in self._revoked_kids:
+            return None
+        secret = self._secret_by_kid.get(kid)
+        if secret is None:
+            return None
+        if key_id(secret) in self._revoked_kids or legacy_key_id(secret) in self._revoked_kids:
+            return None
+        return secret
+
+    def sign_observation_attestation(
+        self,
+        *,
+        endpoint: str,
+        target_text: str,
+        content_sha256: str,
+        fetched_at_utc: str,
+        attestation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a signed Web Proof Oracle observation attestation."""
+        secret = self._secrets[0]
+        core: dict[str, Any] = {
+            "attestation_id": attestation_id or uuid.uuid4().hex[:16],
+            "kid": self.primary_kid,
+            "endpoint": endpoint,
+            "url_commitment": url_commitment(target_text, secret),
+            "content_sha256": content_sha256,
+            "fetched_at_utc": fetched_at_utc,
+        }
+        canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+            "utf-8"
+        )
+        hmac_hex = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        seed = self._schnorr_seed_for_secret(secret)
+        schnorr_signature = schnorr_sign_digest(seed, hashlib.sha256(canonical).digest())
+        return {
+            **core,
+            "scheme": OBSERVATION_ATTESTATION_SCHEME,
+            "hmac_sha256": hmac_hex,
+            "schnorr_signature": schnorr_signature,
+            "schnorr_pubkey": schnorr_public_key(seed),
+        }
+
+    def verify_observation_attestation(
+        self,
+        attestation: Any,
+        *,
+        expected_endpoint: str | None = None,
+        expected_content_sha256: str | None = None,
+        expected_url: str | None = None,
+    ) -> bool:
+        """Verify both HMAC-SHA256 and BIP-340 Schnorr signatures on an attestation."""
+        if not valid_observation_attestation_shape(attestation):
+            return False
+        assert isinstance(attestation, dict)
+        secret = self._attestation_secret(str(attestation["kid"]))
+        if secret is None:
+            return False
+        if expected_endpoint is not None and not hmac.compare_digest(
+            str(attestation["endpoint"]), expected_endpoint
+        ):
+            return False
+        if expected_content_sha256 is not None and not hmac.compare_digest(
+            str(attestation["content_sha256"]), expected_content_sha256
+        ):
+            return False
+        if expected_url is not None and not verify_url_commitment(
+            expected_url, str(attestation["url_commitment"]), secret
+        ):
+            return False
+        canonical = _canonical_attestation_bytes(attestation)
+        expected_hmac = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(str(attestation["hmac_sha256"]), expected_hmac):
+            return False
+        seed = self._schnorr_seed_for_secret(secret)
+        if not hmac.compare_digest(str(attestation["schnorr_pubkey"]), schnorr_public_key(seed)):
+            return False
+        return verify_schnorr_digest(
+            str(attestation["schnorr_pubkey"]),
+            hashlib.sha256(canonical).digest(),
+            str(attestation["schnorr_signature"]),
+        )
 
     def sign(self, payload: dict[str, Any]) -> str:
         encoded = _b64url_encode(
@@ -245,7 +487,7 @@ class ReceiptService:
         if matched_index is None:
             return None
         try:
-            payload = loads_bounded(payload_bytes, max_bytes=4096, max_depth=16, reject_duplicate_keys=True)
+            payload = loads_bounded(payload_bytes, max_bytes=8192, max_depth=16, reject_duplicate_keys=True)
         except (BoundedJSONError, ValueError):
             return None
         if not _valid_payload(payload):
@@ -279,15 +521,24 @@ def build_receipt(
     """Build a receipt payload and its signed token."""
     if receipt_id is None:
         receipt_id = uuid.uuid4().hex[:16]
+    response_sha256 = sha256_hex(response_body)
+    fetched_at_utc = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    attestation = service.sign_observation_attestation(
+        endpoint=endpoint,
+        target_text=target_text,
+        content_sha256=response_sha256,
+        fetched_at_utc=fetched_at_utc,
+    )
     payload: dict[str, Any] = {
         "v": RECEIPT_VERSION,
         "receipt_id": receipt_id,
         "endpoint": endpoint,
         "target_sha256": sha256_hex(target_text.encode("utf-8")),
-        "response_sha256": sha256_hex(response_body),
+        "response_sha256": response_sha256,
         "sats_charged": int(sats_charged),
         "ts": int(ts),
         "kid": service.primary_kid,
+        "observation_attestation": attestation,
     }
     return payload, service.sign(payload)
 

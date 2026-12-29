@@ -574,6 +574,10 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "render_extract": 157,
             "site_report": 110,
             "screenshot_pdf": 110,
+            "structured_extract": 220,
+            "semantic_diff": 275,
+            "diff_monitor": 275,
+            "llms_audit": 183,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -645,6 +649,10 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "render_extract": 2,
             "site_report": 1,
             "screenshot_pdf": 1,
+            "structured_extract": 3,
+            "semantic_diff": 4,
+            "diff_monitor": 4,
+            "llms_audit": 3,
         }
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -754,6 +762,7 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
     registered_names = {tool.name for tool in registered_tools}
     assert registered_names == {
         "agent_reputation",
+        "batch_markdown",
         "check_balance",
         "clean_markdown",
         "dns_ssl_audit",
@@ -768,8 +777,10 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "screenshot_pdf",
         "site_report",
         "structured_extract",
+        "semantic_diff",
         "diff_monitor",
         "llms_audit",
+        "verify_receipt",
         "vault_delete",
         "vault_get",
         "vault_put",
@@ -794,6 +805,7 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "render_extract",
         "report_share",
         "screenshot_pdf",
+        "semantic_diff",
         "site_report",
         "structured_extract",
         "vault_put",
@@ -820,6 +832,7 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "report_share": 15,
         "watch": 50,
         "structured_extract": 25,
+        "semantic_diff": 20,
         "diff_monitor": 20,
         "llms_audit": 30,
     }
@@ -1084,6 +1097,7 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/batch-markdown": round(sats_to_usd(40, usd_rate), 8),
         "/v1/report/share": round(sats_to_usd(15, usd_rate), 8),
         "/v1/structured-extract": round(sats_to_usd(25, usd_rate), 8),
+        "/v1/diff": round(sats_to_usd(20, usd_rate), 8),
         "/v1/diff-monitor": round(sats_to_usd(20, usd_rate), 8),
         "/v1/llms-audit": round(sats_to_usd(30, usd_rate), 8),
     }

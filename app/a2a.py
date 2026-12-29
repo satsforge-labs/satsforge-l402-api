@@ -30,6 +30,7 @@ from .catalog import (
     TOPUP_AMOUNTS,
     WEBHOOK_BOX_PATH,
     TOPUP_PATH,
+    VERIFY_RECEIPT_SCHEMA,
     EndpointSpec,
     build_quick_topup,
     topup_hero_bundle,
@@ -72,10 +73,38 @@ _WEBHOOK_INSPECT_SPEC = EndpointSpec(
     mcp_tool="webhook_inspect",
     kind="free",
 )
+_VERIFY_RECEIPT_SPEC = EndpointSpec(
+    id="verify-receipt",
+    path="/v1/verify-receipt",
+    method="POST",
+    name="Verify Receipt",
+    price_sats=0,
+    summary="Verify a paid L402 receipt and its observation attestation for free.",
+    description=(
+        "Verify the HMAC signature, ledger anchor, optional response_sha256, observation "
+        "attestation signatures and optional expected_url of an X-L402-Receipt token for free."
+    ),
+    input_field="",
+    input_example={"receipt": "<receipt-token>"},
+    input_schema=VERIFY_RECEIPT_SCHEMA,
+    output_fields=(
+        "valid",
+        "receipt_id",
+        "endpoint",
+        "sats_charged",
+        "ts",
+        "ledger_anchored",
+        "observation_attestation",
+        "attestation_verified",
+    ),
+    mcp_tool="verify_receipt",
+    kind="free",
+)
 FREE_TOOL_SPECS: dict[str, EndpointSpec] = {
     PREPAID_BALANCE_SPEC.mcp_tool: PREPAID_BALANCE_SPEC,
     **{spec.mcp_tool: spec for spec in FREE_ROUTE_SPECS},
     "webhook_inspect": _WEBHOOK_INSPECT_SPEC,
+    "verify_receipt": _VERIFY_RECEIPT_SPEC,
 }
 SEND_METHODS = ("message/send", "tasks/send")
 A2A_HANDSHAKE_METHODS = ("agent/getCard", "agent/getExtendedCard", "tools/list", "initialize")
@@ -647,6 +676,15 @@ def _needs_probe_input(spec: EndpointSpec, arguments: dict[str, Any]) -> bool:
             return True
     if spec.mcp_tool == "webhook_inspect":
         if arguments.get("box_id") == "0" * 16:
+            return True
+    if spec.mcp_tool == "verify_receipt":
+        receipt = arguments.get("receipt")
+        if (
+            not isinstance(receipt, str)
+            or len(receipt.strip()) < 3
+            or "<" in receipt
+            or receipt.strip().lower() in {"token", "receipt-token", "..."}
+        ):
             return True
     if spec.mcp_tool == "escrow_create":
         if arguments.get("expected_sha256") == "0" * 64 and arguments.get("description") == "Extract pricing table":
@@ -1249,6 +1287,11 @@ def build_input_required_result(request: A2ARequest) -> dict[str, Any]:
         message = (
             "Input required: provide a specific live search query when the default directory "
             "probe should not depend on an external search provider."
+        )
+    elif spec.mcp_tool == "verify_receipt":
+        message = (
+            "Input required: provide the X-L402-Receipt token from a paid 2xx response; "
+            "the placeholder receipt cannot be verified."
         )
     else:
         message = (
