@@ -16,7 +16,7 @@ from .catalog import (
     topup_value_breakdown,
 )
 from .config import Settings
-from .eur import sats_to_usd
+from .eur import sats_to_eur, sats_to_usd
 from .page_security import script_sha256
 from .seo import faq_html
 from .web_ui import cta_row, esc, page_shell
@@ -27,6 +27,13 @@ def _format_usd(value: float) -> str:
     if abs(amount) >= 0.01:
         return f"${amount:,.2f}"
     return f"${amount:.4f}"
+
+
+def _format_eur(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"~€{amount:,.2f}"
+    return f"~€{amount:.4f}"
 
 
 def topup_script_sha256(settings: Settings) -> str:
@@ -60,7 +67,7 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
   var HEADER_PLACEHOLDER = "L402 <macaroon>:<preimage>";
   var KEY_STORAGE = "satsforge_l402_key";
   var BALANCE_STORAGE = "satsforge_l402_balance";
-  var saldoEl = document.getElementById("saldo");
+  var balanceEl = document.getElementById("balance");
 
   function getStoredKey() {{
     try {{
@@ -69,14 +76,14 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
     }} catch (err) {{ return ""; }}
   }}
 
-  function renderSaldo(balance) {{
-    if (!saldoEl) return;
+  function renderBalance(balance) {{
+    if (!balanceEl) return;
     if (balance !== null && balance !== undefined && balance !== "") {{
-      saldoEl.textContent = "Saldo: " + String(balance) + " sats";
+      balanceEl.textContent = "Balance: " + String(balance) + " sats";
     }} else if (getStoredKey()) {{
-      saldoEl.textContent = "Saldo: onbekend";
+      balanceEl.textContent = "Balance: unknown";
     }} else {{
-      saldoEl.textContent = "Saldo: geen saldo";
+      balanceEl.textContent = "Balance: no balance";
     }}
   }}
 
@@ -121,22 +128,22 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
     paymentStatusEl.textContent = "";
     paymentStatusEl.className = "muted";
     resetResult();
-    renderSaldo(null);
-    copyStatusEl.textContent = "Lokaal saldo gewist.";
+    renderBalance(null);
+    copyStatusEl.textContent = "Local balance cleared.";
     copyStatusEl.className = "muted";
-    setStatus("Lokaal saldo gewist. De sleutel en tijdelijke betaalgegevens zijn uit deze browser verwijderd.", "ok");
+    setStatus("Local balance cleared. The key and temporary payment data have been removed from this browser.", "ok");
   }}
 
   async function copyStoredKey() {{
     var key = getStoredKey();
-    if (!key) {{ setStatus("Er is nog geen sleutel. Activeer eerst een top-up.", "err"); return; }}
+    if (!key) {{ setStatus("No key yet. Activate a top-up first.", "err"); return; }}
     var ok = await copyValue("L402 " + key);
-    setStatus(ok ? "Sleutel gekopieerd (L402 macaroon:preimage)." : "Kopieren mislukt. Selecteer de sleutel handmatig.", ok ? "ok" : "err");
+    setStatus(ok ? "Key copied (L402 macaroon:preimage)." : "Copy failed. Select the key manually.", ok ? "ok" : "err");
   }}
 
   function downloadStoredKey() {{
     var key = getStoredKey();
-    if (!key) {{ setStatus("Er is nog geen sleutel. Activeer eerst een top-up.", "err"); return; }}
+    if (!key) {{ setStatus("No key yet. Activate a top-up first.", "err"); return; }}
     var blob = new Blob(["L402 " + key + "\\n"], {{ type: "text/plain;charset=utf-8" }});
     var url = URL.createObjectURL(blob);
     var link = document.createElement("a");
@@ -146,15 +153,15 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
     link.click();
     document.body.removeChild(link);
     setTimeout(function () {{ URL.revokeObjectURL(url); }}, 2000);
-    setStatus("Sleutel gedownload. Bewaar het bestand veilig.", "ok");
+    setStatus("Key downloaded. Keep the file safe.", "ok");
   }}
 
-  async function initSaldo() {{
+  async function initBalance() {{
     var key = getStoredKey();
     var epoch = authEpoch;
     var stored = null;
     try {{ stored = window.localStorage.getItem(BALANCE_STORAGE); }} catch (err) {{ stored = null; }}
-    if (stored !== null && stored !== "" && !isNaN(Number(stored))) {{ renderSaldo(Number(stored)); }} else {{ renderSaldo(null); }}
+    if (stored !== null && stored !== "" && !isNaN(Number(stored))) {{ renderBalance(Number(stored)); }} else {{ renderBalance(null); }}
     if (!key) return;
     try {{
       var res = await fetch(API_BASE + "/v1/prepaid/balance", {{
@@ -167,7 +174,7 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
         var data = await res.json().catch(function () {{ return {{}}; }});
         if (epoch !== authEpoch || getStoredKey() !== key) return;
         var balance = Number(data.balance_sats);
-        if (isFinite(balance)) {{ renderSaldo(balance); try {{ window.localStorage.setItem(BALANCE_STORAGE, String(balance)); }} catch (err) {{}} }}
+        if (isFinite(balance)) {{ renderBalance(balance); try {{ window.localStorage.setItem(BALANCE_STORAGE, String(balance)); }} catch (err) {{}} }}
       }}
     }} catch (err) {{}}
   }}
@@ -419,7 +426,7 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
       var remaining = res.headers.get("X-L402-Balance-Remaining") || String(data.balance_sats || state.amount);
       var authValue = "L402 " + state.macaroon + ":" + preimage;
       storeKey(state.macaroon, preimage, remaining);
-      renderSaldo(remaining);
+      renderBalance(remaining);
       document.getElementById("balance-line").textContent = "Balance active: " + remaining + " sats available.";
       document.getElementById("auth-header").textContent = "Authorization: " + authValue;
       setQuickstart(authValue);
@@ -459,8 +466,8 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
   }}
 
   async function payWithWebln() {{
-    if (!state.invoice) {{ setStatus("Maak eerst een invoice.", "err"); return; }}
-    if (!window.webln) {{ setStatus("WebLN is niet beschikbaar in deze browser. Kopieer de invoice en betaal met je wallet.", "err"); return; }}
+    if (!state.invoice) {{ setStatus("Create an invoice first.", "err"); return; }}
+    if (!window.webln) {{ setStatus("WebLN is not available in this browser. Copy the invoice and pay with your wallet.", "err"); return; }}
     try {{
       var epoch = authEpoch;
       await window.webln.enable();
@@ -469,14 +476,14 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
       if (result && result.preimage) {{
         preimageInput.value = String(result.preimage);
         activateBtn.disabled = false;
-        paymentStatusEl.textContent = "WebLN betaling gelukt. Saldo wordt geactiveerd...";
+        paymentStatusEl.textContent = "WebLN payment succeeded. Activating balance...";
         paymentStatusEl.className = "muted ok";
         await activate();
       }} else {{
-        setStatus("WebLN gaf geen preimage terug. Vul de preimage handmatig in.", "err");
+        setStatus("WebLN did not return a preimage. Enter the preimage manually.", "err");
       }}
     }} catch (err) {{
-      setStatus("WebLN-betaling geannuleerd of mislukt.", "err");
+      setStatus("WebLN payment canceled or failed.", "err");
     }}
   }}
 
@@ -490,7 +497,7 @@ def _topup_script(js_base: str, amounts_json: str, demo: str) -> str:
   if (downloadKeyBtn) downloadKeyBtn.addEventListener("click", downloadStoredKey);
   var weblnBtn = document.getElementById("webln-pay");
   if (weblnBtn) weblnBtn.addEventListener("click", payWithWebln);
-  initSaldo();
+  initBalance();
   document.getElementById("amounts").addEventListener("click", function (event) {{
     var target = event.target.closest("button[data-amount]");
     if (!target) return;
@@ -514,8 +521,16 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
     demo = "true" if settings.demo_mode else "false"
     hero = HERO_TOPUP_SATS
     usd_rate = float(settings.fallback_btc_usd_rate if btc_usd_rate is None else btc_usd_rate)
+    eur_rate = float(settings.fallback_btc_eur_rate)
     hero_summary = esc("Recommended bundle: " + format_topup_value())
     hero_usd = _format_usd(sats_to_usd(hero, usd_rate))
+    hero_eur = _format_eur(sats_to_eur(hero, eur_rate))
+    sats_500_usd = _format_usd(sats_to_usd(500, usd_rate))
+    sats_500_eur = _format_eur(sats_to_eur(500, eur_rate))
+    sats_100_usd = _format_usd(sats_to_usd(100, usd_rate))
+    sats_100_eur = _format_eur(sats_to_eur(100, eur_rate))
+    sats_5500_usd = _format_usd(sats_to_usd(5500, usd_rate))
+    sats_5500_eur = _format_eur(sats_to_eur(5500, eur_rate))
     mcp_command = esc(MCP_UVX_COMMAND)
     contact_email = esc(CONTACT_EMAIL)
     contact_mailto = esc(CONTACT_MAILTO)
@@ -534,7 +549,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
             label = f"500 sats &rarr; {topup_credited_sats(500)} sats (+5% bonus)"
         else:
             label = f"5,000 sats &rarr; {topup_credited_sats(5000):,} sats (+10% bonus)"
-        label += f" ({_format_usd(sats_to_usd(amount, usd_rate))})"
+        label += f" ({_format_usd(sats_to_usd(amount, usd_rate))} / {_format_eur(sats_to_eur(amount, eur_rate))})"
         css = "primary" if amount == 500 else ""
         buttons.append(
             f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
@@ -553,35 +568,50 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         for count, label in bundle_stats
     )
     topup_faq_html = faq_html(settings, "/topup")
-    body = f'''<div class="saldo-wrap" aria-label="Local balance">
-    <span id="saldo" aria-live="polite">Saldo: geen saldo</span>
+    body = f'''  <div class="balance-wrap" aria-label="Local balance">
+    <span id="balance" aria-live="polite">Balance: no balance</span>
     <button type="button" class="btn btn-small" id="clear-balance">Clear Local Balance</button>
     <button type="button" class="btn btn-small" id="copy-key">Copy key</button>
     <button type="button" class="btn btn-small" id="download-key">Download key</button>
   </div>
   <header class="surface-dark hero" id="topup-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>LIGHTNING CHECKOUT &bull; ZERO KYC &bull; NO ACCOUNT OR EMAIL</span>
-    <h1>Top up <span class="accent">prepaid credit</span> in sats.</h1>
-    <p class="lead">Pick an amount, scan the Lightning invoice with any wallet, and pay in sats. No account, no email, no cookie. One payment covers repeat agent calls with no subscription.</p>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>DUAL-RAIL CHECKOUT &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; ZERO KYC</span>
+    <h1>Top up <span class="accent">prepaid credit</span> with Lightning or USDC on Base.</h1>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). Pick an amount, pay in sats over Lightning or in USDC on Base, and get one prepaid balance for every tool. No account, no email, no cookie, no subscription.</p>
+    <p class="muted">USDC on Base (x402): $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Bitcoin Lightning (L402): 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
     <div class="dark-panel">
-      <p><strong>Top-up bonus:</strong> 500 sats gives <strong>525 sats (+5%)</strong> and 5,000 sats gives <strong>5,500 sats (+10%)</strong>. One payment, 12 months of credit, zero KYC, and failed calls cost 0 sats.</p>
+      <p><strong>Top-up bonus:</strong> 500 sats ($0.40 / ~€0.38) gives <strong>525 sats (+5%)</strong> and 5,000 sats ($4.00 / ~€3.75) gives <strong>5,500 sats (+10%, approx. {esc(sats_5500_usd)} / {esc(sats_5500_eur)})</strong>. One payment, 12 months of credit, zero KYC, and failed calls cost 0 sats ($0.00 / €0.00).</p>
     </div>
     <div class="bonus-strip">
       <span><strong>Top-up bonus</strong></span>
-      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
-      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
-      <span>100 sats &rarr; 100 sats</span>
+      <span>500 sats ({esc(sats_500_usd)} / {esc(sats_500_eur)}) <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats ({esc(hero_usd)} / {esc(hero_eur)}) <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats ({esc(sats_100_usd)} / {esc(sats_100_eur)}) &rarr; 100 sats</span>
     </div>
     {cta_row(str(settings.public_base_url).rstrip("/"))}
   </header>
+  <section class="card" id="dual-rail">
+    <p class="eyebrow">Dual-Rail Payments</p>
+    <h2>Pay with USDC on Base (x402) or Bitcoin Lightning (L402)</h2>
+    <div class="docs-grid">
+      <div class="value-card">
+        <strong>USDC on Base (x402)</strong>
+        <p class="muted small">Send <code>X-PAYMENT</code> on <code>eip155:8453</code> (Base mainnet USDC, 6 decimals) for any top-up tier. Per-call prices are $0.002 to $0.05 / ~€0.002 to €0.04. The same prepaid balance unlocks every paid tool, and failed calls cost $0.00 / €0.00. Discovery document: <a href="{base}/.well-known/x402">/.well-known/x402</a>.</p>
+      </div>
+      <div class="value-card">
+        <strong>Bitcoin Lightning (L402)</strong>
+        <p class="muted small">Pick 100, 500 or 5,000 sats, scan the BOLT-11 invoice with any Lightning wallet, and retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Per-call prices are 5–75 sats (USDC on Base $0.002 to $0.05 / EUR ~€0.002 to €0.04).</p>
+      </div>
+    </div>
+  </section>
   <section class="card plain-card" id="plain-language-guide">
     <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
-    <h2>Zo werkt sats kopen</h2>
+    <h2>How to buy sats and prepaid credit</h2>
     <ol class="steps">
-      <li>Kies <strong>100 sats</strong> of <strong>500 sats</strong> voor een snelle start. 5.000 sats is het beste voordeel.</li>
-      <li>Scan de QR-code met je Lightning-wallet of klik op <strong>Betaal met WebLN</strong>.</li>
-      <li>De pagina vult je preimage in. Klik op <strong>Activeer saldo</strong>.</li>
-      <li>Je sleutel wordt lokaal bewaard als <code>macaroon:preimage</code>. Gebruik hem in de Web App of met de API.</li>
+      <li>Choose <strong>100 sats</strong> or <strong>500 sats</strong> for a quick start. 5,000 sats is the best value.</li>
+      <li>Scan the QR code with your Lightning wallet or click <strong>Pay with WebLN</strong>.</li>
+      <li>The page fills in your preimage. Click <strong>Activate balance</strong>.</li>
+      <li>Your key is stored locally as <code>macaroon:preimage</code>. Use it in the Web App or with the API.</li>
     </ol>
   </section>
   <section class="card bundle-card" id="recommended-bundle" aria-labelledby="bundle-title">
@@ -593,11 +623,12 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </div>
       <div class="bundle-price">
         <strong>{hero:,} sats</strong>
-        <span class="muted small">Approx. {hero_usd} at 1 BTC = ${usd_rate:,.2f}</span>
+        <span class="muted small">Approx. {hero_usd} / {hero_eur} at 1 BTC = ${usd_rate:,.2f} / €{eur_rate:,.2f}</span>
       </div>
     </div>
     <p class="muted"><strong>1,000 metadata calls / 500 clean-markdown / 333 DNS audits / 250 searches / 142 JS renders</strong></p>
     <p class="muted">{hero_summary}</p>
+    <p class="muted small">Per-call prices across the API: USDC on Base / USD $0.002 to $0.05, EUR ~€0.002 to €0.04, or 5–75 sats over Lightning. This bundle is approx. {hero_usd} / {hero_eur}, or {esc(sats_5500_usd)} / {esc(sats_5500_eur)} after the +10% bonus.</p>
     <div class="bundle-stats" aria-label="5,000-sat bundle value breakdown">
       {bundle_stats_html}
     </div>
@@ -665,7 +696,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </ol>
       <div class="quick-grid">
         <div class="snippet-box">
-          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.2.1</span></div>
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.2.2</span></div>
           <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
           <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
         </div>
@@ -711,7 +742,7 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
     return page_shell(
         settings,
         path="/topup",
-        title="Top up prepaid credit - L402 Web Tools",
+        title="Top up prepaid credit — Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         body=body,
         scripts=script,
     )

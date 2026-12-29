@@ -7,27 +7,51 @@ from types import SimpleNamespace
 from typing import Any
 
 from .catalog import CONTACT_EMAIL, CONTACT_MAILTO, ENDPOINTS, HERO_TOPUP_SATS, REPOSITORY_URL
+from .eur import sats_to_eur, sats_to_usd
 from .page_security import all_script_sources, all_style_sources
 from .seo import FAQ_BY_PATH, breadcrumb_html, seo_head_html
 from .web_ui import DESIGN_CSS, esc, public_beta_banner, quickstart_script, quickstart_tabs_html, terminal_demo_html
 
 _DOCS_CSS_EXTRA = """
-.docs-nav { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 14px 0; font-size: 0.88rem; }
-.docs-nav a { color: #1E40AF; font-weight: 650; }
 .docs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 12px; }
 .docs-hero { margin-top: 8px; }
+.marketplace-cta pre { margin-top: 12px; }
 """
 
 
-def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.1") -> str:
+def _format_usd(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"${amount:,.2f}"
+    return f"${amount:.4f}"
+
+
+def _format_eur(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"~€{amount:,.2f}"
+    return f"~€{amount:.4f}"
+
+
+def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.2") -> str:
     """Return a complete static docs/index.html with hashed CSP-safe style and scripts."""
     base = base_url.rstrip("/")
+    usd_rate = 80_000.0
+    eur_rate = 75_000.0
     sample_endpoints = "".join(
         f'<tr><td><strong>{esc(spec.name)}</strong></td>'
         f'<td><code>{esc(spec.method)} {esc(spec.path)}</code></td>'
         f'<td class="num price">{spec.price_sats} sats</td>'
+        f'<td class="num">{esc(_format_usd(sats_to_usd(spec.price_sats, usd_rate)))}</td>'
+        f'<td class="num">{esc(_format_eur(sats_to_eur(spec.price_sats, eur_rate)))}</td>'
         f"<td>{esc(spec.summary)}</td></tr>"
         for spec in ENDPOINTS
+    )
+    marketplace_curl = esc(
+        f"curl -sS -X POST {base}/v1/marketplace/register \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n"
+        "  -d '{\"slug\":\"my-tool\",\"name\":\"My Tool\",\"description\":\"Returns paid JSON results for callers.\",\"target_url\":\"https://tools.example.com/api\",\"price_sats\":100,\"payout_lightning_address\":\"maker@example.com\"}'"
     )
     faq_items = "".join(
         f'<div class="faq-item"><h3>{esc(question)}</h3><p>{esc(answer)}</p></div>'
@@ -71,9 +95,11 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   {crumb}
   {public_beta_banner(version)}
   <header class="surface-dark hero docs-hero" id="docs-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH DOCS &bull; L402 + USDC &bull; 30-SECOND QUICKSTART</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH DOCS &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; 30-SECOND QUICKSTART</span>
     <h1>Web Tools &amp; Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC.</h1>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call.</p>
     <p class="lead">No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call. Use the 1-Click Web App, an IDE quickstart, or plain HTTP 402.</p>
+    <p class="small">Pay with USDC on Base using <code>X-PAYMENT</code> on <code>eip155:8453</code>, or with Bitcoin Lightning using <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Both rails settle only on HTTP 200.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="{esc(base)}/app">Open 1-Click Web App (/app)</a>
       <a class="btn btn-secondary" href="#docs-quickstart">Connect AI Agent (30s Quickstart)</a>
@@ -85,6 +111,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     <a href="#docs-quickstart">Quickstart</a>
     <a href="#docs-flow">How L402 works</a>
     <a href="#docs-endpoints">Endpoints &amp; pricing</a>
+    <a href="#docs-marketplace">Submit a tool</a>
     <a href="#docs-security">Security &amp; CSP</a>
     <a href="#docs-faq">FAQ</a>
   </nav>
@@ -96,15 +123,15 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     <p class="eyebrow">L402 payment flow</p>
     <h2>HTTP 402 in four steps</h2>
     <ol class="steps">
-      <li>Send a request without Authorization. Free light tools return HTTP 200 within the free tier; paid calls return HTTP 402 with an L402 macaroon and Lightning invoice.</li>
-      <li>Pay the BOLT-11 invoice in sats with any Lightning wallet, WebLN, or an agent wallet.</li>
-      <li>Retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</li>
-      <li>Receive JSON or Markdown with a signed <code>X-L402-Receipt</code>. Failed calls cost 0 sats.</li>
+      <li>Send a request without payment headers. Free light tools return HTTP 200 within the free tier; paid calls return HTTP 402 with an L402 macaroon and Lightning invoice.</li>
+      <li>Pay the BOLT-11 invoice in sats with any Lightning wallet, WebLN, or an agent wallet, or pay USDC on Base via <code>X-PAYMENT</code> on <code>eip155:8453</code>.</li>
+      <li>Retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> or the same request with <code>X-PAYMENT</code>.</li>
+      <li>Receive JSON or Markdown with a signed <code>X-L402-Receipt</code>. Failed calls cost 0 sats ($0.00 / €0.00).</li>
     </ol>
     <div class="docs-grid">
-      <div class="value-card"><strong>Prepaid credit</strong><span class="muted small">100 sats quick start, 500 sats &rarr; 525 sats (+5%), 5,000 sats &rarr; 5,500 sats (+10%). Valid 12 months after the last activity.</span></div>
+      <div class="value-card"><strong>Prepaid credit</strong><span class="muted small">100 sats ($0.0800 / ~€0.0750) quick start, 500 sats &rarr; 525 sats (+5%), 5,000 sats &rarr; 5,500 sats (+10%; approx. $4.00 / ~€3.75). Valid 12 months after the last activity. Pay with Lightning L402 or USDC on Base x402.</span></div>
       <div class="value-card"><strong>Free tier</strong><span class="muted small">5 free light calls/day per client network: metadata, clean Markdown, DNS/TLS audit and web search.</span></div>
-      <div class="value-card"><strong>Agent transports</strong><span class="muted small">MCP stdio via <code>uvx satsforge-mcp</code>, remote MCP, A2A JSON-RPC, plain HTTP 402 and x402 USDC on Base.</span></div>
+      <div class="value-card"><strong>Agent transports</strong><span class="muted small">MCP stdio via <code>uvx satsforge-mcp</code>, remote MCP, A2A JSON-RPC, plain HTTP 402, Lightning L402 and USDC on Base (x402).</span></div>
     </div>
   </section>
   <section class="card" id="docs-endpoints">
@@ -112,11 +139,24 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     <h2>Tools and fixed prices</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th>Returns</th></tr></thead>
+        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th class="num">USD / USDC</th><th class="num">EUR</th><th>Returns</th></tr></thead>
         <tbody>{sample_endpoints}</tbody>
       </table>
     </div>
-    <p class="muted small">One-call bundles: 100 sats, 500 sats (525 credited) and 5,000 sats (5,500 credited). No subscription, no account, no credit card. <a href="{esc(base)}/pricing" data-api-path="/pricing">Full pricing</a> &middot; <a href="{esc(base)}/topup" data-api-path="/topup">Top up</a>.</p>
+    <p class="muted small">One-call bundles: 100 sats, 500 sats (525 credited; +5%) and 5,000 sats (5,500 credited; +10%, approx. $4.00 / ~€3.75). No subscription, no account, no credit card. Pay with USDC on Base (x402) or Bitcoin Lightning (L402). <a href="{esc(base)}/pricing" data-api-path="/pricing">Full pricing</a> &middot; <a href="{esc(base)}/topup" data-api-path="/topup">Top up</a>.</p>
+  </section>
+  <section class="card marketplace-cta" id="docs-marketplace">
+    <p class="eyebrow">Community Marketplace</p>
+    <h2>Submit Your Paid Tool — Earn 90% per Call</h2>
+    <p class="muted">Makers and directory crawlers can register a public HTTPS JSON tool in the Community Marketplace. Pay the 25-sat anti-spam registration fee with Lightning L402 or USDC on Base x402, set a price from 10 to 2,000 sats per call (with clear USD / USDC and EUR estimates), and keep 90% of every paid call. SatFetch keeps a 10% platform fee (minimum 5 sats).</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{esc(base)}/submit-tool" data-api-path="/submit-tool">Submit Your Paid Tool (/submit-tool)</a>
+      <a class="btn btn-secondary" href="{esc(base)}/submit" data-api-path="/submit">Submit page (/submit)</a>
+      <a class="btn btn-secondary" href="{esc(base)}/app#marketplace" data-api-path="/app">Open the Community Marketplace</a>
+    </div>
+    <p class="muted small">Copy-paste registration with a paid L402 header (or send the same body with <code>X-PAYMENT</code> on Base):</p>
+    <pre><code>{marketplace_curl}</code></pre>
+    <p class="muted small">Register endpoint: <code>POST /v1/marketplace/register</code> &middot; Earnings and payouts: <code>POST /v1/marketplace/earnings</code> &middot; Live tools: <code>GET /v1/marketplace/tools</code> &middot; <a href="{esc(base)}/llms.txt" data-api-path="/llms.txt">Full maker guide in llms.txt</a>.</p>
   </section>
   <section class="card" id="docs-security">
     <p class="eyebrow">Hardened by default</p>
@@ -145,12 +185,12 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
         '<html lang="en">\n<head>\n'
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '<meta name="color-scheme" content="light">\n'
+        '<meta name="color-scheme" content="dark">\n'
         f"{placeholder}\n"
         f"{seo_head}\n"
         f"{style}\n"
         "</head>\n"
-        '<body class="surface-light">\n'
+        '<body class="surface-vault">\n'
         f"{body}\n"
         f"<script>{script}</script>\n"
         "</body>\n</html>\n"

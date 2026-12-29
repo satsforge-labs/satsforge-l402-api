@@ -2,6 +2,12 @@
 
 Notable changes to the L402 Web Tools API are documented here.
 
+## [1.2.2] - 2026-12-29
+- EVM wallet ownership proof: pure-Python secp256k1 recovery, Keccak-256 and EIP-191 personal_sign verification for x402 bounty claims; mismatched payer returns 403 receipt_not_owned.
+- Atomic SQLite signature replay guard for signed vault, escrow, marketplace earnings and agent reputation actions; strict expires_at SQL checks, 144-bit report IDs and marketplace TOCTOU SSRF protection.
+- Stricter free-tier User-Agent filter for bare HTTP libraries and headless runners, CGNAT XFF hardening behind TRUST_TAILSCALE_PROXY_HOPS, Base RPC fallback, full security headers on honeypot 404s and no X-Powered-By header.
+- MCP registry mcp-name, automated GitHub Release workflow, upgraded MCP tool descriptions and input schemas, reliable A2A examples, /submit routes, /health alias, 180x180 Apple touch icon and modernized live verification.
+
 ## [1.2.1] - 2026-12-28
 
 ### Security, reliability and accounting fixes

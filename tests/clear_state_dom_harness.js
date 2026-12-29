@@ -210,7 +210,7 @@ function flush() {
     getElementById("hook-result").appendChild(makeElement("hook-secret"));
     vm.runInNewContext(script, sandbox);
     await flush();
-    assert(getElementById("saldo").textContent === "Saldo: 95 sats", "initial saldo rendered");
+    assert(getElementById("balance").textContent === "Balance: 95 sats", "initial balance rendered");
     assert(pendingFetches.length >= 1, "app init fetches marketplace/balance");
 
     // Start an in-flight top-up invoice and a pending WebLN payment before clearing.
@@ -240,7 +240,7 @@ function flush() {
 
     getElementById("clear-balance").click();
     assert(storage.size === 0, "app clear removes localStorage key and balance");
-    assert(getElementById("saldo").textContent === "Saldo: geen saldo", "app saldo cleared");
+    assert(getElementById("balance").textContent === "Balance: no balance", "app balance cleared");
     assert(getElementById("topup-panel").hasAttribute("hidden"), "app topup panel hidden");
     assert(getElementById("topup-preimage").value === "", "app topup preimage cleared");
     assert(getElementById("topup-invoice").textContent === "", "app topup invoice cleared");
@@ -271,7 +271,7 @@ function flush() {
       fetches[i].resolve(response(200, { balance_sats: 95, tools: [] }));
     }
     await flush(); await flush(); await flush();
-    assert(getElementById("saldo").textContent === "Saldo: geen saldo", "in-flight balance cannot restore cleared saldo");
+    assert(getElementById("balance").textContent === "Balance: no balance", "in-flight balance cannot restore cleared balance");
     assert(storage.size === 0, "in-flight response cannot restore localStorage");
     console.log("CLEAR_STATE_DOM_CHECK_OK app");
     return;
@@ -288,11 +288,11 @@ function flush() {
   getElementById("mcp-config").textContent = "secret config";
   vm.runInNewContext(script, sandbox);
   await flush();
-  assert(getElementById("saldo").textContent === "Saldo: 95 sats", "topup initial saldo rendered");
+  assert(getElementById("balance").textContent === "Balance: 95 sats", "topup initial balance rendered");
   getElementById("clear-balance").click();
   await flush();
   assert(storage.size === 0, "topup clear removes localStorage key and balance");
-  assert(getElementById("saldo").textContent === "Saldo: geen saldo", "topup saldo cleared");
+  assert(getElementById("balance").textContent === "Balance: no balance", "topup balance cleared");
   assert(getElementById("invoice-box").hidden === true, "topup invoice box hidden");
   assert(getElementById("result").hidden === true, "topup result box hidden");
   assert(getElementById("qr").textContent === "", "topup QR cleared");
@@ -307,7 +307,7 @@ function flush() {
     fetches[i].resolve(response(200, { balance_sats: 95 }));
   }
   await flush(); await flush(); await flush();
-  assert(getElementById("saldo").textContent === "Saldo: geen saldo", "in-flight topup balance cannot restore cleared saldo");
+  assert(getElementById("balance").textContent === "Balance: no balance", "in-flight topup balance cannot restore cleared balance");
   assert(storage.size === 0, "in-flight topup response cannot restore localStorage");
   console.log("CLEAR_STATE_DOM_CHECK_OK topup");
 })().catch(function (err) {

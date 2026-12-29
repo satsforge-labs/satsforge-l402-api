@@ -98,14 +98,15 @@ class BatchRpcFetcher(FakeFetcher):
 
 
 def _x402_settings(tmp_path: Path, rate: float = 60_000.0, **overrides: Any):
-    return make_settings(
-        tmp_path,
-        x402_receiving_address=ADDR,
-        fallback_btc_usd_rate=rate,
-        rate_limit_requests=10_000,
-        free_calls_per_window=0,
-        **overrides,
-    )
+    values: dict[str, Any] = {
+        "x402_receiving_address": ADDR,
+        "x402_base_rpc_fallback_url": "",
+        "fallback_btc_usd_rate": rate,
+        "rate_limit_requests": 10_000,
+        "free_calls_per_window": 0,
+    }
+    values.update(overrides)
+    return make_settings(tmp_path, **values)
 
 
 def _transfer(to_addr: str = ADDR, micro: int = 1, contract: str = X402_USDC_CONTRACT) -> dict[str, Any]:

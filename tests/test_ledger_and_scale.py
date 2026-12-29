@@ -1493,7 +1493,7 @@ def test_examples_standalone_version_sync_without_app_import() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.CLIENT_VERSION == app.__version__ == "1.2.1"
+    assert module.CLIENT_VERSION == app.__version__ == "1.2.2"
 
     for path in (client_path, agent_path):
         source = path.read_text(encoding="utf-8")

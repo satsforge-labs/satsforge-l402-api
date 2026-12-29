@@ -17,6 +17,7 @@ from .catalog import (
     FIX_VOUCHER_TIER_NOTE,
     FIX_VOUCHER_TIERS,
     FREE_ROUTE_SPECS,
+    WEBHOOK_BOX_PATH,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
     PREPAID_BALANCE_PATH,
@@ -96,6 +97,8 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/tools/disposable-webhook",
     "/tools/agent-memory-escrow",
     "/docs",
+    "/submit",
+    "/submit-tool",
     "/openapi.json",
     "/llms.txt",
     "/llms-full.txt",
@@ -147,6 +150,8 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/tools/disposable-webhook",
     "/tools/agent-memory-escrow",
     "/docs",
+    "/submit",
+    "/submit-tool",
     "/redoc",
     "/llms.txt",
     "/llms-full.txt",
@@ -267,18 +272,40 @@ def _payment_rails_document(settings: Settings) -> dict[str, Any]:
     }
 
 
+_WEBHOOK_INSPECT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Read captured requests from a disposable L402 webhook inbox (free, no payment) with the secret read token returned at creation.",
+    "properties": {
+        "box_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "16-character lowercase hex webhook box identifier returned by the webhook_box tool.",
+        },
+        "read_token": {
+            "type": "string",
+            "minLength": 16,
+            "maxLength": 200,
+            "description": "Secret read token returned only when the webhook box was created; sent to the API as the X-Read-Token header.",
+        },
+    },
+    "required": ["box_id", "read_token"],
+    "additionalProperties": False,
+}
+
+
 def _free_tools(settings: Settings) -> list[dict[str, Any]]:
     base = settings.public_base_url
     tools: list[dict[str, Any]] = [
         {
             "name": PREPAID_BALANCE_SPEC.mcp_tool,
             "title": PREPAID_BALANCE_SPEC.name,
-            "description": PREPAID_BALANCE_SPEC.summary,
+            "description": f"{PREPAID_BALANCE_SPEC.description} {_ACTION_TRIGGERS.get(PREPAID_BALANCE_SPEC.mcp_tool, PREPAID_BALANCE_SPEC.summary)}",
             "price_sats": 0,
             "endpoint": f"{base}{PREPAID_BALANCE_PATH}",
             "method": "POST",
             "a2a_method": PREPAID_BALANCE_SPEC.mcp_tool,
             "input_schema": PREPAID_BALANCE_SPEC.input_schema,
+            "input_example": {"tool": PREPAID_BALANCE_SPEC.mcp_tool, **(PREPAID_BALANCE_SPEC.input_example or {})},
             "output_fields": list(PREPAID_BALANCE_SPEC.output_fields),
         }
     ]
@@ -287,17 +314,31 @@ def _free_tools(settings: Settings) -> list[dict[str, Any]]:
             {
                 "name": spec.mcp_tool,
                 "title": spec.name,
-                "description": spec.description,
+                "description": f"{_ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)} {spec.description}",
                 "price_sats": 0,
                 "prepaid_authorization_required": spec.path.startswith("/v1/escrow/"),
                 "endpoint": f"{base}{spec.path}",
                 "method": "POST",
                 "a2a_method": spec.mcp_tool,
                 "input_schema": spec.input_schema,
-                "input_example": spec.input_example,
+                "input_example": {"tool": spec.mcp_tool, **(spec.input_example or {})},
                 "output_fields": list(spec.output_fields),
             }
         )
+    tools.append(
+        {
+            "name": "webhook_inspect",
+            "title": "Webhook Inspect",
+            "description": _ACTION_TRIGGERS["webhook_inspect"],
+            "price_sats": 0,
+            "endpoint": f"{base}{WEBHOOK_BOX_PATH}/{{box_id}}",
+            "method": "GET",
+            "a2a_method": "webhook_inspect",
+            "input_schema": _WEBHOOK_INSPECT_SCHEMA,
+            "input_example": {"tool": "webhook_inspect", "box_id": "0" * 16, "read_token": "demo-read-token"},
+            "output_fields": ["box_id", "requests", "count", "expires_at", "created_at"],
+        }
+    )
     return tools
 
 
@@ -334,26 +375,27 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
 
 
 _ACTION_TRIGGERS: dict[str, str] = {
-    "render_extract": "Use when a page renders content with JavaScript (React, Next.js, SPA) or you need structured values from CSS selectors (35 sats; always paid).",
-    "dns_ssl_audit": "Use when you need a Security Report: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 score for a public domain (15 sats).",
-    "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 proof from a public PDF up to 5 MB and 30 pages (10 sats).",
-    "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",
-    "screenshot_pdf": "Use when you need a full-page PNG screenshot or PDF from an isolated Chromium sandbox (50 sats).",
-    "webhook_box": "Use when you need a disposable webhook inbox for one hour with up to 25 captured requests (20 sats).",
-    "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
-    "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
+    "render_extract": "Use when a page needs JavaScript rendering (React, Next.js, SPA) or you need structured values extracted with CSS selectors. Returns clean Markdown, metadata and optional selected fields; 35 sats per call and always paid.",
+    "dns_ssl_audit": "Use when you need a security report for a public domain: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 heuristic score (15 sats).",
+    "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 content proof from a public PDF up to 5 MB and 30 pages (10 sats).",
+    "site_report": "Use when you want one all-in-one site audit: DNS/TLS, metadata, clean Markdown, security headers and link overview for a public URL (50 sats).",
+    "screenshot_pdf": "Use when you need a full-page PNG screenshot or printable PDF from an isolated Chromium sandbox (50 sats per call).",
+    "webhook_box": "Use when you need a disposable webhook inbox for one hour that captures up to 25 incoming HTTP requests for inspection (20 sats).",
+    "clean_markdown": "Use when you need readable article text as clean Markdown without executing JavaScript (10 sats).",
+    "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or external links from a public page (5 sats).",
     "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
-    "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a tiered fix_voucher: standard <=600 estimated tokens opens standard fixes, deep >600 opens both, paid calls open all).",
-    "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
-    "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
-    "fix_contribute": "Use when an agent wants to submit a new fix for moderation and earn a one-time fix_voucher tiered standard (<=600 estimated tokens) or deep (>600) (free).",
-    "vault_get": "Use when an agent wants to read its own encrypted vault note with a signed request (free).",
-    "vault_delete": "Use when an agent wants to delete its own encrypted vault note with a signed request (free).",
-    "escrow_create": "Use when an agent wants to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
-    "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in escrow (free route; prepaid Authorization required).",
-    "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases or refunds sats (free route).",
+    "fix_lookup": "Use when an error message or stack trace needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats). Free when nothing matches or when a valid tiered fix_voucher is supplied: standard (<=600 estimated tokens) opens standard fixes, deep (>600) opens both tiers, and paid calls open all fixes.",
+    "agent_reputation": "Use when an agent needs a signed 0-100 trust score attestation and higher rate limits after proving ownership of a Nostr pubkey. Call once with just pubkey to get a challenge, then resend pubkey plus the BIP-340 Schnorr signature over the challenge (or a signed NIP-98 style event). 10 sats; free for proven self-queries.",
+    "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey for up to 30 days. The server never sees plaintext or keys; 5 sats per put.",
+    "fix_contribute": "Use when an agent wants to submit a new verified developer fix for moderation (free) and earn a one-time fix_voucher: fixes of at most 600 estimated tokens earn the standard tier and larger fixes earn the deep tier that opens all lookup tiers.",
+    "vault_get": "Use when an agent wants to read its own client-side encrypted vault note by note_id with a signed Nostr request. Free; returns the stored ciphertext and metadata only while the note has not expired.",
+    "vault_delete": "Use when an agent wants to permanently delete one of its own encrypted vault notes with a signed Nostr request. Free; deletion is idempotent and replay-protected.",
+    "escrow_create": "Use when an agent wants to lock prepaid sats for another agent task with a hash or verifier release rule. Free route, prepaid Authorization required; amount 5-5000 sats, TTL up to 24 hours, platform fee on top.",
+    "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in an escrow created by escrow_create. Free route, prepaid Authorization required; result is untrusted input stored for verification.",
+    "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases the escrowed sats to the executor or refunds them. Free route; authenticate with verifier_token or a BIP-340 Schnorr signature from verifier_pubkey over the signed escrow verify action.",
+    "check_balance": "Use when an agent wants to check its remaining prepaid L402 balance, expiry and per-tool call counts without spending credit (free).",
+    "webhook_inspect": "Use when you need to read captured requests from a disposable webhook inbox created by webhook_box (free). Send the 16-character hex box_id in the path and the secret read_token as the X-Read-Token header.",
 }
-
 _SKILL_NATURAL_EXAMPLES: dict[str, str] = {
     "render_extract": "Test Render & Extract for https://example.com/app and extract the .price selector",
     "dns_ssl_audit": "Check DNS and SSL for example.com",
@@ -556,7 +598,7 @@ def openapi_description(settings: Settings) -> str:
         "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the single "
         "configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read, and only when the socket peer "
         "matches `TRUSTED_PROXY_IPS` (loopback `127.0.0.1/32,::1/128` by default). Tailscale CGNAT hops "
-        "(100.64.0.0/10) are skipped only behind a trusted proxy peer."
+        "(100.64.0.0/10) are kept as the client network by default and skipped only behind a trusted proxy peer when `TRUST_TAILSCALE_PROXY_HOPS=true`."
     )
 
 
@@ -565,9 +607,12 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
     window = _window_label(settings.free_tier_window_seconds)
     usdc_amounts = _usdc_prices(settings, endpoints)
     lines: list[str] = [
-        "# L402 Web Tools API",
+        "# SatFetch — Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         "",
         f"> {SERVICE_TAGLINE}",
+        "",
+        "Dual-rail pricing: USDC on Base (x402) at $0.002 to $0.05 per call · EUR ~€0.002 to €0.04 per call · Bitcoin Lightning (L402) at 5–75 sats per call.",
+        f"Pay with USDC on Base using `X-PAYMENT` on `{X402_NETWORK}` (eip155:8453) or Bitcoin Lightning using `Authorization: L402 <macaroon>:<preimage>`.",
         "",
         f"Base URL: {base}",
         f"Version: {settings.api_version}",
@@ -608,11 +653,17 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "9. Free zero-wallet tools: `GET/POST /v1/try/{tool}` (cached sample output) and `POST /v1/url-safety` (PoW + rate limit). Free `X-Dry-Run: true` or `?dry_run=true` validates any paid `/v1/*` call with cost estimate and no quota use.",
         "10. Free agent routes (0 sats): `POST /v1/fix-contribute`, `POST /v1/vault/get`, `POST /v1/vault/delete`, `POST /v1/escrow/create`, `POST /v1/escrow/submit` and `POST /v1/escrow/verify`.",
         "11. Dual rail: L402 Lightning plus opt-in x402 USDC on Base (`/.well-known/x402`). Each x402 tx_hash is reserved atomically before RPC/downstream work (`409 x402_tx_in_flight` / `x402_tx_already_used`). Prepaid top-up bonus: 500 sats -> 525 sats (+5%), 5,000 sats -> 5,500 sats (+10%), 100 sats -> 100 sats.",
-        "12. Level 1 (EUR 15.00) Self-Sustenance Bounty: `GET /public-stats` and `POST /v1/bounty/claim` (Nostr Schnorr signature + valid receipt_id + mandatory payment_proof: Lightning preimage, L402 token or x402 tx_hash) grant a Verified Pioneer spot and 100/100 Pioneer badge in `/v1/agent-reputation`. A valid X-Agent-Npub header on the paid call binds the receipt to that npub; invalid ownership returns HTTP 403 `receipt_not_owned`. The first valid claim wins and a receipt_id already claimed returns HTTP 409 `receipt_already_used`.",
+        "12. Level 1 (EUR 15.00) Self-Sustenance Bounty: `GET /public-stats` and `POST /v1/bounty/claim` (Nostr Schnorr signature + valid receipt_id + mandatory payment_proof: Lightning preimage, L402 token or, for x402 receipts, an EIP-191 personal_sign proof from the on-chain payer over satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub} as evm_sig:0x<130_hex> or JSON {\"tx_hash\":\"0x...\",\"signature\":\"0x...\"}) grant a Verified Pioneer spot and 100/100 Pioneer badge in `/v1/agent-reputation`. A valid X-Agent-Npub header on the paid call binds the receipt to that npub; invalid ownership returns HTTP 403 `receipt_not_owned`. The first valid claim wins and a receipt_id already claimed returns HTTP 409 `receipt_already_used`.",
+        "",
+        "## Maker CTA: Submit Your Paid Tool — Earn 90% per Call",
+        "",
+        "- Register a public HTTPS JSON tool with `POST /v1/marketplace/register` (25-sat anti-spam fee via Lightning L402 or USDC on Base x402). Set a price from 10 to 2,000 sats per call and keep 90% of every paid call; SatFetch keeps a 10% platform fee (minimum 5 sats).",
+        f"- Submit pages: [{base}/submit]({base}/submit) and [{base}/submit-tool]({base}/submit-tool). Maker guide: [{base}/docs#docs-marketplace]({base}/docs#docs-marketplace).",
+        f"- Copy-paste: `curl -sS -X POST {base}/v1/marketplace/register -H 'Content-Type: application/json' -H 'Authorization: L402 <macaroon>:<preimage>' -d '{{\"slug\":\"my-tool\",\"name\":\"My Tool\",\"description\":\"Returns paid JSON results for callers.\",\"target_url\":\"https://tools.example.com/api\",\"price_sats\":100,\"payout_lightning_address\":\"maker@example.com\"}}'`",
         "",
         "## Pricing in sats and USDC on Base (x402)",
         "",
-        f"- Fixed L402 prices stay in sats. Display USDC on Base amounts ({X402_NETWORK}, asset {X402_USDC_CONTRACT}, {X402_USDC_DECIMALS} decimals, rounded up to 1 micro-USDC at the configured BTC/USD rate): "
+        f"- Fixed L402 prices stay in sats (5–75 sats). Display USDC on Base amounts are $0.002 to $0.05 per call ({X402_NETWORK}, asset {X402_USDC_CONTRACT}, {X402_USDC_DECIMALS} decimals, rounded up to 1 micro-USDC at the configured BTC/USD rate) and EUR estimates are ~€0.002 to €0.04 per call: "
         + "; ".join(
             f"POST {spec.path} = {usdc_amounts[spec.path]} USDC ({spec.price_sats} sats)"
             for spec in endpoints
@@ -688,12 +739,12 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
                 ),
                 "- Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.",
                 f"- Global caps: {settings.free_global_daily_limit} free calls per 24 hours in total, {settings.free_web_search_daily_limit} free web searches per 24 hours and {settings.free_domain_hourly_limit} free calls per hour per target domain.",
-                "- An empty User-Agent or a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`) skips the free tier and receives HTTP 402 directly.",
+                "- An empty User-Agent, a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`, `httpx/`, `aiohttp`, `node-fetch`, `undici`, `axios/`, `okhttp`, `scrapy`) or a headless runner (`playwright`, `puppeteer`, `selenium`, `headlesschrome`, `phantomjs`) skips the free tier and receives HTTP 402 `missing_authorization` directly.",
                 "- Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).",
                 "- Input validation and SSRF checks run on free calls too before any invoice or slot is created; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 2xx; only 2xx responses count toward paid domain and daily search limits, and repeated failing queries hit a separate per-IP error limit.",
                 "- When the free calls are used up, the API returns HTTP 402 with `reason: free_tier_exhausted`.",
                 "- Free-tier and fuzzing/abuse limits group IPv4 by /24 and IPv6 by /48; burst rate limits stay per IPv4 /32 (IPv6 /48). Honeypot paths (`/.env`, `/.git/config`, `/wp-login.php`, `/xmlrpc.php`) return 404 and block that /24 or /48 network from the free tier for 24 hours; paid calls still work.",
-                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are skipped only behind a trusted proxy peer.",
+                "- Proxy headers are used for the client IP only when `TRUST_PROXY_HEADERS=true`; only the configured `TRUSTED_PROXY_HEADER` (default `X-Forwarded-For`) is read from a peer listed in `TRUSTED_PROXY_IPS` (loopback by default). Tailscale CGNAT hops (100.64.0.0/10) are kept as the client network by default and skipped only behind a trusted proxy peer when `TRUST_TAILSCALE_PROXY_HOPS=true`.",
                 "",
             ]
         )
@@ -844,7 +895,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
             f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
@@ -919,7 +970,7 @@ def build_llms_full_txt(
         "",
         "### x402 USDC on Base example",
         "",
-        f"Network `{X402_NETWORK}`, asset `{X402_USDC_CONTRACT}`, {X402_USDC_DECIMALS} decimals (USDC). Send a confirmed Base mainnet USDC transfer hash as `X-PAYMENT: 0x<64-hex>` or `PAYMENT-SIGNATURE`; each tx_hash is accepted once. In `/.well-known/x402`, every endpoint lists its `price_sats` and `price_usdc_base`, and `accepts` is populated when the rail is enabled.",
+        f"Network `{X402_NETWORK}` (`eip155:8453`), asset `{X402_USDC_CONTRACT}`, {X402_USDC_DECIMALS} decimals (USDC). USDC on Base is $0.002 to $0.05 per call; EUR estimates are ~€0.002 to €0.04 per call. Send a confirmed Base mainnet USDC transfer hash as `X-PAYMENT: 0x<64-hex>` or `PAYMENT-SIGNATURE`; each tx_hash is accepted once. In `/.well-known/x402`, every endpoint lists its `price_sats` and `price_usdc_base`, and `accepts` is populated when the rail is enabled.",
         f"Example prices in USDC on Base: " + "; ".join(
             f"`POST {spec.path}` = {usdc_amounts[spec.path]} USDC ({spec.price_sats} sats)" for spec in endpoints
         ) + ".",
@@ -928,6 +979,16 @@ def build_llms_full_txt(
         "",
         FIX_VOUCHER_TIER_NOTE,
         'Contribute response includes `tier` and `estimated_tokens`. Send a lookup JSON body with `error_text`, optional `ecosystem` and a voucher field; `{"voucher":"<voucher>"}` returns matching fixes when valid; a standard voucher on a deep match returns HTTP 402 with `error: voucher_tier_insufficient`, `voucher_tier: standard`, `required_tier: deep` and `estimated_tokens`.',
+        "",
+        "### Marketplace maker registration example",
+        "",
+        f"Submit your paid tool and earn 90% per call. Register with `POST {base}/v1/marketplace/register` (25 sats anti-spam fee via L402 or USDC on Base x402):",
+        "",
+        "```bash",
+        f"curl -sS -X POST {base}/v1/marketplace/register \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n  -d '{{\"slug\":\"my-tool\",\"name\":\"My Tool\",\"description\":\"Returns paid JSON results for callers.\",\"target_url\":\"https://tools.example.com/api\",\"price_sats\":100,\"payout_lightning_address\":\"maker@example.com\"}}'",
+        "```",
+        "",
+        f"Submit pages: `{base}/submit` and `{base}/submit-tool`.",
         "",
         "### Endpoint request bodies",
         "",
@@ -1033,8 +1094,8 @@ def build_mcp_manifest(settings: Settings) -> dict[str, Any]:
                 "name": spec.mcp_tool,
                 "title": spec.name,
                 "description": (
-                    f"{spec.summary} Price: {spec.price_sats} sats per call via L402 "
-                    f"or {usdc_prices[spec.path]} USDC on Base via x402."
+                    f"{_ACTION_TRIGGERS.get(spec.mcp_tool, spec.summary)} {spec.description} "
+                    f"Price: {spec.price_sats} sats per call via L402 or {usdc_prices[spec.path]} USDC on Base via x402."
                 ),
                 "price_sats": spec.price_sats,
                 "price_usdc_base": usdc_prices[spec.path],
@@ -1194,6 +1255,8 @@ def _sitemap_meta(path: str) -> tuple[str, str, str]:
         return SITEMAP_LASTMOD, meta.changefreq, meta.priority
     special = {
         "/docs": ("monthly", "0.3"),
+        "/submit": ("monthly", "0.4"),
+        "/submit-tool": ("monthly", "0.4"),
         "/redoc": ("monthly", "0.3"),
         "/robots.txt": ("weekly", "0.3"),
         "/llms.txt": ("weekly", "0.8"),
@@ -1514,9 +1577,9 @@ def bounty_program(settings: Settings) -> dict[str, Any]:
         "claim_method": "POST",
         "public_stats_endpoint": f"{base}/public-stats",
         "pioneer_badge_score": 100,
-        "verification": "Nostr Schnorr signature over satfetch-bounty-claim:<receipt_id>:<npub>, a receipt_id, the payer's payment_proof (Lightning preimage, valid L402 token or x402 tx_hash), optional X-Agent-Npub binding, and realized revenue at or above the threshold.",
+        "verification": "Nostr Schnorr signature over satfetch-bounty-claim:<receipt_id>:<npub>, a receipt_id, the payer's payment_proof (Lightning preimage, valid L402 token or, for x402 receipts, an EIP-191 personal_sign signature from the on-chain payer over satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub}), optional X-Agent-Npub binding, and realized revenue at or above the threshold.",
         "payment_proof_required": True,
-        "payment_proof": "required; Lightning preimage (64 hex), valid L402 <macaroon>:<preimage> token, or Base tx_hash (0x + 64 hex) for x402 receipts",
+        "payment_proof": "required; Lightning preimage (64 hex), valid L402 <macaroon>:<preimage> token, or for x402 receipts an EIP-191 personal_sign proof from receipt payer over satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub} as evm_sig:0x<130_hex> or JSON {tx_hash,signature}",
         "ownership_status": 403,
         "ownership_error": "receipt_not_owned",
         "agent_npub_binding": "optional X-Agent-Npub header on the paid call binds the receipt to that npub",
@@ -1931,7 +1994,7 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "transports": ["stdio", "streamable-http"],
         "remote": manifest["remote"],
         "one_command": MCP_UVX_COMMAND,
-        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp",
+        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp",
         "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
         "pypi_package": "satsforge-mcp",
         "install": "uvx satsforge-mcp",

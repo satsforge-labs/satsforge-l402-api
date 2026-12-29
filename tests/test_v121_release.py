@@ -1,4 +1,4 @@
-"""SatFetch v1.2.1 security, reliability and accounting regression suite."""
+"""SatFetch v1.2.2 security, reliability and accounting regression suite."""
 
 from __future__ import annotations
 

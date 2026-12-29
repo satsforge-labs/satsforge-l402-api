@@ -45,130 +45,143 @@ CHANGELOG_LASTMOD = "2026-12-28T00:00:00Z"
 
 SEO_ROUTES: dict[str, SeoMeta] = {
     "/": SeoMeta(
-        title="SatFetch L402 Web Tools API for AI Agents & Humans",
+        title="SatFetch — Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         description=(
-            "Pay-per-call web tools for AI agents and humans: JS scraping, DNS/SSL audit, "
-            "PDF to Markdown, screenshots, webhooks and escrow. Pay with Lightning L402."
+            "Pay-per-call web tools for AI agents and developers: USDC on Base (x402) at $0.002 to "
+            "$0.05 per call, EUR ~€0.002 to €0.04, and Bitcoin Lightning L402. Submit your paid "
+            "tool and earn 90% per call."
         ),
-        label="L402 Web Tools API",
+        label="Dual-Rail Web Tools API",
         changefreq="daily",
         priority="1.0",
     ),
     "/app": SeoMeta(
-        title="1-Click L402 Web App: Pay per Call via Bitcoin Lightning",
+        title="1-Click Web App — Pay Per Call with USDC on Base (x402) & Bitcoin Lightning (L402)",
         description=(
-            "Use the 1-click SatFetch Web App: security report, reader, search, PDF to "
-            "Markdown, screenshot and webhook box. No account; pay per call via L402 Lightning."
+            "Use the 1-click SatFetch Web App with USDC on Base (X-PAYMENT, eip155:8453) or "
+            "Bitcoin Lightning L402. Security report, reader, search, PDF to Markdown, screenshot "
+            "and webhook box; $0.002–$0.05 or ~€0.002–€0.04 per call, no account."
         ),
         label="1-Click Web App",
         changefreq="weekly",
         priority="0.9",
     ),
     "/playground": SeoMeta(
-        title="Live L402 API Playground: Test Lightning Web Tools",
+        title="Live API Playground — USDC on Base (x402) & Bitcoin Lightning (L402) Web Tools",
         description=(
-            "Test the live SatFetch L402 API in your browser. Run metadata and DNS/SSL calls, "
-            "get a Lightning invoice on HTTP 402 and see JSON. No account or key needed."
+            "Test the live SatFetch dual-rail API in your browser. Run metadata and DNS/SSL calls, "
+            "see JSON, and pay on HTTP 402 with USDC on Base or Bitcoin Lightning. $0.004–$0.012 "
+            "per call, no account or key needed."
         ),
         label="API Playground",
         changefreq="weekly",
         priority="0.8",
     ),
     "/topup": SeoMeta(
-        title="Lightning Prepaid L402 Credit Top-Up & QR Checkout",
+        title="Prepaid Credit Top-Up — USDC on Base (x402) & Bitcoin Lightning (L402)",
         description=(
-            "Buy prepaid L402 credit with Bitcoin Lightning: 100, 500 or 5,000 sats. Scan the "
-            "QR invoice, activate your macaroon and pay per call with no account or card."
+            "Buy prepaid credit with Bitcoin Lightning or USDC on Base (X-PAYMENT, eip155:8453): "
+            "100, 500 or 5,000 sats with clear USD/USDC ($0.002–$0.05 per call) and EUR "
+            "(~€0.002–€0.04) estimates. No account or card."
         ),
         label="Top Up Prepaid Credit",
         changefreq="weekly",
         priority="0.8",
     ),
     "/pricing": SeoMeta(
-        title="L402 API Pricing: 5-50 Sats per Call, No Account Needed",
+        title="Dual-Rail Pricing — USDC on Base (x402) & Lightning (L402): $0.002–$0.05 per Call",
         description=(
-            "Fixed L402 pricing: 5-50 sats per successful API call, about $0.004 per metadata "
-            "call. Prepaid bundles from 100 to 5,000 sats, free tier and fair billing."
+            "Fixed dual-rail pricing: USDC on Base (x402) $0.002 to $0.05 per call, EUR ~€0.002 to "
+            "€0.04, and 5–75 sats via Bitcoin Lightning L402. Prepaid bundles from 100 to 5,000 "
+            "sats, free tier and fair billing."
         ),
         label="Pricing",
         changefreq="weekly",
         priority="0.9",
     ),
     "/about": SeoMeta(
-        title="About SatFetch Labs: The Zero-KYC L402 Web Tools API",
+        title="About SatFetch Labs — Dual-Rail USDC on Base & Lightning L402 Web Tools API",
         description=(
-            "Learn about SatFetch Labs: accountless L402 web tools API for AI agents and "
-            "humans, the 10% Community Marketplace fee and public revenue counters for Level 1."
+            "Learn about SatFetch Labs: accountless dual-rail USDC on Base (x402) and Bitcoin "
+            "Lightning (L402) web tools API, the 90% maker share in the Community Marketplace "
+            "and public revenue counters for Level 1."
         ),
         label="About SatFetch Labs",
         changefreq="monthly",
         priority="0.6",
     ),
     "/economics": SeoMeta(
-        title="L402 API Economics: 10% Marketplace Fee & Transparent Costs",
+        title="API Economics — USDC on Base (x402), USD/EUR Estimates & 10% Marketplace Fee",
         description=(
-            "Transparent SatFetch economics: fixed sat prices, fair billing, hosting costs, "
-            "realized revenue and how the 10% Marketplace fee funds the Level 1 goal."
+            "Transparent SatFetch economics: fixed sat prices, USDC on Base and EUR estimates, "
+            "fair billing, hosting costs, realized revenue and how the 10% Marketplace fee funds "
+            "the Level 1 goal."
         ),
         label="Economics",
         changefreq="weekly",
         priority="0.6",
     ),
     "/terms": SeoMeta(
-        title="Terms of Service: SatFetch L402 Web Tools API for Agents",
+        title="Terms of Service — Dual-Rail USDC on Base (x402) & Lightning L402 API",
         description=(
-            "Read SatFetch L402 Web Tools API terms: fair use, fair billing, prepaid credit, "
-            "Community Marketplace rules, liability limits and no-account access rules."
+            "SatFetch terms for the Dual-Rail Pay-Per-Call API: USDC on Base (x402), Bitcoin "
+            "Lightning (L402), fair use, fair billing, prepaid credit, Community Marketplace "
+            "rules and no-account access."
         ),
         label="Terms of Service",
         changefreq="yearly",
         priority="0.4",
     ),
     "/privacy": SeoMeta(
-        title="Privacy Policy: No Accounts, Cookies or Trackers Here",
+        title="Privacy Policy — Dual-Rail USDC on Base (x402) & Lightning L402 API",
         description=(
-            "Privacy policy: no signup, no tracking cookies, no ads and no permanent IP logs. "
-            "Only payment and rate-limit data needed to run the L402 API is stored."
+            "Privacy policy for the SatFetch dual-rail API: USDC on Base (x402) and Bitcoin "
+            "Lightning (L402) calls. No signup, no tracking cookies, no ads and no permanent "
+            "IP logs; only payment and rate-limit data is stored."
         ),
         label="Privacy Policy",
         changefreq="yearly",
         priority="0.4",
     ),
     "/legal": SeoMeta(
-        title="Fair Billing & Refund Policy: Pay Only on Success for L402",
+        title="Fair Billing & Refunds — USDC on Base (x402) & Lightning L402",
         description=(
-            "SatFetch fair billing policy: only HTTP 2xx paid calls settle; failed calls cost "
-            "0 sats. Refund rules for L402 payments, prepaid credit and maker payouts."
+            "SatFetch fair billing policy for USDC on Base (x402), Bitcoin Lightning (L402) "
+            "and prepaid credit: only HTTP 2xx paid calls settle; failed calls cost 0 sats "
+            "($0.00 / €0.00). Refund and maker payout rules."
         ),
         label="Fair Billing & Refund Policy",
         changefreq="yearly",
         priority="0.4",
     ),
     "/contact": SeoMeta(
-        title="Contact SatFetch Labs: Support & Security Disclosures",
+        title="Contact SatFetch Labs — Dual-Rail USDC on Base & Lightning L402",
         description=(
-            "Contact SatFetch Labs for API support, bug reports, security disclosures and "
-            "Community Marketplace questions. Email, GitHub issues and security.txt links."
+            "Contact SatFetch Labs for Dual-Rail Pay-Per-Call API support: USDC on Base (x402), "
+            "Bitcoin Lightning (L402), bug reports, security disclosures and Community "
+            "Marketplace questions. Email, GitHub issues and security.txt links."
         ),
         label="Contact",
         changefreq="monthly",
         priority="0.5",
     ),
     "/status": SeoMeta(
-        title="SatFetch API Status: Live Service Health & Incident Log",
+        title="SatFetch API Status — USDC on Base (x402) & Lightning L402 Health",
         description=(
-            "Live SatFetch L402 API status: health checks, component availability, integrity "
-            "verification and incident notes. Check uptime before your agent pays a call."
+            "Live SatFetch Dual-Rail API status: health checks for the USDC on Base (x402) and "
+            "Bitcoin Lightning (L402) payment rails, component availability, integrity checks "
+            "and incident notes."
         ),
         label="API Status",
         changefreq="hourly",
         priority="0.5",
     ),
     "/docs": SeoMeta(
-        title="SatFetch Docs: L402 Web Tools API & Agent Quickstart",
+        title="SatFetch Docs — Dual-Rail API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         description=(
-            "SatFetch L402 docs: 30-second IDE quickstarts for agents, HTTP 402 Lightning and "
-            "USDC on Base payments, fixed sat prices, free samples and security details."
+            "SatFetch docs: 30-second IDE quickstarts, USDC on Base (x402) and Bitcoin Lightning "
+            "(L402) payments, USD/EUR prices, submit your paid tool to earn 90% per call, free "
+            "samples and security details."
         ),
         label="Documentation",
         changefreq="weekly",
@@ -187,60 +200,66 @@ TOOL_SLUGS: tuple[str, ...] = (
 
 _TOOL_META: dict[str, SeoMeta] = {
     "js-web-scraper": SeoMeta(
-        title="Headless Chromium JavaScript Scraper & Markdown API",
+        title="JavaScript Scraper & Markdown API — USDC on Base (x402) & Lightning L402",
         description=(
             "Scrape JavaScript websites without an account: headless Chromium renders SPAs and "
-            "returns clean LLM-ready Markdown, metadata and selectors. 35 sats via L402."
+            "returns clean Markdown. 35 sats / $0.0280 USDC on Base (x402) / ~€0.0263 per call; "
+            "all calls $0.002–$0.05 or ~€0.002–€0.04 with Lightning L402."
         ),
         label="JavaScript Web Scraper",
         changefreq="weekly",
         priority="0.8",
     ),
     "dns-ssl-checker": SeoMeta(
-        title="Instant DNS, SPF, DMARC & SSL Audit Tool — No Account",
+        title="DNS, SPF, DMARC & SSL Audit Tool — USDC on Base (x402) & Lightning L402",
         description=(
             "Audit DNS, SPF, DMARC and TLS/SSL instantly. Get a security score, findings and "
-            "report for 15 sats with no signup or API key. Pay with Lightning L402."
+            "report for 15 sats / $0.0120 USDC on Base (x402) / ~€0.0113 per call with no signup "
+            "or API key. Pay with USDC on Base or Lightning L402."
         ),
         label="DNS, SPF, DMARC & SSL Checker",
         changefreq="weekly",
         priority="0.8",
     ),
     "pdf-to-markdown": SeoMeta(
-        title="Convert PDF to Clean LLM-Ready Markdown API & Tool",
+        title="PDF to Clean Markdown API — USDC on Base (x402) & Lightning L402",
         description=(
-            "Convert public PDFs up to 5 MB and 30 pages into clean LLM-ready Markdown with a "
-            "SHA-256 proof. No account, no upload; 10 sats per call via Lightning L402."
+            "Convert public PDFs up to 5 MB and 30 pages into clean Markdown with a SHA-256 "
+            "proof. No account or upload; 10 sats / $0.0080 USDC on Base (x402) / ~€0.0075 per "
+            "call via Lightning L402; API range $0.002–$0.05 or ~€0.002–€0.04."
         ),
         label="PDF to Markdown Converter",
         changefreq="weekly",
         priority="0.8",
     ),
     "anonymous-screenshot": SeoMeta(
-        title="Privacy Full-Page Website Screenshot & PDF Capture Tool",
+        title="Website Screenshot & PDF Tool — USDC on Base (x402) & Lightning L402",
         description=(
             "Capture full-page PNG screenshots or PDFs of public websites in an isolated "
-            "Chromium sandbox. No account, no tracking; 50 sats per capture with Lightning L402."
+            "Chromium sandbox. No account or tracking; 50 sats / $0.0400 USDC on Base (x402) / "
+            "~€0.0375 per capture with Lightning L402; range $0.002–$0.05 or ~€0.002–€0.04."
         ),
         label="Anonymous Website Screenshot Tool",
         changefreq="weekly",
         priority="0.8",
     ),
     "disposable-webhook": SeoMeta(
-        title="Instant Disposable Webhook & HTTP Request Inspector",
+        title="Disposable Webhook & HTTP Inspector — USDC on Base (x402) & Lightning L402",
         description=(
             "Create a disposable webhook inbox without signup. Capture up to 25 HTTP requests "
-            "for one hour, inspect method, headers and body, then let it expire. 20 sats."
+            "for one hour, inspect headers and body. 20 sats / $0.0160 USDC on Base (x402) / "
+            "~€0.0150 per call with Lightning L402; range $0.002–$0.05 or ~€0.002–€0.04."
         ),
         label="Disposable Webhook Inspector",
         changefreq="weekly",
         priority="0.8",
     ),
     "agent-memory-escrow": SeoMeta(
-        title="Zero-Knowledge AI Agent Vault, Fix Registry & Escrow Tool",
+        title="AI Agent Vault, Fix Registry & Escrow — USDC on Base (x402) & Lightning L402",
         description=(
-            "Give AI agents a zero-knowledge vault, a fix registry and Lightning escrow with "
-            "verifier release. No accounts; pay 5-50 sats per call with L402 Lightning."
+            "Give AI agents a zero-knowledge vault, fix registry and escrow with verifier "
+            "release. No accounts; pay 5–50 sats / $0.002–$0.05 USDC on Base (x402) / "
+            "~€0.002–€0.04 per call with Bitcoin Lightning L402."
         ),
         label="AI Agent Vault, Fix Registry & Escrow",
         changefreq="weekly",
@@ -260,7 +279,8 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "lead": (
             "Render JavaScript-heavy pages with sandboxed headless Chromium and get clean "
             "LLM-ready Markdown, page metadata and optional CSS selector extracts. No account, "
-            "no browser cluster and no API key: pay 35 sats per successful call with L402."
+            "no browser cluster and no API key: pay 35 sats / $0.0280 USDC on Base (x402) / "
+            "~€0.0263 per successful call with Lightning L402 or USDC on Base."
         ),
         "endpoint": RENDER_EXTRACT_PATH,
         "price_sats": 35,
@@ -285,7 +305,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         ],
         "steps": [
             "Open the 1-Click Web App Reader tab or send POST /v1/render-extract with a public https URL.",
-            "Pay the 35-sat Lightning invoice or use your prepaid L402 macaroon.",
+            "Pay 35 sats via Bitcoin Lightning L402 or $0.0280 USDC on Base (x402), or use your prepaid macaroon.",
             "Receive Markdown, metadata and selected fields as JSON. Failed renders cost 0 sats.",
         ],
         "example_body": {
@@ -301,7 +321,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
             (
                 "Do I need an account or API key?",
-                "No. Send the request, pay the Lightning invoice from the HTTP 402 challenge "
+                "No. Send the request, pay the Lightning invoice or USDC on Base (x402, X-PAYMENT) from the HTTP 402 challenge "
                 "and retry with Authorization: L402 <macaroon>:<preimage>.",
             ),
             (
@@ -327,7 +347,8 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "h1": "Instant DNS, SPF, DMARC & TLS/SSL Security Audit Tool",
         "lead": (
             "Audit a public domain in one call: DNS records, SPF, DMARC, TLS certificate "
-            "details and chain validation. Get a 0-100 score and structured findings for 15 sats, "
+            "details and chain validation. Get a 0-100 score and structured findings for 15 sats "
+            "($0.0120 USDC on Base / ~€0.0113) with Lightning L402 or USDC on Base x402, "
             "without creating an account."
         ),
         "endpoint": DNS_SSL_AUDIT_PATH,
@@ -353,7 +374,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         ],
         "steps": [
             "Open the Web App Security Report tab or POST /v1/dns-ssl-audit with a bare domain such as example.com.",
-            "Pay the 15-sat Lightning invoice or use prepaid L402 credit.",
+            "Pay 15 sats / $0.0120 USDC on Base (x402) / ~€0.0113 via Lightning L402 or use prepaid credit.",
             "Read the JSON report with dns, tls, findings, findings_summary and score.",
         ],
         "example_body": {"domain": "example.com"},
@@ -371,8 +392,9 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
             (
                 "How much does a security audit cost?",
-                "15 sats per successful audit via Bitcoin Lightning L402. Failed calls settle at "
-                "0 sats. A bundle call, /v1/site-report (50 sats), combines several checks.",
+                "15 sats / $0.0120 / ~€0.0113 per successful audit via Bitcoin Lightning L402 or "
+                "USDC on Base (x402). Failed calls settle at 0 sats. A bundle call, /v1/site-report "
+                "(50 sats / $0.0400 / ~€0.0375), combines several checks.",
             ),
             (
                 "Do you need credentials or access to my DNS provider?",
@@ -392,8 +414,8 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "h1": "Convert PDF to Clean LLM-Ready Markdown API & Online Tool",
         "lead": (
             "Turn a public PDF up to 5 MB and 30 pages into clean Markdown for LLM context, "
-            "search indexing or documentation. No upload form, no account: 10 sats per converted "
-            "document with a SHA-256 content proof."
+            "search indexing or documentation. No upload form, no account: 10 sats / $0.0080 USDC "
+            "on Base (x402) / ~€0.0075 per converted document with a SHA-256 content proof."
         ),
         "endpoint": PDF_TO_MARKDOWN_PATH,
         "price_sats": 10,
@@ -418,7 +440,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         ],
         "steps": [
             "Open the Web App PDF to Markdown tab or send POST /v1/pdf-to-markdown with a public PDF URL.",
-            "Pay the 10-sat Lightning invoice or use prepaid L402 credit.",
+            "Pay 10 sats / $0.0080 USDC on Base (x402) / ~€0.0075 via Lightning L402 or use prepaid credit.",
             "Download or copy the Markdown and check the returned SHA-256 proof.",
         ],
         "example_body": {"url": "https://example.com/report.pdf"},
@@ -436,8 +458,8 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
             (
                 "How much does PDF to Markdown cost?",
-                "10 sats per successful conversion via L402. The 5,000-sat bundle covers 500 "
-                "conversions, and failed calls cost 0 sats.",
+                "10 sats / $0.0080 / ~€0.0075 per successful conversion via Lightning L402 or USDC "
+                "on Base (x402). The 5,000-sat bundle covers 500 conversions, and failed calls cost 0 sats.",
             ),
             (
                 "Is the output suitable for RAG and LLM prompts?",
@@ -457,8 +479,8 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "h1": "Privacy Full-Page Website Screenshot & PDF Capture Tool",
         "lead": (
             "Capture a full-page PNG screenshot or PDF of any public website in an isolated "
-            "Chromium sandbox. No signup, no tracking and no browser install: 50 sats per capture "
-            "with Bitcoin Lightning."
+            "Chromium sandbox. No signup, no tracking and no browser install: 50 sats / $0.0400 "
+            "USDC on Base (x402) / ~€0.0375 per capture with Bitcoin Lightning L402 or USDC on Base."
         ),
         "endpoint": SCREENSHOT_PDF_PATH,
         "price_sats": 50,
@@ -483,7 +505,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         ],
         "steps": [
             "Open the Web App Screenshot/PDF tab or send POST /v1/screenshot-pdf with url and format.",
-            "Pay the 50-sat Lightning invoice or use prepaid L402 credit.",
+            "Pay 50 sats / $0.0400 USDC on Base (x402) / ~€0.0375 via Lightning L402 or use prepaid credit.",
             "Preview the image in the browser or decode the returned base64 payload.",
         ],
         "example_body": {"url": "https://example.com", "format": "png", "full_page": True},
@@ -523,7 +545,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "lead": (
             "Create a temporary webhook inbox for one hour, send any HTTP request to its public "
             "hook URL and inspect the method, headers, query and body. No signup, no server "
-            "setup: 20 sats per inbox via L402."
+            "setup: 20 sats / $0.0160 USDC on Base (x402) / ~€0.0150 per inbox via Lightning L402 or USDC on Base."
         ),
         "endpoint": WEBHOOK_BOX_PATH,
         "price_sats": 20,
@@ -571,7 +593,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
             (
                 "What does a disposable webhook cost?",
-                "20 sats per inbox via Lightning L402. Failed creation costs 0 sats and the "
+                "20 sats / $0.0160 / ~€0.0150 per inbox via Lightning L402 or USDC on Base (x402). Failed creation costs 0 sats and the "
                 "read/inspect step is free with the box read token.",
             ),
         ],
@@ -588,7 +610,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
         "lead": (
             "Give autonomous agents persistent encrypted memory, a shared registry of verified "
             "developer fixes and prepaid Lightning escrow with verifier release. No accounts: "
-            "pay per call with L402 or prepaid sats."
+            "pay per call with USDC on Base (x402), Bitcoin Lightning L402, or prepaid credit."
         ),
         "endpoint": VAULT_PUT_PATH,
         "price_sats": 5,
@@ -619,7 +641,7 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ),
         ],
         "steps": [
-            "Create a prepaid L402 balance or pay single calls with Lightning.",
+            "Create a prepaid balance or pay single calls with USDC on Base (x402) or Lightning L402.",
             "Use vault put/get/delete, fix lookup, reputation or escrow create/submit/verify through the API or MCP server.",
             "Record each result hash and receipt for an auditable agent workflow.",
         ],
@@ -681,7 +703,7 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "Do I need an account, API key or credit card?",
             "No. SatFetch has zero-KYC access: no account, no API key, no credit card and no "
-            "subscription. Pay per successful call with Lightning or prepaid sats.",
+            "subscription. Pay per successful call with USDC on Base (x402), Bitcoin Lightning, or prepaid sats.",
         ),
         (
             "Can AI agents use the API through MCP or A2A?",
@@ -699,7 +721,7 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "How do I use the 1-click Web App?",
             "Choose a tab, enter a public URL, domain, search query or PDF URL, and click the "
-            "action button. You can pay each call with a Lightning invoice or use prepaid credit.",
+            "action button. Pay each call with USDC on Base (x402, X-PAYMENT, eip155:8453), a Lightning invoice, or prepaid credit.",
         ),
         (
             "Do I need an account or wallet extension?",
@@ -725,8 +747,8 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
     "/pricing": (
         (
             "How much does each L402 API call cost?",
-            "Prices range from 5 sats for metadata extraction and vault puts to 50 sats for site "
-            "reports, screenshots and PDFs. Every successful paid call charges the listed fixed "
+            "Prices range from 5 sats to 75 sats per call, with USDC on Base (x402) at $0.002 to "
+            "$0.05 and EUR at ~€0.002 to €0.04. Every successful paid call charges the listed fixed "
             "price; failed calls cost 0 sats.",
         ),
         (
@@ -937,7 +959,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.1")
+    api_version = getattr(settings, "api_version", "1.2.2")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -991,7 +1013,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.1")
+    api_version = getattr(settings, "api_version", "1.2.2")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {

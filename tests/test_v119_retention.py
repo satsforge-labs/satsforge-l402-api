@@ -1,4 +1,4 @@
-"""Regression tests for v1.2.1 retention, privacy, wheel and prepaid/drill follow-ups."""
+"""Regression tests for v1.2.2 retention, privacy, wheel and prepaid/drill follow-ups."""
 
 from __future__ import annotations
 
@@ -256,7 +256,7 @@ def test_actual_challenge_retention_matches_privacy_statement(tmp_path: Path) ->
 
         html = client.get("/privacy", headers={"Accept": "text/html"})
         assert html.status_code == 200
-        assert "300 seconden" in html.text and "24 uur" in html.text and "12 maanden" in html.text
+        assert "300 seconds" in html.text and "24 hours" in html.text and "12 months" in html.text
     privacy_md = (ROOT / "PRIVACY.md").read_text(encoding="utf-8")
     for needle in ("300 seconds", "86,400 seconds", "12 months", "31,536,000 seconds", "Hashed keys", "SHA-256"):
         assert needle in privacy_md, needle
@@ -506,7 +506,7 @@ def test_wheel_installs_in_clean_venv_with_base_deps_and_entrypoint_help(tmp_pat
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    wheels = list(dist.glob("satsforge_mcp-1.2.1-*.whl"))
+    wheels = list(dist.glob("satsforge_mcp-1.2.2-*.whl"))
     assert len(wheels) == 1
     env_dir = tmp_path / "clean_venv"
     venv.EnvBuilder(with_pip=True, system_site_packages=False, clear=True).create(env_dir)
@@ -566,6 +566,6 @@ def test_wheel_installs_in_clean_venv_with_base_deps_and_entrypoint_help(tmp_pat
         [str(entry), "--version"], capture_output=True, text=True, timeout=60, cwd=str(tmp_path)
     )
     assert version_result.returncode == 0, version_result.stdout + version_result.stderr
-    assert version_result.stdout.strip() == "1.2.1"
+    assert version_result.stdout.strip() == "1.2.2"
     del mcp_dir, site_packages
     _ = Settings  # keep config import explicit for version sync checks

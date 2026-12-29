@@ -10,21 +10,21 @@ from .web_ui import DESIGN_CSS, esc, public_beta_banner
 
 _REPORT_CSS = """
 .findings { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
-.findings li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px; padding: 9px 10px; border: 1px solid #CBD5E1; border-radius: 9px; background: #F8FAFC; color: #0F172A; }
+.findings li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px; padding: 9px 10px; border: 1px solid #475569; border-radius: 9px; background: #0f172a; color: #f8fafc; }
 .sev { display: inline-block; min-width: 62px; text-align: center; text-transform: uppercase; font-size: 11px; font-weight: 800; border-radius: 999px; padding: 2px 8px; }
-.sev-high { background: #FEE2E2; color: #991B1B; }
-.sev-medium { background: #FEF3C7; color: #92400E; }
-.sev-low { background: #E0F2FE; color: #075985; }
-.sev-info { background: #E2E8F0; color: #334155; }
+.sev-high { background: #7f1d1d; color: #fee2e2; border: 1px solid #fca5a5; }
+.sev-medium { background: #78350f; color: #fef3c7; border: 1px solid #fcd34d; }
+.sev-low { background: #0c4a6e; color: #e0f2fe; border: 1px solid #7dd3fc; }
+.sev-info { background: #334155; color: #f8fafc; border: 1px solid #94a3b8; }
 .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-top: 12px; }
-.meta-item { padding: 11px 12px; border: 1px solid #CBD5E1; border-radius: 10px; background: #F8FAFC; color: #0F172A; }
-.meta-item small { display: block; color: #334155; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 3px; }
-.meta-item code { word-break: break-all; font-size: 13px; background: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1; border-radius: 6px; padding: 2px 6px; display: inline-block; }
-.report-footer { max-width: 880px; margin: 0 auto; padding: 0 20px 40px; color: #334155; font-size: 13px; }
+.meta-item { padding: 11px 12px; border: 1px solid #475569; border-radius: 10px; background: #0f172a; color: #f8fafc; }
+.meta-item small { display: block; color: #cbd5e1; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 3px; }
+.meta-item code { word-break: break-all; font-size: 13px; background: #111827; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 2px 6px; display: inline-block; }
+.report-footer { max-width: 880px; margin: 0 auto; padding: 0 20px 40px; color: #cbd5e1; font-size: 13px; }
 .report-footer a { margin-right: 12px; }
-.pill-pass { background: #DCFCE7; color: #166534; border-color: #86EFAC; }
-.pill-missing { background: #FEE2E2; color: #991B1B; border-color: #FCA5A5; }
-.pill-present { background: #FEF3C7; color: #92400E; border-color: #FCD34D; }
+.pill-pass { background: #14532d; color: #dcfce7; border-color: #4ade80; }
+.pill-missing { background: #7f1d1d; color: #fee2e2; border-color: #fca5a5; }
+.pill-present { background: #78350f; color: #fef3c7; border-color: #fcd34d; }
 """
 
 
@@ -38,14 +38,14 @@ def _report_document(title: str, description: str, body: str) -> str:
         '<html lang="en">\n<head>\n'
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '<meta name="color-scheme" content="light">\n'
+        '<meta name="color-scheme" content="dark">\n'
         f"<title>{_esc(title)}</title>\n"
         f'<meta name="description" content="{_esc(description)}">\n'
         '<meta name="robots" content="noindex, nofollow">\n'
         f"<style>{DESIGN_CSS}{_REPORT_CSS}</style>\n"
         "</head>\n"
-        '<body class="surface-light">\n'
-        f'<div class="page-wrap">\n{public_beta_banner("1.2.1")}\n{body}\n'
+        '<body class="surface-vault">\n'
+        f'<div class="page-wrap">\n{public_beta_banner("1.2.2")}\n{body}\n'
         "</div>\n</body>\n</html>\n"
     )
 
@@ -114,7 +114,7 @@ def build_report_page(report: dict[str, Any]) -> str:
             )
     body = f"""
   <header class="surface-dark hero" id="report-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>Verified by {_esc(BRAND_NAME)} L402 &mdash; Score {score_ten}/10</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>Verified by {_esc(BRAND_NAME)} L402 + x402 &mdash; Score {score_ten}/10</span>
     <h1>{title}</h1>
     <p class="lead">{target}</p>
     <div class="hero-stat-grid">
@@ -139,10 +139,11 @@ def build_report_page(report: dict[str, Any]) -> str:
   {details_html}
   {headers_rows}
   <section class="surface-dark" id="report-cta">
-    <h2>Scan your own website in 10 seconds (15 sats)</h2>
-    <p>No account. Pay per call with Bitcoin Lightning L402 or USDC on Base (x402).</p>
+    <h2>Scan your own website in 10 seconds (15 sats / $0.0120 / ~€0.0113)</h2>
+    <p>No account. Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
+    <p>USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call.</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="/app?tool=site-report&amp;share=true">Scan your own website in 10 seconds (15 sats)</a>
+      <a class="btn btn-primary" href="/app?tool=site-report&amp;share=true">Scan your own website in 10 seconds (15 sats / $0.0120 / ~€0.0113)</a>
       <a class="btn btn-secondary" href="/pricing">See Pricing</a>
     </div>
   </section>
@@ -173,8 +174,8 @@ def build_report_not_found_page() -> str:
   </header>
   <section class="card">
     <h2>Create a fresh proof report</h2>
-    <p class="muted">Open the 1-Click Web App, run a Website Security Audit or Site Report, and share the new public read-only proof link. Failed calls cost 0 sats.</p>
-    <p class="muted small">Public Beta (v1.2.1) &middot; No account, no API key, no subscription.</p>
+    <p class="muted">Open the 1-Click Web App, run a Website Security Audit or Site Report, and share the new public read-only proof link. Failed calls cost 0 sats ($0.00 / €0.00). Pay per call with USDC on Base (x402) or Bitcoin Lightning (L402).</p>
+    <p class="muted small">Public Beta (v1.2.2) &middot; No account, no API key, no subscription.</p>
   </section>
 """
     return _report_document(

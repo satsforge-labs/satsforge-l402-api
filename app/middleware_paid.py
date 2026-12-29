@@ -26,7 +26,11 @@ from .catalog import (
     WEBHOOK_BOX_PATH,
     topup_credited_sats,
 )
-from .marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH
+from .marketplace import (
+    MARKETPLACE_CALL_PREFIX,
+    MARKETPLACE_REGISTER_PATH,
+    marketplace_slug_from_path,
+)
 from .errors import AppError, StateStoreError
 from .eur import sats_to_eur
 from .http_guards import _send_json, get_client_ip, normalize_network_ip
@@ -92,8 +96,8 @@ def _is_always_paid_path(path: str) -> bool:
     """Return True for explicitly classified paid paths and single-slug marketplace calls."""
     if path in _ALWAYS_PAID_PATHS:
         return True
-    if path.startswith(_MARKETPLACE_CALL_PREFIX):
-        slug = path[len(_MARKETPLACE_CALL_PREFIX) :]
+    slug = marketplace_slug_from_path(path)
+    if slug is not None:
         return bool(slug) and "/" not in slug
     return False
 
@@ -785,6 +789,7 @@ class PaidMixin:
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         )
         body = await _read_request_body(receive)
         if body is None:

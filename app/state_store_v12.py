@@ -777,12 +777,14 @@ class V12Mixin:
 
     def store_public_report(self, report: dict[str, Any], *, now: float | None = None) -> bool:
         """Store a public report; returns False when the 2,000-report cap is full."""
-        current = time.time() if now is None else now
+        current = float(self._now()) if now is None else now
 
         def op(conn: sqlite3.Connection) -> bool:
             with self._write_transaction(conn):
                 conn.execute("DELETE FROM public_reports WHERE expires_at <= ?", (current,))
-                count = conn.execute("SELECT COUNT(*) AS n FROM public_reports").fetchone()
+                count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM public_reports WHERE expires_at > ?", (current,)
+                ).fetchone()
                 if int(count["n"]) >= REPORT_MAX_STORED:
                     return False
                 conn.execute(
@@ -805,7 +807,7 @@ class V12Mixin:
         return self._run("store the public report", op)
 
     def get_public_report(self, report_id: str, *, now: float | None = None) -> dict[str, Any] | None:
-        current = time.time() if now is None else now
+        current = float(self._now()) if now is None else now
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(

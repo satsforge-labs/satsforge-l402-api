@@ -1,4 +1,4 @@
-"""SatFetch v1.2.1 red-team regression suite for Batch 2 and Batch 3 security fixes."""
+"""SatFetch v1.2.2 red-team regression suite for Batch 2 and Batch 3 security fixes."""
 
 from __future__ import annotations
 
@@ -41,7 +41,11 @@ from app.v12_service import (
     run_research_brief,
 )
 from app.x402 import (
+    _SECP256K1_G,
+    _SECP256K1_N,
     X402RpcUnavailable,
+    _curve_mul,
+    eip191_hash,
     usdc_micro_for_sats,
     verify_usdc_transfer,
 )
@@ -175,14 +179,15 @@ def _watch_record(watch_id: str, *, webhook_url: str = "https://hooks.example.co
 
 
 def _x402_settings(tmp_path: Path, rate: float = 60_000.0, **overrides: Any):
-    return make_settings(
-        tmp_path,
-        x402_receiving_address=ADDR,
-        fallback_btc_usd_rate=rate,
-        rate_limit_requests=10_000,
-        free_calls_per_window=0,
-        **overrides,
-    )
+    values: dict[str, Any] = {
+        "x402_receiving_address": ADDR,
+        "x402_base_rpc_fallback_url": "",
+        "fallback_btc_usd_rate": rate,
+        "rate_limit_requests": 10_000,
+        "free_calls_per_window": 0,
+    }
+    values.update(overrides)
+    return make_settings(tmp_path, **values)
 
 
 def _bounty_settings(tmp_path: Path):
@@ -213,6 +218,27 @@ def _receipt_id_from_response(response: httpx.Response) -> str:
 def _nostr_identity(secret: int) -> tuple[str, str]:
     pubkey = tf._pubkey_x(secret)
     return pubkey, _npub_encode(pubkey)
+
+
+EVM_OWNER_KEY = 1
+EVM_OWNER_ADDRESS = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+
+
+def _evm_sign(private_key: int, message: str) -> str:
+    """Sign an EIP-191 personal_sign message with pure-Python secp256k1 for tests."""
+    digest = int.from_bytes(eip191_hash(message), "big")
+    nonce = 0x4242424242424242424242424242424242424242424242424242424242424242
+    point = _curve_mul(nonce, _SECP256K1_G)
+    assert point is not None
+    r = point[0] % _SECP256K1_N
+    s = (pow(nonce, -1, _SECP256K1_N) * (digest + r * private_key)) % _SECP256K1_N
+    recovery_id = (point[1] & 1) | (2 if point[0] >= _SECP256K1_N else 0)
+    return (r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([27 + recovery_id])).hex()
+
+
+def _evm_owner_proof(receipt_id: str, tx_hash: str, npub: str) -> str:
+    message = f"satfetch-x402-owner:{receipt_id}:{tx_hash.lower()}:{npub}"
+    return "evm_sig:0x" + _evm_sign(EVM_OWNER_KEY, message)
 
 
 def _claim_body(
@@ -962,7 +988,7 @@ def test_bounty_claim_enforces_x_agent_npub_binding(tmp_path: Path) -> None:
 def test_bounty_claim_accepts_x402_tx_hash_proof(tmp_path: Path) -> None:
     rate = 60_000.0
     fetcher = ReceiptFetcher()
-    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(40, rate))]
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(40, rate), payer=EVM_OWNER_ADDRESS)]
     tx_hash = "0x" + "d1" * 32
     app = make_app(
         _x402_settings(tmp_path, rate, fallback_btc_eur_rate=100_000_000.0),
@@ -993,7 +1019,11 @@ def test_bounty_claim_accepts_x402_tx_hash_proof(tmp_path: Path) -> None:
         assert tx_hash[2:] not in verified.text.lower()
         assert "payment_hash" not in verified.json() and "tx_hash" not in verified.json()
         _, npub = _nostr_identity(801)
-        for wrong_proof in (TEST_PREIMAGE, "0x" + "ff" * 32):
+        for wrong_proof in (
+            TEST_PREIMAGE,
+            "0x" + ("d1" * 32).upper(),
+            _evm_owner_proof(receipt_id, tx_hash, npub).replace("evm_sig:0x", "evm_sig:0x0", 1),
+        ):
             denied = client.post(
                 "/v1/bounty/claim",
                 json=_claim_body(receipt_id, 801, npub, wrong_proof),
@@ -1002,13 +1032,13 @@ def test_bounty_claim_accepts_x402_tx_hash_proof(tmp_path: Path) -> None:
             assert denied.json()["error"] == "receipt_not_owned"
         claim = client.post(
             "/v1/bounty/claim",
-            json=_claim_body(receipt_id, 801, npub, "0x" + ("d1" * 32).upper()),
+            json=_claim_body(receipt_id, 801, npub, _evm_owner_proof(receipt_id, tx_hash, npub)),
         )
         assert claim.status_code == 200, claim.text
         assert claim.json()["status"] == "verified_pioneer"
     rows = db_rows(tmp_path, "SELECT payment_hash, tx_hash, payer, agent_npub FROM receipts")
     assert rows[0]["tx_hash"] == tx_hash
-    assert rows[0]["payer"] == "0x" + "cd" * 20
+    assert rows[0]["payer"] == EVM_OWNER_ADDRESS.lower()
     assert rows[0]["payment_hash"] == tx_hash[2:]
     assert rows[0]["agent_npub"] == ""
 
@@ -1060,7 +1090,7 @@ def test_bounty_claim_l402_topup_receipt_binds_npub(tmp_path: Path) -> None:
 def test_bounty_claim_accepts_x402_topup_tx_hash_proof(tmp_path: Path) -> None:
     rate = 60_000.0
     fetcher = ReceiptFetcher()
-    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(130, rate))]
+    fetcher.logs = [usdc_log(ADDR, usdc_micro_for_sats(130, rate), payer=EVM_OWNER_ADDRESS)]
     tx_hash = "0x" + "e2" * 32
     app = _bounty_app(
         tmp_path,
@@ -1088,9 +1118,11 @@ def test_bounty_claim_accepts_x402_topup_tx_hash_proof(tmp_path: Path) -> None:
         )
         assert denied.status_code == 403
         assert denied.json()["error"] == "receipt_not_owned"
+        message = f"satfetch-x402-owner:{topup_receipt_id}:{tx_hash}:{npub}"
+        json_proof = json.dumps({"tx_hash": tx_hash.upper(), "signature": "0x" + _evm_sign(EVM_OWNER_KEY, message)})
         claim = client.post(
             "/v1/bounty/claim",
-            json=_claim_body(topup_receipt_id, 903, npub, "0x" + ("e2" * 32).upper()),
+            json=_claim_body(topup_receipt_id, 903, npub, json_proof),
         )
         assert claim.status_code == 200, claim.text
         assert claim.json()["status"] == "verified_pioneer"
@@ -1100,7 +1132,7 @@ def test_bounty_claim_accepts_x402_topup_tx_hash_proof(tmp_path: Path) -> None:
         (topup_receipt_id,),
     )
     assert rows[0]["tx_hash"] == tx_hash
-    assert rows[0]["payer"] == "0x" + "cd" * 20
+    assert rows[0]["payer"] == EVM_OWNER_ADDRESS.lower()
     assert len(rows[0]["payment_hash"]) == 64
 
 

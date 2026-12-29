@@ -26,6 +26,8 @@ timestamps and a validated optional X-Agent-Npub identifier are stored with rece
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -38,6 +40,19 @@ from .ledger import (
 )
 
 logger = logging.getLogger("app.revenue")
+
+SIGNATURE_REPLAY_TTL_SECONDS = 600.0
+
+
+def canonical_signature_payload(payload: Any) -> str:
+    """Serialize a signed action payload deterministically for replay hashing."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+
+
+def signature_replay_digest(action: str, pubkey: str, canonical_payload: str, signature: str) -> str:
+    """Return SHA-256 over (action, pubkey, canonical_payload, signature)."""
+    material = f"{action}\n{pubkey}\n{canonical_payload}\n{signature}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
 
 IN_FLIGHT_TTL_SECONDS = 600.0
 FREE_FINGERPRINT_LIMIT_PER_MINUTE = 5
@@ -505,6 +520,16 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_vault_notes_expiry ON vault_notes(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS signature_replay_guard (
+        digest TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        pubkey TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_signature_replay_guard_expiry ON signature_replay_guard(expires_at)",
     """
     CREATE TABLE IF NOT EXISTS marketplace_tools (
         slug TEXT PRIMARY KEY,

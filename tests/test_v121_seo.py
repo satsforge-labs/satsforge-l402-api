@@ -1,4 +1,4 @@
-"""Regression coverage for v1.2.1 Google SEO and AI-agent discovery."""
+"""Regression coverage for v1.2.2 Google SEO and AI-agent discovery."""
 
 from __future__ import annotations
 

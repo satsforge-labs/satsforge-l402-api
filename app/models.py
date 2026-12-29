@@ -537,6 +537,8 @@ class MarketplaceEarningsRequest(BaseModel):
     maker_token: str | None = Field(default=None, min_length=8, max_length=200)
     payout_macaroon_key: str | None = Field(default=None, min_length=8, max_length=200)
     action: Literal["view", "request_payout"] = "view"
+    pubkey: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{128}$")
 
 
 class MarketplaceCallRequest(RootModel[dict[str, Any]]):
@@ -713,7 +715,9 @@ class BountyClaimRequest(BaseModel):
         max_length=1024,
         description=(
             "Proof of payment ownership: Lightning preimage (64 hex), a valid "
-            "L402 <macaroon>:<preimage> token, or the Base tx_hash for x402 receipts."
+            "L402 <macaroon>:<preimage> token, or for x402 receipts an EIP-191 personal_sign "
+            "signature from the on-chain payer over satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub} "
+            "as evm_sig:0x<130_hex> or JSON {\"tx_hash\":\"0x...\",\"signature\":\"0x...\"}."
         ),
     )
     timestamp: int | None = Field(default=None, ge=1_700_000_000, le=4_102_444_800)

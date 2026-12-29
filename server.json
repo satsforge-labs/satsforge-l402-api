@@ -3,7 +3,7 @@
   "name": "io.github.satsforge-labs/satsforge-l402-api",
   "title": "L402 Web Tools (Bitcoin Lightning)",
   "description": "Site Audit, Screenshot/PDF, PDF to Markdown, render-extract, web-search, webhook box. L402.",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "repository": {
     "url": "https://github.com/satsforge-labs/satsforge-l402-api",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "satsforge-mcp",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -53,7 +53,7 @@
   "_meta": {
     "io.modelcontextprotocol.registry/publisher-provided": {
       "mcpCommand": "uvx satsforge-mcp",
-      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp",
+      "mcpCommandPinned": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp",
       "badgeUrl": "https://satsforge.tail55ceab.ts.net/badge/sustainability.svg",
       "actionTriggers": {
         "site_report": "Use when you want one all-in-1 Site Audit: DNS/TLS, metadata, clean Markdown, security headers and links for a URL (50 sats).",
@@ -65,15 +65,16 @@
         "clean_markdown": "Use when you need readable article text as clean Markdown without JavaScript execution (10 sats).",
         "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or links (5 sats).",
         "web_search": "Use when you need current web sources, events, prices or facts beyond training data (20 sats).",
-        "fix_lookup": "Use when an error message needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats; free when nothing matches or with a tiered fix_voucher: standard <=600 estimated tokens opens standard fixes, deep >600 opens both, paid calls open all).",
-        "agent_reputation": "Use when an agent needs a signed 0-100 trust score and higher rate limits after proving a Nostr pubkey (10 sats; free for proven self-queries).",
+        "fix_lookup": "Use when an error message or stack trace needs a verified developer fix from the SatFetch Agent Fix Registry (10 sats). Free when nothing matches or when a valid tiered fix_voucher is supplied: standard (<=600 estimated tokens) opens standard fixes, deep (>600) opens both tiers, and paid calls open all fixes.",
+        "agent_reputation": "Use when an agent needs a signed 0-100 trust score attestation and higher rate limits after proving ownership of a Nostr pubkey. Call once with just pubkey to get a challenge, then resend pubkey plus the BIP-340 Schnorr signature over the challenge (or a signed NIP-98 style event). 10 sats; free for proven self-queries.",
         "vault_put": "Use when an agent needs to store a client-side encrypted blob up to 64 KB under a signed Nostr pubkey (5 sats).",
-        "fix_contribute": "Use to contribute a verified fix to the SatFetch Agent Fix Registry (free; enters pending moderation and earns a one-time fix_voucher tiered standard <=600 estimated tokens or deep >600).",
-        "vault_get": "Use to read a client-side encrypted vault note with a signed request (free).",
-        "vault_delete": "Use to delete a client-side encrypted vault note with a signed request (free).",
+        "fix_contribute": "Use when an agent wants to submit a new verified developer fix for moderation (free) and earn a one-time fix_voucher: fixes of at most 600 estimated tokens earn the standard tier and larger fixes earn the deep tier that opens all lookup tiers.",
+        "vault_get": "Use when an agent wants to read its own client-side encrypted vault note by note_id with a signed Nostr request. Free; returns the stored ciphertext and metadata only while the note has not expired.",
+        "vault_delete": "Use when an agent wants to permanently delete one of its own encrypted vault notes with a signed Nostr request. Free; deletion is idempotent and replay-protected.",
         "escrow_create": "Use to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
-        "escrow_submit": "Use to submit escrow work as untrusted result data with the executor prepaid Authorization.",
-        "escrow_verify": "Use to approve or reject escrow work and release or refund locked sats with the verifier proof."
+        "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in an escrow created by escrow_create. Free route, prepaid Authorization required; result is untrusted input stored for verification.",
+        "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases the escrowed sats to the executor or refunds them. Free route; authenticate with verifier_token or a BIP-340 Schnorr signature from verifier_pubkey over the signed escrow verify action.",
+        "webhook_inspect": "Use when you need to read captured requests from a disposable webhook inbox created by webhook_box (free). Send the 16-character hex box_id in the path and the secret read_token as the X-Read-Token header."
       },
       "environmentVariables": [
         {

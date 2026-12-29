@@ -25,10 +25,10 @@ class EndpointSpec:
 
 BRAND_NAME = "SatFetch"
 BRAND_TAGLINE = (
-    "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
+    "Dual-rail pay-per-call web tools & agent infrastructure: USDC on Base (x402) and Bitcoin Lightning (L402)."
 )
 PUBLIC_BETA_BADGE = (
-    "Public Beta (v1.2.1) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
+    "Public Beta (v1.2.2) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
     "satsforge-labs@proton.me"
 )
 CONTACT_EMAIL = "satsforge-labs@proton.me"
@@ -36,7 +36,7 @@ CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
-MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 FIX_SOLUTION_MAX_CHARS = 12_000
 FIX_VOUCHER_TIERS: dict[str, dict[str, Any]] = {
@@ -700,6 +700,7 @@ def _free_route_spec(
     tool: str,
     input_example: dict[str, Any],
     input_field: str = "",
+    input_schema: dict[str, Any] | None = None,
 ) -> EndpointSpec:
     return EndpointSpec(
         id=id,
@@ -711,11 +712,69 @@ def _free_route_spec(
         description=summary,
         input_field=input_field,
         input_example=input_example,
-        input_schema={"type": "object"},
+        input_schema=input_schema if input_schema is not None else {"type": "object", "properties": {}, "additionalProperties": True},
         output_fields=(),
         mcp_tool=tool,
         kind="free",
     )
+
+
+_FIX_CONTRIBUTE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "error_pattern": {"type": "string", "minLength": 3, "maxLength": 500, "description": "The error message or short error pattern this fix resolves, for example 'SSL: CERTIFICATE_VERIFY_FAILED'."},
+        "ecosystem": {"type": "string", "minLength": 2, "maxLength": 40, "description": "Runtime or package ecosystem, for example 'python', 'node' or 'docker'."},
+        "title": {"type": "string", "minLength": 3, "maxLength": 160, "description": "Short human-readable title that summarizes the fix."},
+        "solution": {"type": "string", "minLength": 10, "maxLength": FIX_SOLUTION_MAX_CHARS, "description": "Verified step-by-step resolution text. Fixes of at most 600 estimated tokens earn a standard voucher; larger fixes earn a deep voucher."},
+        "tags": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 6, "description": "Optional list of up to 6 lowercase tags that help agents find the fix."},
+    },
+    "required": ["error_pattern", "ecosystem", "title", "solution"],
+    "additionalProperties": False,
+}
+_VAULT_ACCESS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Owner Nostr x-only public key as 64 lowercase hex characters."},
+        "note_id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$", "description": "Identifier of the encrypted vault note to access, 1 to 64 safe characters."},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$", "description": "BIP-340 Schnorr signature over the canonical vault action message, as 128 lowercase hex characters."},
+    },
+    "required": ["pubkey", "note_id", "signature"],
+    "additionalProperties": False,
+}
+_ESCROW_CREATE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "amount_sats": {"type": "integer", "minimum": 5, "maximum": 5000, "description": "Amount to lock in sats, from 5 to 5000; the platform fee is charged on top."},
+        "description": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Human-readable task description shown to the executor and verifier."},
+        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Optional expected SHA-256 of the submitted result for automatic hash verification."},
+        "verifier_pubkey": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Optional Nostr public key of the verifier allowed to approve or reject the work."},
+        "verifier_token": {"type": "string", "minLength": 8, "maxLength": 200, "description": "Optional shared secret verifier token used on submit and verify calls."},
+        "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "Escrow lifetime in seconds, from 60 to 86400; default 3600."},
+    },
+    "required": ["amount_sats", "description"],
+    "additionalProperties": False,
+}
+_ESCROW_SUBMIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "escrow_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "description": "16-character lowercase hex escrow identifier returned by escrow_create."},
+        "result": {"description": "Untrusted task result data, such as a string or JSON object up to 64 KB, stored for verification."},
+        "result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Optional lowercase hex SHA-256 of the result for hash-verified escrows."},
+    },
+    "required": ["escrow_id", "result"],
+    "additionalProperties": False,
+}
+_ESCROW_VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "escrow_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "description": "16-character lowercase hex escrow identifier to approve or reject."},
+        "approve": {"type": "boolean", "description": "True releases the escrowed sats to the executor; false refunds the remaining escrow."},
+        "verifier_token": {"type": "string", "maxLength": 200, "description": "Shared verifier token supplied at escrow creation; required unless a signed verifier request is used."},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$", "description": "Optional BIP-340 Schnorr signature from the verifier_pubkey over the canonical escrow verify action."},
+    },
+    "required": ["escrow_id", "approve"],
+    "additionalProperties": False,
+}
 
 
 FREE_ROUTE_SPECS: tuple[EndpointSpec, ...] = (
@@ -727,21 +786,22 @@ FREE_ROUTE_SPECS: tuple[EndpointSpec, ...] = (
         "fix_contribute",
         {"error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED", "ecosystem": "python", "title": "Trust the CA bundle", "solution": "Set SSL_CERT_FILE to certifi.where()."},
         "fix_contribute",
+        _FIX_CONTRIBUTE_SCHEMA,
     ),
     _free_route_spec(
-        "vault-get", VAULT_GET_PATH, "Vault Get", "Read an encrypted vault note with a signed request (free).", "vault_get", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access"
+        "vault-get", VAULT_GET_PATH, "Vault Get", "Read an encrypted vault note with a signed request (free).", "vault_get", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access", _VAULT_ACCESS_SCHEMA
     ),
     _free_route_spec(
-        "vault-delete", VAULT_DELETE_PATH, "Vault Delete", "Delete an encrypted vault note with a signed request (free).", "vault_delete", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access"
+        "vault-delete", VAULT_DELETE_PATH, "Vault Delete", "Delete an encrypted vault note with a signed request (free).", "vault_delete", {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128}, "vault_access", _VAULT_ACCESS_SCHEMA
     ),
     _free_route_spec(
-        "escrow-create", ESCROW_CREATE_PATH, "Escrow Create", "Lock prepaid sats for an agent task with a verifier rule.", "escrow_create", {"amount_sats": 100, "description": "Extract pricing table", "expected_sha256": "0" * 64}
+        "escrow-create", ESCROW_CREATE_PATH, "Escrow Create", "Lock prepaid sats for an agent task with a verifier rule.", "escrow_create", {"amount_sats": 100, "description": "Extract pricing table", "expected_sha256": "0" * 64}, "", _ESCROW_CREATE_SCHEMA
     ),
     _free_route_spec(
-        "escrow-submit", ESCROW_SUBMIT_PATH, "Escrow Submit", "Submit escrow work as untrusted result data.", "escrow_submit", {"escrow_id": "0" * 16, "result": "done"}
+        "escrow-submit", ESCROW_SUBMIT_PATH, "Escrow Submit", "Submit escrow work as untrusted result data.", "escrow_submit", {"escrow_id": "0" * 16, "result": "done"}, "", _ESCROW_SUBMIT_SCHEMA
     ),
     _free_route_spec(
-        "escrow-verify", ESCROW_VERIFY_PATH, "Escrow Verify", "Approve or reject escrow work and release or refund sats.", "escrow_verify", {"escrow_id": "0" * 16, "approve": True}
+        "escrow-verify", ESCROW_VERIFY_PATH, "Escrow Verify", "Approve or reject escrow work and release or refund sats.", "escrow_verify", {"escrow_id": "0" * 16, "approve": True}, "", _ESCROW_VERIFY_SCHEMA
     ),
 )
 FREE_ROUTE_SPECS_BY_PATH: dict[str, EndpointSpec] = {spec.path: spec for spec in FREE_ROUTE_SPECS}
@@ -967,10 +1027,80 @@ PREPAID_BALANCE_SPEC = EndpointSpec(
 )
 
 SERVICE_TAGLINE = (
-    "Weapons first for agents: Site Audit (50 sats), Screenshot/PDF (50 sats), DNS/TLS Security "
-    "Report (15 sats), PDF to Markdown (10 sats), Chromium render-extract (35 sats) and Webhook "
-    "Box (20 sats), plus clean Markdown, metadata, web search and agent ecosystem tools. Five "
-    "free light calls per client network (IPv4 /24, IPv6 /48) every 24 hours (render is always "
-    "paid), then pay per call with Bitcoin Lightning via L402 (HTTP 402) or prepaid credit "
+    "Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402) for AI agents "
+    "and developers. Site Audit (50 sats / $0.0400 / ~€0.0375), Screenshot/PDF (50 sats), "
+    "DNS/TLS Security Report (15 sats), PDF to Markdown (10 sats), Chromium render-extract "
+    "(35 sats), Webhook Box (20 sats) and agent ecosystem tools: USDC on Base $0.002 to $0.05 "
+    "per call, EUR ~€0.002 to €0.04 per call, or 5–75 sats via Lightning L402. Five free light "
+    "calls per client network (IPv4 /24, IPv6 /48) every 24 hours, then prepaid credit "
     "(5,000 sats recommended; 100 and 500 sats for a quick start)."
 )
+
+
+# Rich MCP / A2A tool schema metadata. Every input property carries a concrete
+# description so tool-directory quality scanners (Glama TDQS) and autonomous
+# clients can choose correct arguments without guessing.
+_SCHEMA_FIELD_HINTS: dict[str, str] = {
+    "url": "Public http:// or https:// URL to fetch; private, loopback, CGNAT, link-local and NAT64 targets are rejected.",
+    "domain": "Public domain name to audit, without scheme or path (for example example.com).",
+    "query": "Search query text with the keywords, topic or question to look up on the live web.",
+    "max_results": "Maximum number of ranked search results to return, from 1 to 10; default 5.",
+    "selectors": "Optional map of output keys to CSS selectors (max 5 keys, 3 selectors per key, 200 chars each) for structured extraction.",
+    "full_page": "Set true to capture the full scrollable page instead of the viewport only.",
+    "format": "Output format: 'png' for a screenshot image or 'pdf' for a printable PDF document.",
+    "mode": "Pipeline mode: 'domain_deep_dive' for DNS/TLS, metadata, screenshot and Markdown, or 'research_brief' for a multi-source research brief.",
+    "duration": "Watch duration such as '24h', '7d' or '30d'; the server caps the total watch lifetime.",
+    "notify": "Notification channel for change alerts: 'none', 'webhook' or 'nostr'.",
+    "webhook_url": "Optional public https:// webhook URL that receives change alerts when notify is 'webhook'.",
+    "nostr_npub": "Optional npub1... recipient for encrypted Nostr direct-message alerts when notify is 'nostr'.",
+    "urls": "Array of 1 to 5 public http:// or https:// URLs to convert to Markdown in parallel.",
+    "error_text": "The full error message, exception text or stack trace you need a verified fix for.",
+    "ecosystem": "Optional runtime or package ecosystem such as python, node, docker, rust or go to narrow the fix lookup.",
+    "voucher": "Optional one-time fix_voucher code earned by contributing a fix; standard opens standard fixes and deep opens all tiers.",
+    "pubkey": "Nostr x-only public key as 64 lowercase hex characters (the 32-byte key, not npub1... bech32).",
+    "challenge": "Optional server challenge string for first-time Nostr key ownership verification; request one via this tool without a signature.",
+    "signature": "BIP-340 Schnorr signature as 128 lowercase hex characters over the canonical action message for the supplied pubkey.",
+    "event": "Optional signed Nostr event (kind 27235 NIP-98 style) object used as an alternative ownership proof to challenge plus signature.",
+    "note_id": "Optional note identifier of 1 to 64 safe characters; generated by the server when omitted on vault_put.",
+    "ciphertext": "Client-side encrypted payload encoded as base64; maximum 64 KB of ciphertext. The server never sees plaintext or keys.",
+    "alg": "Authenticated encryption algorithm used by the client: 'AES-256-GCM' or 'ChaCha20-Poly1305'.",
+    "ttl_seconds": "Optional time-to-live in seconds within the documented bounds; defaults to the endpoint default when omitted.",
+    "error_pattern": "The error message or short error pattern this fix resolves, for example 'SSL: CERTIFICATE_VERIFY_FAILED'.",
+    "title": "Short human-readable title that summarizes the fix.",
+    "solution": "Verified step-by-step resolution text. Fixes of at most 600 estimated tokens earn a standard voucher; larger fixes earn a deep voucher.",
+    "tags": "Optional list of up to 6 lowercase tags that help agents find the fix.",
+    "amount_sats": "Amount in satoshis within the endpoint limits.",
+    "description": "Human-readable task description shown to the executor and verifier.",
+    "expected_sha256": "Optional expected lowercase hex SHA-256 of the submitted result for automatic hash verification.",
+    "verifier_pubkey": "Optional Nostr x-only public key (64 lowercase hex) of the verifier allowed to approve or reject the work.",
+    "verifier_token": "Optional shared secret verifier token used to authenticate submit and verify calls.",
+    "escrow_id": "16-character lowercase hex escrow identifier returned by escrow_create.",
+    "result": "Untrusted task result data, such as a string or JSON object up to 64 KB, stored for verification.",
+    "result_sha256": "Optional lowercase hex SHA-256 of the result for hash-verified escrows.",
+    "approve": "True releases the escrowed sats to the executor; false refunds the remaining escrow.",
+    "authorization": "Optional L402 <macaroon>:<preimage> header value for A2A calls.",
+    "box_id": "16-character lowercase hex webhook box identifier returned by webhook_box.",
+    "read_token": "Secret read token returned only when the webhook box was created; send it as the X-Read-Token header.",
+}
+
+
+def _enrich_spec_schema(spec: EndpointSpec) -> None:
+    schema = spec.input_schema
+    if not isinstance(schema, dict):
+        return
+    schema.setdefault("type", "object")
+    schema.setdefault("description", f"JSON request body for {spec.mcp_tool} ({spec.name}): {spec.summary}")
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for field_name, prop in properties.items():
+            if not isinstance(prop, dict):
+                continue
+            if not prop.get("description"):
+                prop["description"] = _SCHEMA_FIELD_HINTS.get(
+                    field_name,
+                    f"Input value for '{field_name}' used by {spec.mcp_tool}.",
+                )
+
+
+for _spec in (*ENDPOINTS, *FREE_ROUTE_SPECS, PREPAID_BALANCE_SPEC):
+    _enrich_spec_schema(_spec)

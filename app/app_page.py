@@ -15,6 +15,7 @@ from .catalog import (
     SITE_REPORT_PATH,
     WEBHOOK_BOX_PATH,
 )
+from .eur import sats_to_eur, sats_to_usd
 from .seo import TOOL_PAGES, TOOL_SLUGS, faq_html
 from .web_ui import (
     DESIGN_CSS,
@@ -36,11 +37,29 @@ WEB_SEARCH_PATH = "/v1/web-search"
 APP_PAGE_CSS_MARKERS = (":root", "@media")
 
 
+def _format_usd(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"${amount:,.2f}"
+    return f"${amount:.4f}"
+
+
+def _format_eur(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"~€{amount:,.2f}"
+    return f"~€{amount:.4f}"
+
+
+def _price_triplet(sats: int, usd_rate: float, eur_rate: float) -> str:
+    return f"{sats} sats ({_format_usd(sats_to_usd(sats, usd_rate))} / {_format_eur(sats_to_eur(sats, eur_rate))})"
+
+
 def _app_shell(settings: "Settings", body: str, script: str) -> str:
     return page_shell(
         settings,
         path="/app",
-        title="1-Click L402 Web App: Pay per Call via Bitcoin Lightning",
+        title="1-Click Web App — Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         body=body,
         scripts=script,
         active="app",
@@ -55,18 +74,32 @@ def build_app_page(settings: "Settings") -> str:
         f'<li><a href="{base}/tools/{slug}">{esc(TOOL_PAGES[slug]["h1"])}</a></li>'
         for slug in TOOL_SLUGS
     )
-    version = esc(getattr(settings, "api_version", "1.2.1"))
+    version = esc(getattr(settings, "api_version", "1.2.2"))
+    usd_rate = float(getattr(settings, "fallback_btc_usd_rate", 80_000.0))
+    eur_rate = float(getattr(settings, "fallback_btc_eur_rate", 75_000.0))
+    p5 = _price_triplet(5, usd_rate, eur_rate)
+    p10 = _price_triplet(10, usd_rate, eur_rate)
+    p15 = _price_triplet(15, usd_rate, eur_rate)
+    p20 = _price_triplet(20, usd_rate, eur_rate)
+    p35 = _price_triplet(35, usd_rate, eur_rate)
+    p50 = _price_triplet(50, usd_rate, eur_rate)
+    p100 = _price_triplet(100, usd_rate, eur_rate)
+    p500 = _price_triplet(500, usd_rate, eur_rate)
+    p525 = _price_triplet(525, usd_rate, eur_rate)
+    p5000 = _price_triplet(5000, usd_rate, eur_rate)
+    p5500 = _price_triplet(5500, usd_rate, eur_rate)
     body = f"""
   {public_beta_banner(version)}
-  <div class="saldo-wrap" aria-label="Local balance">
-    <span id="saldo" aria-live="polite">Saldo: geen saldo</span>
+  <div class="balance-wrap" aria-label="Local balance">
+    <span id="balance" aria-live="polite">Balance: no balance</span>
     <button type="button" class="btn btn-small" id="copy-key">Copy key</button>
     <button type="button" class="btn btn-small" id="download-key">Download key</button>
     <button type="button" class="btn btn-small" id="clear-balance">Clear Local Balance</button>
   </div>
   <header class="surface-dark hero" id="app-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>1-CLICK WEB APP &bull; NO ACCOUNT &bull; NO API KEY &bull; NO SUBSCRIPTION</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>DUAL-RAIL WEB APP &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; NO ACCOUNT &bull; NO API KEY</span>
     <h1>Web Tools &amp; Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC.</h1>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
     <p class="lead">No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call. Pick a tab, enter a URL or domain, and get JSON or Markdown back.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="{base}/topup">Top up sats</a>
@@ -83,20 +116,21 @@ def build_app_page(settings: "Settings") -> str:
 
   <section class="card" id="topup-card" aria-labelledby="topup-title">
     <div class="section-head">
-      <div><p class="eyebrow">1. Prepaid balance</p><h2 id="topup-title">Top up sats with Lightning</h2></div>
-      <span class="badge badge-blue">WebLN + QR + localStorage</span>
+      <div><p class="eyebrow">1. Prepaid balance</p><h2 id="topup-title">Top up prepaid credit with Lightning or USDC on Base</h2></div>
+      <span class="badge badge-blue">USDC on Base (x402) + Lightning (L402)</span>
     </div>
-    <p class="muted">Pick 100 sats or 500 sats for a quick start. 5,000 sats is the best value bundle (+10% bonus). Pay the Lightning invoice with WebLN or any wallet; your key stays in this browser's localStorage.</p>
+    <p class="muted">Pick 100 sats or 500 sats for a quick start. 5,000 sats is the best value bundle (+10% bonus). Pay the Lightning invoice with WebLN or any wallet, or pay with USDC on Base using <code>X-PAYMENT</code> on <code>eip155:8453</code>; your key stays in this browser's localStorage.</p>
+    <p class="muted small">Top-up prices: 100 sats = {p100}; 500 sats = {p500} &rarr; 525 sats = {p525}; 5,000 sats = {p5000} &rarr; 5,500 sats = {p5500}. Per-call API prices: USDC on Base $0.002 to $0.05, EUR ~€0.002 to €0.04, Lightning 5–75 sats.</p>
     <div class="bonus-strip">
       <span><strong>Top-up bonus</strong></span>
-      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
-      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
-      <span>100 sats &rarr; 100 sats</span>
+      <span>500 sats ({_format_usd(sats_to_usd(500, usd_rate))} / {_format_eur(sats_to_eur(500, eur_rate))}) <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats ({_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))}) <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats ({_format_usd(sats_to_usd(100, usd_rate))} / {_format_eur(sats_to_eur(100, eur_rate))}) &rarr; 100 sats</span>
     </div>
     <div class="row">
-      <button type="button" class="btn topup-amount" data-amount="100">100 sats</button>
-      <button type="button" class="btn topup-amount" data-amount="500">500 sats &rarr; 525 sats (+5% bonus)</button>
-      <button type="button" class="btn topup-amount" data-amount="5000">5,000 sats &rarr; 5,500 sats (+10% bonus)</button>
+      <button type="button" class="btn topup-amount" data-amount="100">100 sats ({_format_usd(sats_to_usd(100, usd_rate))} / {_format_eur(sats_to_eur(100, eur_rate))})</button>
+      <button type="button" class="btn topup-amount" data-amount="500">500 sats &rarr; 525 sats (+5% bonus) ({_format_usd(sats_to_usd(500, usd_rate))} / {_format_eur(sats_to_eur(500, eur_rate))})</button>
+      <button type="button" class="btn topup-amount" data-amount="5000">5,000 sats &rarr; 5,500 sats (+10% bonus) ({_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))})</button>
     </div>
     <div id="topup-panel" class="invoice-box" hidden>
       <h3>Pay this Lightning invoice</h3>
@@ -117,10 +151,25 @@ def build_app_page(settings: "Settings") -> str:
     </div>
   </section>
 
+  <section class="card" id="dual-rail">
+    <p class="eyebrow">Dual-Rail Payments</p>
+    <h2>Pay with USDC on Base (x402) or Bitcoin Lightning (L402)</h2>
+    <div class="docs-grid">
+      <div class="value-card">
+        <strong>USDC on Base (x402)</strong>
+        <p class="muted small">Send a Base mainnet USDC payment with <code>X-PAYMENT</code> on <code>eip155:8453</code> (6 decimals). Per-call prices are $0.002 to $0.05 / ~€0.002 to €0.04. The same prepaid balance unlocks every paid tool, and failed calls cost $0.00 / €0.00. Discovery document: <a href="{base}/.well-known/x402">/.well-known/x402</a>.</p>
+      </div>
+      <div class="value-card">
+        <strong>Bitcoin Lightning (L402)</strong>
+        <p class="muted small">Pay the BOLT-11 invoice with any Lightning wallet or WebLN, then retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Per-call prices are 5–75 sats (USDC on Base $0.002 to $0.05 / EUR ~€0.002 to €0.04).</p>
+      </div>
+    </div>
+  </section>
+
   <section>
     <div class="section-head">
       <div><p class="eyebrow">2. Choose your tool</p><h2>Web tools with free samples</h2></div>
-      <p class="muted">Every tab has a visible free sample button: see a real result before you pay any sats.</p>
+      <p class="muted">Every tab has a visible free sample button: see a real result before you pay any sats. USDC on Base $0.002 to $0.05 / EUR ~€0.002 to €0.04 per call.</p>
     </div>
     <div class="tabs" role="tablist" aria-label="Web app tools">
       <button type="button" class="tab active" role="tab" id="tab-report" data-tab="report" aria-controls="panel-report" aria-selected="true">Website Security Audit 15s</button>
@@ -135,7 +184,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-report" role="tabpanel" aria-labelledby="tab-report">
       <h3>Website Security Audit</h3>
-      <p class="muted">Checks DNS, SPF, DMARC and the TLS certificate. You get a grade out of 10, badges and a downloadable Markdown report. Price: 15 sats.</p>
+      <p class="muted">Checks DNS, SPF, DMARC and the TLS certificate. You get a grade out of 10, badges and a downloadable Markdown report. Price: {p15}.</p>
       <div class="row">
         <div><label for="report-domain">Domain</label><input id="report-domain" value="example.com" spellcheck="false"></div>
         <button type="button" class="btn btn-secondary" id="sample-report-btn">Try Free Sample (0 sats)</button>
@@ -146,10 +195,10 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-reader" role="tabpanel" aria-labelledby="tab-reader" hidden>
       <h3>Clean Page / JS Chromium Reader</h3>
-      <p class="muted">Read a web page as clean Markdown. Choose Clean Markdown (10 sats, fast, no JavaScript) or Chromium render-extract (35 sats, runs JavaScript).</p>
+      <p class="muted">Read a web page as clean Markdown. Choose Clean Markdown ({p10}, fast, no JavaScript) or Chromium render-extract ({p35}, runs JavaScript).</p>
       <div class="row">
         <div><label for="reader-url">URL</label><input id="reader-url" value="https://example.com/article" spellcheck="false"></div>
-        <div><label for="reader-mode">Mode</label><select id="reader-mode"><option value="clean">Clean Markdown (10 sats)</option><option value="chromium">Chromium render-extract (35 sats)</option></select></div>
+        <div><label for="reader-mode">Mode</label><select id="reader-mode"><option value="clean">Clean Markdown ({p10})</option><option value="chromium">Chromium render-extract ({p35})</option></select></div>
         <button type="button" class="btn btn-secondary" id="reader-sample-btn">Try Free Sample (0 sats)</button>
         <button type="button" class="btn btn-primary" id="reader-run">Read Page</button>
       </div>
@@ -158,7 +207,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-site" role="tabpanel" aria-labelledby="tab-site" hidden>
       <h3>All-in-1 Site Report</h3>
-      <p class="muted">A complete report in one call: DNS/TLS, metadata, clean Markdown, security headers and link overview. Price: 50 sats.</p>
+      <p class="muted">A complete report in one call: DNS/TLS, metadata, clean Markdown, security headers and link overview. Price: {p50}.</p>
       <div class="row">
         <div><label for="site-url">URL</label><input id="site-url" value="https://example.com" spellcheck="false"></div>
         <button type="button" class="btn btn-secondary" id="site-sample-btn">Try Free Sample (0 sats)</button>
@@ -169,7 +218,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-pdf" role="tabpanel" aria-labelledby="tab-pdf" hidden>
       <h3>PDF to Markdown</h3>
-      <p class="muted">Convert a public PDF (max 5 MB and 30 pages) to Markdown with a SHA-256 proof. Price: 10 sats.</p>
+      <p class="muted">Convert a public PDF (max 5 MB and 30 pages) to Markdown with a SHA-256 proof. Price: {p10}.</p>
       <div class="row">
         <div><label for="pdf-url">PDF URL</label><input id="pdf-url" value="https://example.com/document.pdf" spellcheck="false"></div>
         <button type="button" class="btn btn-secondary" id="pdf-sample-btn">Try Free Sample (0 sats)</button>
@@ -180,7 +229,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-shot" role="tabpanel" aria-labelledby="tab-shot" hidden>
       <h3>Screenshot / PDF</h3>
-      <p class="muted">Capture a PNG screenshot or PDF of a public page in the isolated Chromium sandbox. Preview and download supported. Price: 50 sats.</p>
+      <p class="muted">Capture a PNG screenshot or PDF of a public page in the isolated Chromium sandbox. Preview and download supported. Price: {p50}.</p>
       <div class="row">
         <div><label for="shot-url">URL</label><input id="shot-url" value="https://example.com" spellcheck="false"></div>
         <div><label for="shot-format">Format</label><select id="shot-format"><option value="png">PNG screenshot</option><option value="pdf">PDF</option></select></div>
@@ -193,7 +242,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-search" role="tabpanel" aria-labelledby="tab-search" hidden>
       <h3>Web Search</h3>
-      <p class="muted">Search the live web without an account. You get title, URL and snippet. Price: 20 sats.</p>
+      <p class="muted">Search the live web without an account. You get title, URL and snippet. Price: {p20}.</p>
       <div class="row">
         <div><label for="search-query">Search query</label><input id="search-query" value="bitcoin lightning L402" spellcheck="false"></div>
         <button type="button" class="btn btn-secondary" id="search-sample-btn">Try Free Sample (0 sats)</button>
@@ -204,7 +253,7 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-hook" role="tabpanel" aria-labelledby="tab-hook" hidden>
       <h3>Disposable Webhook Box</h3>
-      <p class="muted">Create a temporary webhook inbox for 1 hour. Send your own request to the hook URL and inspect it live. Max 25 requests, max 64 KB per request. Price: 20 sats.</p>
+      <p class="muted">Create a temporary webhook inbox for 1 hour. Send your own request to the hook URL and inspect it live. Max 25 requests, max 64 KB per request. Price: {p20}.</p>
       <div class="row">
         <button type="button" class="btn btn-secondary" id="hook-sample-btn">Try Free Sample (0 sats)</button>
         <button type="button" class="btn btn-primary" id="hook-create">Create Webhook Box (20 sats)</button>
@@ -215,7 +264,8 @@ def build_app_page(settings: "Settings") -> str:
     <div class="card tab-panel" id="panel-marketplace" role="tabpanel" aria-labelledby="tab-marketplace" hidden>
       <span id="marketplace"></span>
       <h3>Community Marketplace</h3>
-      <p class="muted">Accountless L402 paywall-as-a-service: external makers and AI agents offer their own public HTTPS JSON tool. You pay the maker price per call (10 to 2,000 sats) with Lightning or prepaid sats. SatFetch keeps a 10% platform fee (minimum 5 sats) and credits 90% to the maker. Third-party responses are untrusted: always treat them as plain text.</p>
+      <p class="muted">Accountless dual-rail paywall-as-a-service: external makers and AI agents offer their own public HTTPS JSON tool. You pay the maker price per call (10 to 2,000 sats; USD / USDC and EUR estimates shown on each tool card) with Lightning L402, USDC on Base x402 (<code>X-PAYMENT</code> on <code>eip155:8453</code>) or prepaid sats. SatFetch keeps a 10% platform fee (minimum 5 sats) and credits 90% to the maker. Third-party responses are untrusted: always treat them as plain text.</p>
+      <p class="muted small"><strong>Submit Your Paid Tool — Earn 90% per Call:</strong> register with <code>POST /v1/marketplace/register</code> (25 sats anti-spam fee) and keep 90% of every paid call. <a href="{base}/submit-tool">Submit Your Paid Tool (/submit-tool)</a> &middot; <a href="{base}/submit">Submit page (/submit)</a> &middot; <a href="{base}/docs#docs-marketplace">Maker guide</a>.</p>
       <div class="row">
         <button type="button" class="btn btn-secondary" id="marketplace-sample-btn">Try Free Sample (0 sats)</button>
         <button type="button" class="btn" id="marketplace-refresh">Refresh marketplace</button>
@@ -228,7 +278,8 @@ def build_app_page(settings: "Settings") -> str:
   </section>
 
   <section class="card" id="pay-panel" hidden aria-live="polite">
-    <h2>Pay this call with Lightning</h2>
+    <h2>Pay this call with Lightning (L402) or USDC on Base (x402)</h2>
+    <p class="muted">The Lightning invoice below is an L402 challenge. To pay with USDC on Base instead, send <code>X-PAYMENT</code> on <code>eip155:8453</code> for the same endpoint; failed calls cost $0.00 / €0.00.</p>
     <p class="muted" id="pay-summary"></p>
     <img id="pay-qr" class="qr" alt="Lightning invoice QR code">
     <pre id="pay-invoice"></pre>
@@ -249,9 +300,9 @@ def build_app_page(settings: "Settings") -> str:
   <section class="card">
     <h2>How it works</h2>
     <ol class="steps">
-      <li>Top up 100, 500 or 5,000 sats prepaid credit (5,000 sats is best value).</li>
-      <li>Your key stays local in this browser: <code>macaroon:preimage</code>. The server never sees your wallet.</li>
-      <li>Pick a tool. Every successful call costs a fixed number of sats. Failed calls cost 0 sats (Fair Billing).</li>
+      <li>Top up 100, 500 or 5,000 sats prepaid credit (5,000 sats is best value; approx. {_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))}) with Bitcoin Lightning or USDC on Base.</li>
+      <li>Your key stays local in this browser: <code>macaroon:preimage</code>. The server never sees your wallet. USDC on Base payments use <code>X-PAYMENT</code> on <code>eip155:8453</code>.</li>
+      <li>Pick a tool. Every successful call costs a fixed number of sats (USD / USDC $0.002 to $0.05 per call, EUR ~€0.002 to €0.04 per call). Failed calls cost 0 sats ($0.00 / €0.00) (Fair Billing).</li>
       <li>No JavaScript? Use <code>curl</code> or the MCP server. See <a href="{base}/llms.txt">llms.txt</a>.</li>
     </ol>
     <p class="muted">This page uses a strict CSP with SHA-256 hashes for its style and scripts. All API text is rendered as plain text with createElement and textContent.</p>
@@ -475,15 +526,15 @@ _APP_SCRIPT = r"""
   }
 
   function renderKeyUI() {
-    var saldo = byId("saldo");
-    if (!saldo) { return; }
+    var balanceEl = byId("balance");
+    if (!balanceEl) { return; }
     var key = getKey();
     if (state.balance !== null && state.balance !== undefined) {
-      saldo.textContent = "Saldo: " + String(state.balance) + " sats";
+      balanceEl.textContent = "Balance: " + String(state.balance) + " sats";
     } else if (key) {
-      saldo.textContent = "Saldo: onbekend";
+      balanceEl.textContent = "Balance: unknown";
     } else {
-      saldo.textContent = "Saldo: geen saldo";
+      balanceEl.textContent = "Balance: no balance";
     }
   }
 
@@ -525,7 +576,7 @@ _APP_SCRIPT = r"""
       if (node) { clearNode(node); }
     });
     renderKeyUI();
-    setStatus("Lokaal saldo gewist. De sleutel en tijdelijke betaalgegevens zijn uit deze browser verwijderd.", "info");
+    setStatus("Local balance cleared. The key and temporary payment data have been removed from this browser.", "info");
   }
 
   function refreshBalance() {
@@ -576,21 +627,21 @@ _APP_SCRIPT = r"""
     if (data && typeof data === "object") {
       var msg = data.message || data.detail || data.error;
       if (typeof msg === "string" && msg) { return msg; }
-      if (Array.isArray(msg)) { return "Ongeldige invoer."; }
+      if (Array.isArray(msg)) { return "Invalid input."; }
     }
     return "HTTP " + String(status);
   }
 
   function handleResponseError(res) {
     if (res.status === 401) {
-      setStatus("Je L402-sleutel is ongeldig of verlopen. Wis lokaal saldo en maak een nieuwe top-up.", "error");
+      setStatus("Your L402 key is invalid or expired. Clear local balance and create a new top-up.", "error");
       return;
     }
     if (res.status === 429) {
-      setStatus("Te veel requests. Wacht " + String(res.retryAfter || res.data.retry_after || "even") + " seconden en probeer opnieuw.", "error");
+      setStatus("Too many requests. Wait " + String(res.retryAfter || res.data.retry_after || "a moment") + " seconds and try again.", "error");
       return;
     }
-    setStatus("Fout " + String(res.status) + ": " + messageFrom(res.data, res.status), "error");
+    setStatus("Error " + String(res.status) + ": " + messageFrom(res.data, res.status), "error");
   }
 
   function textBlock(label, value) {
@@ -605,9 +656,9 @@ _APP_SCRIPT = r"""
 
   function responseMeta(data) {
     var wrap = el("p", { className: "muted" });
-    if (data && data.fetched_at_utc) { wrap.appendChild(document.createTextNode("Opgehaald (UTC): " + data.fetched_at_utc + ". ")); }
+    if (data && data.fetched_at_utc) { wrap.appendChild(document.createTextNode("Fetched (UTC): " + data.fetched_at_utc + ". ")); }
     if (data && data.content_sha256) { wrap.appendChild(document.createTextNode("SHA-256: " + data.content_sha256 + ". ")); }
-    if (data && data.source_url) { wrap.appendChild(document.createTextNode("Bron: " + data.source_url + ". ")); }
+    if (data && data.source_url) { wrap.appendChild(document.createTextNode("Source: " + data.source_url + ". ")); }
     return wrap;
   }
 
@@ -615,7 +666,7 @@ _APP_SCRIPT = r"""
     state.pendingCall = call;
     var panel = byId("pay-panel");
     var amount = data.price_sats || 0;
-    byId("pay-summary").textContent = data.endpoint + " kost " + String(amount) + " sats. Betaal de invoice en probeer opnieuw.";
+    byId("pay-summary").textContent = data.endpoint + " costs " + String(amount) + " sats. Pay the Lightning invoice (or use USDC on Base via X-PAYMENT on eip155:8453) and retry.";
     byId("pay-invoice").textContent = String(data.invoice || "");
     byId("pay-preimage").value = data.demo_preimage ? String(data.demo_preimage) : "";
     var qr = byId("pay-qr");
@@ -624,8 +675,8 @@ _APP_SCRIPT = r"""
       qr.removeAttribute("hidden");
     } else { qr.setAttribute("hidden", "hidden"); }
     byId("pay-status-text").textContent = data.demo_preimage
-      ? "Demo-modus: de preimage is al ingevuld. Klik op 'Betaald? Probeer opnieuw'."
-      : "Na betaling wordt de preimage automatisch ingevuld via WebLN, of vul hem handmatig in.";
+      ? "Demo mode: the preimage is already filled in. Click 'Paid? Retry call'."
+      : "After payment the preimage is filled in automatically via WebLN, or enter it manually.";
     panel.removeAttribute("hidden");
     panel.scrollIntoView({ behavior: "auto", block: "start" });
     window.setTimeout(function () {
@@ -636,24 +687,24 @@ _APP_SCRIPT = r"""
 
   function callPaid(path, body, onSuccess) {
     var epoch = state.authEpoch;
-    setStatus("Bezig met " + path + "...", "info");
+    setStatus("Running " + path + "...", "info");
     return apiCall(path, body).then(function (res) {
       if (epoch !== state.authEpoch) { return res; }
       if (res.status === 200) {
-        setStatus("Klaar.", "ok");
+        setStatus("Done.", "ok");
         refreshBalance();
         onSuccess(res.data);
         return res;
       }
       if (res.status === 402) {
-        setStatus("Betaling nodig voor deze call (" + String(res.data.price_sats || 0) + " sats).", "info");
+        setStatus("Payment required for this call (" + String(res.data.price_sats || 0) + " sats / USDC on Base).", "info");
         showEndpointPayment(res.data, { path: path, body: body, onSuccess: onSuccess });
         return res;
       }
       handleResponseError(res);
       return res;
     }).catch(function () {
-      if (epoch === state.authEpoch) { setStatus("Netwerkfout. Probeer opnieuw.", "error"); }
+      if (epoch === state.authEpoch) { setStatus("Network error. Try again.", "error"); }
     });
   }
 
@@ -670,20 +721,20 @@ _APP_SCRIPT = r"""
           if (res.status === 200) {
             state.pendingCall = null;
             byId("pay-panel").setAttribute("hidden", "hidden");
-            setStatus("Betaling gelukt. Call uitgevoerd.", "ok");
+            setStatus("Payment succeeded. Call completed.", "ok");
             pending.onSuccess(data);
           } else if (res.status === 401) {
-            setStatus("Deze betaalde sleutel is ongeldig, verlopen of al gebruikt.", "error");
+            setStatus("This paid key is invalid, expired, or already used.", "error");
           } else {
-            setStatus("Fout " + String(res.status) + ": " + messageFrom(data, res.status), "error");
+            setStatus("Error " + String(res.status) + ": " + messageFrom(data, res.status), "error");
           }
         });
-      }).catch(function () { setStatus("Netwerkfout tijdens opnieuw proberen.", "error"); });
+      }).catch(function () { setStatus("Network error while retrying.", "error"); });
   }
 
   function payWithWebln(invoice, onPreimage) {
     if (!window.webln) {
-      setStatus("WebLN is niet beschikbaar in deze browser. Open de Lightning-wallet of kopieer de invoice.", "error");
+      setStatus("WebLN is not available in this browser. Open your Lightning wallet or copy the invoice.", "error");
       return Promise.resolve(false);
     }
     var epoch = state.authEpoch;
@@ -695,10 +746,10 @@ _APP_SCRIPT = r"""
         onPreimage(String(result.preimage));
         return true;
       }
-      setStatus("WebLN gaf geen preimage terug. Vul de preimage handmatig in.", "error");
+      setStatus("WebLN did not return a preimage. Enter the preimage manually.", "error");
       return false;
     }).catch(function () {
-      if (epoch === state.authEpoch) { setStatus("WebLN-betaling geannuleerd of mislukt.", "error"); }
+      if (epoch === state.authEpoch) { setStatus("WebLN payment canceled or failed.", "error"); }
       return false;
     });
   }
@@ -712,10 +763,10 @@ _APP_SCRIPT = r"""
 
   function activateTopup(preimage) {
     var pending = state.pendingTopup;
-    if (!pending) { setStatus("Start eerst een top-up.", "error"); return; }
+    if (!pending) { setStatus("Start a top-up first.", "error"); return; }
     var value = String(preimage || "").trim();
     if (!/^[0-9a-fA-F]{64}$/.test(value)) {
-      setStatus("Vul een preimage van 64 hex-tekens in.", "error");
+      setStatus("Enter a 64-character hex preimage.", "error");
       return;
     }
     var auth = "L402 " + pending.macaroon + ":" + value;
@@ -735,12 +786,12 @@ _APP_SCRIPT = r"""
           writeStorage(BALANCE_STORAGE, String(balance));
           renderKeyUI();
           stopTopup();
-          setStatus("Saldo geactiveerd: " + String(balance) + " sats. Je kunt nu elke tool gebruiken.", "ok");
+          setStatus("Balance activated: " + String(balance) + " sats. You can now use every tool.", "ok");
         } else {
-          setStatus("Activatie mislukt (" + String(res.status) + "): " + messageFrom(data, res.status), "error");
+          setStatus("Activation failed (" + String(res.status) + "): " + messageFrom(data, res.status), "error");
         }
       });
-    }).catch(function () { setStatus("Netwerkfout bij activeren van saldo.", "error"); });
+    }).catch(function () { setStatus("Network error while activating balance.", "error"); });
   }
 
   function pollTopupStatus(paymentHash) {
@@ -751,11 +802,11 @@ _APP_SCRIPT = r"""
       .then(function (data) {
         if (!state.pendingTopup || state.pendingTopup.payment_hash !== paymentHash) { return; }
         if (data && data.paid === true) {
-          byId("topup-status-text").textContent = "Betaling gezien. Saldo wordt geactiveerd...";
+          byId("topup-status-text").textContent = "Payment seen. Activating balance...";
           if (state.pendingTopup.demo_preimage) {
             activateTopup(state.pendingTopup.demo_preimage);
           } else {
-            byId("topup-status-text").textContent = "Betaling gezien. Vul hieronder de preimage in en klik op 'Activeer saldo'.";
+            byId("topup-status-text").textContent = "Payment seen. Enter the preimage below and click 'Activate balance'.";
           }
         }
       }).catch(function () { /* status poll is best effort */ });
@@ -763,7 +814,7 @@ _APP_SCRIPT = r"""
 
   function startTopup(amount) {
     var epoch = state.authEpoch;
-    setStatus("Top-up van " + String(amount) + " sats voorbereiden...", "info");
+    setStatus("Preparing top-up of " + String(amount) + " sats...", "info");
     fetch("/v1/topup", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json" },
@@ -775,15 +826,15 @@ _APP_SCRIPT = r"""
         if (res.status === 402) {
           if (state.topupTimer) { window.clearInterval(state.topupTimer); state.topupTimer = null; }
           state.pendingTopup = data;
-          byId("topup-summary").textContent = "Top-up: " + String(data.price_sats || amount) + " sats. Houd deze pagina open tot de betaling binnen is.";
+          byId("topup-summary").textContent = "Top-up: " + String(data.price_sats || amount) + " sats. Keep this page open until the payment arrives.";
           byId("topup-invoice").textContent = String(data.invoice || "");
           byId("topup-preimage").value = data.demo_preimage ? String(data.demo_preimage) : "";
           var qr = byId("topup-qr");
           if (data.invoice) { qr.setAttribute("src", "/topup/qr.svg?invoice=" + encodeURIComponent(String(data.invoice))); qr.removeAttribute("hidden"); }
           else { qr.setAttribute("hidden", "hidden"); }
           byId("topup-status-text").textContent = data.demo_preimage
-            ? "Demo-modus: de preimage is ingevuld. Klik op 'Activeer saldo' of betaal via WebLN."
-            : "Wacht op betaling... De status wordt elke 3 seconden gecontroleerd.";
+            ? "Demo mode: the preimage is filled in. Click 'Activate balance' or pay with WebLN."
+            : "Waiting for payment... Status is checked every 3 seconds.";
           byId("topup-panel").removeAttribute("hidden");
           var hash = String(data.payment_hash || "");
           if (hash) {
@@ -791,12 +842,12 @@ _APP_SCRIPT = r"""
           }
           byId("topup-panel").scrollIntoView({ behavior: "auto", block: "start" });
         } else if (res.status === 429) {
-          setStatus("Te veel open invoices. Wacht " + String(res.headers.get("Retry-After") || "30") + " seconden.", "error");
+          setStatus("Too many open invoices. Wait " + String(res.headers.get("Retry-After") || "30") + " seconds.", "error");
         } else {
-          setStatus("Top-up mislukt (" + String(res.status) + "): " + messageFrom(data, res.status), "error");
+          setStatus("Top-up failed (" + String(res.status) + "): " + messageFrom(data, res.status), "error");
         }
       });
-    }).catch(function () { setStatus("Netwerkfout bij top-up.", "error"); });
+    }).catch(function () { setStatus("Network error while creating top-up.", "error"); });
   }
 
   /* ---------- tabs ---------- */
@@ -824,17 +875,17 @@ _APP_SCRIPT = r"""
     var grade = Math.max(0, Math.min(10, Math.round(score / 10)));
     var summary = (data && data.findings_summary) || {};
     var badges = [];
-    if (Number(summary.critical || 0) === 0) { badges.push({ label: "Geen kritieke fouten", kind: "ok" }); }
-    else { badges.push({ label: String(summary.critical) + " kritieke fouten", kind: "bad" }); }
-    if (Number(summary.high || 0) === 0) { badges.push({ label: "Geen hoge risico's", kind: "ok" }); }
-    else { badges.push({ label: String(summary.high) + " hoge risico's", kind: "warn" }); }
-    if (Number(summary.medium || 0) === 0) { badges.push({ label: "Geen middelgrote risico's", kind: "ok" }); }
-    else { badges.push({ label: String(summary.medium) + " middelgrote risico's", kind: "warn" }); }
+    if (Number(summary.critical || 0) === 0) { badges.push({ label: "No critical issues", kind: "ok" }); }
+    else { badges.push({ label: String(summary.critical) + " critical issues", kind: "bad" }); }
+    if (Number(summary.high || 0) === 0) { badges.push({ label: "No high risks", kind: "ok" }); }
+    else { badges.push({ label: String(summary.high) + " high risks", kind: "warn" }); }
+    if (Number(summary.medium || 0) === 0) { badges.push({ label: "No medium risks", kind: "ok" }); }
+    else { badges.push({ label: String(summary.medium) + " medium risks", kind: "warn" }); }
     var tls = (data && data.tls) || {};
-    badges.push(tls.valid ? { label: "TLS geldig", kind: "ok" } : { label: "TLS controleren", kind: "warn" });
+    badges.push(tls.valid ? { label: "TLS valid", kind: "ok" } : { label: "Check TLS", kind: "warn" });
     var dns = (data && data.dns) || {};
-    if (dns.SPF && dns.SPF.present) { badges.push({ label: "SPF aanwezig", kind: "ok" }); }
-    if (dns.DMARC && dns.DMARC.present) { badges.push({ label: "DMARC aanwezig", kind: "ok" }); }
+    if (dns.SPF && dns.SPF.present) { badges.push({ label: "SPF present", kind: "ok" }); }
+    if (dns.DMARC && dns.DMARC.present) { badges.push({ label: "DMARC present", kind: "ok" }); }
     return { score: score, grade: grade, badges: badges };
   }
 
@@ -843,21 +894,21 @@ _APP_SCRIPT = r"""
     var lines = [];
     lines.push("# Security Report: " + String(data.domain || ""));
     lines.push("");
-    lines.push("- Cijfer: " + String(grade.grade) + "/10 (" + String(grade.score) + "/100)");
-    lines.push("- Opgehaald (UTC): " + String(data.audited_at || data.fetched_at_utc || "onbekend"));
-    lines.push("- SHA-256: " + String(data.content_sha256 || "niet meegeleverd"));
+    lines.push("- Grade: " + String(grade.grade) + "/10 (" + String(grade.score) + "/100)");
+    lines.push("- Fetched (UTC): " + String(data.audited_at || data.fetched_at_utc || "unknown"));
+    lines.push("- SHA-256: " + String(data.content_sha256 || "not provided"));
     lines.push("");
     lines.push("## Badges");
     grade.badges.forEach(function (b) { lines.push("- " + b.label); });
     lines.push("");
-    lines.push("## Bevindingen");
+    lines.push("## Findings");
     var findings = Array.isArray(data.findings) ? data.findings : [];
-    if (!findings.length) { lines.push("Geen bevindingen."); }
+    if (!findings.length) { lines.push("No findings."); }
     findings.forEach(function (f) {
       lines.push("- [" + String(f.severity || "") + "] " + String(f.code || "") + ": " + String(f.message || ""));
     });
     lines.push("");
-    lines.push("## Samenvatting (JSON)");
+    lines.push("## Summary (JSON)");
     lines.push("```json");
     lines.push(JSON.stringify(data, null, 2));
     lines.push("```");
@@ -903,7 +954,7 @@ _APP_SCRIPT = r"""
     } else {
       target.appendChild(el("p", { text: "No findings." }));
     }
-    target.appendChild(textBlock("Volledige JSON", data));
+    target.appendChild(textBlock("Full JSON", data));
   }
 
   /* ---------- Reader ---------- */
@@ -912,10 +963,10 @@ _APP_SCRIPT = r"""
     clearNode(target);
     var markdown = String((data && data.markdown) || "");
     var heading = el("h3", { text: title + (data && data.title ? ": " + String(data.title) : "") });
-    var meta = el("p", { className: "muted", text: "Woorden: " + String(data.word_count || 0) + " \u00b7 Tekens: " + String(data.markdown_characters || markdown.length) });
+    var meta = el("p", { className: "muted", text: "Words: " + String(data.word_count || 0) + " \u00b7 Characters: " + String(data.markdown_characters || markdown.length) });
     var actions = el("div", { className: "row" }, [
-      el("button", { type: "button", className: "btn btn-small", text: "Kopieer .md", click: function () {
-        copyText(markdown).then(function (ok) { setStatus(ok ? "Markdown gekopieerd." : "Kopieren niet toegestaan door de browser.", ok ? "ok" : "error"); });
+      el("button", { type: "button", className: "btn btn-small", text: "Copy .md", click: function () {
+        copyText(markdown).then(function (ok) { setStatus(ok ? "Markdown copied." : "Copy was blocked by the browser.", ok ? "ok" : "error"); });
       } }),
       el("button", { type: "button", className: "btn btn-small", text: "Download .md", click: function () {
         downloadBlob("reader.md", markdown, "text/markdown;charset=utf-8");
@@ -927,7 +978,7 @@ _APP_SCRIPT = r"""
     target.appendChild(actions);
     target.appendChild(el("h3", { text: "Markdown" }));
     target.appendChild(el("pre", { text: markdown }));
-    if (data && data.rendered !== undefined) { target.appendChild(textBlock("Volledige JSON", data)); }
+    if (data && data.rendered !== undefined) { target.appendChild(textBlock("Full JSON", data)); }
   }
 
   /* ---------- Search ---------- */
@@ -935,18 +986,18 @@ _APP_SCRIPT = r"""
   function renderSearchResults(data, target) {
     clearNode(target);
     var results = Array.isArray(data && data.results) ? data.results : [];
-    target.appendChild(el("h3", { text: "Resultaten (" + String(results.length) + ")" }));
+    target.appendChild(el("h3", { text: "Results (" + String(results.length) + ")" }));
     target.appendChild(responseMeta(data));
-    if (!results.length) { target.appendChild(el("p", { text: "Geen resultaten gevonden." })); }
+    if (!results.length) { target.appendChild(el("p", { text: "No results found." })); }
     results.forEach(function (item) {
-      var link = el("a", { href: String(item.url || ""), text: String(item.title || item.url || "resultaat"), target: "_blank", rel: "noopener noreferrer" });
+      var link = el("a", { href: String(item.url || ""), text: String(item.title || item.url || "result"), target: "_blank", rel: "noopener noreferrer" });
       target.appendChild(el("div", { className: "hook-item" }, [
         el("strong", null, [String(item.rank || "") + ". ", link]),
         el("p", { text: String(item.snippet || "") }),
         el("p", { className: "muted", text: String(item.url || "") })
       ]));
     });
-    target.appendChild(textBlock("Volledige JSON", data));
+    target.appendChild(textBlock("Full JSON", data));
   }
 
   /* ---------- Site Audit ---------- */
@@ -962,13 +1013,13 @@ _APP_SCRIPT = r"""
     }
     if (data.metadata) { target.appendChild(textBlock("Metadata", data.metadata)); }
     if (data.dns_ssl) { target.appendChild(textBlock("DNS/TLS", data.dns_ssl)); }
-    if (data.security_headers) { target.appendChild(textBlock("Beveiligingsheaders", data.security_headers)); }
+    if (data.security_headers) { target.appendChild(textBlock("Security headers", data.security_headers)); }
     if (data.links) { target.appendChild(textBlock("Links", data.links)); }
     if (data.markdown) {
       target.appendChild(el("h3", { text: "Markdown" }));
       target.appendChild(el("pre", { text: String(data.markdown) }));
     }
-    target.appendChild(textBlock("Volledige JSON", data));
+    target.appendChild(textBlock("Full JSON", data));
   }
 
   /* ---------- PDF ---------- */
@@ -976,15 +1027,15 @@ _APP_SCRIPT = r"""
   function renderPdfResult(data, target) {
     clearNode(target);
     var markdown = String((data && data.markdown) || "");
-    target.appendChild(el("h3", { text: "PDF naar Markdown" }));
-    target.appendChild(el("p", { className: "muted", text: "Pagina's: " + String((data && data.page_count) || 0) + " \u00b7 Woorden: " + String((data && data.word_count) || 0) }));
+    target.appendChild(el("h3", { text: "PDF to Markdown" }));
+    target.appendChild(el("p", { className: "muted", text: "Pages: " + String((data && data.page_count) || 0) + " \u00b7 Words: " + String((data && data.word_count) || 0) }));
     target.appendChild(responseMeta(data));
     target.appendChild(el("div", { className: "row" }, [
-      el("button", { type: "button", className: "btn btn-small", text: "Kopieer .md", click: function () { copyText(markdown).then(function (ok) { setStatus(ok ? "Markdown gekopieerd." : "Kopieren mislukt.", ok ? "ok" : "error"); }); } }),
+      el("button", { type: "button", className: "btn btn-small", text: "Copy .md", click: function () { copyText(markdown).then(function (ok) { setStatus(ok ? "Markdown copied." : "Copy failed.", ok ? "ok" : "error"); }); } }),
       el("button", { type: "button", className: "btn btn-small", text: "Download .md", click: function () { downloadBlob("pdf.md", markdown, "text/markdown;charset=utf-8"); } })
     ]));
     target.appendChild(el("pre", { text: markdown }));
-    target.appendChild(textBlock("Volledige JSON", data));
+    target.appendChild(textBlock("Full JSON", data));
   }
 
   /* ---------- Screenshot / PDF ---------- */
@@ -1001,21 +1052,21 @@ _APP_SCRIPT = r"""
     var format = String(data.format || "png");
     var mediaType = format === "pdf" ? "application/pdf" : "image/png";
     target.appendChild(el("h3", { text: "Screenshot / PDF (" + format + ")" }));
-    target.appendChild(el("p", { className: "muted", text: "Grootte: " + String(data.size_bytes || 0) + " bytes \u00b7 Hoogte: " + String(data.height_px || 0) + " px \u00b7 Tijd: " + String(data.render_time_ms || 0) + " ms" }));
+    target.appendChild(el("p", { className: "muted", text: "Size: " + String(data.size_bytes || 0) + " bytes \u00b7 Height: " + String(data.height_px || 0) + " px \u00b7 Time: " + String(data.render_time_ms || 0) + " ms" }));
     target.appendChild(responseMeta(data));
     var blob = base64ToBlob(data.content_base64, mediaType);
     var url = URL.createObjectURL(blob);
     var actions = el("div", { className: "row" }, [
       el("a", { className: "btn btn-small", href: url, text: "Download " + format, download: "satsforge-" + format + "." + format, allowBlob: true }),
-      el("button", { type: "button", className: "btn btn-small", text: "Open in nieuw tabblad", click: function () { window.open(url, "_blank", "noopener"); } })
+      el("button", { type: "button", className: "btn btn-small", text: "Open in new tab", click: function () { window.open(url, "_blank", "noopener"); } })
     ]);
     target.appendChild(actions);
     if (format === "pdf") {
-      var frame = el("iframe", { className: "pdf-frame", title: "PDF voorbeeld" });
+      var frame = el("iframe", { className: "pdf-frame", title: "PDF preview" });
       frame.setAttribute("src", url);
       target.appendChild(frame);
     } else {
-      var img = el("img", { className: "preview", alt: "Screenshot voorbeeld" });
+      var img = el("img", { className: "preview", alt: "Screenshot preview" });
       img.setAttribute("src", url);
       target.appendChild(img);
     }
@@ -1030,19 +1081,19 @@ _APP_SCRIPT = r"""
   function renderWebhookRequests(target, box) {
     clearNode(target);
     target.appendChild(el("h3", { text: "Webhook Box live inspector" }));
-    target.appendChild(el("p", { className: "muted", text: "Box: " + String(box.box_id) + " \u00b7 Verloopt: " + String(box.expires_at || "") + " \u00b7 Requests: " + String(box.request_count || 0) + "/" + String(box.max_requests || 25) }));
+    target.appendChild(el("p", { className: "muted", text: "Box: " + String(box.box_id) + " \u00b7 Expires: " + String(box.expires_at || "") + " \u00b7 Requests: " + String(box.request_count || 0) + "/" + String(box.max_requests || 25) }));
     var intro = el("div", { className: "hook-item" }, [
       el("p", null, [el("strong", { text: "Hook-URL: " }), el("code", { text: String(box.hook_url || "") })]),
       el("p", null, [el("strong", { text: "Read token: " }), el("code", { text: String(box.read_token || "") })]),
       el("div", { className: "row" }, [
-        el("button", { type: "button", className: "btn btn-small", text: "Kopieer hook-URL", click: function () { copyText(box.hook_url || "").then(function (ok) { setStatus(ok ? "Hook-URL gekopieerd." : "Kopieren mislukt.", ok ? "ok" : "error"); }); } }),
-        el("button", { type: "button", className: "btn btn-small", text: "Kopieer read token", click: function () { copyText(box.read_token || "").then(function (ok) { setStatus(ok ? "Read token gekopieerd." : "Kopieren mislukt.", ok ? "ok" : "error"); }); } })
+        el("button", { type: "button", className: "btn btn-small", text: "Copy hook URL", click: function () { copyText(box.hook_url || "").then(function (ok) { setStatus(ok ? "Hook URL copied." : "Copy failed.", ok ? "ok" : "error"); }); } }),
+        el("button", { type: "button", className: "btn btn-small", text: "Copy read token", click: function () { copyText(box.read_token || "").then(function (ok) { setStatus(ok ? "Read token copied." : "Copy failed.", ok ? "ok" : "error"); }); } })
       ])
     ]);
     target.appendChild(intro);
     var requests = Array.isArray(box.requests) ? box.requests : [];
     if (!requests.length) {
-      target.appendChild(el("p", { className: "muted", text: "Nog geen requests ontvangen. Stuur een request naar de hook-URL en wacht op de volgende verversing." }));
+      target.appendChild(el("p", { className: "muted", text: "No requests received yet. Send a request to the hook URL and wait for the next refresh." }));
     }
     requests.forEach(function (req) {
       target.appendChild(el("div", { className: "hook-item" }, [
@@ -1086,24 +1137,24 @@ _APP_SCRIPT = r"""
 
     byId("copy-key").addEventListener("click", function () {
       var key = getKey();
-      if (!key) { setStatus("Er is nog geen sleutel. Maak eerst een top-up.", "error"); return; }
-      copyText("L402 " + key).then(function (ok) { setStatus(ok ? "Sleutel gekopieerd (L402 macaroon:preimage)." : "Kopieren niet toegestaan door de browser.", ok ? "ok" : "error"); });
+      if (!key) { setStatus("No key yet. Create a top-up first.", "error"); return; }
+      copyText("L402 " + key).then(function (ok) { setStatus(ok ? "Key copied (L402 macaroon:preimage)." : "Copy was blocked by the browser.", ok ? "ok" : "error"); });
     });
 
     byId("download-key").addEventListener("click", function () {
       var key = getKey();
-      if (!key) { setStatus("Er is nog geen sleutel. Maak eerst een top-up.", "error"); return; }
+      if (!key) { setStatus("No key yet. Create a top-up first.", "error"); return; }
       downloadBlob("satsforge-l402-key.txt", "L402 " + key + "\n", "text/plain;charset=utf-8");
-      setStatus("Sleutel gedownload. Bewaar dit bestand veilig.", "ok");
+      setStatus("Key downloaded. Keep this file safe.", "ok");
     });
 
     Array.prototype.forEach.call(document.querySelectorAll(".topup-amount"), function (button) {
       button.addEventListener("click", function () { startTopup(Number(button.getAttribute("data-amount") || 100)); });
     });
-    byId("topup-cancel").addEventListener("click", function () { stopTopup(); setStatus("Top-up geannuleerd.", "info"); });
+    byId("topup-cancel").addEventListener("click", function () { stopTopup(); setStatus("Top-up canceled.", "info"); });
     byId("topup-copy-invoice").addEventListener("click", function () {
       var invoice = state.pendingTopup ? String(state.pendingTopup.invoice || "") : "";
-      copyText(invoice).then(function (ok) { setStatus(ok ? "Invoice gekopieerd." : "Kopieren mislukt.", ok ? "ok" : "error"); });
+      copyText(invoice).then(function (ok) { setStatus(ok ? "Invoice copied." : "Copy failed.", ok ? "ok" : "error"); });
     });
     byId("topup-webln").addEventListener("click", function () {
       if (!state.pendingTopup) { return; }
@@ -1117,11 +1168,11 @@ _APP_SCRIPT = r"""
     byId("pay-cancel").addEventListener("click", function () {
       state.pendingCall = null;
       byId("pay-panel").setAttribute("hidden", "hidden");
-      setStatus("Betaalvenster gesloten.", "info");
+      setStatus("Payment panel closed.", "info");
     });
     byId("pay-copy-invoice").addEventListener("click", function () {
       var text = byId("pay-invoice").textContent || "";
-      copyText(text).then(function (ok) { setStatus(ok ? "Invoice gekopieerd." : "Kopieren mislukt.", ok ? "ok" : "error"); });
+      copyText(text).then(function (ok) { setStatus(ok ? "Invoice copied." : "Copy failed.", ok ? "ok" : "error"); });
     });
     byId("pay-webln").addEventListener("click", function () {
       var invoice = byId("pay-invoice").textContent || "";
@@ -1132,9 +1183,9 @@ _APP_SCRIPT = r"""
     });
     byId("pay-retry").addEventListener("click", function () {
       var pending = state.pendingCall;
-      if (!pending) { setStatus("Er is geen openstaande call.", "info"); return; }
+      if (!pending) { setStatus("There is no pending call.", "info"); return; }
       var preimage = String(byId("pay-preimage").value || "").trim();
-      if (!/^[0-9a-fA-F]{64}$/.test(preimage)) { setStatus("Vul een preimage van 64 hex-tekens in.", "error"); return; }
+      if (!/^[0-9a-fA-F]{64}$/.test(preimage)) { setStatus("Enter a 64-character hex preimage.", "error"); return; }
       retryPendingCallWithHeader("L402 " + pending.macaroon + ":" + preimage);
     });
 
@@ -1167,14 +1218,14 @@ _APP_SCRIPT = r"""
 
     byId("report-run").addEventListener("click", function () {
       var domain = String(byId("report-domain").value || "").trim();
-      if (!domain) { setStatus("Vul een domein in.", "error"); return; }
+      if (!domain) { setStatus("Enter a domain.", "error"); return; }
       callPaid("__DNS_PATH__", { domain: domain }, function (data) { renderAudit(data, byId("report-result"), { sample: false }); });
     });
 
     byId("reader-run").addEventListener("click", function () {
       var url = String(byId("reader-url").value || "").trim();
       var mode = String(byId("reader-mode").value || "clean");
-      if (!url) { setStatus("Vul een URL in.", "error"); return; }
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
       if (mode === "chromium") {
         callPaid("__RENDER_PATH__", { url: url }, function (data) { renderMarkdownResult(data, byId("reader-result"), "Chromium render-extract"); });
       } else {
@@ -1184,25 +1235,25 @@ _APP_SCRIPT = r"""
 
     byId("search-run").addEventListener("click", function () {
       var query = String(byId("search-query").value || "").trim();
-      if (query.length < 2) { setStatus("Vul een zoekterm in.", "error"); return; }
+      if (query.length < 2) { setStatus("Enter a search query.", "error"); return; }
       callPaid("__SEARCH_PATH__", { query: query, max_results: 5 }, function (data) { renderSearchResults(data, byId("search-result")); });
     });
 
     byId("site-run").addEventListener("click", function () {
       var url = String(byId("site-url").value || "").trim();
-      if (!url) { setStatus("Vul een URL in.", "error"); return; }
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
       callPaid("__SITE_PATH__", { url: url }, function (data) { renderSiteReport(data, byId("site-result")); });
     });
 
     byId("pdf-run").addEventListener("click", function () {
       var url = String(byId("pdf-url").value || "").trim();
-      if (!url) { setStatus("Vul een PDF-URL in.", "error"); return; }
+      if (!url) { setStatus("Enter a PDF URL.", "error"); return; }
       callPaid("__PDF_PATH__", { url: url }, function (data) { renderPdfResult(data, byId("pdf-result")); });
     });
 
     byId("shot-run").addEventListener("click", function () {
       var url = String(byId("shot-url").value || "").trim();
-      if (!url) { setStatus("Vul een URL in.", "error"); return; }
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
       var format = String(byId("shot-format").value || "png");
       var fullPage = String(byId("shot-full-page").value || "no") === "yes";
       callPaid("__SHOT_PATH__", { url: url, format: format, full_page: fullPage }, function (data) { renderShot(data, byId("shot-result")); });
@@ -1212,18 +1263,18 @@ _APP_SCRIPT = r"""
 
     byId("hook-create").addEventListener("click", function () {
       var epoch = state.authEpoch;
-      setStatus("Webhook Box maken...", "info");
+      setStatus("Creating Webhook Box...", "info");
       apiCall("__HOOK_PATH__", {}).then(function (res) {
         if (epoch !== state.authEpoch) { return; }
         if (res.status === 200) {
-          setStatus("Webhook Box klaar. Stuur een request naar de hook-URL.", "ok");
+          setStatus("Webhook Box ready. Send a request to the hook URL.", "ok");
           refreshBalance();
           startWebhook(res.data);
         } else if (res.status === 402) {
           showEndpointPayment(res.data, { path: "__HOOK_PATH__", body: {}, onSuccess: function (data) { startWebhook(data); } });
         } else { handleResponseError(res); }
       }).catch(function () {
-        if (epoch === state.authEpoch) { setStatus("Netwerkfout bij maken van Webhook Box.", "error"); }
+        if (epoch === state.authEpoch) { setStatus("Network error while creating Webhook Box.", "error"); }
       });
     });
   }
@@ -1232,7 +1283,7 @@ _APP_SCRIPT = r"""
 
   function renderMarketplaceResult(node, data) {
     clearNode(node);
-    node.appendChild(el("p", { className: "muted", text: "Derde partij (onbetrouwbaar). Provider: " + String(data.provider || "third-party") + ". Fee: " + String(data.fee_sats || 0) + " sats, maker: " + String(data.maker_sats || 0) + " sats." }));
+    node.appendChild(el("p", { className: "muted", text: "Third party (untrusted). Provider: " + String(data.provider || "third-party") + ". Fee: " + String(data.fee_sats || 0) + " sats, maker: " + String(data.maker_sats || 0) + " sats." }));
     node.appendChild(el("pre", { text: JSON.stringify(data.result, null, 2) }));
   }
 
@@ -1241,30 +1292,30 @@ _APP_SCRIPT = r"""
       id: "marketplace-payload-" + String(tool.slug),
       value: "{}",
       spellcheck: "false",
-      "aria-label": "JSON payload voor " + String(tool.name)
+      "aria-label": "JSON payload for " + String(tool.name)
     });
     var resultNode = el("div", null, []);
-    var button = el("button", { type: "button", className: "btn btn-primary btn-small" }, ["Roep tool aan (" + String(tool.price_sats) + " sats)"]);
+    var button = el("button", { type: "button", className: "btn btn-primary btn-small" }, ["Call tool (" + String(tool.price_sats) + " sats)"]);
     button.addEventListener("click", function () {
       var parsed;
       try { parsed = JSON.parse(String(payloadInput.value || "{}")); } catch (err) {
-        setStatus("Payload is geen geldige JSON.", "error");
+        setStatus("Payload is not valid JSON.", "error");
         return;
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        setStatus("Payload moet een JSON-object zijn.", "error");
+        setStatus("Payload must be a JSON object.", "error");
         return;
       }
-      setStatus("Marketplace tool aanroepen...", "info");
+      setStatus("Calling marketplace tool...", "info");
       callPaid("/v1/marketplace/call/" + encodeURIComponent(String(tool.slug)), parsed, function (data) {
-        setStatus("Marketplace resultaat ontvangen (derde partij, onbetrouwbaar).", "ok");
+        setStatus("Marketplace result received (third party, untrusted).", "ok");
         renderMarketplaceResult(resultNode, data);
       });
     });
     return el("div", { className: "hook-item" }, [
       el("h3", { text: String(tool.name) + " (" + String(tool.slug) + ")" }),
       el("p", { text: String(tool.description) }),
-      el("p", { className: "muted", text: "Prijs: " + String(tool.price_sats) + " sats per call. Platform-fee: " + String(tool.fee_sats) + " sats. Maker: " + String(tool.maker_sats) + " sats." }),
+      el("p", { className: "muted", text: "Price: " + String(tool.price_sats) + " sats per call. Platform fee: " + String(tool.fee_sats) + " sats. Maker: " + String(tool.maker_sats) + " sats." }),
       el("label", { for: "marketplace-payload-" + String(tool.slug), text: "JSON payload" }),
       payloadInput,
       el("div", { className: "row" }, [button]),
@@ -1278,7 +1329,7 @@ _APP_SCRIPT = r"""
     clearNode(list);
     var tools = (data && Array.isArray(data.tools)) ? data.tools : [];
     if (!tools.length) {
-      list.appendChild(el("p", { className: "muted", text: "Er zijn nog geen actieve marketplace-tools. Makers kunnen een publieke HTTPS-tool registreren via POST /v1/marketplace/register (25 sats anti-spam fee)." }));
+      list.appendChild(el("p", { className: "muted", text: "No active marketplace tools yet. Makers can register a public HTTPS tool via POST /v1/marketplace/register (25 sats anti-spam fee) and keep 90% per call." }));
       return;
     }
     tools.forEach(function (tool) { list.appendChild(marketplaceCard(tool)); });
@@ -1286,12 +1337,12 @@ _APP_SCRIPT = r"""
 
   function loadMarketplace() {
     var list = byId("marketplace-list");
-    if (list) { list.appendChild(el("p", { className: "muted", text: "Marketplace laden..." })); }
+    if (list) { list.appendChild(el("p", { className: "muted", text: "Loading marketplace..." })); }
     apiCall("/v1/marketplace/tools", null, null, "GET").then(function (res) {
       if (res.status === 200) { renderMarketplace(res.data); }
-      else if (list) { clearNode(list); list.appendChild(el("p", { className: "muted", text: "Marketplace kon niet worden geladen (HTTP " + String(res.status) + ")." })); }
+      else if (list) { clearNode(list); list.appendChild(el("p", { className: "muted", text: "Could not load the marketplace (HTTP " + String(res.status) + ")." })); }
     }).catch(function () {
-      if (list) { clearNode(list); list.appendChild(el("p", { className: "muted", text: "Netwerkfout bij laden van de marketplace." })); }
+      if (list) { clearNode(list); list.appendChild(el("p", { className: "muted", text: "Network error while loading the marketplace." })); }
     });
   }
 

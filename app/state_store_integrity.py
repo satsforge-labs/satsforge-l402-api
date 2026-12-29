@@ -910,7 +910,7 @@ class IntegrityMixin:
                 "l.row_hash AS ledger_row_hash, l.prev_hash AS ledger_prev_hash, "
                 "l.created_at AS ledger_created_at, l.event_type AS ledger_event_type, "
                 "l.btc_eur_rate AS ledger_btc_eur_rate, l.eur_amount AS ledger_eur_amount, "
-                "l.payment_id AS ledger_payment_id "
+                "l.payment_id AS ledger_payment_id, l.payment_rail AS ledger_payment_rail "
                 "FROM receipts r JOIN ledger_events l ON l.id = r.ledger_event_id "
                 "WHERE r.receipt_id = ?",
                 (normalized,),
@@ -974,6 +974,7 @@ class IntegrityMixin:
                         "tx_hash": str(row["tx_hash"] or ""),
                         "payer": str(row["payer"] or ""),
                         "agent_npub": str(row["agent_npub"] or ""),
+                        "payment_rail": str(row["ledger_payment_rail"] or ""),
                     }
                 )
             return result

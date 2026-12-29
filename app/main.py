@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import warnings
+from urllib.parse import quote
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic_core import PydanticSerializationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -50,6 +51,7 @@ from .catalog import (
     BRAND_TAGLINE,
     ENDPOINTS,
     ENDPOINTS_BY_PATH,
+    FREE_ROUTE_SPECS,
     MCP_REMOTE_PATH,
     PIPELINE_PATH,
     PIPELINE_PRICES,
@@ -146,6 +148,7 @@ from .errors import (
     AppError,
     ConflictError,
     FetchError,
+    InvalidURLError,
     MarketplaceLimitError,
     MarketplaceNotFoundError,
     MarketplaceRejectedError,
@@ -154,6 +157,7 @@ from .errors import (
     PayoutBelowMinimumError,
     PayloadTooLargeError,
     SignatureInvalidError,
+    SignatureReplayError,
     UpstreamTimeoutError,
     UpstreamTooLargeError,
 )
@@ -266,6 +270,11 @@ from .receipts import (
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+_REPORT_ID_RE = re.compile(r"^rpt_(?:[0-9a-f]{16}|[A-Za-z0-9_-]{24})$")
+# Valid 180x180 RGBA PNG app icon generated offline with pure stdlib zlib/struct.
+APPLE_TOUCH_ICON_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAYAAAA9zQYyAAACoklEQVR42u3d0YkCARBEwY3DtA1WEUExA3+a7Z0p4SXQ1A2n3HrH8/X+SFM6jCCgJaAloCWgBbQEtHQ50I/7TaoJaAENtICWgJaAFtBAC2igBbQEtAS0gAZaQBtRQEtAS0ALaKC7+73sADTQQAPdiBlooIEGGuhWzEADDTPQQAMNtMKYgQYaaKCBbsUMNNBAAw10K2aggYYZaKCBBlphzEADDTTQQLdiBhroUZiBBhpooIGGGWgBDbT+xww00EADDXQrZqCBHoUZaKCBBhpomIEW0EDDDDTQQAvo62MGGuhRmIEGGmiggYYZaCMCDTTMQAO9FDPQQAMNNNCtmIEGGmiggYYZaKCBBhpmoIFeihlooIEGGuhWzEADDTTQQMMMNNBAAw0z0EAvxQw00EAL6FbMQAMNtIBuxXzWC2iYgQYaaJiBhhlooIHe9QYUaJh9ygE00EDDDDPQMMMMNNBAAw0z0EDDDDTMQAMNNMxAw7zxz1GB9qsG0EDDDDTMMAMNNNBAw7z4uUSgB//weEgWaKCBhtNXIAANNNBAAw0z0DADDTTQQMv3SQMNNMxAwww00K4z0ED7x5xAC2igYYYZ6N2g7Qk00EAD3QjalkCPAW1HoF1noIF2nYFWELQNgQYaaKBhBlpAAw00zEAvA207oF1noIF2nYEGOgjabkADLaBhBhroIGibAQ20gG4EbS+gx4C2FdCus4B2nYEGOgjaTkADLaBhBhroIGgbAQ20gG4EbR+gXWcB7ToDDXQQtG2ABlpAN4K2C9AwC2igBXQQtE2AHgPaHkC7zgLadRbQQdC2ABpoAQ2zgA6CtgPQQAtoCWgBDbSAloCWgJaAFtBAC2gJaAloCWgBDbSAloCWTgUtXSmgBbQEtAS0BLSAloCW6voCCVOz1VzJ5+MAAAAASUVORK5CYII="
+)
 VAULT_MAX_BYTES = 65_536
 ESCROW_MAX_RESULT_BYTES = 65_536
 TRANSIENT_CLEANUP_INTERVAL_SECONDS = 60.0
@@ -319,7 +328,7 @@ from .remote_renderer import RemoteRenderer
 from .renderer import PlaywrightRenderer
 from .request_validation import validation_error_payload
 from .search_service import WebSearchService
-from .state_store import StateStore, StateStoreError
+from .state_store import StateStore, StateStoreError, canonical_signature_payload
 from .security import (
     SafeFetcher,
     SafeResolver,
@@ -1058,6 +1067,20 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    @app.get("/apple-touch-icon.png", tags=["discovery"], summary="Apple touch icon", include_in_schema=False)
+    @app.get("/apple-touch-icon-precomposed.png", tags=["discovery"], summary="Apple touch icon (precomposed alias)", include_in_schema=False)
+    async def apple_touch_icon() -> Response:
+        return Response(
+            content=APPLE_TOUCH_ICON_PNG,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/submit", tags=["discovery"], summary="Submit a tool to the community marketplace", include_in_schema=False)
+    @app.get("/submit-tool", tags=["discovery"], summary="Submit a tool to the community marketplace (alias)", include_in_schema=False)
+    async def submit_tool_redirect() -> Response:
+        return RedirectResponse(url="/app#marketplace", status_code=307, headers={"Cache-Control": "no-store"})
+
     async def _badge_response(*, include_body: bool = True) -> Response:
         funnel = await _cached_funnel()
         body = build_sustainability_svg(settings, funnel).encode("utf-8")
@@ -1121,6 +1144,7 @@ def create_app(
         }
 
     @app.get("/healthz", tags=["discovery"], summary="Liveness check for the L402 M2M API")
+    @app.get("/health", tags=["discovery"], summary="Liveness check alias for crawlers and directories", include_in_schema=False)
     async def healthz() -> Response:
         # O(1), DB-free liveness: only the cached result of the background integrity worker.
         component_state = _component_status()
@@ -1434,6 +1458,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
             ipv6_prefix=64,
         )
         service: TopupStatusService = request.app.state.topup_status
@@ -1765,16 +1790,53 @@ def create_app(
         include_in_schema=False,
     )
     async def marketplace_earnings(payload: MarketplaceEarningsRequest) -> JSONResponse:
-        tool = await asyncio.to_thread(
-            store.marketplace_verify_maker,
-            payload.slug,
-            maker_token=payload.maker_token,
-            payout_macaroon_key=payload.payout_macaroon_key,
-        )
-        if tool is None:
-            raise MarketplaceUnauthorizedError(
-                "Provide the maker_token or the registered payout_macaroon_key."
+        if payload.signature is not None or payload.pubkey is not None:
+            if not payload.pubkey or not payload.signature:
+                raise MarketplaceUnauthorizedError(
+                    "Signed earnings requests require both pubkey and signature."
+                )
+            owner_tool = await asyncio.to_thread(store.marketplace_get_tool, payload.slug)
+            payout_pubkey = str((owner_tool or {}).get("payout_pubkey") or "").lower()
+            if owner_tool is None or not payout_pubkey or payout_pubkey != payload.pubkey:
+                raise MarketplaceUnauthorizedError(
+                    "The signing pubkey is not the registered payout pubkey for this tool."
+                )
+            candidates = (
+                f"satsforge-marketplace:v1:earnings:{payload.slug}:{payload.action}",
+                f"satsforge-marketplace:v1:{payload.action}:{payload.slug}",
+                f"satsforge-marketplace:v1:{payload.action}:{payload.pubkey}:{payload.slug}",
+                f"satsforge-marketplace:v1:earnings:{payload.pubkey}:{payload.slug}:{payload.action}",
+                f"satsforge-marketplace:v1:{payload.slug}:{payload.action}",
+                f"satsforge-marketplace:v1:earnings:{payload.pubkey}:{payload.slug}",
             )
+            verified_signature = False
+            for message in candidates:
+                if await asyncio.to_thread(
+                    verify_vault_signature, payload.pubkey, message, payload.signature
+                ):
+                    verified_signature = True
+                    break
+            if not verified_signature:
+                raise MarketplaceUnauthorizedError(
+                    "Invalid signature for this marketplace earnings request."
+                )
+            await _reserve_signed_action(
+                action="marketplace_earnings",
+                pubkey=payload.pubkey,
+                payload={"slug": payload.slug, "action": payload.action},
+                signature=payload.signature,
+            )
+        else:
+            tool = await asyncio.to_thread(
+                store.marketplace_verify_maker,
+                payload.slug,
+                maker_token=payload.maker_token,
+                payout_macaroon_key=payload.payout_macaroon_key,
+            )
+            if tool is None:
+                raise MarketplaceUnauthorizedError(
+                    "Provide the maker_token or the registered payout_macaroon_key."
+                )
         payout: dict[str, Any] | None = None
         if payload.action == "request_payout":
             result = await asyncio.to_thread(store.marketplace_request_payout, payload.slug)
@@ -1807,6 +1869,10 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post(
+        "/v1/marketplace/{slug}",
+        include_in_schema=False,
+    )
     @app.post(
         MARKETPLACE_CALL_PREFIX + "/{slug}",
         tags=["paid"],
@@ -1844,9 +1910,16 @@ def create_app(
         tool = await asyncio.to_thread(store.marketplace_get_tool, slug)
         if tool is None:
             raise MarketplaceNotFoundError("Marketplace tool not found.")
+        stored_target = str(tool["target_url"])
         try:
+            with self_host_scope(str(settings.public_base_url), settings.extra_self_hosts):
+                parsed_target = parse_and_validate_url(stored_target)
+            if parsed_target.scheme != "https":
+                raise InvalidURLError("Marketplace target_url must use https://.")
             target_url = await validate_marketplace_target(
-                str(tool["target_url"]), request.app.state.marketplace_resolver
+                stored_target,
+                request.app.state.marketplace_resolver,
+                block_self_host=True,
             )
         except AppError as exc:
             raise MarketplaceUpstreamError(
@@ -1987,6 +2060,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         )
         network = normalize_network_ip(client_ip) or client_ip
         receipt_id = str(verified["receipt_id"])
@@ -2249,6 +2323,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         )
         return normalize_network_ip(client_ip) or client_ip or "unknown"
 
@@ -2540,12 +2615,27 @@ def create_app(
             expected_url = f"{settings_local.public_base_url}{AGENT_REPUTATION_PATH}"
             proven, proof_reason = await asyncio.to_thread(verify_nip98_event, payload.pubkey, payload.event, expected_url)
             proof_method = "nip98"
+            event_signature = str(payload.event.get("sig") or "")
+            if proven and event_signature:
+                await _reserve_signed_action(
+                    action="agent_reputation",
+                    pubkey=payload.pubkey,
+                    payload={"event": {key: value for key, value in payload.event.items() if key != "sig"}},
+                    signature=event_signature,
+                )
         elif payload.challenge is not None and payload.signature is not None:
             proven = await asyncio.to_thread(
                 verify_challenge_signature, payload.pubkey, payload.challenge, payload.signature
             )
             proof_method = "challenge"
             proof_reason = "ok" if proven else "invalid_signature"
+            if proven:
+                await _reserve_signed_action(
+                    action="agent_reputation",
+                    pubkey=payload.pubkey,
+                    payload={"challenge": payload.challenge},
+                    signature=payload.signature,
+                )
         elif payload.signature is not None:
             proof_reason = "challenge_required"
         snapshot = await asyncio.to_thread(store.agent_reputation_get, payload.pubkey)
@@ -2628,6 +2718,17 @@ def create_app(
         if not await asyncio.to_thread(verify_vault_signature, payload.pubkey, signed_message, payload.signature):
             raise SignatureInvalidError("Invalid vault signature for this ciphertext and pubkey.")
         ttl_seconds = int(payload.ttl_seconds or 30 * 86_400)
+        await _reserve_signed_action(
+            action="vault_put",
+            pubkey=payload.pubkey,
+            payload={
+                "note_id": payload.note_id or "",
+                "alg": payload.alg,
+                "ciphertext_sha256": sha256_text(payload.ciphertext),
+                "ttl_seconds": ttl_seconds,
+            },
+            signature=payload.signature,
+        )
         result = await asyncio.to_thread(
             store.vault_put,
             pubkey=payload.pubkey,
@@ -2644,10 +2745,31 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return {key: value for key, value in result.items() if key != "ok"}
 
+    async def _reserve_signed_action(
+        *, action: str, pubkey: str, payload: Any, signature: str
+    ) -> None:
+        fresh = await asyncio.to_thread(
+            store.signature_replay_register,
+            action=action,
+            pubkey=pubkey,
+            canonical_payload=canonical_signature_payload(payload),
+            signature=signature,
+        )
+        if not fresh:
+            raise SignatureReplayError(
+                "This signed request was already used. Sign a new request with a fresh nonce or note id."
+            )
+
     async def _vault_access(payload: VaultAccessRequest, action: str) -> None:
         signed_message = f"satsforge-vault:v1:{action}:{payload.pubkey}:{payload.note_id}"
         if not await asyncio.to_thread(verify_vault_signature, payload.pubkey, signed_message, payload.signature):
             raise SignatureInvalidError(f"Invalid vault signature for this {action} request.")
+        await _reserve_signed_action(
+            action=f"vault_{action}",
+            pubkey=payload.pubkey,
+            payload={"note_id": payload.note_id},
+            signature=payload.signature,
+        )
 
     @app.post(
         VAULT_GET_PATH,
@@ -2763,22 +2885,35 @@ def create_app(
         info = await asyncio.to_thread(store.escrow_verification_info, payload.escrow_id)
         if info is None:
             return JSONResponse(status_code=404, content={"error": "escrow_not_found"}, headers={"Cache-Control": "no-store"})
-        if info["status"] != "submitted":
-            return JSONResponse(status_code=409, content={"error": "escrow_not_submitted", "status": info["status"]}, headers={"Cache-Control": "no-store"})
+        if info["status"] == "expired":
+            return JSONResponse(status_code=410, content={"error": "escrow_expired", "status": info["status"]}, headers={"Cache-Control": "no-store"})
         verified = False
-        if info["verifier_pubkey"]:
+        if info["verifier_pubkey"] and payload.signature:
             action = "approve" if payload.approve else "reject"
             message = f"satsforge-escrow:v1:verify:{payload.escrow_id}:{action}:{info['result_sha256'] or ''}"
-            if payload.signature:
-                verified = await asyncio.to_thread(
-                    verify_vault_signature, str(info["verifier_pubkey"]), message, payload.signature
+            verified = await asyncio.to_thread(
+                verify_vault_signature, str(info["verifier_pubkey"]), message, payload.signature
+            )
+            if verified:
+                await _reserve_signed_action(
+                    action="escrow_verify",
+                    pubkey=str(info["verifier_pubkey"]),
+                    payload={
+                        "escrow_id": payload.escrow_id,
+                        "approve": bool(payload.approve),
+                        "result_sha256": info["result_sha256"] or "",
+                    },
+                    signature=payload.signature,
                 )
-        elif info["verifier_token_hash"]:
-            supplied = payload.verifier_token or request.headers.get("x-escrow-verifier-token") or ""
-            if supplied and hmac.compare_digest(sha256_text(supplied), str(info["verifier_token_hash"])):
-                verified = True
-        else:
-            return JSONResponse(status_code=403, content={"error": "verifier_required", "message": "This escrow has no verifier; it resolves on hash match or expiry."}, headers={"Cache-Control": "no-store"})
+        if info["status"] != "submitted":
+            return JSONResponse(status_code=409, content={"error": "escrow_not_submitted", "status": info["status"]}, headers={"Cache-Control": "no-store"})
+        if not info["verifier_pubkey"]:
+            if info["verifier_token_hash"]:
+                supplied = payload.verifier_token or request.headers.get("x-escrow-verifier-token") or ""
+                if supplied and hmac.compare_digest(sha256_text(supplied), str(info["verifier_token_hash"])):
+                    verified = True
+            else:
+                return JSONResponse(status_code=403, content={"error": "verifier_required", "message": "This escrow has no verifier; it resolves on hash match or expiry."}, headers={"Cache-Control": "no-store"})
         if not verified:
             return JSONResponse(status_code=401, content={"error": "invalid_verifier", "message": "The verifier approval proof is missing or invalid."}, headers={"Cache-Control": "no-store"})
         result = await asyncio.to_thread(store.escrow_resolve, escrow_id=payload.escrow_id, approve=payload.approve)
@@ -2850,7 +2985,7 @@ def create_app(
         now_epoch = time.time()
         expires_dt = datetime.fromtimestamp(now_epoch + REPORT_TTL_SECONDS, tz=timezone.utc)
         expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        report_id = "rpt_" + secrets.token_hex(8)
+        report_id = "rpt_" + secrets.token_urlsafe(18)
         report_url = f"{settings.public_base_url}/report/{report_id}"
         score_int = max(0, min(100, int(score or 0)))
         report_payload: dict[str, Any] = {
@@ -2934,7 +3069,7 @@ def create_app(
         description="Public proof report created through L402 Lightning micropayments for autonomous agent tools.",
     )
     async def public_report_page(report_id: str) -> Response:
-        valid = bool(re.fullmatch(r"rpt_[0-9a-f]{16}", report_id))
+        valid = bool(_REPORT_ID_RE.fullmatch(report_id))
         report = await asyncio.to_thread(store.get_public_report, report_id) if valid else None
         if report is None:
             not_found = build_report_not_found_page()
@@ -3341,6 +3476,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         )
         network = normalize_network_ip(client_ip) or client_ip or "unknown"
         try:
@@ -3548,6 +3684,7 @@ def create_app(
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         )
         network = normalize_network_ip(client_ip) or client_ip or "unknown"
         try:
@@ -3615,7 +3752,9 @@ def create_app(
         description=(
             "Claim the Level 1 bounty with a Nostr Schnorr signature, receipt_id and mandatory "
             "payment_proof: a Lightning preimage (64 hex), a valid L402 <macaroon>:<preimage> "
-            "token, or the Base tx_hash for x402 receipts. If the paid call included a valid "
+            "token, or for x402 receipts an EIP-191 personal_sign proof from the on-chain payer "
+            "over satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub} as evm_sig:0x<130_hex> or "
+            "{\"tx_hash\":\"0x...\",\"signature\":\"0x...\"}. If the paid call included a valid "
             "X-Agent-Npub header, the claiming npub must match it. Invalid ownership returns "
             "HTTP 403 receipt_not_owned; the first valid claim wins and a receipt_id already "
             "claimed returns HTTP 409 receipt_already_used."
@@ -3652,6 +3791,8 @@ def create_app(
             receipt,
             payload.payment_proof,
             l402_service=request.app.state.l402,
+            receipt_id=payload.receipt_id,
+            npub=payload.npub,
         ):
             return JSONResponse(
                 status_code=403,
@@ -3802,7 +3943,20 @@ def create_app(
     _MCP_TOOL_MAP: dict[str, tuple[str, str]] = {
         spec.mcp_tool: (spec.path, spec.method) for spec in ENDPOINTS
     }
+    for _free_spec in FREE_ROUTE_SPECS:
+        _MCP_TOOL_MAP[_free_spec.mcp_tool] = (_free_spec.path, _free_spec.method)
     _MCP_TOOL_MAP["check_balance"] = (PREPAID_BALANCE_PATH, "POST")
+    _MCP_TOOL_MAP["webhook_inspect"] = (WEBHOOK_BOX_PATH + "/{box_id}", "GET")
+    _MCP_WEBHOOK_INSPECT_SCHEMA: dict[str, Any] = {
+        "type": "object",
+        "description": "Read captured requests from a disposable L402 webhook inbox (free, no payment) with the secret read token returned at creation.",
+        "properties": {
+            "box_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "description": "16-character lowercase hex webhook box identifier returned by webhook_box."},
+            "read_token": {"type": "string", "minLength": 16, "maxLength": 200, "description": "Secret read token returned only when the webhook box was created; sent to the API as the X-Read-Token header."},
+        },
+        "required": ["box_id", "read_token"],
+        "additionalProperties": False,
+    }
     _MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
     _MCP_RELAY_HEADERS = (
         "X-L402-Receipt",
@@ -3884,7 +4038,7 @@ def create_app(
                     {
                         "name": spec.mcp_tool,
                         "title": spec.name,
-                        "description": f"{spec.summary} Price: {spec.price_sats} sats via L402 or x402 USDC on Base.",
+                        "description": f"{spec.description} Price: {spec.price_sats} sats via L402 or x402 USDC on Base.",
                         "inputSchema": spec.input_schema,
                         "annotations": {"price_sats": spec.price_sats, "path": spec.path, "method": spec.method},
                     }
@@ -3892,10 +4046,29 @@ def create_app(
             tools.append(
                 {
                     "name": "check_balance",
-                    "title": "Check prepaid balance",
-                    "description": "Read the remaining prepaid balance for an activated L402 macaroon (free).",
-                    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    "title": PREPAID_BALANCE_SPEC.name,
+                    "description": f"{PREPAID_BALANCE_SPEC.description} Free and does not deduct credit.",
+                    "inputSchema": PREPAID_BALANCE_SPEC.input_schema,
                     "annotations": {"price_sats": 0, "path": PREPAID_BALANCE_PATH, "method": "POST"},
+                }
+            )
+            for spec in FREE_ROUTE_SPECS:
+                tools.append(
+                    {
+                        "name": spec.mcp_tool,
+                        "title": spec.name,
+                        "description": f"{spec.description or spec.summary} Free route: no per-call fee; escrow routes require prepaid Authorization. Replay-protected signed actions return HTTP 409 signature_replay on reuse within 600 seconds.",
+                        "inputSchema": spec.input_schema,
+                        "annotations": {"price_sats": 0, "path": spec.path, "method": spec.method},
+                    }
+                )
+            tools.append(
+                {
+                    "name": "webhook_inspect",
+                    "title": "Webhook Inspect",
+                    "description": "Read captured requests from a disposable webhook inbox created by webhook_box (free, no payment). Send the secret read_token as the X-Read-Token header.",
+                    "inputSchema": _MCP_WEBHOOK_INSPECT_SCHEMA,
+                    "annotations": {"price_sats": 0, "path": WEBHOOK_BOX_PATH + "/{box_id}", "method": "GET"},
                 }
             )
             return JSONResponse(content={"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}, headers={"Cache-Control": "no-store"})
@@ -3910,8 +4083,20 @@ def create_app(
         if not isinstance(arguments, dict):
             return JSONResponse(status_code=200, content=_mcp_error(request_id, -32602, "arguments must be a JSON object."), headers={"Cache-Control": "no-store"})
         path, http_method = _MCP_TOOL_MAP[tool_name]
+        webhook_read_token = ""
+        if tool_name == "webhook_inspect":
+            box_id = arguments.get("box_id")
+            read_token = arguments.get("read_token")
+            if not isinstance(box_id, str) or not _HEX16_RE.fullmatch(box_id):
+                return JSONResponse(status_code=200, content=_mcp_error(request_id, -32602, "Invalid webhook_inspect arguments.", {"error": "box_id must be 16 lowercase hex characters"}), headers={"Cache-Control": "no-store"})
+            if not isinstance(read_token, str) or not read_token.strip() or len(read_token) > 200:
+                return JSONResponse(status_code=200, content=_mcp_error(request_id, -32602, "Invalid webhook_inspect arguments.", {"error": "read_token is required"}), headers={"Cache-Control": "no-store"})
+            path = WEBHOOK_BOX_PATH + "/" + box_id
+            webhook_read_token = read_token.strip()
         forward_headers: dict[str, str] = {"Accept": "application/json", "Content-Type": "application/json"}
-        for name in ("authorization", "x-payment", "payment-signature", "x-dry-run", "idempotency-key", "user-agent"):
+        if webhook_read_token:
+            forward_headers["x-read-token"] = webhook_read_token
+        for name in ("authorization", "x-payment", "payment-signature", "x-dry-run", "idempotency-key", "user-agent", "x-agent-npub"):
             value = request.headers.get(name)
             if value:
                 forward_headers[name] = value
@@ -3963,9 +4148,19 @@ def create_app(
                     base_url=settings.public_base_url,
                     timeout=60.0,
                 ) as client:
-                    inner = await client.request(
-                        http_method, path, json=arguments, headers=forward_headers
-                    )
+                    if http_method == "GET":
+                        query_arguments = (
+                            {key: value for key, value in arguments.items() if key != "read_token"}
+                            if tool_name == "webhook_inspect"
+                            else arguments
+                        )
+                        inner = await client.request(
+                            http_method, path, params=query_arguments, headers=forward_headers
+                        )
+                    else:
+                        inner = await client.request(
+                            http_method, path, json=arguments, headers=forward_headers
+                        )
             except Exception as exc:
                 logger.warning("Remote MCP internal call failed: %s", type(exc).__name__)
                 return (
@@ -4312,8 +4507,8 @@ def create_app(
     app.openapi = custom_openapi  # type: ignore[method-assign]
 
     # Starlette runs the last added middleware first:
-    # RequestLog -> SecurityHeaders -> SelfTargetGuard -> HostValidation -> RateLimit
-    # -> BodySizeLimit -> L402 -> ExceptionMiddleware -> router.
+    # AgentError -> ApiCors -> RequestLog -> SecurityHeaders -> Honeypot -> SelfTargetGuard
+    # -> HostValidation -> RateLimit -> BodySizeLimit -> L402 -> router.
     app.add_middleware(
         L402Middleware,
         service=l402_service,
@@ -4333,6 +4528,7 @@ def create_app(
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
         trusted_proxy_ips=settings.trusted_proxy_ips,
+        trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
         error_limit=settings.error_rate_limit_requests,
         error_window_seconds=settings.error_rate_limit_window_seconds,
     )
@@ -4347,6 +4543,16 @@ def create_app(
         extra_hosts=settings.extra_self_hosts,
     )
     app.add_middleware(
+        HoneypotMiddleware,
+        store=store,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_header=settings.trusted_proxy_header,
+        trusted_proxy_hops=settings.trusted_proxy_hops,
+        trusted_proxy_ips=settings.trusted_proxy_ips,
+        trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
+        hsts=settings.public_base_url.lower().startswith("https://"),
+    )
+    app.add_middleware(
         SecurityHeadersMiddleware,
         hsts=settings.public_base_url.lower().startswith("https://"),
         docs_enabled=docs_enabled,
@@ -4357,14 +4563,7 @@ def create_app(
         trusted_proxy_header=settings.trusted_proxy_header,
         trusted_proxy_hops=settings.trusted_proxy_hops,
         trusted_proxy_ips=settings.trusted_proxy_ips,
-    )
-    app.add_middleware(
-        HoneypotMiddleware,
-        store=store,
-        trust_proxy_headers=settings.trust_proxy_headers,
-        trusted_proxy_header=settings.trusted_proxy_header,
-        trusted_proxy_hops=settings.trusted_proxy_hops,
-        trusted_proxy_ips=settings.trusted_proxy_ips,
+        trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
     )
     # Last added runs first: API-only CORS, then the machine-readable error contract.
     app.add_middleware(ApiCorsMiddleware)

@@ -80,6 +80,21 @@ MARKETPLACE_REGISTER_SPEC = EndpointSpec(
 )
 
 
+def marketplace_slug_from_path(path: str) -> str | None:
+    """Return the marketplace slug for the canonical call path or its short alias."""
+    raw = str(path or "")
+    call_prefix = MARKETPLACE_CALL_PREFIX + "/"
+    if raw.startswith(call_prefix):
+        slug = raw[len(call_prefix) :]
+        return slug if slug and "/" not in slug else None
+    alias_prefix = "/v1/marketplace/"
+    if raw.startswith(alias_prefix):
+        slug = raw[len(alias_prefix) :]
+        reserved = {"register", "tools", "earnings", "call"}
+        return slug if slug and "/" not in slug and slug not in reserved else None
+    return None
+
+
 def same_marketplace_host(url: str, base_url: str, extra_hosts: str = "") -> bool:
     """Return True when a marketplace target points at the API's own public hosts."""
     target = validate_target(url, block_self_host=False)
@@ -130,12 +145,12 @@ def scan_marketplace_listing(text: str) -> str | None:
     return None
 
 
-async def validate_marketplace_target(url: str, resolver: Any) -> str:
+async def validate_marketplace_target(url: str, resolver: Any, *, block_self_host: bool = False) -> str:
     """Validate a marketplace target: public HTTPS only, no private DNS answers."""
     raw = str(url or "").strip()
-    # The marketplace route explicitly rejects self-targets after resolution
-    # with rejection_reason=self_target; all other URL tools block them in validate_target.
-    target = validate_target(raw, block_self_host=False)
+    # Registration rejects self-targets with a specific error; call time validation
+    # blocks them in parse_and_validate_url as well as the explicit host check.
+    target = validate_target(raw, block_self_host=block_self_host)
     if target.scheme != "https":
         raise InvalidURLError("Marketplace target_url must use https://.")
     try:

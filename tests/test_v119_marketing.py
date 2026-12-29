@@ -1,4 +1,4 @@
-"""Marketing, design-system, CSP and docs tests for the v1.2.1 web rebuild."""
+"""Marketing, design-system, CSP and docs tests for the v1.2.2 web rebuild."""
 
 from __future__ import annotations
 
@@ -67,10 +67,11 @@ def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path
         assert response.status_code == 200, path
         html = response.text
         low = html.lower()
-        assert "1.2.1" in html, path
+        assert "1.2.2" in html, path
         assert "Public Beta" in html, path
-        assert "surface-dark" in html and "surface-light" in html, path
-        for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155"):
+        assert "surface-dark" in html and "surface-vault" in html, path
+        assert "surface-light" not in html, path
+        for token in ("#0b1120", "#f1f5f9", "#111827", "#f8fafc", "#cbd5e1", "#f59e0b", "#0f172a", "#334155", "#1e293b", "#090d16"):
             assert token in html, (path, token)
         assert 'id="walkthrough"' not in html, path
         assert "data-wt-seconds" not in html, path
@@ -107,7 +108,7 @@ def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path
         types = {doc.get("@type") for doc in jsonld}
         assert {"WebAPI", "SoftwareApplication", "BreadcrumbList"} <= types, path
         assert any(doc.get("@type") == "FAQPage" for doc in jsonld) or path in ("/about", "/economics", "/terms", "/privacy", "/legal", "/contact", "/playground", "/status", "/docs"), path
-        versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.2.1"]
+        versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.2.2"]
         assert versioned, path
 
 
@@ -169,20 +170,20 @@ def test_light_social_card_and_version_1_2_0_manifests(tmp_path: Path) -> None:
     assert "<script" not in badge.text.lower()
     assert card.status_code == 200
     card_svg = card.text
-    for token in ("#0B1120", "#111827", "#FFFFFF", "#CBD5E1", "#0F172A", "#F59E0B", "#10B981", "#38BDF8", "#2563EB"):
+    for token in ("#0b1120", "#111827", "#334155", "#f8fafc", "#cbd5e1", "#f59e0b", "#090d16", "#38bdf8", "USDC on Base", "Lightning", "$0.002", "$0.05", "€0.002", "€0.04", "SUBMIT A TOOL"):
         assert token in card_svg, token
     assert "#f7931a" not in card_svg.lower()
     assert "<script" not in card_svg.lower()
     for response in (llms, llms_full):
         assert response.status_code == 200
-        assert "1.2.1" in response.text and "1.1.8" not in response.text
+        assert "1.2.2" in response.text and "1.1.8" not in response.text
     for path, response in manifests.items():
         assert response.status_code == 200, path
-        assert "1.2.1" in response.text, path
+        assert "1.2.2" in response.text, path
         assert "1.1.8" not in response.text, path
     for name in ("pyproject.toml", "server.json", "glama.json", "smithery.yaml", "README.md", "SECURITY.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert "1.2.1" in text and "1.1.8" not in text, name
+        assert "1.2.2" in text and "1.1.8" not in text, name
     assert {f"/tools/{slug}" for slug in TOOL_SLUGS} <= set(PUBLIC_HTML_ROUTES)
 
 
@@ -192,12 +193,15 @@ def test_docs_index_static_page_is_self_contained_and_hashed() -> None:
     assert "<script src" not in docs and "onclick=" not in docs and "javascript:" not in docs
     assert "innerHTML" not in docs and "outerHTML" not in docs
     assert 'id="walkthrough"' not in docs and "In 20s:" not in docs and "<animate" not in docs and "@keyframes" not in docs
-    assert "Public Beta" in docs and "1.2.1" in docs
+    assert "Public Beta" in docs and "1.2.2" in docs
     for label in QUICKSTART_LABELS:
         assert f">{label}</button>" in docs, label
     assert docs.count(">Copy</button>") == 7
-    assert "surface-dark" in docs and "surface-light" in docs
-    for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155"):
+    assert "surface-dark" in docs and "surface-vault" in docs
+    assert "surface-light" not in docs
+    for token in ("#0b1120", "#f1f5f9", "#111827", "#f8fafc", "#cbd5e1", "#f59e0b", "#0f172a", "#334155"):
+        assert token in docs, token
+    for token in ("Submit Your Paid Tool", "Earn 90% per Call", "/v1/marketplace/register", "/submit-tool", "USDC on Base", "€0.002"):
         assert token in docs, token
     csp_match = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', docs)
     assert csp_match is not None

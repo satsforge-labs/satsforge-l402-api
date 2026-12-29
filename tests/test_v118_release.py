@@ -1,4 +1,4 @@
-"""Regression tests for the 1.2.1 release: security gates, balance API and USD display."""
+"""Regression tests for the 1.2.2 release: security gates, balance API and USD display."""
 
 from __future__ import annotations
 

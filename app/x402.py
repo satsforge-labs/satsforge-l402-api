@@ -38,6 +38,178 @@ X402_TX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 X402_HEADER_NAMES = ("x-payment", "payment-signature")
 X402_TRANSIENT_VERIFICATION_ERRORS = frozenset({"x402_tx_pending", "x402_tx_confirming"})
 
+# Keccak-256 (Ethereum) and secp256k1 public-key recovery live here in pure Python so
+# x402 bounty ownership checks need no external crypto dependency.
+_KECCAK_ROUND_CONSTANTS: tuple[int, ...] = (
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+)
+_KECCAK_ROTATION_OFFSETS: tuple[tuple[int, ...], ...] = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_KECCAK_MASK = (1 << 64) - 1
+_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP256K1_G = (
+    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
+)
+_EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_EVM_SIGNATURE_RE = re.compile(r"^(?:0x)?[0-9a-fA-F]{130}$")
+
+
+def _rotate_left_64(value: int, shift: int) -> int:
+    if shift == 0:
+        return value & _KECCAK_MASK
+    return ((value << shift) | (value >> (64 - shift))) & _KECCAK_MASK
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    for round_constant in _KECCAK_ROUND_CONSTANTS:
+        c = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20] for x in range(5)]
+        d = [c[(x - 1) % 5] ^ _rotate_left_64(c[(x + 1) % 5], 1) for x in range(5)]
+        for x in range(5):
+            for y in range(0, 25, 5):
+                state[x + y] ^= d[x]
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotate_left_64(
+                    state[x + 5 * y], _KECCAK_ROTATION_OFFSETS[x][y]
+                )
+        for x in range(5):
+            for y in range(0, 25, 5):
+                state[x + y] = b[x + y] ^ ((~b[(x + 1) % 5 + y]) & b[(x + 2) % 5 + y])
+        state[0] ^= round_constant
+
+
+def keccak256(data: bytes) -> bytes:
+    """Return the Ethereum Keccak-256 digest (original 0x01 padding, not SHA3-256)."""
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate:
+        padded.append(0)
+    padded[-1] |= 0x80
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for lane in range(rate // 8):
+            state[lane] ^= int.from_bytes(block[lane * 8 : lane * 8 + 8], "little")
+        _keccak_f1600(state)
+    output = b"".join(lane.to_bytes(8, "little") for lane in state[: rate // 8])
+    return output[:32]
+
+
+def _curve_add(
+    first: tuple[int, int] | None, second: tuple[int, int] | None
+) -> tuple[int, int] | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    x1, y1 = first
+    x2, y2 = second
+    if x1 == x2 and (y1 + y2) % _SECP256K1_P == 0:
+        return None
+    if first == second:
+        slope = (3 * x1 * x1) * pow(2 * y1, -1, _SECP256K1_P) % _SECP256K1_P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, -1, _SECP256K1_P) % _SECP256K1_P
+    x3 = (slope * slope - x1 - x2) % _SECP256K1_P
+    y3 = (slope * (x1 - x3) - y1) % _SECP256K1_P
+    return x3, y3
+
+
+def _curve_mul(scalar: int, point: tuple[int, int]) -> tuple[int, int] | None:
+    result: tuple[int, int] | None = None
+    addend: tuple[int, int] | None = point
+    while scalar:
+        if scalar & 1:
+            result = _curve_add(result, addend)
+        addend = _curve_add(addend, addend)
+        scalar >>= 1
+    return result
+
+
+def evm_address_from_public_key(public_key: bytes) -> str:
+    """Derive an EIP-55 checksummed address from an uncompressed secp256k1 point."""
+    raw = bytes(public_key)
+    if len(raw) == 65 and raw[0] == 0x04:
+        raw = raw[1:]
+    if len(raw) != 64:
+        raise ValueError("public key must be a 64-byte uncompressed secp256k1 point")
+    digest = keccak256(raw)[-20:].hex()
+    checksum = keccak256(digest.encode("ascii")).hex()
+    return "0x" + "".join(
+        char.upper() if char in "abcdef" and int(checksum[index], 16) >= 8 else char
+        for index, char in enumerate(digest)
+    )
+
+
+def eip191_hash(message: str) -> bytes:
+    """Return the Keccak-256 digest of an EIP-191 personal_sign message."""
+    encoded = str(message).encode("utf-8")
+    return keccak256(b"\x19Ethereum Signed Message:\n" + str(len(encoded)).encode("ascii") + encoded)
+
+
+def recover_evm_address(message: str, signature: str) -> str | None:
+    """Recover the EIP-55 signer address from a 65-byte EIP-191 signature."""
+    raw_signature = str(signature or "").strip()
+    if not _EVM_SIGNATURE_RE.fullmatch(raw_signature):
+        return None
+    if raw_signature.startswith(("0x", "0X")):
+        raw_signature = raw_signature[2:]
+    try:
+        sig_bytes = bytes.fromhex(raw_signature)
+    except ValueError:
+        return None
+    if len(sig_bytes) != 65:
+        return None
+    r = int.from_bytes(sig_bytes[:32], "big")
+    s = int.from_bytes(sig_bytes[32:64], "big")
+    v = sig_bytes[64]
+    if r <= 0 or r >= _SECP256K1_N or s <= 0 or s >= _SECP256K1_N:
+        return None
+    if v in (27, 28):
+        recovery_id = v - 27
+    elif v in (0, 1):
+        recovery_id = v
+    elif v >= 35:
+        recovery_id = (v - 35) % 2
+    else:
+        return None
+    x = r + (recovery_id // 2) * _SECP256K1_N
+    if x >= _SECP256K1_P:
+        return None
+    y_squared = (pow(x, 3, _SECP256K1_P) + 7) % _SECP256K1_P
+    y = pow(y_squared, (_SECP256K1_P + 1) // 4, _SECP256K1_P)
+    if y * y % _SECP256K1_P != y_squared:
+        return None
+    if y % 2 != recovery_id % 2:
+        y = _SECP256K1_P - y
+    point_r = (x, y)
+    digest = int.from_bytes(eip191_hash(message), "big")
+    try:
+        r_inverse = pow(r, -1, _SECP256K1_N)
+        first = _curve_mul(s, point_r)
+        second = _curve_mul((_SECP256K1_N - digest % _SECP256K1_N) % _SECP256K1_N, _SECP256K1_G)
+        combined = _curve_add(first, second)
+        public_key = _curve_mul(r_inverse, combined) if combined is not None else None
+    except (ValueError, ZeroDivisionError):
+        return None
+    if public_key is None:
+        return None
+    return evm_address_from_public_key(public_key[0].to_bytes(32, "big") + public_key[1].to_bytes(32, "big"))
+
 
 def x402_enabled(settings: Settings) -> bool:
     """Return True when a receiving address is configured."""
@@ -268,19 +440,20 @@ def _topic_address(topic: Any) -> str:
     return "0x" + text[-40:]
 
 
-def _validated_rpc_url(settings: Settings, fetcher: Any) -> str:
-    """Validate the Base RPC URL and reject loopback/private targets unless testing."""
-    raw = str(getattr(settings, "x402_base_rpc_url", "") or "").strip()
+def _validated_rpc_url(settings: Settings, fetcher: Any, field: str = "x402_base_rpc_url") -> str:
+    """Validate a Base RPC URL and reject loopback/private targets unless testing."""
+    raw = str(getattr(settings, field, "") or "").strip()
+    env_name = field.upper()
     if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+            f"The {env_name} URL is invalid.", details={"error": "x402_rpc_invalid"}
         )
     try:
         parts = urlsplit(raw)
         parts.port
     except ValueError as exc:
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+            f"The {env_name} URL is invalid.", details={"error": "x402_rpc_invalid"}
         ) from exc
     from .security import SafeFetcher
 
@@ -290,17 +463,17 @@ def _validated_rpc_url(settings: Settings, fetcher: Any) -> str:
     scheme = parts.scheme.lower()
     if scheme not in (("http", "https") if allow_test_target else ("https",)):
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+            f"The {env_name} URL is invalid.", details={"error": "x402_rpc_invalid"}
         )
     if parts.username is not None or parts.password is not None:
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL must not contain credentials.",
+            f"The {env_name} URL must not contain credentials.",
             details={"error": "x402_rpc_invalid"},
         )
     host = (parts.hostname or "").strip().rstrip(".").lower()
     if not host:
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL is invalid.", details={"error": "x402_rpc_invalid"}
+            f"The {env_name} URL is invalid.", details={"error": "x402_rpc_invalid"}
         )
     blocked_host = host in BLOCKED_HOSTNAMES or host.endswith(BLOCKED_SUFFIXES)
     if not blocked_host:
@@ -310,7 +483,7 @@ def _validated_rpc_url(settings: Settings, fetcher: Any) -> str:
             blocked_host = False
     if blocked_host and not allow_test_target:
         raise X402RpcUnavailable(
-            "The Base RPC endpoint URL must be a public host.", details={"error": "x402_rpc_invalid"}
+            f"The {env_name} URL must be a public host.", details={"error": "x402_rpc_invalid"}
         )
     return raw.rstrip("/")
 
@@ -359,6 +532,10 @@ def _rpc_result(body: Any, request_id: int) -> Any:
     return _MISSING_RPC_RESULT
 
 
+class _RetryableRpcError(Exception):
+    """Internal signal for a network or 5xx failure where a fallback RPC may succeed."""
+
+
 async def _rpc_json(fetcher: Any, settings: Settings, rpc_url: str, payload: Any) -> Any:
     try:
         response = await fetcher.request_json(
@@ -374,10 +551,7 @@ async def _rpc_json(fetcher: Any, settings: Settings, rpc_url: str, payload: Any
     except X402RpcUnavailable:
         raise
     except Exception as exc:
-        raise X402RpcUnavailable(
-            "The Base RPC endpoint could not verify the payment. Try again shortly.",
-            details={"error": "x402_rpc_unavailable"},
-        ) from exc
+        raise _RetryableRpcError("The Base RPC endpoint could not verify the payment. Try again shortly.") from exc
     try:
         status_code = int(getattr(response, "status_code", getattr(response, "status", 200)))
     except (TypeError, ValueError, AttributeError):
@@ -385,6 +559,8 @@ async def _rpc_json(fetcher: Any, settings: Settings, rpc_url: str, payload: Any
             "The Base RPC endpoint returned an invalid response.",
             details={"error": "x402_rpc_invalid"},
         ) from None
+    if status_code >= 500:
+        raise _RetryableRpcError("The Base RPC endpoint could not verify the payment. Try again shortly.")
     if status_code != 200:
         raise X402RpcUnavailable(
             "The Base RPC endpoint could not verify the payment. Try again shortly.",
@@ -413,14 +589,58 @@ async def verify_usdc_transfer(
     *,
     required_micro: int,
 ) -> dict[str, Any]:
-    """Verify one confirmed Base USDC Transfer receipt through bounded JSON-RPC."""
+    """Verify one confirmed Base USDC Transfer receipt through bounded JSON-RPC.
+
+    Network failures and HTTP 5xx responses from the primary RPC automatically retry
+    once against X402_BASE_RPC_FALLBACK_URL when configured and different.
+    """
     tx = str(tx_hash or "").strip().lower()
     if not X402_TX_HASH_RE.fullmatch(tx):
         raise AppError("Invalid Base transaction hash.", details={"error": "invalid_x402_tx_hash"})
     receiving = str(settings.x402_receiving_address).strip().lower()
     if not receiving:
         raise AppError("x402 is not enabled on this server.", details={"error": "x402_disabled"})
-    rpc_url = _validated_rpc_url(settings, fetcher)
+    primary_rpc_url = _validated_rpc_url(settings, fetcher)
+    fallback_rpc_url = ""
+    try:
+        candidate_fallback = _validated_rpc_url(settings, fetcher, "x402_base_rpc_fallback_url")
+        if candidate_fallback and candidate_fallback != primary_rpc_url:
+            fallback_rpc_url = candidate_fallback
+    except X402RpcUnavailable:
+        fallback_rpc_url = ""
+    try:
+        return await _verify_usdc_transfer_on_rpc(
+            fetcher, settings, tx, required_micro=required_micro, receiving=receiving, rpc_url=primary_rpc_url
+        )
+    except _RetryableRpcError as primary_error:
+        if not fallback_rpc_url:
+            raise X402RpcUnavailable(
+                str(primary_error), details={"error": "x402_rpc_unavailable"}
+            ) from primary_error
+        try:
+            return await _verify_usdc_transfer_on_rpc(
+                fetcher,
+                settings,
+                tx,
+                required_micro=required_micro,
+                receiving=receiving,
+                rpc_url=fallback_rpc_url,
+            )
+        except _RetryableRpcError as fallback_error:
+            raise X402RpcUnavailable(
+                str(fallback_error), details={"error": "x402_rpc_unavailable"}
+            ) from fallback_error
+
+
+async def _verify_usdc_transfer_on_rpc(
+    fetcher: Any,
+    settings: Settings,
+    tx: str,
+    *,
+    required_micro: int,
+    receiving: str,
+    rpc_url: str,
+) -> dict[str, Any]:
     receipt_request = {
         "jsonrpc": "2.0",
         "id": 1,

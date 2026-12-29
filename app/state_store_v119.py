@@ -12,6 +12,7 @@ from typing import Any
 from .catalog import ESCROW_CREATE_PATH
 from .errors import StateStoreError
 from .eur import sats_to_eur
+from .state_store_base import SIGNATURE_REPLAY_TTL_SECONDS, signature_replay_digest
 from .fix_registry import (
     SEED_FIXES,
     classify_fix,
@@ -794,6 +795,32 @@ class V119Mixin:
         )
         return cursor.rowcount == 1
 
+    def signature_replay_register(
+        self,
+        *,
+        action: str,
+        pubkey: str,
+        canonical_payload: str,
+        signature: str,
+        ttl_seconds: float = SIGNATURE_REPLAY_TTL_SECONDS,
+    ) -> bool:
+        """Atomically reserve a signed action digest; False means it was already used."""
+        now = self._now()
+        digest = signature_replay_digest(action, pubkey, canonical_payload, signature)
+        expires_at = now + float(ttl_seconds)
+
+        def op(conn: sqlite3.Connection) -> bool:
+            with self._write_transaction(conn):
+                conn.execute("DELETE FROM signature_replay_guard WHERE expires_at <= ?", (now,))
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO signature_replay_guard(digest, action, pubkey, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (digest, str(action), str(pubkey), now, expires_at),
+                )
+                return cursor.rowcount == 1
+
+        return bool(self._run("register a signed action digest", op))
+
     @staticmethod
     def _refund_due_escrows_in_tx(conn: sqlite3.Connection, now: float, expiry_seconds: int) -> int:
         due = conn.execute(
@@ -814,8 +841,9 @@ class V119Mixin:
                 # Never mark an escrow expired when the refund could not be credited.
                 continue
             conn.execute(
-                "UPDATE escrows SET status = 'expired', updated_at = ? WHERE escrow_id = ?",
-                (now, str(row["escrow_id"])),
+                "UPDATE escrows SET status = 'expired', updated_at = ? WHERE escrow_id = ? "
+                "AND expires_at <= ? AND status IN ('open', 'submitted')",
+                (now, str(row["escrow_id"]), now),
             )
             refunded += 1
         return refunded
@@ -926,7 +954,9 @@ class V119Mixin:
                 )
                 self._refresh_ledger_revision_in_tx(conn)
                 self._apply_milestone_in_tx(conn, rate)
-                escrow = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                escrow = conn.execute(
+                    "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+                ).fetchone()
                 return {
                     "ok": True,
                     "escrow": _escrow_public(escrow),
@@ -956,12 +986,19 @@ class V119Mixin:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
                 self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
-                row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+                ).fetchone()
                 if row is None:
-                    return {"ok": False, "error": "escrow_not_found"}
+                    exists = conn.execute(
+                        "SELECT 1 FROM escrows WHERE escrow_id = ? AND expires_at <= ?", (escrow_id, now)
+                    ).fetchone()
+                    if exists is None:
+                        return {"ok": False, "error": "escrow_not_found"}
+                    return {"ok": False, "error": "escrow_expired"}
                 status = str(row["status"])
                 if status == "expired":
-                    return {"ok": False, "error": "escrow_expired"}
+                    return {"ok": False, "error": "escrow_expired", "status": status}
                 if status != "open":
                     return {"ok": False, "error": "escrow_not_open", "status": status}
                 executor = conn.execute(
@@ -996,10 +1033,12 @@ class V119Mixin:
                     new_status = "released"
                 conn.execute(
                     "UPDATE escrows SET executor_payment_id = ?, status = ?, result = ?, result_sha256 = ?, updated_at = ? "
-                    "WHERE escrow_id = ?",
-                    (executor_payment_id, new_status, result_text, result_sha256, now, escrow_id),
+                    "WHERE escrow_id = ? AND status = 'open' AND expires_at > ?",
+                    (executor_payment_id, new_status, result_text, result_sha256, now, escrow_id, now),
                 )
-                updated = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                updated = conn.execute(
+                    "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+                ).fetchone()
                 return {"ok": True, "escrow": _escrow_public(updated), "released": new_status == "released"}
 
         result = self._run("submit an escrow result", op)
@@ -1013,9 +1052,16 @@ class V119Mixin:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
                 self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
-                row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+                ).fetchone()
                 if row is None:
-                    return {"ok": False, "error": "escrow_not_found"}
+                    exists = conn.execute(
+                        "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at <= ?", (escrow_id, now)
+                    ).fetchone()
+                    if exists is None:
+                        return {"ok": False, "error": "escrow_not_found"}
+                    return {"ok": False, "error": "escrow_expired", "escrow": _escrow_public(exists)}
                 status = str(row["status"])
                 if status == "expired":
                     return {"ok": False, "error": "escrow_expired", "escrow": _escrow_public(row)}
@@ -1047,10 +1093,12 @@ class V119Mixin:
                         return {"ok": False, "error": "client_account_missing"}
                     new_status = "refunded"
                 conn.execute(
-                    "UPDATE escrows SET status = ?, updated_at = ? WHERE escrow_id = ?",
-                    (new_status, now, escrow_id),
+                    "UPDATE escrows SET status = ?, updated_at = ? WHERE escrow_id = ? AND status = 'submitted' AND expires_at > ?",
+                    (new_status, now, escrow_id, now),
                 )
-                updated = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+                updated = conn.execute(
+                    "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+                ).fetchone()
                 return {"ok": True, "escrow": _escrow_public(updated), "released": new_status == "released"}
 
         result = self._run("resolve an escrow", op)
@@ -1059,9 +1107,27 @@ class V119Mixin:
         return result
 
     def escrow_verification_info(self, escrow_id: str) -> dict[str, Any] | None:
+        now = self._now()
+
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = conn.execute("SELECT * FROM escrows WHERE escrow_id = ?", (escrow_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM escrows WHERE escrow_id = ? AND expires_at > ?", (escrow_id, now)
+            ).fetchone()
             if row is None:
+                expired = conn.execute(
+                    "SELECT status FROM escrows WHERE escrow_id = ? AND expires_at <= ?", (escrow_id, now)
+                ).fetchone()
+                if expired is not None:
+                    return {
+                        "escrow_id": str(escrow_id),
+                        "status": "expired",
+                        "expected_sha256": None,
+                        "verifier_pubkey": None,
+                        "verifier_token_hash": None,
+                        "result_sha256": None,
+                        "client_payment_id": "",
+                        "executor_payment_id": None,
+                    }
                 return None
             return {
                 "escrow_id": str(row["escrow_id"]),
@@ -1098,8 +1164,8 @@ class V119Mixin:
                 conn.execute("DELETE FROM vault_notes WHERE expires_at <= ?", (now,))
                 count = int(
                     conn.execute(
-                        "SELECT COUNT(*) AS n FROM vault_notes WHERE pubkey = ? AND note_id != ?",
-                        (pubkey, note_id),
+                        "SELECT COUNT(*) AS n FROM vault_notes WHERE pubkey = ? AND note_id != ? AND expires_at > ?",
+                        (pubkey, note_id, now),
                     ).fetchone()["n"]
                 )
                 if count >= VAULT_MAX_NOTES_PER_KEY:
@@ -1110,8 +1176,9 @@ class V119Mixin:
                     "expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(pubkey, note_id) DO UPDATE SET ciphertext = excluded.ciphertext, alg = excluded.alg, "
                     "size_bytes = excluded.size_bytes, content_sha256 = excluded.content_sha256, "
-                    "created_at = excluded.created_at, expires_at = excluded.expires_at",
-                    (pubkey, note_id, ciphertext, alg, int(size_bytes), content_sha256, now, expires_at),
+                    "created_at = excluded.created_at, expires_at = excluded.expires_at "
+                    "WHERE vault_notes.expires_at > ?",
+                    (pubkey, note_id, ciphertext, alg, int(size_bytes), content_sha256, now, expires_at, now),
                 )
             return {
                 "ok": True,
@@ -1136,7 +1203,8 @@ class V119Mixin:
             with self._write_transaction(conn):
                 conn.execute("DELETE FROM vault_notes WHERE expires_at <= ?", (now,))
                 row = conn.execute(
-                    "SELECT * FROM vault_notes WHERE pubkey = ? AND note_id = ?", (pubkey, note_id)
+                    "SELECT * FROM vault_notes WHERE pubkey = ? AND note_id = ? AND expires_at > ?",
+                    (pubkey, note_id, now),
                 ).fetchone()
             if row is None:
                 return {"ok": False, "error": "not_found"}
@@ -1155,10 +1223,13 @@ class V119Mixin:
         return self._run("read a vault note", op)
 
     def vault_delete(self, pubkey: str, note_id: str) -> bool:
+        now = self._now()
+
         def op(conn: sqlite3.Connection) -> bool:
             with self._write_transaction(conn):
                 cursor = conn.execute(
-                    "DELETE FROM vault_notes WHERE pubkey = ? AND note_id = ?", (pubkey, note_id)
+                    "DELETE FROM vault_notes WHERE pubkey = ? AND note_id = ? AND expires_at > ?",
+                    (pubkey, note_id, now),
                 )
                 return cursor.rowcount > 0
 

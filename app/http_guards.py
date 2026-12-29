@@ -31,7 +31,6 @@ BODY_READ_TIMEOUT_SECONDS = 10.0
 
 
 SECURITY_HEADERS = {
-    "X-Powered-By": "SatFetch-L402",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
@@ -331,6 +330,7 @@ def get_client_ip(
     trusted_proxy_header: str = "X-Forwarded-For",
     trusted_proxy_hops: int = 1,
     trusted_proxy_ips: str | None = None,
+    trust_tailscale_proxy_hops: bool = False,
     ipv6_prefix: int = IPv6_BUCKET_PREFIX,
 ) -> str:
     """Return the client IP. Proxy headers are used only when explicitly trusted.
@@ -360,9 +360,9 @@ def get_client_ip(
             index = len(parts) - hops
             # Tailscale Funnel (100.64.0.0/10) may appear as a proxy hop between the
             # Docker bridge peer and the public client. Skip those hops only when the
-            # direct socket peer is an explicitly trusted proxy that is not itself a
-            # tailnet peer; a tailnet client can never use this skip to spoof XFF.
-            skip_tailscale = not _is_tailscale_hop(peer_host)
+            # operator opted in, the direct socket peer is an explicitly trusted proxy
+            # that is not itself a tailnet peer; otherwise strict hop counting applies.
+            skip_tailscale = bool(trust_tailscale_proxy_hops) and not _is_tailscale_hop(peer_host)
             skipped = 0
             while skip_tailscale and index >= 0 and _is_tailscale_hop(parts[index]) and skipped < 4:
                 index -= 1
@@ -563,11 +563,17 @@ class SecurityHeadersMiddleware:
         no_store_path = path == "/v1" or path.startswith("/v1/")
         headers_in = Headers(scope=scope)
         forwarded_proto = headers_in.get("x-forwarded-proto", "")
-        https_request = self._hsts or forwarded_proto.split(",")[-1].strip().lower() == "https"
+        https_request = (
+            self._hsts
+            or str(scope.get("scheme", "")).lower() == "https"
+            or forwarded_proto.split(",")[-1].strip().lower() == "https"
+        )
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
+                if "x-powered-by" in {key.lower() for key, _value in headers.raw}:
+                    del headers["X-Powered-By"]
                 for name, value in SECURITY_HEADERS.items():
                     headers[name] = value
                 if https_request:
@@ -575,7 +581,9 @@ class SecurityHeadersMiddleware:
                 status_code = int(message.get("status", 0))
                 if no_store_path or status_code == 402:
                     headers["Cache-Control"] = "no-store"
-                if path.startswith("/v1/marketplace/call/"):
+                if path.startswith(("/v1/marketplace/call/", "/v1/marketplace/")) and not path.startswith(
+                    ("/v1/marketplace/register", "/v1/marketplace/tools", "/v1/marketplace/earnings")
+                ):
                     headers["X-Content-Trust"] = "untrusted"
                     headers["X-Marketplace-Provider"] = "third-party"
                 if (
@@ -615,6 +623,7 @@ class RateLimitMiddleware:
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
         trusted_proxy_ips: str | None = None,
+        trust_tailscale_proxy_hops: bool = False,
         read_limiter: Any | None = None,
         error_limit: int = 20,
         error_window_seconds: int = 60,
@@ -627,6 +636,7 @@ class RateLimitMiddleware:
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
         self._trusted_proxy_ips = trusted_proxy_ips
+        self._trust_tailscale_proxy_hops = bool(trust_tailscale_proxy_hops)
         self._error_limit = max(1, int(error_limit))
         self._error_window_seconds = max(1, int(error_window_seconds))
 
@@ -636,7 +646,7 @@ class RateLimitMiddleware:
             return
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", ""))
-        if method in ("GET", "HEAD") and path == "/healthz":
+        if method in ("GET", "HEAD") and path in ("/healthz", "/health"):
             # Liveness must stay O(1) and DB-free: no rate-limit or cooldown reads.
             await self.app(scope, receive, send)
             return
@@ -646,6 +656,7 @@ class RateLimitMiddleware:
             trusted_proxy_header=self._trusted_proxy_header,
             trusted_proxy_hops=self._trusted_proxy_hops,
             trusted_proxy_ips=self._trusted_proxy_ips,
+            trust_tailscale_proxy_hops=self._trust_tailscale_proxy_hops,
         )
         cooldown_ip = client_ip
         if ":" in client_ip:
@@ -657,6 +668,7 @@ class RateLimitMiddleware:
                 trusted_proxy_header=self._trusted_proxy_header,
                 trusted_proxy_hops=self._trusted_proxy_hops,
                 trusted_proxy_ips=self._trusted_proxy_ips,
+                trust_tailscale_proxy_hops=self._trust_tailscale_proxy_hops,
                 ipv6_prefix=64,
             )
         topup_exempt = is_topup_failure_cooldown_exempt(method, path)
@@ -860,6 +872,8 @@ class HoneypotMiddleware:
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
         trusted_proxy_ips: str | None = None,
+        trust_tailscale_proxy_hops: bool = False,
+        hsts: bool = False,
     ) -> None:
         self.app = app
         self._store = store
@@ -867,6 +881,8 @@ class HoneypotMiddleware:
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
         self._trusted_proxy_ips = trusted_proxy_ips
+        self._trust_tailscale_proxy_hops = bool(trust_tailscale_proxy_hops)
+        self._hsts = bool(hsts)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -884,6 +900,7 @@ class HoneypotMiddleware:
                     trusted_proxy_header=self._trusted_proxy_header,
                     trusted_proxy_hops=self._trusted_proxy_hops,
                     trusted_proxy_ips=self._trusted_proxy_ips,
+                    trust_tailscale_proxy_hops=self._trust_tailscale_proxy_hops,
                 )
                 network = normalize_network_ip(client_ip) or client_ip
                 recorder = getattr(self._store, "honeypot_record", None)
@@ -891,11 +908,24 @@ class HoneypotMiddleware:
                     await asyncio.to_thread(recorder, network, path)
             except Exception:
                 logger.warning("Could not record a honeypot hit.")
+        response_headers = {
+            **SECURITY_HEADERS,
+            "Content-Security-Policy": API_CSP,
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+        }
+        forwarded_proto = Headers(scope=scope).get("x-forwarded-proto", "")
+        if (
+            self._hsts
+            or str(scope.get("scheme", "")).lower() == "https"
+            or forwarded_proto.split(",")[-1].strip().lower() == "https"
+        ):
+            response_headers["Strict-Transport-Security"] = HSTS_HEADER
         response = Response(
             content=encode_json_response({"error": "not_found", "message": "Not found."}),
             status_code=404,
             media_type="application/json",
-            headers={"Cache-Control": "no-store"},
+            headers=response_headers,
         )
         await response(scope, receive, send)
 
@@ -915,12 +945,14 @@ class RequestLogMiddleware:
         trusted_proxy_header: str = "X-Forwarded-For",
         trusted_proxy_hops: int = 1,
         trusted_proxy_ips: str | None = None,
+        trust_tailscale_proxy_hops: bool = False,
     ) -> None:
         self.app = app
         self._trust_proxy_headers = trust_proxy_headers
         self._trusted_proxy_header = trusted_proxy_header
         self._trusted_proxy_hops = trusted_proxy_hops
         self._trusted_proxy_ips = trusted_proxy_ips
+        self._trust_tailscale_proxy_hops = bool(trust_tailscale_proxy_hops)
 
     @staticmethod
     def _clean(value: str, limit: int = 100) -> str:
@@ -944,6 +976,7 @@ class RequestLogMiddleware:
             trusted_proxy_header=self._trusted_proxy_header,
             trusted_proxy_hops=self._trusted_proxy_hops,
             trusted_proxy_ips=self._trusted_proxy_ips,
+            trust_tailscale_proxy_hops=self._trust_tailscale_proxy_hops,
         )
         net_bucket = normalize_network_ip(client_ip) or "unknown"
 
@@ -960,7 +993,7 @@ class RequestLogMiddleware:
             raise
         finally:
             status = int(status_holder["status"] or 0)
-            if not (method == "GET" and path == "/healthz" and status == 200):
+            if not (method == "GET" and path in ("/healthz", "/health") and status == 200):
                 elapsed_ms = int(round((time.perf_counter() - started) * 1000))
                 auth_label = "l402" if authorization.strip().lower().startswith("l402") else "none"
                 auth_context = str(scope.get("l402_auth") or auth_label)

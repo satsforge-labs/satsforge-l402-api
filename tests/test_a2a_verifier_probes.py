@@ -109,7 +109,7 @@ def test_agent_card_skills_have_examples_modes_and_app_version(tmp_path: Path) -
     assert card_response.status_code == alias_response.status_code == 200
     card = card_response.json()
     assert card == alias_response.json()
-    assert card["version"] == APP_VERSION == "1.2.1"
+    assert card["version"] == APP_VERSION == "1.2.2"
     assert card["defaultInputModes"] == ["application/json"]
     assert card["defaultOutputModes"] == ["application/json"]
     skills = {skill["id"]: skill for skill in card["skills"]}

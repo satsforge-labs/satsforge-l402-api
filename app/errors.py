@@ -39,6 +39,11 @@ class SignatureInvalidError(AppError):
     error_code = "invalid_signature"
 
 
+class SignatureReplayError(AppError):
+    status_code = 409
+    error_code = "signature_replay"
+
+
 class InvalidURLError(AppError):
     status_code = 400
     error_code = "invalid_url"

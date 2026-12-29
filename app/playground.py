@@ -13,6 +13,7 @@ from .catalog import (
     topup_value_breakdown,
 )
 from .config import Settings
+from .eur import sats_to_eur, sats_to_usd
 from .page_security import script_sha256
 from .seo import FAQ_BY_PATH, TOOL_PAGES, TOOL_SLUGS, faq_html
 from .web_ui import cta_row, esc, page_shell, terminal_demo_html
@@ -21,6 +22,20 @@ _PLAYGROUND_ENDPOINTS = (
     ("/v1/extract-metadata", "Public URL", "https://example.com"),
     ("/v1/dns-ssl-audit", "Public domain", "example.com"),
 )
+
+
+def _format_usd(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"${amount:,.2f}"
+    return f"${amount:.4f}"
+
+
+def _format_eur(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"~€{amount:,.2f}"
+    return f"~€{amount:.4f}"
 
 
 def _js_literal(value: object) -> str:
@@ -375,6 +390,14 @@ def build_playground_page(settings: Settings) -> str:
     base = esc(str(settings.public_base_url).rstrip("/"))
     metadata = ENDPOINTS_BY_PATH["/v1/extract-metadata"]
     audit = ENDPOINTS_BY_PATH["/v1/dns-ssl-audit"]
+    usd_rate = float(getattr(settings, "fallback_btc_usd_rate", 80_000.0))
+    eur_rate = float(getattr(settings, "fallback_btc_eur_rate", 75_000.0))
+    metadata_usd = _format_usd(sats_to_usd(metadata.price_sats, usd_rate))
+    metadata_eur = _format_eur(sats_to_eur(metadata.price_sats, eur_rate))
+    audit_usd = _format_usd(sats_to_usd(audit.price_sats, usd_rate))
+    audit_eur = _format_eur(sats_to_eur(audit.price_sats, eur_rate))
+    bundle_usd = _format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate))
+    bundle_eur = _format_eur(sats_to_eur(HERO_TOPUP_SATS, eur_rate))
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
     free_calls = int(getattr(settings, "free_calls_per_window", 0) or 0)
     free_hours = max(1, round(int(getattr(settings, "free_tier_window_seconds", 86_400) or 86_400) / 3600))
@@ -410,7 +433,7 @@ def build_playground_page(settings: Settings) -> str:
     contact_email = esc(CONTACT_EMAIL)
     contact_mailto = esc(CONTACT_MAILTO)
     mcp_command = esc(MCP_UVX_COMMAND)
-    api_version = esc(str(getattr(settings, "api_version", "1.2.1")))
+    api_version = esc(str(getattr(settings, "api_version", "1.2.2")))
     metadata_calls = calls[metadata.mcp_tool]
     audit_calls = calls[audit.mcp_tool]
     safe_free_copy = esc(free_copy)
@@ -421,7 +444,7 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
         .replace(
             "__PLAYGROUND_UA__",
-            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.1')})"),
+            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.2')})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
         .replace("__METADATA_CALLS__", str(metadata_calls))
@@ -436,9 +459,10 @@ def build_playground_page(settings: Settings) -> str:
     playground_faq = faq_html(settings, "/playground") if "/playground" in FAQ_BY_PATH else ""
     body = f"""
   <header class="surface-dark hero" id="playground-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE &bull; BROWSER PLAYGROUND &bull; NO ACCOUNT OR API KEY</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; BROWSER PLAYGROUND &bull; NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
     <p class="small">{safe_free_copy}</p>
     {cta_row(str(settings.public_base_url).rstrip("/"))}
@@ -446,19 +470,19 @@ def build_playground_page(settings: Settings) -> str:
   {terminal_demo_html()}
   <section class="card plain-card">
     <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
-    <h2>Zo test je een tool</h2>
+    <h2>How to test a tool</h2>
     <ol class="steps">
-      <li>Kies hieronder een van de twee lichte tools: <strong>Extract Metadata (5 sats)</strong> of <strong>DNS &amp; SSL Audit (15 sats)</strong>.</li>
-      <li>Vul een publieke URL of een domein in.</li>
-      <li>Klik op <strong>Run live test</strong>. Je ziet direct het JSON-antwoord.</li>
-      <li>Krijg je HTTP 402? Dan zie je een Lightning-invoice. Betaal of koop 100 of 500 sats prepaid.</li>
-      <li>Wil je de sterkste tools (Security Report, Site Audit, Screenshot/PDF, Reader, PDF naar Markdown, Webhook Box)? Open de <a href="{base}/app">1-klik Web App</a>.</li>
+      <li>Pick one of the two light tools below: <strong>Extract Metadata (5 sats / $0.0040 / ~€0.0038)</strong> or <strong>DNS &amp; SSL Audit (15 sats / $0.0120 / ~€0.0113)</strong>.</li>
+      <li>Enter a public URL or domain.</li>
+      <li>Click <strong>Run live test</strong>. The JSON response appears immediately.</li>
+      <li>Got HTTP 402? You see a Lightning invoice (L402). Pay it, or pay with USDC on Base using <code>X-PAYMENT</code> on <code>eip155:8453</code>, or buy 100 or 500 sats prepaid.</li>
+      <li>Need the strongest tools (Security Report, Site Audit, Screenshot/PDF, Reader, PDF to Markdown, Webhook Box)? Open the <a href="{base}/app">1-click Web App</a>.</li>
     </ol>
   </section>
   <section class="card">
     <div class="section-head">
       <div><p class="eyebrow">Step 1</p><h2>Pick an endpoint</h2></div>
-      <span class="value-chip">5–50 sats per successful call</span>
+      <span class="value-chip">5–75 sats &middot; USDC $0.002–$0.05 &middot; EUR ~€0.002–€0.04 per call</span>
     </div>
     <div class="endpoints" id="endpoints">
       <button type="button" class="endpoint-btn active" data-endpoint="/v1/extract-metadata" aria-pressed="true">{esc(metadata.name)} &middot; {metadata.price_sats} sats ({trial_label})</button>
@@ -468,11 +492,13 @@ def build_playground_page(settings: Settings) -> str:
       <div class="value-card">
         <span class="eyebrow">{esc(metadata.name)}</span>
         <strong>{metadata.price_sats} sats <span class="muted">/ call</span></strong>
+        <span class="muted small">USDC on Base {metadata_usd} / EUR {metadata_eur} per call</span>
         <span class="muted small">Up to {metadata_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
       </div>
       <div class="value-card">
         <span class="eyebrow">{esc(audit.name)}</span>
         <strong>{audit.price_sats} sats <span class="muted">/ call</span></strong>
+        <span class="muted small">USDC on Base {audit_usd} / EUR {audit_eur} per call</span>
         <span class="muted small">Up to {audit_calls:,} calls per {HERO_TOPUP_SATS:,}-sat bundle</span>
       </div>
     </div>
@@ -493,7 +519,7 @@ def build_playground_page(settings: Settings) -> str:
     <div class="bundle-offer">
       <span class="recommended-tag">Recommended</span>
       <h3>5,000-sat Prepaid Bundle</h3>
-      <p class="muted small">One balance for repeat calls: up to {metadata_calls:,} metadata calls ({metadata.price_sats} sats) or {audit_calls:,} DNS/TLS audits ({audit.price_sats} sats). Valid 12 months after the last activity. No account, no subscription.</p>
+      <p class="muted small">One balance for repeat calls: up to {metadata_calls:,} metadata calls ({metadata.price_sats} sats / {metadata_usd} / {metadata_eur}) or {audit_calls:,} DNS/TLS audits ({audit.price_sats} sats / {audit_usd} / {audit_eur}). 5,000 sats approx. {bundle_usd} / {bundle_eur}. Valid 12 months after the last activity. No account, no subscription.</p>
       <p><a class="btn-link" id="pg-topup-link" href="{base}/topup">Buy the {HERO_TOPUP_SATS:,}-sat prepaid bundle</a></p>
     </div>
     <div class="invoice-box" id="pg-invoice-wrap" hidden>
@@ -531,7 +557,7 @@ def build_playground_page(settings: Settings) -> str:
     return page_shell(
         settings,
         path="/playground",
-        title="Live L402 API Playground: Test Lightning Web Tools",
+        title="Live API Playground — Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402)",
         body=body,
         scripts=script,
         active="playground",

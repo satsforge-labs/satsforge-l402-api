@@ -43,7 +43,7 @@ cached sample at `GET /v1/try/webhook-box`.
 | 4.0–8.0 | Create in one call | Terminal card: `POST /v1/webhook-box` with `{}`. Amber price pill `20 sats`. A cyan tray materializes with a unique `hook_url` and a `read_token` chip. | `POST /v1/webhook-box` · `20 sats` · `hook_url + read_token` | Keystroke; tray "pop" sound; VO: "One call to SatFetch opens a disposable inbox for twenty sats." |
 | 8.0–12.0 | Requests arrive | Three request envelopes (`POST /hook/{box_id}`) fly into the tray one after another. Counter ticks `1 / 25`, `2 / 25`, `3 / 25`; headers and JSON body snippets appear as neat chips; `max 64 KB` and `1 hour TTL` labels glow. | `POST /hook/{box_id}` · `max 25 requests` · `64 KB each` · `TTL 1 hour` | Three distinct packet pops; counter ticks; VO: "Send any webhook. It captures method, headers, query and body, up to limits." |
 | 12.0–16.0 | Live inspect | Cut to pearl workspace: a list of captured requests with timestamps; one expands to show headers and pretty-printed body (original placeholder payload). A green lock shows `read_token` protected. | `GET /v1/webhook-box/{box_id}` · `X-Read-Token` · `Live inspector` | Soft click; paper expand; chime; VO: "Inspect everything live with your read token." |
-| 16.0–20.0 | Clean expiry + CTA | The inbox dissolves into cyan particles as a ring closes and `expired` appears. End card: `20 sats`, `Failed calls cost 0 sats`, Public Beta v1.2.1 pill, Cobalt CTA **Create a Webhook Box — 20 sats**. | `Expires in 1 hour` · `Nothing left behind` · CTA | Dissolve shimmer; resolve chord; VO: "After an hour, it's gone. Twenty sats, only when it works." |
+| 16.0–20.0 | Clean expiry + CTA | The inbox dissolves into cyan particles as a ring closes and `expired` appears. End card: `20 sats`, `Failed calls cost 0 sats`, Public Beta v1.2.2 pill, Cobalt CTA **Create a Webhook Box — 20 sats**. | `Expires in 1 hour` · `Nothing left behind` · CTA | Dissolve shimmer; resolve chord; VO: "After an hour, it's gone. Twenty sats, only when it works." |
 
 ---
 
@@ -117,4 +117,4 @@ cached sample at `GET /v1/try/webhook-box`.
 - **Crop checks:** Keep the tray centered in 9:16 with envelopes entering from
   the top third; in 1:1 avoid cutting the counter badge during the pop-in.
 - **QA pass:** Captions, −16 LUFS loudness, no flash over 3 Hz, no real data,
-  and end card shows Public Beta (v1.2.1) pill and CTA.
+  and end card shows Public Beta (v1.2.2) pill and CTA.

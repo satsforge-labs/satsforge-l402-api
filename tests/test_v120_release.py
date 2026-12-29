@@ -1,4 +1,4 @@
-"""SatFetch v1.2.1 feature, policy and red-team regression suite."""
+"""SatFetch v1.2.2 feature, policy and red-team regression suite."""
 
 from __future__ import annotations
 
@@ -76,12 +76,17 @@ class FakeX402Fetcher(FakeFetcher):
         )
 
 
-def usdc_log(to_addr: str, micro: int, contract: str = X402_USDC_CONTRACT) -> dict:
+def usdc_log(
+    to_addr: str,
+    micro: int,
+    contract: str = X402_USDC_CONTRACT,
+    payer: str = "0x" + "cd" * 20,
+) -> dict:
     return {
         "address": contract,
         "topics": [
             X402_TRANSFER_TOPIC0,
-            "0x" + "00" * 12 + "cd" * 20,
+            "0x" + "00" * 12 + payer.removeprefix("0x").lower(),
             "0x" + "00" * 12 + to_addr[2:].lower(),
         ],
         "data": "0x" + format(micro, "064x"),
@@ -124,15 +129,15 @@ def _solve_pow(challenge: str, zeros: int = 4) -> str:
 
 
 def test_brand_version_public_beta_and_docs_are_synchronized() -> None:
-    assert APP_VERSION == "1.2.1"
+    assert APP_VERSION == "1.2.2"
     assert BRAND_NAME == "SatFetch"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert len(readme.splitlines()) < 200
-    assert "Public Beta (`v1.2.1`)" in readme
+    assert "Public Beta (`v1.2.2`)" in readme
     assert "/demo-terminal.svg" in readme and "mcpServers" in readme
     for name in ("THREAT_MODEL.md", "llms.txt", "llms-full.txt", "CHANGELOG.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert "SatFetch" in text and "1.2.1" in text, name
+        assert "SatFetch" in text and "1.2.2" in text, name
     docs = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert 'const API_BASE = "https://' in docs
     assert "<script src" not in docs and "onclick=" not in docs and "javascript:" not in docs
@@ -603,7 +608,7 @@ def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
     _, app, client = _client(tmp_path, integrity_secret=SecretStr(integrity_secret))
     with client:
         health = client.get("/healthz").json()
-        assert health["version"] == "1.2.1" and health["brand_name"] == "SatFetch"
+        assert health["version"] == "1.2.2" and health["brand_name"] == "SatFetch"
         assert health["integrity"]["ok"] is True
         status_page = client.get("/status", headers={"Accept": "text/html"})
         assert status_page.status_code == 200 and "Public Beta" in status_page.text

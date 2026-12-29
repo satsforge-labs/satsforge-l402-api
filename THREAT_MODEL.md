@@ -1,4 +1,4 @@
-# SatFetch Threat Model (v1.2.1)
+# SatFetch Threat Model (v1.2.2)
 
 This document names the assets, trust boundaries and controls that protect SatFetch.
 It covers every paid endpoint, the discovery routes, the public HTML pages, the
@@ -41,7 +41,7 @@ with an SSRF self-target error before any payment, so prevalidation and every UR
 self-calls. Watchdog targets and webhook URLs reject the same host, loopback, private,
 IPv6-mapped/NAT64 and Tailscale ranges; webhook POSTs use the SSRF-safe fetcher without
 following redirects, with a 900-second success cooldown and a 50-delivery lifetime cap per
-watch. The marketplace route keeps its explicit `self_target` rejection.
+watch. The marketplace route revalidates maker URLs at time of use with `parse_and_validate_url` (including `PUBLIC_BASE_URL`, `EXTRA_SELF_HOSTS`, private/CGNAT/NAT64 blocks) and fetches only through the DNS-pinned `SafeFetcher` without redirects.
 
 ### Concurrency and double-spend
 Ledger, escrow, vault, prepaid and payout mutations use `BEGIN IMMEDIATE` transactions.
@@ -76,9 +76,11 @@ Bounty claims bind receipt ownership: anchored receipt rows keep `payment_id`,
 protected by tamper-evidence triggers, and lookup requires the receipt `payment_id` to match
 its ledger row. `/v1/verify-receipt` returns only whitelisted public fields.
 `POST /v1/bounty/claim` requires a matching bound npub and a cryptographic `payment_proof`
-(Lightning preimage, valid L402 token or x402 `tx_hash`); an invalid or non-matching proof
-returns `403 receipt_not_owned` before the bounty goal check, while missing or malformed
-request fields return `422`.
+(Lightning preimage, valid L402 token or, for x402 receipts, an EIP-191 `personal_sign`
+signature from the on-chain payer over `satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub}`
+as `evm_sig:0x<130_hex>` or JSON `{"tx_hash":"0x...","signature":"0x..."}`); an invalid,
+non-matching or wrong-payer proof returns `403 receipt_not_owned` before the bounty goal
+check, while missing or malformed request fields return `422`.
 x402 overpayments convert the full paid micro-USDC amount to `received_sats` and book that
 amount in `x402_payments`, the ledger, payment rows and cash reporting for single calls and
 top-ups; bonus and leftover prepaid credit stay explicit. Single-call leftover credit is
@@ -127,8 +129,13 @@ Free-tier access is a strict allowlist limited to `/v1/clean-markdown`, `/v1/ext
 screenshot-pdf, site-report, pdf-to-markdown, pipeline, watch, batch-markdown, vault/put,
 webhook-box, fix-lookup and agent-reputation) and every marketplace path is classified as always
 paid and returns `402 missing_authorization` without valid L402, x402 or (for fix-lookup) a
-valid fix voucher, regardless of `User-Agent`; unclassified paths fail closed as paid. An
-invariant test enforces that every catalog and marketplace endpoint is classified.
+valid fix voucher; unclassified paths fail closed as paid. On the free tier, empty User-Agents
+and default HTTP libraries or headless runners (`curl/`, `python-requests/`, `httpx/`, `aiohttp`,
+`node-fetch`, `undici`, `axios/`, `okhttp`, `scrapy`, `playwright`, `puppeteer`, `selenium` and
+similar) get `402 missing_authorization`. Tailscale CGNAT hops in `X-Forwarded-For` are kept as
+the client network by default and skipped only behind a trusted proxy peer when
+`TRUST_TAILSCALE_PROXY_HOPS=true`. An invariant test enforces that every catalog and marketplace
+endpoint is classified.
 Fix Registry vouchers are tiered by a deterministic token estimate: cleaned `error_pattern`
 plus `solution` length divided by 4 (minimum 1), with `standard` at <=600 tokens and `deep`
 above 600. Voucher-only `/v1/fix-lookup` validates and consumes the voucher atomically before

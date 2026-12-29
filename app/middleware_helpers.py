@@ -262,14 +262,44 @@ def _service_unavailable(error: str, message: str) -> dict[str, Any]:
 
 
 _SCRIPTING_UA_PREFIXES = ("curl/", "python-requests/", "go-http-client/", "wget/")
+_SCRIPTING_UA_MARKERS = (
+    "python-httpx",
+    "httpx/",
+    "aiohttp",
+    "python-urllib",
+    "urllib3",
+    "node-fetch",
+    "undici",
+    "axios/",
+    "got/",
+    "superagent",
+    "okhttp",
+    "java/",
+    "apache-httpclient",
+    "ruby",
+    "php/",
+    "guzzle",
+    "perl",
+    "libwww-perl",
+    "powershell",
+    "invoke-webrequest",
+    "scrapy",
+    "headlesschrome",
+    "phantomjs",
+    "playwright",
+    "puppeteer",
+    "selenium",
+)
 
 
 def _is_scripting_user_agent(user_agent: str | None) -> bool:
-    """Return True when the User-Agent is empty or a default scripting client."""
+    """Return True when the User-Agent is empty, a bare HTTP library or a headless runner."""
     value = (user_agent or "").strip().lower()
     if not value:
         return True
-    return value.startswith(_SCRIPTING_UA_PREFIXES)
+    if value.startswith(_SCRIPTING_UA_PREFIXES):
+        return True
+    return any(marker in value for marker in _SCRIPTING_UA_MARKERS)
 
 
 def _request_fingerprint(spec: EndpointSpec, body: bytes) -> str:

@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import EndpointSpec
 from .config import Settings
+from .x402 import recover_evm_address
 
 RECEIPT_HEADER = "X-L402-Receipt"
 RECEIPT_VERSION = 1
@@ -313,11 +314,44 @@ def receipt_store_fields(
     }
 
 
+EVM_SIGNATURE_PREFIX = "evm_sig:"
+
+
+def _evm_payment_signature(proof: str, tx_hash: str) -> str | None:
+    """Return the EIP-191 signature from an x402 ownership proof, or None."""
+    if proof.lower().startswith(EVM_SIGNATURE_PREFIX):
+        return proof[len(EVM_SIGNATURE_PREFIX) :].strip()
+    if proof.startswith("{"):
+        try:
+            payload = loads_bounded(
+                proof.encode("utf-8"), max_bytes=4096, max_depth=8, reject_duplicate_keys=True
+            )
+        except (BoundedJSONError, UnicodeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        supplied_tx = next(
+            (
+                payload[key]
+                for key in ("tx_hash", "transactionHash", "transaction_hash")
+                if isinstance(payload.get(key), str)
+            ),
+            None,
+        )
+        if supplied_tx is None or not hmac.compare_digest(supplied_tx.strip().lower(), tx_hash):
+            return None
+        signature = payload.get("signature") or payload.get("sig")
+        return signature.strip() if isinstance(signature, str) and signature.strip() else None
+    return proof
+
+
 def payment_proof_matches(
     record: dict[str, Any] | None,
     payment_proof: str,
     *,
     l402_service: Any,
+    receipt_id: str = "",
+    npub: str = "",
 ) -> bool:
     """Verify that payment_proof cryptographically proves ownership of the receipt payment."""
     if not isinstance(record, dict) or record.get("ledger_anchored") is not True:
@@ -326,12 +360,21 @@ def payment_proof_matches(
     if not proof or len(proof) > 1024:
         return False
     tx_hash = str(record.get("tx_hash") or "").strip().lower()
-    if tx_hash:
-        return bool(
-            _X402_TX_RE.fullmatch(tx_hash)
-            and _X402_TX_RE.fullmatch(proof)
-            and hmac.compare_digest(proof.lower(), tx_hash)
-        )
+    payment_rail = str(record.get("payment_rail") or "").strip().lower()
+    if payment_rail == "x402_base_usdc" or tx_hash:
+        payer = str(record.get("payer") or "").strip()
+        if not _X402_TX_RE.fullmatch(tx_hash) or not re.fullmatch(r"^0x[0-9a-fA-F]{40}$", payer):
+            return False
+        signature = _evm_payment_signature(proof, tx_hash)
+        if signature is None:
+            return False
+        canonical_receipt_id = str(receipt_id or record.get("receipt_id") or "").strip().lower()
+        canonical_npub = str(npub or record.get("agent_npub") or "").strip()
+        if not canonical_receipt_id:
+            return False
+        message = f"satfetch-x402-owner:{canonical_receipt_id}:{tx_hash}:{canonical_npub}"
+        recovered = recover_evm_address(message, signature)
+        return bool(recovered and hmac.compare_digest(recovered.lower(), payer.lower()))
     payment_hash = str(record.get("payment_hash") or "").strip().lower()
     if not _HEX64_RE.fullmatch(payment_hash):
         return False

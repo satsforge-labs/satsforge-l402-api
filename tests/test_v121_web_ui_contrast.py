@@ -60,24 +60,34 @@ def _css_rules(css: str) -> list[tuple[str, dict[str, str]]]:
 
 
 def test_design_system_has_required_contrast_pairs() -> None:
-    assert _contrast("#F8FAFC", "#0B1120") >= 7.0
-    assert _contrast("#CBD5E1", "#0B1120") >= 7.0
-    assert _contrast("#F59E0B", "#0B1120") >= 7.0
-    assert _contrast("#E2E8F0", "#020617") >= 7.0
-    assert _contrast("#0F172A", "#F8FAFC") >= 7.0
-    assert _contrast("#334155", "#F8FAFC") >= 7.0
-    assert _contrast("#0F172A", "#FFFFFF") >= 7.0
-    assert _contrast("#92400E", "#FEF3C7") >= 4.5
-    assert _contrast("#166534", "#DCFCE7") >= 4.5
-    assert _contrast("#1E40AF", "#DBEAFE") >= 4.5
+    # Bank-vault dark surface contract: every foreground/background pair is explicit.
+    assert _contrast("#f1f5f9", "#0b1120") >= 7.0
+    assert _contrast("#f8fafc", "#111827") >= 7.0
+    assert _contrast("#cbd5e1", "#111827") >= 7.0
+    assert _contrast("#cbd5e1", "#0f172a") >= 7.0
+    assert _contrast("#090d16", "#f59e0b") >= 7.0
+    assert _contrast("#090d16", "#fbbf24") >= 7.0
+    assert _contrast("#f8fafc", "#1e293b") >= 7.0
+    assert _contrast("#f8fafc", "#0f172a") >= 7.0
+    assert _contrast("#fbbf24", "#0b1120") >= 7.0
+    assert _contrast("#38bdf8", "#0b1120") >= 7.0
+    assert _contrast("#dcfce7", "#052e16") >= 7.0
+    assert _contrast("#fef3c7", "#451a03") >= 7.0
+    assert _contrast("#fee2e2", "#450a0a") >= 7.0
+    assert _contrast("#e0f2fe", "#082f49") >= 7.0
     for needle in (
-        ".surface-dark {\n  background-color: #0B1120;\n  color: #F8FAFC;",
-        ".surface-light { background-color: #F8FAFC; color: #0F172A; }",
-        ".surface-light .card { background: #FFFFFF; color: #0F172A; border: 1px solid #CBD5E1;",
-        ".surface-dark pre, .surface-dark pre code, .surface-dark .terminal-code { background: #020617; color: #E2E8F0;",
-        ".badge-amber { background: #FEF3C7; color: #92400E;",
-        ".badge-green { background: #DCFCE7; color: #166534;",
-        ".badge-blue { background: #DBEAFE; color: #1E40AF;",
+        "html {",
+        "background-color: #0b1120;",
+        "color: #f1f5f9;",
+        "background-color: #111827;",
+        "border: 1px solid #334155;",
+        "background-color: #0f172a;",
+        "color: #090d16;",
+        "background-color: #1e293b;",
+        "border-color: #475569;",
+        "--placeholder: #94a3b8;",
+        "::placeholder",
+        "font-weight: 700",
     ):
         assert needle in DESIGN_CSS, needle
 
@@ -85,43 +95,24 @@ def test_design_system_has_required_contrast_pairs() -> None:
 def _assert_css_contrast(css: str) -> int:
     rules = _css_rules(css)
     checked = 0
-    dark_scoped = ("hero", "hero-stat", "checklist", "terminal-", "dark-panel", ".beta-bar", "bonus-strip")
     for selector, declarations in rules:
         color = declarations.get("color", "")
         if not color.startswith("#"):
             continue
         background = declarations.get("background-color") or declarations.get("background", "")
         if not background.startswith("#"):
-            background = ""
-        if background:
-            # Every explicit foreground/background pair in the design system, including
-            # buttons, badges, status boxes, stat cards and form controls.
-            assert _contrast(color, background) >= 4.5, (selector, color, background)
-            checked += 1
-        if selector.startswith(".surface-dark") or " .surface-dark " in f" {selector} ":
-            bg = background or "#0B1120"
-            assert _contrast(color, bg) >= 4.5, (selector, color, bg)
-            checked += 1
-        elif selector.startswith(".surface-light") or " .surface-light " in f" {selector} ":
-            bg = background or "#F8FAFC"
-            assert _contrast(color, bg) >= 4.5, (selector, color, bg)
-            checked += 1
-        elif not background:
-            if _contrast(color, "#F8FAFC") < 4.5:
-                # Light-on-dark utility rules must be scoped to a dark surface component.
-                assert any(token in selector for token in dark_scoped), (selector, color)
-                checked += 1
-            else:
-                checked += 1
+            # All text inherits the dark bank-vault page background unless a rule
+            # explicitly paints its own readable surface.
+            background = "#0b1120"
+        assert _contrast(color, background) >= 4.5, (selector, color, background)
+        checked += 1
     return checked
 
 
 def test_every_dark_and_light_css_surface_rule_keeps_safe_text_contrast() -> None:
     checked = _assert_css_contrast(DESIGN_CSS)
     assert checked >= 45
-    assert "color: #0F172A" not in "\n".join(
-        body for selector, decls in _css_rules(DESIGN_CSS) if selector.startswith(".surface-dark") for body in [decls.get("color", "")]
-    )
+    assert not re.search(r"(?:^|[;{\s])color\s*:\s*#(?:475569|64748b)\b", DESIGN_CSS, re.IGNORECASE)
     docs = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     docs_css = "\n".join(re.findall(r"<style[^>]*>(.*?)</style>", docs, re.DOTALL | re.IGNORECASE))
     assert _assert_css_contrast(docs_css) >= 45
@@ -137,10 +128,10 @@ def test_docs_index_static_page_is_served_with_hashed_csp(tmp_path: Path) -> Non
     assert response.headers["content-type"].startswith("text/html")
     assert response.text == static
     assert "const API_BASE" in response.text
-    assert "surface-dark" in response.text
+    assert "surface-vault" in response.text
     soup = BeautifulSoup(response.text, "html.parser")
     assert not soup.select("[style]")
-    assert soup.select(".surface-dark") and soup.select(".surface-light")
+    assert soup.select(".surface-dark") and "surface-light" not in response.text
     meta = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', static)
     assert meta is not None
     expected_csp = html_lib.unescape(meta.group(1))
@@ -168,17 +159,15 @@ def test_all_public_html_pages_use_only_safe_color_contracts_and_no_inline_style
         soup = BeautifulSoup(html, "html.parser")
         body = soup.body
         assert body is not None, path
-        assert "surface-light" in (body.get("class") or []), path
-        dark_surfaces = soup.select(".surface-dark")
-        assert dark_surfaces, path
-        for element in dark_surfaces:
-            assert "surface-light" not in (element.get("class") or []), path
+        assert "surface-vault" in (body.get("class") or []), path
+        assert "surface-light" not in html, path
         assert not soup.select("[style]"), path
         assert not soup.select("font, link[rel=stylesheet], script[src]"), path
         css = "\n".join(style.get_text() for style in soup.find_all("style"))
-        assert ".surface-dark" in css and ".surface-light" in css, path
-        assert "background-color: #0B1120" in css and "color: #F8FAFC" in css, path
-        assert "background-color: #F8FAFC; color: #0F172A" in css, path
+        assert "background-color: #0b1120" in css and "color: #f1f5f9" in css, path
+        assert "background-color: #111827" in css and "border: 1px solid #334155" in css, path
+        assert "background-color: #0f172a" in css and "color: #f8fafc" in css, path
+        assert "background-color: #1e293b" in css and "color: #090d16" in css, path
         assert "unsafe-inline" not in response.headers.get("content-security-policy", "")
     # The report page is also rendered safely and has script-src 'none'.
     report_404 = responses["/report/rpt_0000000000000000"]

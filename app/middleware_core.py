@@ -19,11 +19,11 @@ from .http_guards import _send_json, get_client_ip
 from .l402 import PaymentChallenge, build_www_authenticate
 from .lightning import FallbackLightningBackend
 from .marketplace import (
-    MARKETPLACE_CALL_PREFIX,
     MARKETPLACE_REGISTER_PATH,
     MARKETPLACE_REGISTER_SPEC,
     MARKETPLACE_SLUG_RE,
     marketplace_call_spec,
+    marketplace_slug_from_path,
 )
 from .middleware_helpers import (
     _registrable_domain,
@@ -407,6 +407,7 @@ class CoreMixin:
             trusted_proxy_header=settings.trusted_proxy_header,
             trusted_proxy_hops=settings.trusted_proxy_hops,
             trusted_proxy_ips=settings.trusted_proxy_ips,
+            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
             ipv6_prefix=64,
         )
         # Only a cryptographically verified token may claim paying network/token
@@ -639,23 +640,22 @@ class CoreMixin:
         if method == "POST" and path == MARKETPLACE_REGISTER_PATH:
             await self._handle_paid(scope, receive, send, MARKETPLACE_REGISTER_SPEC)
             return
-        if method == "POST" and path.startswith(MARKETPLACE_CALL_PREFIX + "/"):
-            slug = path[len(MARKETPLACE_CALL_PREFIX) + 1 :]
-            if MARKETPLACE_SLUG_RE.fullmatch(slug):
-                try:
-                    tool = await asyncio.to_thread(self._store.marketplace_get_tool, slug)
-                except StateStoreError:
-                    await self._send_unavailable(
-                        scope,
-                        receive,
-                        send,
-                        "state_store_unavailable",
-                        "The marketplace state could not be read. Try again shortly.",
-                    )
-                    return
-                if tool is not None:
-                    await self._handle_paid(scope, receive, send, marketplace_call_spec(tool))
-                    return
+        marketplace_slug = marketplace_slug_from_path(path)
+        if method == "POST" and marketplace_slug is not None and MARKETPLACE_SLUG_RE.fullmatch(marketplace_slug):
+            try:
+                tool = await asyncio.to_thread(self._store.marketplace_get_tool, marketplace_slug)
+            except StateStoreError:
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "state_store_unavailable",
+                    "The marketplace state could not be read. Try again shortly.",
+                )
+                return
+            if tool is not None:
+                await self._handle_paid(scope, receive, send, marketplace_call_spec(tool))
+                return
         spec = ENDPOINTS_BY_PATH.get(path)
         if spec is None or method != spec.method:
             await self.app(scope, receive, send)

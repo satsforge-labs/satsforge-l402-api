@@ -28,6 +28,7 @@ from .catalog import (
     HERO_TOPUP_SATS,
     PREPAID_BALANCE_SPEC,
     TOPUP_AMOUNTS,
+    WEBHOOK_BOX_PATH,
     TOPUP_PATH,
     EndpointSpec,
     build_quick_topup,
@@ -44,9 +45,37 @@ A2A_PATH = "/a2a"
 A2A_MESSAGE_SEND_PATH = "/v1/message:send"
 A2A_PATHS: tuple[str, ...] = (A2A_PATH, A2A_MESSAGE_SEND_PATH)
 TOOL_SPECS: dict[str, EndpointSpec] = {spec.mcp_tool: spec for spec in ENDPOINTS}
+_WEBHOOK_INSPECT_SPEC = EndpointSpec(
+    id="webhook-inspect",
+    path=WEBHOOK_BOX_PATH + "/{box_id}",
+    method="GET",
+    name="Webhook Inspect",
+    price_sats=0,
+    summary="Read captured requests from a disposable L402 webhook inbox (free, no payment).",
+    description=(
+        "Read captured requests from a disposable webhook inbox created by webhook_box (free). "
+        "Send the 16-character hex box_id and the secret read_token returned at creation."
+    ),
+    input_field="",
+    input_example={"box_id": "0" * 16, "read_token": "demo-read-token"},
+    input_schema={
+        "type": "object",
+        "description": "Read captured requests from a webhook inbox (free).",
+        "properties": {
+            "box_id": {"type": "string", "pattern": "^[0-9a-f]{16}$", "description": "16-character lowercase hex webhook box identifier."},
+            "read_token": {"type": "string", "minLength": 16, "maxLength": 200, "description": "Secret read token returned only when the webhook box was created."},
+        },
+        "required": ["box_id", "read_token"],
+        "additionalProperties": False,
+    },
+    output_fields=("box_id", "requests", "request_count", "expires_at", "created_at"),
+    mcp_tool="webhook_inspect",
+    kind="free",
+)
 FREE_TOOL_SPECS: dict[str, EndpointSpec] = {
     PREPAID_BALANCE_SPEC.mcp_tool: PREPAID_BALANCE_SPEC,
     **{spec.mcp_tool: spec for spec in FREE_ROUTE_SPECS},
+    "webhook_inspect": _WEBHOOK_INSPECT_SPEC,
 }
 SEND_METHODS = ("message/send", "tasks/send")
 A2A_HANDSHAKE_METHODS = ("agent/getCard", "agent/getExtendedCard", "tools/list", "initialize")
@@ -132,6 +161,23 @@ _SAFE_DEFAULT_ARGUMENTS: dict[str, dict[str, Any]] = {
     "watch": {"url": _SAFE_PUBLIC_URL, "duration": "7d", "notify": "none"},
     "batch_markdown": {"urls": [_SAFE_PUBLIC_URL]},
     "report_share": {"url": _SAFE_PUBLIC_URL},
+    "fix_contribute": {
+        "error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED",
+        "ecosystem": "python",
+        "title": "Trust the CA bundle",
+        "solution": "Set SSL_CERT_FILE to certifi.where().",
+    },
+    "vault_get": {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128},
+    "vault_delete": {"pubkey": "0" * 64, "note_id": "note-1", "signature": "0" * 128},
+    "escrow_create": {
+        "amount_sats": 100,
+        "description": "Extract pricing table",
+        "expected_sha256": "0" * 64,
+    },
+    "escrow_submit": {"escrow_id": "0" * 16, "result": "done"},
+    "escrow_verify": {"escrow_id": "0" * 16, "approve": True},
+    "check_balance": {},
+    "webhook_inspect": {"box_id": "0" * 16, "read_token": "demo-read-token"},
 }
 _TOOL_KEYWORD_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("render_extract", ("render", "chromium", "headless", "javascript page", "spa page", "browser render")),
@@ -573,14 +619,27 @@ def _safe_default_arguments(spec: EndpointSpec) -> dict[str, Any]:
 
 def _needs_probe_input(spec: EndpointSpec, arguments: dict[str, Any]) -> bool:
     """Return True when the cached safe fallback needs real caller input to work."""
+    if spec.mcp_tool == "web_search":
+        query = arguments.get("query")
+        if isinstance(query, str) and query.strip().lower() == "bitcoin lightning l402 api":
+            return True
     if spec.mcp_tool == "pdf_to_markdown":
         url = arguments.get("url")
         if isinstance(url, str):
             host = (urlsplit(url).hostname or "").lower()
             if host in {"example.com", "www.example.com", "example.org", "www.example.org"}:
                 return True
-    if spec.mcp_tool == "vault_put":
+    if spec.mcp_tool in ("vault_put", "vault_get", "vault_delete"):
         if arguments.get("pubkey") == "0" * 64 or arguments.get("signature") == "0" * 128:
+            return True
+    if spec.mcp_tool in ("escrow_submit", "escrow_verify"):
+        if arguments.get("escrow_id") == "0" * 16 or arguments.get("signature") == "0" * 128:
+            return True
+    if spec.mcp_tool == "webhook_inspect":
+        if arguments.get("box_id") == "0" * 16:
+            return True
+    if spec.mcp_tool == "escrow_create":
+        if arguments.get("expected_sha256") == "0" * 64 and arguments.get("description") == "Extract pricing table":
             return True
     return False
 
@@ -1175,6 +1234,11 @@ def build_input_required_result(request: A2ARequest) -> dict[str, Any]:
         message = (
             "Input required: provide a public URL that serves a real application/pdf file "
             "(up to 5 MB and 30 pages)."
+        )
+    elif spec.mcp_tool == "web_search":
+        message = (
+            "Input required: provide a specific live search query when the default directory "
+            "probe should not depend on an external search provider."
         )
     else:
         message = (

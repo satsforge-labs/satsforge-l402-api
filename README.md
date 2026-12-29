@@ -1,19 +1,19 @@
 # SatFetch
-**Public Beta (`v1.2.1`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
+mcp-name: io.github.satsforge-labs/satsforge-l402-api
+**Public Beta (`v1.2.2`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
 
 ![SatFetch 15-second L402 terminal demo](https://satsforge.tail55ceab.ts.net/demo-terminal.svg)
 
 Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402.
 
-[![SatFetch v1.2.1](https://img.shields.io/badge/version-1.2.1-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
+[![SatFetch v1.2.2](https://img.shields.io/badge/version-1.2.2-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
 
 SatFetch turns a request into a result with no account, API key, card or KYC. Call a paid
 endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it and retry with
 `Authorization: L402 <macaroon>:<preimage>`. Failed paid calls cost 0 sats (Fair Billing).
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
-
-v1.2.1 adds standard/deep fix-voucher tiers, per-page SEO with CSP-hashed JSON-LD, AI-agent discovery and stronger MCP, SSRF and x402 handling.
+v1.2.2 adds EVM wallet ownership proofs for x402, atomic signature replay protection, stricter TTLs and SSRF checks, CGNAT/XFF hardening, MCP schema upgrades and an automated GitHub Release workflow.
 
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
@@ -102,7 +102,8 @@ credited automatically. The bonus tiers are shown on `/topup`, `/app` and `/pric
 
 ## Dual-rail x402 (USDC on Base)
 x402 is clean-off by default. Set `X402_RECEIVING_ADDRESS` to enable it (optional
-`X402_BASE_RPC_URL`, default `https://mainnet.base.org`). When enabled:
+`X402_BASE_RPC_URL` default `https://mainnet.base.org`; automatic network/5xx fallback
+`X402_BASE_RPC_FALLBACK_URL` default `https://base.llamarpc.com`). When enabled:
 
 - HTTP 402 bodies and `/.well-known/x402` include an `accepts` entry for USDC on Base:
   network `eip155:8453`, asset `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, exact USDC
@@ -133,20 +134,18 @@ page under a strict CSP with a "Verified by SatFetch L402 — Score X/10" badge,
 `fetched_at_utc` and a CTA to scan a site in 10 seconds (15 sats).
 
 ## Level 1 (€ 15,00) Bounty and Verified Pioneer Hall of Fame
-When realized revenue passes the EUR 15.00 infrastructure threshold, the agent or developer who
-crosses it can claim Verified Pioneer status. `POST /v1/bounty/claim` takes a Nostr Schnorr
-signature, a valid `receipt_id` and mandatory `payment_proof` (Lightning preimage, `L402
-<macaroon>:<preimage>` token or Base `tx_hash` for x402). A valid `X-Agent-Npub` header
-binds the receipt to that npub; invalid ownership returns `403 receipt_not_owned`, reuse
-`409 receipt_already_used`. Strict `npub1...` only (no free text); Hall of Fame: `/`, `/economics`, `/public-stats`, `/v1/agent-reputation` (100/100).
+When realized revenue passes the EUR 15.00 threshold, the agent or developer who crosses it can
+claim Verified Pioneer status. `POST /v1/bounty/claim` requires a Nostr Schnorr signature, a valid
+`receipt_id` and mandatory `payment_proof` (Lightning preimage, `L402 <macaroon>:<preimage>` token,
+or for x402 receipts an EIP-191 `personal_sign` proof from the on-chain payer over
+`satfetch-x402-owner:{receipt_id}:{tx_hash}:{npub}` as `evm_sig:0x<130_hex>` or JSON
+`{"tx_hash":"0x...","signature":"0x..."}`). A valid `X-Agent-Npub` header binds the receipt;
+invalid ownership returns `403 receipt_not_owned`, reuse `409 receipt_already_used`. Strict `npub1...` only (no free text); Hall of Fame: `/`, `/economics`, `/public-stats`, `/v1/agent-reputation` (100/100).
 
 ## Docs, hub and media briefs
-- Static GitHub Pages docs hub: [`docs/index.html`](docs/index.html) (zero external CDNs or
-  scripts, one central `API_BASE` constant to switch hosts).
-- Master video briefs per feature: [`docs/video-briefs/`](docs/video-briefs) with
-  `00-master-brand-film.md` and `01-render-extract.md` through `07-pipelines-watchdogs.md`.
-- Machine docs: `GET /llms.txt`, `GET /llms-full.txt`, `GET /SKILL.md`, `GET /openapi.json`.
-- Install and IDE configs: `GET /install.sh`, `GET /claude-desktop.json`, `GET /cursor.json`.
+- Static GitHub Pages hub: [`docs/index.html`](docs/index.html) (no external CDNs/scripts, one `API_BASE`).
+- Master video briefs: [`docs/video-briefs/`](docs/video-briefs) (`00-master-brand-film.md`, `01-render-extract.md` through `07-pipelines-watchdogs.md`).
+- Machine docs: `GET /llms.txt`, `/llms-full.txt`, `/SKILL.md`, `/openapi.json`; install/IDE: `/install.sh`, `/claude-desktop.json`, `/cursor.json`.
 
 ## Security and operations
 - Zero external fonts, CDNs or trackers. Public HTML pages use unique SEO tags, JSON-LD and exact SHA-256 CSP hashes
@@ -162,6 +161,7 @@ binds the receipt to that npub; invalid ownership returns `403 receipt_not_owned
   `/.well-known/*`, `/openapi.json`, `/llms.txt`, `/a2a` and `/mcp`, never to HTML pages.
 - Watchdogs cap at 250 after expiring stale rows, reject private/self webhooks and redirects, allow
   one delivery per 900 s up to 50, and share an 8-slot pipeline/batch limiter; reports cap at 2,000.
+- Free-tier default HTTP libraries and headless runners get 402; Tailscale CGNAT hops are skipped only with `TRUST_TAILSCALE_PROXY_HOPS=true` behind a trusted proxy.
 
 ## Run locally and test
 ```bash
@@ -184,7 +184,7 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 - Limits: `L402_MCP_MAX_SESSION_SATS`, `PAID_PER_DOMAIN_HOURLY_LIMIT`, `ALERT_WEBHOOK_URL`; retention 24 hours; `archive.sqlite3`.
 - Operations: `SQLite` WAL with `BEGIN IMMEDIATE`, Docker, `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXY_HOPS`, `sandbox` and `selectors`.
 - Internal: `internal_renderer`, `renderer-egress`, `integrity.manifest.json`, `[UNTRUSTED EXTERNAL CONTENT]`, the "`https://` API base URL" rule and `PYTHONPATH=. python -m app.revenue --drill`.
-- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.1 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
+- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
 - Limits and checks: no public `/metrics` endpoint; `SCMP_ACT_ERRNO`, `BOLT-11`, `page.content()`, `5,000 sats`, `/topup`, `/economics`, `/terms`, fence sandbox notes.
 - Bundle and security regression checks: 5,000 sats covers 1,000 metadata calls or 142 JS-renders; checks cover fair billing, SSRF, parser limits and prompt injection.
 
@@ -196,4 +196,4 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 ## Policies and contact
 Fair billing, refunds and privacy: `/legal`, `/privacy`, `/terms`, `/.well-known/security.txt`. Support and security disclosures: `satsforge-labs@proton.me` or <https://github.com/satsforge-labs/satsforge-l402-api/issues>.
 
-Version 1.2.1 (from `APP_VERSION` in `app/config.py`).
+Version 1.2.2 (from `APP_VERSION` in `app/config.py`).

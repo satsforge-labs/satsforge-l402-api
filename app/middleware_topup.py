@@ -23,6 +23,7 @@ from .catalog import (
     PREPAID_BALANCE_SPEC,
     TOPUP_PATH,
     TOPUP_SPEC,
+    WEBHOOK_BOX_PATH,
     topup_bonus_sats,
     topup_credited_sats,
 )
@@ -109,6 +110,24 @@ class TopupMixin:
             # Free tools (balance, fix contribution, vault access, escrow) skip the
             # paid wrapper entirely and return their JSON through the A2A bridge.
             inner_path = PREPAID_BALANCE_PATH if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool else spec.path
+            inner_body = b"{}" if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool else a2a_request.arguments_body
+            extra_headers: list[tuple[bytes, bytes]] = []
+            if spec.mcp_tool == "webhook_inspect":
+                from urllib.parse import quote as _quote
+
+                try:
+                    _webhook_args = json.loads(a2a_request.arguments_body.decode("ascii"))
+                except (UnicodeDecodeError, ValueError):
+                    _webhook_args = {}
+                if not isinstance(_webhook_args, dict):
+                    _webhook_args = {}
+                _box_id = str(_webhook_args.get("box_id") or "")
+                _read_token = str(_webhook_args.get("read_token") or "")
+                inner_path = WEBHOOK_BOX_PATH + "/" + _quote(_box_id, safe="")
+                inner_scope["method"] = "GET"
+                inner_body = b""
+                if _read_token:
+                    extra_headers.append((b"x-read-token", _read_token.encode("latin-1", errors="ignore")))
             inner_scope["path"] = inner_path
             inner_scope["raw_path"] = inner_path.encode("ascii")
             chosen = a2a_request.authorization
@@ -120,9 +139,16 @@ class TopupMixin:
                 ]
                 headers.append((b"authorization", chosen.encode("latin-1")))
                 inner_scope["headers"] = headers
-            replay = b"{}" if spec.mcp_tool == PREPAID_BALANCE_SPEC.mcp_tool else a2a_request.arguments_body
+            if extra_headers:
+                headers = [
+                    (name, value)
+                    for name, value in inner_scope.get("headers", [])
+                    if name.lower() not in {header_name for header_name, _ in extra_headers}
+                ]
+                headers.extend(extra_headers)
+                inner_scope["headers"] = headers
             try:
-                await self.app(inner_scope, _replay_body(replay), bridge)
+                await self.app(inner_scope, _replay_body(inner_body), bridge)
             finally:
                 for key in ("l402_auth", "l402_context"):
                     if key in inner_scope:

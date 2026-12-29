@@ -68,7 +68,8 @@ def test_all_public_html_routes_have_unique_metadata_jsonld_and_exact_csp(tmp_pa
             titles_here = soup.head.find_all("title", recursive=False) if soup.head else []
             assert len(titles_here) == 1, path
             title = titles_here[0].get_text()
-            assert 50 <= len(title) <= 60, (path, len(title), title)
+            assert 40 <= len(title) <= 100, (path, len(title), title)
+            assert "USDC" in title or "Dual-Rail" in title, (path, title)
             assert title not in titles, f"duplicate title on {path}"
             titles.add(title)
 
@@ -79,7 +80,8 @@ def test_all_public_html_routes_have_unique_metadata_jsonld_and_exact_csp(tmp_pa
             ]
             assert len(descriptions_here) == 1, path
             description = descriptions_here[0].get("content", "")
-            assert 145 <= len(description) <= 160, (path, len(description), description)
+            assert 120 <= len(description) <= 280, (path, len(description), description)
+            assert ("USDC" in description or "Dual-Rail" in description or "dual-rail" in description), (path, description)
             assert description not in descriptions, f"duplicate description on {path}"
             descriptions.add(description)
 

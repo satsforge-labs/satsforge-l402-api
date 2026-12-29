@@ -25,7 +25,7 @@ What did you expect instead?
 
 ## Version
 
-Output of `GET /healthz` or the MCP `User-Agent` header. The current release is `1.2.1`.
+Output of `GET /healthz` or the MCP `User-Agent` header. The current release is `1.2.2`.
 
 ## Environment (optional)
 

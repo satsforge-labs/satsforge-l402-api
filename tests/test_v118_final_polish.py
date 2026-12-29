@@ -1,4 +1,4 @@
-"""v1.2.1 release polish: host checks, search POST, cooldowns, keys and discovery."""
+"""v1.2.2 release polish: host checks, search POST, cooldowns, keys and discovery."""
 
 from __future__ import annotations
 
@@ -275,8 +275,27 @@ def test_tailscale_forwarded_hops_require_non_tailnet_trusted_peer() -> None:
         get_client_ip(nested, True, trusted_proxy_ips="127.0.0.1/32,100.64.0.0/10")
         == "100.64.0.9"
     )
+    assert (
+        get_client_ip(
+            nested,
+            True,
+            trusted_proxy_ips="127.0.0.1/32,100.64.0.0/10",
+            trust_tailscale_proxy_hops=True,
+        )
+        == "100.64.0.9"
+    )
     funnel = scope("127.0.0.1", "203.0.113.9, 100.64.0.5")
-    assert get_client_ip(funnel, True, trusted_proxy_ips="127.0.0.1/32") == "203.0.113.9"
+    # Strict default: CGNAT hops are never skipped without an explicit opt-in.
+    assert get_client_ip(funnel, True, trusted_proxy_ips="127.0.0.1/32") == "100.64.0.5"
+    assert (
+        get_client_ip(
+            funnel,
+            True,
+            trusted_proxy_ips="127.0.0.1/32",
+            trust_tailscale_proxy_hops=True,
+        )
+        == "203.0.113.9"
+    )
 
 
 def test_host_validation_redirect_slashes_and_docs_switch(tmp_path: Path) -> None:
@@ -511,9 +530,9 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
     for path in ("/llms.txt", "/openapi.json", "/.well-known/agent-card.json", "/.well-known/security.txt", "/economics", "/legal"):
         assert f'href="{PUBLIC_BASE}{path}"' in body
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
-    for token in ("#0B1120", "#F8FAFC", "#CBD5E1", "#F59E0B", "#E2E8F0", "#020617", "#0F172A", "#334155", "surface-dark", "surface-light"):
+    for token in ("#0b1120", "#f1f5f9", "#111827", "#f8fafc", "#cbd5e1", "#f59e0b", "#0f172a", "#334155", "#1e293b", "#090d16", "surface-dark", "surface-vault"):
         assert token in body, token
-    assert "Public Beta" in body and "1.2.1" in body
+    assert "Public Beta" in body and "1.2.2" in body
 
 
 def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:

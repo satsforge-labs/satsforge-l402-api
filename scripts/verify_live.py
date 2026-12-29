@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Verify a live or local SatFetch L402 deployment after release 1.2.1.
+"""Verify a live or local SatFetch L402 deployment.
 
 Usage:
     python scripts/verify_live.py --base-url https://satsforge.tail55ceab.ts.net
     python scripts/verify_live.py --base-url http://127.0.0.1:8000
 
-The script is read-only and uses only the public, free discovery routes. It exits
-with status 1 when any check fails.
+The script is read-only and uses public discovery routes plus free sample and
+unauthenticated paid probes. It exits with status 1 when any check fails.
 """
 
 from __future__ import annotations
@@ -17,9 +17,15 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-EXPECTED_VERSION = "1.2.1"
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.config import APP_VERSION as EXPECTED_VERSION
+
 WEAPON_ORDER = (
     "/v1/render-extract",
     "/v1/dns-ssl-audit",
@@ -44,7 +50,17 @@ NEW_PATHS = (
     "/v1/escrow/verify",
     "/app",
 )
+PAID_402_PROBES: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("/v1/render-extract", {"url": "https://example.com"}),
+    ("/v1/site-report", {"url": "https://example.com"}),
+    ("/v1/screenshot-pdf", {"url": "https://example.com", "format": "png", "full_page": False}),
+)
 FORBIDDEN_PAGE_TOKENS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
+REQUIRED_SECURITY_HEADERS = (
+    "content-security-policy",
+    "x-content-type-options",
+    "cache-control",
+)
 
 
 class CheckFailure(RuntimeError):
@@ -56,20 +72,33 @@ class Client:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.opener = urllib.request.build_opener()
-        self.opener.addheaders = [("User-Agent", "SatFetch-VerifyLive/1.2.1")]
+        self.opener.addheaders = [("User-Agent", f"SatFetch-VerifyLive/{EXPECTED_VERSION}")]
 
     def request(
-        self, path: str, *, method: str = "GET", accept: str = "application/json"
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        accept: str = "application/json",
+        json_body: Any | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         url = f"{self.base_url}{path}" if path.startswith("/") else path
-        req = urllib.request.Request(url, method=method, headers={"Accept": accept})
+        headers = {"Accept": accept}
+        data: bytes | None = None
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with self.opener.open(req, timeout=self.timeout) as response:
-                headers = {key.lower(): value for key, value in response.headers.items()}
-                return int(response.status), headers, response.read()
+                response_headers = {key.lower(): value for key, value in response.headers.items()}
+                return int(response.status), response_headers, response.read()
         except urllib.error.HTTPError as exc:
-            headers = {key.lower(): value for key, value in exc.headers.items()}
-            return int(exc.code), headers, exc.read()
+            response_headers = {key.lower(): value for key, value in exc.headers.items()}
+            return int(exc.code), response_headers, exc.read()
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+        return self.request(path, method="POST", json_body=payload)
 
     def json(self, path: str) -> Any:
         status, _headers, body = self.request(path)
@@ -89,6 +118,9 @@ class Client:
 
 def check_health(client: Client) -> dict[str, Any]:
     health = client.json("/healthz")
+    alias = client.json("/health")
+    if alias.get("version") != health.get("version") or alias.get("status") != health.get("status"):
+        raise CheckFailure("/health is not an alias of /healthz")
     if health.get("status") != "ok":
         raise CheckFailure("/healthz status is not ok")
     if health.get("version") != EXPECTED_VERSION:
@@ -170,6 +202,89 @@ def check_discovery(client: Client) -> None:
             raise CheckFailure(f"/economics funnel totals is missing {key}")
 
 
+def check_seo(client: Client) -> None:
+    status, headers, body = client.request("/", accept="text/html")
+    if status != 200:
+        raise CheckFailure(f"GET / returned HTTP {status}")
+    page = body.decode("utf-8", errors="replace")
+    if "text/html" not in headers.get("content-type", ""):
+        raise CheckFailure("/ is not served as text/html")
+    for pattern, label in (
+        (r"<title[^>]*>[^<]+</title>", "title"),
+        (r'<meta[^>]+name=["\']description["\'][^>]+content=["\'][^"\']+["\']', "meta description"),
+        (r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']https?://[^"\']+["\']', "canonical link"),
+        (r'<meta[^>]+property=["\']og:title["\']', "OpenGraph title"),
+        (r'<script[^>]+type=["\']application/ld\+json["\']', "JSON-LD"),
+    ):
+        if not re.search(pattern, page, re.IGNORECASE):
+            raise CheckFailure(f"/ is missing a valid {label}")
+    if "noindex" in page.lower():
+        raise CheckFailure("/ must be indexable for search engines")
+    csp = headers.get("content-security-policy", "")
+    if "default-src 'none'" not in csp or "script-src 'sha256-" not in csp:
+        raise CheckFailure("/ CSP must have default-src 'none' and a sha256 script-src")
+    if "x-powered-by" in headers:
+        raise CheckFailure("/ response leaks X-Powered-By")
+
+    robots, robots_headers = client.text("/robots.txt")
+    if "text/plain" not in robots_headers.get("content-type", ""):
+        raise CheckFailure("/robots.txt is not served as text/plain")
+    if "User-agent:" not in robots or "Sitemap:" not in robots:
+        raise CheckFailure("/robots.txt must declare a User-agent and Sitemap")
+
+    sitemap, sitemap_headers = client.text("/sitemap.xml")
+    if "xml" not in sitemap_headers.get("content-type", ""):
+        raise CheckFailure("/sitemap.xml is not served as XML")
+    if "<urlset" not in sitemap or "/llms.txt" not in sitemap:
+        raise CheckFailure("/sitemap.xml is missing the urlset or discovery URLs")
+
+    x402 = client.json("/.well-known/x402")
+    x402_section = x402.get("x402") if isinstance(x402.get("x402"), dict) else {}
+    x402_doc = x402_section or x402
+    if (x402_doc.get("x402Version") or x402.get("x402Version")) != 1:
+        raise CheckFailure("/.well-known/x402 must advertise x402Version 1")
+    if not str(x402_doc.get("network") or x402.get("network", "")).startswith("eip155:"):
+        raise CheckFailure("/.well-known/x402 network must be an eip155 chain id")
+    if not (x402_doc.get("prices") or x402.get("prices")) or not (
+        x402_doc.get("free_light_endpoints") or x402.get("free_light_endpoints")
+    ):
+        raise CheckFailure("/.well-known/x402 is missing prices or free light endpoints")
+
+
+def check_try(client: Client) -> None:
+    status, _headers, body = client.request("/v1/try/extract-metadata")
+    if status != 200:
+        raise CheckFailure(f"GET /v1/try/extract-metadata returned HTTP {status}")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise CheckFailure("/v1/try/extract-metadata did not return valid JSON") from exc
+    if payload.get("tool") != "extract-metadata":
+        raise CheckFailure("/v1/try/extract-metadata response is missing the tool name")
+    if payload.get("title") != "Example Domain" and "example" not in json.dumps(payload).lower():
+        raise CheckFailure("/v1/try/extract-metadata sample payload is missing expected content")
+    status, _headers, body = client.request("/v1/try/unknown-tool")
+    if status != 404:
+        raise CheckFailure(f"GET /v1/try/unknown-tool returned HTTP {status}, expected 404")
+
+
+def check_paid_402(client: Client) -> None:
+    for path, payload in PAID_402_PROBES:
+        status, headers, body = client.post_json(path, payload)
+        if status != 402:
+            raise CheckFailure(f"POST {path} without authorization returned HTTP {status}, expected 402")
+        if "l402" not in headers.get("www-authenticate", "").lower():
+            raise CheckFailure(f"POST {path} 402 response is missing a WWW-Authenticate L402 challenge")
+        try:
+            error_body = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise CheckFailure(f"POST {path} 402 response is not valid JSON") from exc
+        if error_body.get("error") not in ("missing_authorization", "payment_required"):
+            raise CheckFailure(f"POST {path} 402 response has an unexpected error: {error_body.get('error')!r}")
+        if "x-powered-by" in headers:
+            raise CheckFailure(f"POST {path} response leaks X-Powered-By")
+
+
 def check_pages(client: Client) -> None:
     app_status, app_headers, app_body = client.request("/app", accept="text/html")
     if app_status != 200:
@@ -185,23 +300,7 @@ def check_pages(client: Client) -> None:
     for token in FORBIDDEN_PAGE_TOKENS:
         if token in page:
             raise CheckFailure(f"/app contains forbidden token {token}")
-    for needle in (
-        "Probeer gratis voorbeeld-rapport",
-        "Security Report",
-        "Reader",
-        "Anoniem zoeken",
-        "Site Audit",
-        "PDF",
-        "Screenshot / PDF",
-        "Webhook Box",
-        "WebLN",
-        "Wis lokaal saldo",
-        "Kopieer sleutel",
-        "Download sleutel",
-        "/topup/qr.svg",
-        "/topup/status",
-        "Saldo:",
-    ):
+    for needle in ("SatFetch", "L402", "/topup/qr.svg", "/topup/status", "WebLN"):
         if needle not in page:
             raise CheckFailure(f"/app is missing {needle}")
 
@@ -212,29 +311,31 @@ def check_pages(client: Client) -> None:
     positions = [topup.find(f'data-amount="{amount}"') for amount in (100, 500, 5000)]
     if any(position < 0 for position in positions) or positions != sorted(positions):
         raise CheckFailure("/topup must list 100, 500 and 5,000 sats in that order")
-    for needle in ("WebLN", "localStorage", "Wis lokaal saldo", "Onder de Motorkap"):
+    for needle in ("WebLN", "localStorage"):
         if needle not in topup:
             raise CheckFailure(f"/topup is missing {needle}")
 
     for path in ("/", "/playground"):
-        status, _headers, body = client.request(path, accept="text/html")
+        status, headers, body = client.request(path, accept="text/html")
         if status != 200:
             raise CheckFailure(f"GET {path} returned HTTP {status}")
+        if "text/html" not in headers.get("content-type", ""):
+            raise CheckFailure(f"{path} is not served as text/html")
         html = body.decode("utf-8", errors="replace")
-        if "Onder de Motorkap" not in html:
-            raise CheckFailure(f"{path} is missing the Onder de Motorkap walkthrough")
+        if "SatFetch" not in html or "<title" not in html:
+            raise CheckFailure(f"{path} is missing a page title or SatFetch branding")
 
     pricing_status, _headers, pricing_body = client.request("/pricing", accept="text/html")
     if pricing_status != 200:
         raise CheckFailure(f"GET /pricing returned HTTP {pricing_status}")
     pricing = pricing_body.decode("utf-8", errors="replace")
-    for needle in ("Security Report", "Site Audit", "Screenshot / PDF", "Webhook Box"):
+    for needle in ("L402", "Site Audit", "Screenshot / PDF", "Webhook Box"):
         if needle not in pricing:
             raise CheckFailure(f"/pricing is missing {needle}")
 
 
 def check_honeypot(client: Client) -> None:
-    status, _headers, body = client.request("/.env")
+    status, headers, body = client.request("/.env")
     if status != 404:
         raise CheckFailure(f"honeypot /.env returned HTTP {status}, expected 404")
     try:
@@ -243,6 +344,17 @@ def check_honeypot(client: Client) -> None:
         payload = {}
     if payload.get("error") not in (None, "not_found"):
         raise CheckFailure("honeypot response leaked an unexpected error")
+    for header in REQUIRED_SECURITY_HEADERS:
+        if not headers.get(header):
+            raise CheckFailure(f"honeypot response is missing {header}")
+    if "no-store" not in headers.get("cache-control", "").lower():
+        raise CheckFailure("honeypot response must use Cache-Control: no-store")
+    if headers.get("x-content-type-options", "").lower() != "nosniff":
+        raise CheckFailure("honeypot response must use X-Content-Type-Options: nosniff")
+    if "x-powered-by" in headers:
+        raise CheckFailure("honeypot response leaks X-Powered-By")
+    if client.base_url.lower().startswith("https://") and not headers.get("strict-transport-security"):
+        raise CheckFailure("honeypot response on HTTPS is missing Strict-Transport-Security")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -256,7 +368,10 @@ def main(argv: list[str] | None = None) -> int:
         ("healthz", lambda: check_health(client)),
         ("openapi", lambda: check_openapi(client)),
         ("discovery", lambda: check_discovery(client)),
+        ("seo", lambda: check_seo(client)),
+        ("try", lambda: check_try(client)),
         ("pages", lambda: check_pages(client)),
+        ("paid_402", lambda: check_paid_402(client)),
     ]
     if not args.skip_honeypot:
         checks.append(("honeypot", lambda: check_honeypot(client)))
