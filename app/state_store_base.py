@@ -242,7 +242,12 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         tx_hash TEXT PRIMARY KEY,
         reservation_id TEXT NOT NULL,
         reserved_at REAL NOT NULL,
-        expires_at REAL NOT NULL
+        expires_at REAL NOT NULL,
+        claim_token TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'permanently_rejected')),
+        permanently_rejected INTEGER NOT NULL DEFAULT 0 CHECK (permanently_rejected IN (0, 1)),
+        rejection_error TEXT NOT NULL DEFAULT '',
+        rejection_message TEXT NOT NULL DEFAULT ''
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_x402_tx_reservations_expiry ON x402_tx_reservations(expires_at)",
@@ -330,7 +335,9 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         provider TEXT NOT NULL,
         created_at REAL NOT NULL,
         activated_at REAL NOT NULL,
-        expires_at INTEGER
+        expires_at INTEGER,
+        bonus_remaining_sats INTEGER NOT NULL DEFAULT 0 CHECK (bonus_remaining_sats >= 0),
+        CHECK (bonus_remaining_sats <= balance_sats)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_prepaid_macaroons_payment_hash ON prepaid_macaroons(payment_hash)",
@@ -346,7 +353,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         payment_id TEXT NOT NULL REFERENCES prepaid_macaroons(payment_id),
         amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
         endpoint TEXT NOT NULL,
-        created_at REAL NOT NULL
+        created_at REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'held' CHECK (status = 'held')
     )
     """,
     """
@@ -463,6 +471,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         executor_payment_id TEXT,
         amount_sats INTEGER NOT NULL CHECK (amount_sats > 0),
         fee_sats INTEGER NOT NULL CHECK (fee_sats > 0),
+        funded_sats INTEGER NOT NULL DEFAULT 0 CHECK (funded_sats >= 0),
         description TEXT NOT NULL,
         expected_sha256 TEXT,
         verifier_pubkey TEXT,

@@ -236,15 +236,18 @@ def test_x402_overpayment_books_received_sats_without_double_counting(tmp_path: 
         prepaid_token = paid.headers.get("x-l402-prepaid-token", "")
         assert prepaid_token
         assert paid.headers.get("x-l402-balance-remaining") == "35"
-        assert _receipt_payload(paid.headers[RECEIPT_HEADER])["sats_charged"] == 40
+        assert _receipt_payload(paid.headers[RECEIPT_HEADER])["sats_charged"] == 5
         report = app.state.store.report(btc_eur_rate=rate)
         assert report["total_sats"] == 40
         assert report["collected_cash_sats"] == 40
-        assert report["realized_revenue_sats"] == 40
-        assert report["deferred_revenue_sats"] == 0
+        assert report["realized_revenue_sats"] == 5
+        assert report["deferred_revenue_sats"] == 35
         assert report["per_endpoint"]["/v1/extract-metadata"]["sats"] == 40
-        payment_rows = db_rows(tmp_path, "SELECT amount_sats, kind FROM payments")
-        assert payment_rows == [{"amount_sats": 40, "kind": "single"}]
+        payment_rows = db_rows(tmp_path, "SELECT amount_sats, kind, payment_rail FROM payments ORDER BY rowid")
+        assert payment_rows == [
+            {"amount_sats": 5, "kind": "single", "payment_rail": "x402_base_usdc"},
+            {"amount_sats": 35, "kind": "prepaid_topup", "payment_rail": "x402_base_usdc"},
+        ]
         x402_rows = db_rows(tmp_path, "SELECT paid_micro_usdc, received_sats FROM x402_payments")
         assert x402_rows == [
             {
@@ -253,7 +256,11 @@ def test_x402_overpayment_books_received_sats_without_double_counting(tmp_path: 
             }
         ]
         ledger_rows = db_rows(tmp_path, "SELECT sats FROM ledger_events WHERE event_type = 'single'")
-        assert ledger_rows == [{"sats": 40}]
+        assert ledger_rows == [{"sats": 5}]
+        leftover_ledger = db_rows(
+            tmp_path, "SELECT sats, payment_rail FROM ledger_events WHERE event_type = 'prepaid_topup'"
+        )
+        assert leftover_ledger == [{"sats": 35, "payment_rail": "x402_base_usdc"}]
         for _ in range(7):
             spent = client.post(
                 "/v1/extract-metadata",
@@ -297,7 +304,7 @@ def test_x402_overpayment_books_received_sats_without_double_counting(tmp_path: 
     assert topup_report["total_sats"] == 1000
     assert topup_report["collected_cash_sats"] == 1000
     assert topup_report["realized_revenue_sats"] == 0
-    assert topup_report["deferred_revenue_sats"] == 1025
+    assert topup_report["deferred_revenue_sats"] == 1000
     assert topup_report["per_endpoint"]["/v1/topup"]["sats"] == 1000
     assert db_rows(topup_path, "SELECT amount_sats FROM payments") == [{"amount_sats": 1000}]
     assert db_rows(topup_path, "SELECT received_sats FROM x402_payments") == [{"received_sats": 1000}]

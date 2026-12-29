@@ -9,6 +9,7 @@ same double-spend and replay guarantees hold for the new features.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 import sqlite3
@@ -34,6 +35,19 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
 
+def _claim_holder(row: sqlite3.Row | None, claim_token: str | None, now: float) -> bool:
+    token = str(claim_token or "")
+    if row is None or not token:
+        return False
+    if str(row["status"] or "") != "reserved" or float(row["expires_at"] or 0) <= now:
+        return False
+    return hmac.compare_digest(str(row["claim_token"] or ""), token)
+
+
+def _claim_lost() -> dict[str, Any]:
+    return {"settled": False, "replay": False, "claim_lost": True}
+
+
 class V12Mixin:
     """SatFetch persistence: watches, reports, x402, bounty, try cache."""
 
@@ -53,18 +67,37 @@ class V12Mixin:
 
         return self._run("read the x402 payment state", op)
 
-    def x402_reserve_tx(self, tx_hash: str, *, ttl_seconds: int = 180) -> dict[str, Any]:
-        """Reserve a Base tx_hash atomically before any RPC call or paid work."""
+    def x402_reserve_tx(self, tx_hash: str, *, ttl_seconds: int = 300) -> dict[str, Any]:
+        """Reserve a Base tx_hash with a unique claim token and 300-second lease."""
         tx = str(tx_hash or "").strip().lower()
-        ttl = max(30, min(600, int(ttl_seconds)))
-        reservation_id = secrets.token_hex(12)
+        ttl = max(30, min(3600, int(ttl_seconds)))
+        claim_token = secrets.token_hex(32)
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             with self._write_transaction(conn):
-                conn.execute("DELETE FROM x402_tx_reservations WHERE expires_at <= ?", (now,))
                 if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
                     return {"status": "already_used", "reserved": False}
+                existing = conn.execute(
+                    "SELECT * FROM x402_tx_reservations WHERE tx_hash = ?", (tx,)
+                ).fetchone()
+                if existing is not None and (
+                    int(existing["permanently_rejected"] or 0) == 1
+                    or str(existing["status"] or "") == "permanently_rejected"
+                ):
+                    return {
+                        "status": "permanently_rejected",
+                        "reserved": False,
+                        "error": str(existing["rejection_error"] or "x402_tx_permanently_rejected"),
+                        "message": str(
+                            existing["rejection_message"]
+                            or "This Base transaction hash is permanently rejected and cannot be reused."
+                        ),
+                    }
+                conn.execute(
+                    "DELETE FROM x402_tx_reservations WHERE status = 'reserved' AND expires_at <= ?",
+                    (now,),
+                )
                 existing = conn.execute(
                     "SELECT expires_at FROM x402_tx_reservations WHERE tx_hash = ?", (tx,)
                 ).fetchone()
@@ -76,37 +109,84 @@ class V12Mixin:
                     }
                 expires_at = now + ttl
                 conn.execute(
-                    "INSERT INTO x402_tx_reservations(tx_hash, reservation_id, reserved_at, expires_at) "
-                    "VALUES(?, ?, ?, ?)",
-                    (tx, reservation_id, now, expires_at),
+                    "INSERT INTO x402_tx_reservations(tx_hash, reservation_id, reserved_at, expires_at, "
+                    "claim_token, status, permanently_rejected, rejection_error, rejection_message) "
+                    "VALUES(?, ?, ?, ?, ?, 'reserved', 0, '', '')",
+                    (tx, claim_token, now, expires_at, claim_token),
                 )
                 return {
                     "status": "reserved",
                     "reserved": True,
-                    "reservation_id": reservation_id,
+                    "reservation_id": claim_token,
+                    "claim_token": claim_token,
                     "expires_at": expires_at,
                 }
 
         return self._run("reserve the x402 transaction", op)
 
-    def x402_release_tx_reservation(self, tx_hash: str, reservation_id: str | None = None) -> bool:
-        """Release an unsettled reservation, optionally owner-checked."""
+    def x402_release_tx_reservation(
+        self,
+        tx_hash: str,
+        reservation_id: str | None = None,
+        *,
+        claim_token: str | None = None,
+    ) -> bool:
+        """Release an active reservation only when the caller still owns it."""
         tx = str(tx_hash or "").strip().lower()
+        token = str(claim_token if claim_token is not None else (reservation_id or "")).strip()
+        if not token:
+            return False
 
         def op(conn: sqlite3.Connection) -> bool:
             with self._write_transaction(conn):
-                if reservation_id is None:
-                    cursor = conn.execute(
-                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,)
-                    )
-                else:
-                    cursor = conn.execute(
-                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND reservation_id = ?",
-                        (tx, str(reservation_id)),
-                    )
+                cursor = conn.execute(
+                    "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
+                    "AND status = 'reserved'",
+                    (tx, token),
+                )
                 return int(cursor.rowcount or 0) > 0
 
         return self._run("release the x402 transaction reservation", op)
+
+    def x402_reject_tx_permanently(
+        self,
+        tx_hash: str,
+        *,
+        claim_token: str,
+        error: str,
+        message: str = "",
+    ) -> dict[str, Any]:
+        """Mark an actively claimed tx_hash permanently rejected without releasing it."""
+        tx = str(tx_hash or "").strip().lower()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            with self._write_transaction(conn):
+                if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
+                    return {"rejected": False, "replay": True}
+                row = conn.execute(
+                    "SELECT claim_token, status, expires_at FROM x402_tx_reservations WHERE tx_hash = ?",
+                    (tx,),
+                ).fetchone()
+                if row is None:
+                    return {"rejected": False, "claim_lost": True}
+                if str(row["status"] or "") == "permanently_rejected":
+                    return {"rejected": True, "permanently_rejected": True}
+                if not _claim_holder(row, claim_token, now):
+                    return {"rejected": False, "claim_lost": True}
+                cursor = conn.execute(
+                    "UPDATE x402_tx_reservations SET status = 'permanently_rejected', "
+                    "permanently_rejected = 1, rejection_error = ?, rejection_message = ?, "
+                    "claim_token = '', expires_at = ? WHERE tx_hash = ? AND claim_token = ? "
+                    "AND status = 'reserved'",
+                    (str(error)[:64], str(message)[:300], now, tx, str(claim_token)),
+                )
+                return {
+                    "rejected": int(cursor.rowcount or 0) == 1,
+                    "permanently_rejected": int(cursor.rowcount or 0) == 1,
+                }
+
+        return self._run("reject the x402 transaction permanently", op)
 
     def x402_credit_topup(
         self,
@@ -123,6 +203,7 @@ class V12Mixin:
         provider: str = "x402_base_usdc",
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
+        claim_token: str | None = None,
     ) -> dict[str, Any]:
         """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
         tx = str(tx_hash or "").strip().lower()
@@ -132,28 +213,54 @@ class V12Mixin:
         if booked_sats < charged_sats or charged_sats <= 0:
             raise StateStoreError("x402 received_sats is below the charged amount.")
         credited_sats = int(credited_sats)
-        leftover_sats = credited_sats - topup_credited_sats(charged_sats)
-        if leftover_sats > max(0, booked_sats - charged_sats):
-            raise StateStoreError("x402 leftover_sats exceeds the received overpayment.")
+        expected_credited = topup_credited_sats(charged_sats) + (booked_sats - charged_sats)
+        if credited_sats != expected_credited:
+            raise StateStoreError("x402 credited_sats does not match the received amount.")
+        bonus_sats = max(0, credited_sats - booked_sats)
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             with self._write_transaction(conn):
                 if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
-                    conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
+                    conn.execute(
+                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
+                        "AND status = 'reserved'",
+                        (tx, str(claim_token or "")),
+                    )
                     return {"settled": False, "replay": True}
+                row = conn.execute(
+                    "SELECT claim_token, status, expires_at FROM x402_tx_reservations WHERE tx_hash = ?",
+                    (tx,),
+                ).fetchone()
+                if not _claim_holder(row, claim_token, now):
+                    return _claim_lost()
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
                     "credited_sats, received_sats, endpoint, created_at) "
                     "VALUES(?, ?, ?, ?, ?, ?, '/v1/topup', ?)",
                     (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), credited_sats, booked_sats, now),
                 )
-                conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
+                conn.execute(
+                    "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
+                    "AND status = 'reserved'",
+                    (tx, str(claim_token or "")),
+                )
                 initial_sats = int(credited_sats)
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
-                    "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), initial_sats, provider, now, now, int(expires_at)),
+                    "bonus_remaining_sats, provider, created_at, activated_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        payment_id,
+                        payment_hash,
+                        int(amount_sats),
+                        initial_sats,
+                        bonus_sats,
+                        provider,
+                        now,
+                        now,
+                        int(expires_at),
+                    ),
                 )
                 amount_eur = sats_to_eur(booked_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
@@ -206,8 +313,9 @@ class V12Mixin:
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
         leftover: dict[str, Any] | None = None,
+        claim_token: str | None = None,
     ) -> dict[str, Any]:
-        """Claim ``tx_hash`` once and book a paid single-use call on the ledger."""
+        """Claim ``tx_hash`` once and book the call plus any overpayment as prepaid."""
         tx = str(tx_hash or "").strip().lower()
         rate = self._resolve_rate(btc_eur_rate)
         payment_id = "x402:" + tx[2:34]
@@ -227,25 +335,41 @@ class V12Mixin:
                 raise StateStoreError("x402 leftover_sats is invalid.") from exc
             if leftover_amount < 0 or leftover_amount != leftover_sats or leftover_sats > max_leftover:
                 raise StateStoreError("x402 leftover_sats exceeds the received overpayment.")
+        if leftover_sats != max_leftover:
+            raise StateStoreError("x402 overpayment must be booked as prepaid leftover.")
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
             with self._write_transaction(conn):
                 if conn.execute("SELECT 1 FROM x402_payments WHERE tx_hash = ?", (tx,)).fetchone() is not None:
-                    conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
+                    conn.execute(
+                        "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
+                        "AND status = 'reserved'",
+                        (tx, str(claim_token or "")),
+                    )
                     return {"settled": False, "replay": True}
+                row = conn.execute(
+                    "SELECT claim_token, status, expires_at FROM x402_tx_reservations WHERE tx_hash = ?",
+                    (tx,),
+                ).fetchone()
+                if not _claim_holder(row, claim_token, now):
+                    return _claim_lost()
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
                     "credited_sats, received_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                     (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), charged_sats, booked_sats, endpoint, now),
                 )
-                conn.execute("DELETE FROM x402_tx_reservations WHERE tx_hash = ?", (tx,))
-                amount_eur = sats_to_eur(booked_sats, rate)
+                conn.execute(
+                    "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
+                    "AND status = 'reserved'",
+                    (tx, str(claim_token or "")),
+                )
+                single_eur = sats_to_eur(charged_sats, rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
                     event_type="single",
                     endpoint=endpoint,
-                    sats=booked_sats,
+                    sats=charged_sats,
                     rate=rate,
                     payment_id=payment_id,
                     created_at=now,
@@ -256,18 +380,48 @@ class V12Mixin:
                     "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
                     "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
                     "VALUES(?, ?, ?, ?, ?, 'single', ?, ?, ?, ?, ?, ?)",
-                    (payment_id, tx[2:], endpoint, booked_sats, provider, now, rate, amount_eur, prev_hash, row_hash, provider),
+                    (payment_id, tx[2:], endpoint, charged_sats, provider, now, rate, single_eur, prev_hash, row_hash, provider),
                 )
                 if leftover_sats > 0:
+                    leftover_id = str(leftover["payment_id"])
+                    leftover_eur = sats_to_eur(leftover_sats, rate)
+                    prev_hash, row_hash = self._append_ledger_in_tx(
+                        conn,
+                        event_type="prepaid_topup",
+                        endpoint=endpoint,
+                        sats=leftover_sats,
+                        rate=rate,
+                        payment_id=leftover_id,
+                        created_at=now,
+                        receipt=None,
+                        payment_rail=provider,
+                    )
                     conn.execute(
-                        "INSERT OR IGNORE INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
-                        "balance_sats, realized_credit_sats, provider, created_at, activated_at, expires_at) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
+                        "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash, payment_rail) "
+                        "VALUES(?, ?, ?, ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?, ?)",
                         (
-                            str(leftover["payment_id"]),
+                            leftover_id,
+                            str(leftover["payment_hash"]),
+                            endpoint,
+                            leftover_sats,
+                            provider,
+                            now,
+                            rate,
+                            leftover_eur,
+                            prev_hash,
+                            row_hash,
+                            provider,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
+                        "balance_sats, bonus_remaining_sats, provider, created_at, activated_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        (
+                            leftover_id,
                             str(leftover["payment_hash"]),
                             int(leftover["amount_sats"]),
-                            leftover_sats,
                             leftover_sats,
                             provider,
                             now,

@@ -126,6 +126,7 @@ class Settings(BaseSettings):
     # Test-only override that permits loopback/private RPC URLs and http://.
     x402_allow_private_rpc: bool = False
     x402_base_rpc_url: str = "https://mainnet.base.org"
+    x402_min_confirmations: int = Field(default=2, ge=1, le=64)
 
     # Payment mode
     demo_mode: bool = False

@@ -775,28 +775,42 @@ class V119Mixin:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _credit_prepaid_in_tx(conn: sqlite3.Connection, payment_id: str, amount_sats: int, now: float, expiry_seconds: int) -> bool:
-        """Credit a prepaid account atomically; fail closed when the row is gone."""
+    def _credit_prepaid_in_tx(
+        conn: sqlite3.Connection,
+        payment_id: str,
+        amount_sats: int,
+        funded_sats: int,
+        now: float,
+        expiry_seconds: int,
+    ) -> bool:
+        """Credit cash and bonus portions atomically; fail closed when the row is gone."""
+        amount = int(amount_sats)
+        bonus = max(0, amount - int(funded_sats))
         cursor = conn.execute(
-            "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
-            (int(amount_sats), int(now) + int(expiry_seconds), payment_id),
+            "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, "
+            "bonus_remaining_sats = bonus_remaining_sats + ?, expires_at = ? "
+            "WHERE payment_id = ?",
+            (amount, bonus, int(now) + int(expiry_seconds), payment_id),
         )
         return cursor.rowcount == 1
 
     @staticmethod
     def _refund_due_escrows_in_tx(conn: sqlite3.Connection, now: float, expiry_seconds: int) -> int:
         due = conn.execute(
-            "SELECT escrow_id, client_payment_id, amount_sats FROM escrows "
+            "SELECT escrow_id, client_payment_id, amount_sats, funded_sats FROM escrows "
             "WHERE status IN ('open', 'submitted') AND expires_at <= ?",
             (now,),
         ).fetchall()
         refunded = 0
         for row in due:
-            cursor = conn.execute(
-                "UPDATE prepaid_macaroons SET balance_sats = balance_sats + ?, expires_at = ? WHERE payment_id = ?",
-                (int(row["amount_sats"]), int(now) + int(expiry_seconds), str(row["client_payment_id"])),
-            )
-            if cursor.rowcount != 1:
+            if not V119Mixin._credit_prepaid_in_tx(
+                conn,
+                str(row["client_payment_id"]),
+                int(row["amount_sats"]),
+                int(row["funded_sats"] or 0),
+                now,
+                expiry_seconds,
+            ):
                 # Never mark an escrow expired when the refund could not be credited.
                 continue
             conn.execute(
@@ -839,7 +853,8 @@ class V119Mixin:
             with self._write_transaction(conn):
                 self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
                 row = conn.execute(
-                    "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
+                    "SELECT balance_sats, bonus_remaining_sats, expires_at FROM prepaid_macaroons "
+                    "WHERE payment_id = ?",
                     (client_payment_id,),
                 ).fetchone()
                 if row is None:
@@ -862,21 +877,28 @@ class V119Mixin:
                         "available_sats": max(0, available),
                         "required_sats": total,
                     }
+                old_bonus = min(int(row["bonus_remaining_sats"] or 0), balance)
+                cash_before = balance - old_bonus
                 debit = conn.execute(
-                    "UPDATE prepaid_macaroons SET balance_sats = balance_sats - ?, expires_at = ? WHERE payment_id = ?",
-                    (total, int(now) + self._prepaid_expiry_seconds, client_payment_id),
+                    "UPDATE prepaid_macaroons SET balance_sats = balance_sats - ?, "
+                    "bonus_remaining_sats = MIN(bonus_remaining_sats, balance_sats - ?), "
+                    "expires_at = ? WHERE payment_id = ? AND balance_sats >= ?",
+                    (total, total, int(now) + self._prepaid_expiry_seconds, client_payment_id, total),
                 )
                 if debit.rowcount != 1:
                     return {"ok": False, "error": "unsupported_payment"}
+                funded_sats = max(0, min(int(amount_sats), cash_before - int(fee_sats)))
                 conn.execute(
                     "INSERT INTO escrows(escrow_id, client_payment_id, executor_payment_id, amount_sats, fee_sats, "
-                    "description, expected_sha256, verifier_pubkey, verifier_token_hash, status, result, result_sha256, "
-                    "created_at, expires_at, updated_at) VALUES(?, ?, NULL, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, ?)",
+                    "funded_sats, description, expected_sha256, verifier_pubkey, verifier_token_hash, status, "
+                    "result, result_sha256, created_at, expires_at, updated_at) "
+                    "VALUES(?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, ?)",
                     (
                         escrow_id,
                         client_payment_id,
                         int(amount_sats),
                         int(fee_sats),
+                        int(funded_sats),
                         description,
                         expected_sha256,
                         verifier_pubkey,
@@ -963,7 +985,12 @@ class V119Mixin:
                 new_status = "submitted"
                 if row["expected_sha256"] and hmac.compare_digest(str(row["expected_sha256"]), result_sha256):
                     if not self._credit_prepaid_in_tx(
-                        conn, executor_payment_id, int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                        conn,
+                        executor_payment_id,
+                        int(row["amount_sats"]),
+                        int(row["funded_sats"] or 0),
+                        now,
+                        self._prepaid_expiry_seconds,
                     ):
                         return {"ok": False, "error": "executor_account_missing"}
                     new_status = "released"
@@ -999,13 +1026,23 @@ class V119Mixin:
                     if not executor:
                         return {"ok": False, "error": "escrow_not_submitted"}
                     if not self._credit_prepaid_in_tx(
-                        conn, executor, int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                        conn,
+                        executor,
+                        int(row["amount_sats"]),
+                        int(row["funded_sats"] or 0),
+                        now,
+                        self._prepaid_expiry_seconds,
                     ):
                         return {"ok": False, "error": "executor_account_missing"}
                     new_status = "released"
                 else:
                     if not self._credit_prepaid_in_tx(
-                        conn, str(row["client_payment_id"]), int(row["amount_sats"]), now, self._prepaid_expiry_seconds
+                        conn,
+                        str(row["client_payment_id"]),
+                        int(row["amount_sats"]),
+                        int(row["funded_sats"] or 0),
+                        now,
+                        self._prepaid_expiry_seconds,
                     ):
                         return {"ok": False, "error": "client_account_missing"}
                     new_status = "refunded"

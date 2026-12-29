@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from .accounting import compute_accounting, goal_progress
+from .accounting import compute_accounting, goal_progress, verify_accounting_invariant
 from .drill import backup_sort_key, manifest_path, write_backup_manifest
 from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, sats_to_eur
@@ -612,6 +612,117 @@ class CoreMixin:
         finally:
             eph.close()
 
+    @staticmethod
+    def _fresh_table_sql(table: str, temp_name: str) -> str:
+        marker = f"CREATE TABLE IF NOT EXISTS {table} ("
+        for statement in _STATE_SCHEMA_STATEMENTS:
+            if marker in statement:
+                return statement.replace(marker, f"CREATE TABLE {temp_name} (", 1)
+        raise StateStoreError(f"Missing schema template for {table}.")
+
+    def _rebuild_table_in_tx(
+        self, conn: sqlite3.Connection, table: str, columns: tuple[str, ...]
+    ) -> None:
+        temp_name = f"{table}_v122"
+        conn.execute(f"DROP TABLE IF EXISTS {temp_name}")
+        conn.execute(self._fresh_table_sql(table, temp_name))
+        column_list = ", ".join(columns)
+        conn.execute(
+            f"INSERT INTO {temp_name}({column_list}) SELECT {column_list} FROM {table}"
+        )
+        conn.execute(f"DROP TABLE {table}")
+        conn.execute(f"ALTER TABLE {temp_name} RENAME TO {table}")
+        index_marker = f" ON {table}("
+        for statement in _STATE_SCHEMA_STATEMENTS:
+            if statement.startswith("CREATE INDEX") and index_marker in statement:
+                conn.execute(statement)
+
+    def _migrate_v122_constraints_in_tx(self, conn: sqlite3.Connection) -> None:
+        rebuilds: list[tuple[str, tuple[str, ...]]] = []
+
+        def table_sql(name: str) -> str:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+            ).fetchone()
+            return str(row["sql"] or "").lower() if row is not None else ""
+
+        macaroon_sql = table_sql("prepaid_macaroons")
+        if macaroon_sql and (
+            "check (balance_sats >= 0)" not in macaroon_sql
+            or "check (bonus_remaining_sats <= balance_sats)" not in macaroon_sql
+        ):
+            rebuilds.append(
+                (
+                    "prepaid_macaroons",
+                    (
+                        "payment_id",
+                        "payment_hash",
+                        "amount_sats",
+                        "balance_sats",
+                        "realized_credit_sats",
+                        "provider",
+                        "created_at",
+                        "activated_at",
+                        "expires_at",
+                        "bonus_remaining_sats",
+                    ),
+                )
+            )
+        hold_sql = table_sql("prepaid_holds")
+        if hold_sql and "check (status = 'held')" not in hold_sql:
+            rebuilds.append(
+                ("prepaid_holds", ("hold_id", "payment_id", "amount_sats", "endpoint", "created_at", "status"))
+            )
+        reservation_sql = table_sql("x402_tx_reservations")
+        if reservation_sql and "check (status in" not in reservation_sql:
+            rebuilds.append(
+                (
+                    "x402_tx_reservations",
+                    (
+                        "tx_hash",
+                        "reservation_id",
+                        "reserved_at",
+                        "expires_at",
+                        "claim_token",
+                        "status",
+                        "permanently_rejected",
+                        "rejection_error",
+                        "rejection_message",
+                    ),
+                )
+            )
+        escrow_sql = table_sql("escrows")
+        if escrow_sql and "check (funded_sats >= 0)" not in escrow_sql:
+            rebuilds.append(
+                (
+                    "escrows",
+                    (
+                        "escrow_id",
+                        "client_payment_id",
+                        "executor_payment_id",
+                        "amount_sats",
+                        "fee_sats",
+                        "funded_sats",
+                        "description",
+                        "expected_sha256",
+                        "verifier_pubkey",
+                        "verifier_token_hash",
+                        "status",
+                        "result",
+                        "result_sha256",
+                        "created_at",
+                        "expires_at",
+                        "updated_at",
+                    ),
+                )
+            )
+        if not rebuilds:
+            return
+        for table, columns in rebuilds:
+            self._rebuild_table_in_tx(conn, table, columns)
+        if conn.execute("PRAGMA foreign_key_check").fetchall():
+            raise StateStoreError("SQLite constraint migration would violate foreign keys.")
+
     def initialize(self) -> None:
         """Create the database file, tables and WAL mode once per process."""
         with self._init_lock:
@@ -621,6 +732,7 @@ class CoreMixin:
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
                 conn = self._connect()
                 try:
+                    conn.execute("PRAGMA foreign_keys = OFF")
                     self._enable_wal(conn)
                     self._verify_integrity(conn)
                     # Detection, schema creation, migrations and trigger creation all run
@@ -678,6 +790,11 @@ class CoreMixin:
                             conn.execute(
                                 "ALTER TABLE prepaid_macaroons ADD COLUMN realized_credit_sats INTEGER NOT NULL DEFAULT 0"
                             )
+                        bonus_added = "bonus_remaining_sats" not in prepaid_columns
+                        if bonus_added:
+                            conn.execute(
+                                "ALTER TABLE prepaid_macaroons ADD COLUMN bonus_remaining_sats INTEGER NOT NULL DEFAULT 0"
+                            )
                         # Legacy prepaid balances have no expiry column; anchor them to their
                         # last recorded activity so the 12-month expiry policy applies.
                         conn.execute(
@@ -688,6 +805,22 @@ class CoreMixin:
                             "WHERE expires_at IS NULL",
                             (int(self._prepaid_expiry_seconds),),
                         )
+                        if bonus_added:
+                            conn.execute(
+                                "UPDATE prepaid_macaroons SET bonus_remaining_sats = MIN(balance_sats, "
+                                "MAX(0, balance_sats - COALESCE((SELECT amount_sats FROM payments "
+                                "WHERE payments.payment_id = prepaid_macaroons.payment_id "
+                                "AND payments.kind = 'prepaid_topup' LIMIT 1), balance_sats))) "
+                                "WHERE realized_credit_sats = 0"
+                            )
+                        prepaid_hold_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(prepaid_holds)").fetchall()
+                        }
+                        if "status" not in prepaid_hold_columns:
+                            conn.execute(
+                                "ALTER TABLE prepaid_holds ADD COLUMN status TEXT NOT NULL DEFAULT 'held'"
+                            )
                         ledger_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(ledger_events)").fetchall()
@@ -731,6 +864,34 @@ class CoreMixin:
                             conn.execute(
                                 "ALTER TABLE x402_payments ADD COLUMN received_sats INTEGER NOT NULL DEFAULT 0"
                             )
+                        x402_reservation_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(x402_tx_reservations)").fetchall()
+                        }
+                        for column_name, column_definition in (
+                            ("claim_token", "TEXT NOT NULL DEFAULT ''"),
+                            ("status", "TEXT NOT NULL DEFAULT 'reserved'"),
+                            ("permanently_rejected", "INTEGER NOT NULL DEFAULT 0"),
+                            ("rejection_error", "TEXT NOT NULL DEFAULT ''"),
+                            ("rejection_message", "TEXT NOT NULL DEFAULT ''"),
+                        ):
+                            if column_name not in x402_reservation_columns:
+                                conn.execute(
+                                    f"ALTER TABLE x402_tx_reservations ADD COLUMN {column_name} {column_definition}"
+                                )
+                        conn.execute(
+                            "UPDATE x402_tx_reservations SET claim_token = reservation_id WHERE claim_token = ''"
+                        )
+                        escrow_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(escrows)").fetchall()
+                        }
+                        if "funded_sats" not in escrow_columns:
+                            conn.execute(
+                                "ALTER TABLE escrows ADD COLUMN funded_sats INTEGER NOT NULL DEFAULT 0"
+                            )
+                            conn.execute("UPDATE escrows SET funded_sats = amount_sats")
+                        self._migrate_v122_constraints_in_tx(conn)
                         watch_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(watches)").fetchall()
@@ -911,6 +1072,7 @@ class CoreMixin:
                                 "UPDATE meta SET value = '1' WHERE key = 'milestone_announced'"
                             )
                     self._initialize_ephemeral(conn)
+                    conn.execute("PRAGMA foreign_keys = ON")
                 finally:
                     conn.close()
             except StateStoreError:
@@ -919,6 +1081,13 @@ class CoreMixin:
                 logger.error("Could not initialize the SQLite state database %s: %s", self._db_path, exc)
                 raise StateStoreError("Could not initialize the state database.") from exc
             self._initialized = True
+
+    def verify_accounting_invariant(self, *, btc_eur_rate: float | None = None) -> bool:
+        """Return True when the database satisfies the double-entry invariant."""
+        def op(conn: sqlite3.Connection) -> bool:
+            return verify_accounting_invariant(conn, self._resolve_rate(btc_eur_rate), self._now())
+
+        return self._run("verify the accounting invariant", op)
 
     def quick_check(self) -> bool:
         """Run PRAGMA quick_check. Returns False when the database is corrupt."""

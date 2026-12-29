@@ -24,6 +24,7 @@ from .catalog import (
     VAULT_PUT_PATH,
     WATCH_PATH,
     WEBHOOK_BOX_PATH,
+    topup_credited_sats,
 )
 from .marketplace import MARKETPLACE_CALL_PREFIX, MARKETPLACE_REGISTER_PATH
 from .errors import AppError, StateStoreError
@@ -47,6 +48,7 @@ from .receipts import (
 )
 from .x402 import (
     X402_HEADER_NAMES,
+    X402_TRANSIENT_VERIFICATION_ERRORS,
     build_x402_accepts,
     extract_x402_payment,
     sats_equivalent_for_micro,
@@ -326,10 +328,19 @@ class PaidMixin:
                 status_code=409,
             )
             return
-        if reservation_status != "reserved" or not reservation.get("reservation_id"):
+        if reservation_status == "permanently_rejected":
+            await self._send_x402_rejected(
+                scope, receive, send, spec,
+                str(reservation.get("error") or "x402_tx_permanently_rejected"),
+                str(reservation.get("message") or "This Base transaction hash is permanently rejected."),
+                status_code=402,
+                extra={"tx_hash": tx_hash, "permanently_rejected": True},
+            )
+            return
+        if reservation_status != "reserved" or not reservation.get("claim_token"):
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be reserved. Try again shortly.")
             return
-        reservation_id = str(reservation["reservation_id"])
+        claim_token = str(reservation["claim_token"])
         reservation_active = True
 
         async def release_tx_reservation() -> None:
@@ -339,7 +350,7 @@ class PaidMixin:
             reservation_active = False
             try:
                 await asyncio.to_thread(
-                    self._store.x402_release_tx_reservation, tx_hash, reservation_id
+                    self._store.x402_release_tx_reservation, tx_hash, claim_token
                 )
             except StateStoreError as exc:
                 logger.warning("Could not release x402 reservation for %s: %s", tx_hash[:18], exc)
@@ -373,16 +384,63 @@ class PaidMixin:
             )
             return
         if not verification.get("ok"):
-            await release_tx_reservation()
+            error = str(verification.get("error") or "x402_payment_invalid")
+            message = str(verification.get("message") or "The on-chain payment is not sufficient.")
+            if error in X402_TRANSIENT_VERIFICATION_ERRORS:
+                await release_tx_reservation()
+            else:
+                try:
+                    marked = await asyncio.to_thread(
+                        self._store.x402_reject_tx_permanently,
+                        tx_hash,
+                        claim_token=claim_token,
+                        error=error,
+                        message=message,
+                    )
+                except StateStoreError as exc:
+                    logger.error("Could not record permanent x402 rejection for %s: %s", tx_hash[:18], exc)
+                    reservation_active = False
+                    await self._send_unavailable(
+                        scope, receive, send, "state_store_unavailable",
+                        "The payment state could not be updated. Try again shortly.",
+                    )
+                    return
+                reservation_active = False
+                if marked.get("replay"):
+                    await self._send_x402_rejected(
+                        scope, receive, send, spec, "x402_tx_already_used",
+                        "This Base transaction hash was already credited and cannot be replayed.",
+                        status_code=409,
+                    )
+                    return
+                if marked.get("claim_lost"):
+                    await self._send_x402_rejected(
+                        scope, receive, send, spec, "x402_tx_claim_lost",
+                        "The transaction reservation is no longer held by this request.",
+                        status_code=409,
+                    )
+                    return
+            confirmation_extra: dict[str, Any] = {}
+            if "confirmations" in verification:
+                confirmation_extra["confirmations"] = verification.get("confirmations")
+            if "required_confirmations" in verification:
+                confirmation_extra["required_confirmations"] = verification.get("required_confirmations")
+            if "message" not in verification and error in X402_TRANSIENT_VERIFICATION_ERRORS:
+                message = (
+                    "The transaction does not have enough confirmations yet. Retry shortly."
+                    if error == "x402_tx_confirming"
+                    else "The transaction is not confirmed yet."
+                )
             await self._send_x402_rejected(
                 scope, receive, send, spec,
-                str(verification.get("error") or "x402_payment_invalid"),
-                str(verification.get("message") or "The on-chain payment is not sufficient."),
+                error,
+                message,
                 status_code=402,
                 extra={
                     "paid_micro_usdc": verification.get("paid_micro_usdc", 0),
                     "required_micro_usdc": required_micro,
                     "tx_hash": tx_hash,
+                    **confirmation_extra,
                 },
             )
             return
@@ -398,12 +456,15 @@ class PaidMixin:
         assert quota_reservation_id is not None
         target_text = normalized_request_target(spec, body)
         state = BillingState()
+        claim_lost_detected = False
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
+            nonlocal claim_lost_detected
             waiver = _billing_waiver(spec, response_body)
             if waiver is not None:
                 await self._release_paid_quota_safely(quota_reservation_id)
                 waived_credit = max(1, int(paid_sats_equivalent) or int(spec.price_sats))
+                credited_waiver = topup_credited_sats(waived_credit)
                 minted_waiver = self._service.create_prepaid_token(caveat_amount_sats=100)
                 btc_eur_rate = await self._converter.get_rate()
                 try:
@@ -413,25 +474,29 @@ class PaidMixin:
                         payer=str(verification.get("payer") or ""),
                         paid_micro_usdc=paid_micro,
                         amount_sats=waived_credit,
-                        credited_sats=waived_credit,
+                        credited_sats=credited_waiver,
                         received_sats=waived_credit,
                         payment_id=str(minted_waiver["payment_id"]),
                         payment_hash=str(minted_waiver["payment_hash"]),
                         expires_at=int(minted_waiver["expires_at"]),
                         btc_eur_rate=btc_eur_rate,
                         receipt=None,
+                        claim_token=claim_token,
                     )
                 except StateStoreError as exc:
                     logger.error("State store error on waived x402 %s: %s", spec.path, exc)
                     settled_waiver = None
                 if not settled_waiver or not settled_waiver.get("settled"):
+                    if settled_waiver and settled_waiver.get("claim_lost"):
+                        reservation_active = False
+                        claim_lost_detected = True
                     return None
                 reservation_active = False
                 return {
                     "X-L402-Paid-Sats": "0",
                     "X-L402-Charged-Sats": "0",
                     "X-L402-Billing-Waiver": waiver,
-                    "X-L402-Balance-Remaining": str(waived_credit),
+                    "X-L402-Balance-Remaining": str(credited_waiver),
                     "X-L402-Prepaid-Token": str(minted_waiver["token"]),
                 }
             try:
@@ -444,7 +509,7 @@ class PaidMixin:
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
-                sats_charged=received_sats,
+                sats_charged=int(spec.price_sats),
             )
             leftover = None
             prepaid_token = ""
@@ -477,12 +542,16 @@ class PaidMixin:
                         agent_npub=agent_npub,
                     ),
                     leftover=leftover,
+                    claim_token=claim_token,
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
                 settled = None
             if not settled or not settled.get("settled"):
                 await self._rollback_paid_quota_safely(quota_reservation_id)
+                if settled and settled.get("claim_lost"):
+                    reservation_active = False
+                    claim_lost_detected = True
                 return None
             reservation_active = False
             response_headers = {
@@ -510,6 +579,16 @@ class PaidMixin:
             return response_headers
 
         async def send_state_error() -> None:
+            if claim_lost_detected:
+                await _send_json(
+                    scope, receive, send, 409,
+                    {
+                        "error": "x402_tx_claim_lost",
+                        "message": "The transaction reservation is no longer held by this request.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
             await self._send_unavailable(
                 scope, receive, send, "state_store_unavailable",
                 "The on-chain payment was verified but could not be recorded. Retry with the same X-PAYMENT.",

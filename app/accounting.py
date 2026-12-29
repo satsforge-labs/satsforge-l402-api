@@ -8,6 +8,8 @@ CLI, reports, digest, badge, landing page and milestone all use the same numbers
 from __future__ import annotations
 
 import sqlite3
+import time
+from pathlib import Path
 from typing import Any
 
 from .eur import SATS_PER_BTC, sats_to_eur
@@ -101,70 +103,81 @@ def build_revenue_digest(
     return digest
 
 
-def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dict[str, Any]:
-    """Split cash received, deferred prepaid liability and realized revenue in SQL.
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
 
-    All totals use one grouped SQL aggregate per table, so reporting cost stays
-    bounded by the database engine instead of looping over rows in Python.
+
+def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dict[str, Any]:
+    """Compute cash collected, deferred liabilities and realized revenue.
+
+    Deferred revenue is the cash-funded part of active prepaid balances plus
+    funded escrow principal and unpaid marketplace maker earnings. Realized
+    revenue is the exact residual of collected cash, so the balance equation
+    ``collected_cash_sats == realized_revenue_sats + deferred_revenue_sats``
+    holds for every committed database state.
     """
     rate_per_sat = float(rate) / SATS_PER_BTC
     payment_row = conn.execute(
-        "SELECT COALESCE(SUM(amount_sats), 0) AS collected_sats, "
-        "COALESCE(SUM(COALESCE(amount_eur, amount_sats * ?)), 0.0) AS collected_eur, "
-        "COALESCE(SUM(CASE WHEN kind = 'single' THEN amount_sats ELSE 0 END), 0) AS single_sats, "
-        "COALESCE(SUM(CASE WHEN kind = 'single' THEN COALESCE(amount_eur, amount_sats * ?) ELSE 0.0 END), 0.0) AS single_eur "
+        "SELECT COALESCE(SUM(amount_sats), 0), "
+        "COALESCE(SUM(COALESCE(amount_eur, amount_sats * ?)), 0.0), "
+        "COALESCE(SUM(CASE WHEN kind = 'single' THEN COALESCE(amount_eur, amount_sats * ?) ELSE 0.0 END), 0.0) "
         "FROM payments",
         (rate_per_sat, rate_per_sat),
     ).fetchone()
     charge_row = conn.execute(
-        "SELECT COALESCE(SUM(c.amount_sats), 0) AS charge_sats, "
-        "COALESCE(SUM(COALESCE(c.eur_amount, c.amount_sats * ?)), 0.0) AS charge_eur, "
-        "COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN MIN(c.amount_sats, m.realized_credit_sats) ELSE 0 END), 0) AS excluded_sats, "
-        "COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN COALESCE(c.eur_amount, c.amount_sats * ?) ELSE 0.0 END), 0.0) AS excluded_eur "
+        "SELECT COALESCE(SUM(COALESCE(c.eur_amount, c.amount_sats * ?)), 0.0), "
+        "COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN COALESCE(c.eur_amount, c.amount_sats * ?) ELSE 0.0 END), 0.0) "
         "FROM prepaid_charges c LEFT JOIN prepaid_macaroons m ON m.payment_id = c.payment_id",
         (rate_per_sat, rate_per_sat),
     ).fetchone()
+    macaroon_columns = _table_columns(conn, "prepaid_macaroons")
+    cash_deferred_expr = (
+        "MAX(0, m.balance_sats - m.bonus_remaining_sats)"
+        if "bonus_remaining_sats" in macaroon_columns
+        else "m.balance_sats"
+    )
     active_row = conn.execute(
         "SELECT COALESCE(SUM(CASE WHEN m.realized_credit_sats > 0 THEN "
         "MAX(0, m.balance_sats - MAX(0, m.realized_credit_sats - COALESCE(c.charged, 0))) "
-        "ELSE m.balance_sats END), 0) AS outstanding "
+        f"ELSE {cash_deferred_expr} END), 0) "
         "FROM prepaid_macaroons m LEFT JOIN ("
-        "SELECT payment_id, SUM(amount_sats) AS charged FROM prepaid_charges GROUP BY payment_id"
+        "SELECT payment_id, SUM(amount_sats) AS charged FROM prepaid_charges GROUP BY payment_id "
         ") c ON c.payment_id = m.payment_id "
         "WHERE m.balance_sats > 0 AND (m.expires_at IS NULL OR m.expires_at >= ?)",
         (int(now),),
     ).fetchone()
-    collected_sats = int(payment_row["collected_sats"])
-    collected_eur = float(payment_row["collected_eur"])
-    single_sats = int(payment_row["single_sats"])
-    single_eur = float(payment_row["single_eur"])
-    charge_sats = int(charge_row["charge_sats"])
-    charge_eur = float(charge_row["charge_eur"])
-    excluded_sats = int(charge_row["excluded_sats"])
-    excluded_eur = float(charge_row["excluded_eur"])
-    deferred_sats = int(active_row["outstanding"])
-    try:
-        escrow_row = conn.execute(
-            "SELECT COALESCE(SUM(amount_sats), 0) AS held FROM escrows "
-            "WHERE status IN ('open', 'submitted')"
-        ).fetchone()
-        deferred_sats += int(escrow_row["held"])
-    except sqlite3.OperationalError:
-        pass
+    collected_sats = int(payment_row[0])
+    collected_eur = float(payment_row[1])
+    single_eur = float(payment_row[2])
+    charge_eur = float(charge_row[0])
+    excluded_eur = float(charge_row[1])
+    prepaid_deferred_sats = int(active_row[0])
+    escrow_deferred_sats = 0
+    escrow_columns = _table_columns(conn, "escrows")
+    if escrow_columns:
+        funded_expr = "funded_sats" if "funded_sats" in escrow_columns else "amount_sats"
+        try:
+            escrow_row = conn.execute(
+                f"SELECT COALESCE(SUM({funded_expr}), 0) FROM escrows "
+                "WHERE status IN ('open', 'submitted')"
+            ).fetchone()
+            escrow_deferred_sats = int(escrow_row[0])
+        except sqlite3.OperationalError:
+            escrow_deferred_sats = 0
     marketplace_maker_sats = 0
     try:
         marketplace_row = conn.execute(
-            "SELECT COALESCE(SUM(maker_sats), 0) AS maker_sats FROM marketplace_calls"
+            "SELECT COALESCE(SUM(maker_sats), 0) FROM marketplace_calls"
         ).fetchone()
-        marketplace_maker_sats = int(marketplace_row["maker_sats"])
+        marketplace_maker_sats = int(marketplace_row[0])
     except sqlite3.OperationalError:
         marketplace_maker_sats = 0
-    # Marketplace calls are collected gross in payments/prepaid_charges; the maker share is a
-    # liability, so only the platform fee counts as realized revenue. x402 single-call
-    # overpayment credit is realized at issue, so spending it later is not revenue again.
-    effective_charge_sats = max(0, charge_sats - excluded_sats)
+    deferred_sats = prepaid_deferred_sats + escrow_deferred_sats + marketplace_maker_sats
+    realized_sats = collected_sats - deferred_sats
     effective_charge_eur = max(0.0, charge_eur - excluded_eur)
-    realized_sats = single_sats + effective_charge_sats - marketplace_maker_sats
     realized_eur = single_eur + effective_charge_eur - sats_to_eur(marketplace_maker_sats, rate)
     return {
         "collected_cash_sats": collected_sats,
@@ -175,3 +188,69 @@ def compute_accounting(conn: sqlite3.Connection, rate: float, now: float) -> dic
         "realized_revenue_eur": round(realized_eur, 4),
         "marketplace_maker_liability_sats": marketplace_maker_sats,
     }
+
+
+def verify_accounting_invariant(
+    source: sqlite3.Connection | str | Path | Any,
+    rate: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return True when collected cash equals realized plus deferred revenue."""
+    if isinstance(source, dict):
+        collected = int(source.get("collected_cash_sats", 0))
+        realized = int(source.get("realized_revenue_sats", 0))
+        deferred = int(source.get("deferred_revenue_sats", 0))
+        return 0 <= collected and realized >= 0 and deferred >= 0 and collected == realized + deferred
+    if isinstance(source, sqlite3.Connection):
+        conn = source
+        close = False
+        effective_rate = float(rate) if rate is not None else 75_000.0
+        effective_now = float(now) if now is not None else time.time()
+    elif callable(getattr(source, "_connect", None)):
+        conn = source._connect()
+        close = True
+        effective_rate = float(rate) if rate is not None else float(getattr(source, "_fallback_rate", 75_000.0))
+        effective_now = float(now) if now is not None else float(source._now())
+    else:
+        conn = sqlite3.connect(str(source))
+        close = True
+        effective_rate = float(rate) if rate is not None else 75_000.0
+        effective_now = float(now) if now is not None else time.time()
+    previous_factory = conn.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        accounting = compute_accounting(conn, effective_rate, effective_now)
+        collected = int(accounting["collected_cash_sats"])
+        realized = int(accounting["realized_revenue_sats"])
+        deferred = int(accounting["deferred_revenue_sats"])
+        if collected < 0 or realized < 0 or deferred < 0:
+            return False
+        if collected != realized + deferred:
+            return False
+        try:
+            macaroon_bad = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM prepaid_macaroons WHERE balance_sats < 0 "
+                    "OR bonus_remaining_sats < 0 OR bonus_remaining_sats > balance_sats "
+                    "OR realized_credit_sats < 0"
+                ).fetchone()[0]
+            )
+            if macaroon_bad:
+                return False
+        except sqlite3.OperationalError:
+            pass
+        try:
+            escrow_bad = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM escrows WHERE funded_sats < 0 OR funded_sats > amount_sats"
+                ).fetchone()[0]
+            )
+            if escrow_bad:
+                return False
+        except sqlite3.OperationalError:
+            pass
+        return True
+    finally:
+        conn.row_factory = previous_factory
+        if close:
+            conn.close()

@@ -36,7 +36,7 @@ X402_TRANSFER_TOPIC0 = (
 )
 X402_TX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 X402_HEADER_NAMES = ("x-payment", "payment-signature")
-X402_MAX_RPC_LOGS = 256
+X402_TRANSIENT_VERIFICATION_ERRORS = frozenset({"x402_tx_pending", "x402_tx_confirming"})
 
 
 def x402_enabled(settings: Settings) -> bool:
@@ -315,27 +315,51 @@ def _validated_rpc_url(settings: Settings, fetcher: Any) -> str:
     return raw.rstrip("/")
 
 
-async def verify_usdc_transfer(
-    fetcher: Any,
-    settings: Settings,
-    tx_hash: str,
-    *,
-    required_micro: int,
-) -> dict[str, Any]:
-    """Verify a Base mainnet USDC Transfer receipt through bounded JSON-RPC."""
-    tx = str(tx_hash or "").strip().lower()
-    if not X402_TX_HASH_RE.fullmatch(tx):
-        raise AppError("Invalid Base transaction hash.", details={"error": "invalid_x402_tx_hash"})
-    receiving = str(settings.x402_receiving_address).strip().lower()
-    if not receiving:
-        raise AppError("x402 is not enabled on this server.", details={"error": "x402_disabled"})
-    rpc_url = _validated_rpc_url(settings, fetcher)
-    rpc_payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_getTransactionReceipt",
-        "params": [tx],
-    }
+def _parse_block_number(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text.startswith("0x") and len(text) > 2:
+            try:
+                number = int(text, 16)
+            except ValueError:
+                return None
+            return number if number >= 0 else None
+    if isinstance(value, dict):
+        return _parse_block_number(value.get("blockNumber"))
+    return None
+
+
+_MISSING_RPC_RESULT = object()
+
+
+def _rpc_result(body: Any, request_id: int) -> Any:
+    if isinstance(body, list):
+        for item in body:
+            if not isinstance(item, dict) or str(item.get("id")) != str(request_id):
+                continue
+            if item.get("error") is not None:
+                raise X402RpcUnavailable(
+                    "The Base RPC endpoint returned an invalid response.",
+                    details={"error": "x402_rpc_invalid"},
+                )
+            return item.get("result")
+        return _MISSING_RPC_RESULT
+    if isinstance(body, dict):
+        if body.get("error") is not None:
+            raise X402RpcUnavailable(
+                "The Base RPC endpoint returned an invalid response.",
+                details={"error": "x402_rpc_invalid"},
+            )
+        if "result" in body:
+            return body.get("result")
+    return _MISSING_RPC_RESULT
+
+
+async def _rpc_json(fetcher: Any, settings: Settings, rpc_url: str, payload: Any) -> Any:
     try:
         response = await fetcher.request_json(
             "POST",
@@ -345,7 +369,7 @@ async def verify_usdc_transfer(
                 "Accept": "application/json",
                 "User-Agent": settings.resolved_user_agent,
             },
-            payload=rpc_payload,
+            payload=payload,
         )
     except X402RpcUnavailable:
         raise
@@ -374,18 +398,65 @@ async def verify_usdc_transfer(
             details={"error": "x402_rpc_invalid"},
         ) from exc
     try:
-        body = loads_bounded(raw_body, max_bytes=262_144, max_depth=16)
+        return loads_bounded(raw_body, max_bytes=262_144, max_depth=16)
     except (BoundedJSONError, ValueError, TypeError, AttributeError) as exc:
         raise X402RpcUnavailable(
             "The Base RPC endpoint returned an invalid response.",
             details={"error": "x402_rpc_invalid"},
         ) from exc
-    if not isinstance(body, dict):
-        raise X402RpcUnavailable(
-            "The Base RPC endpoint returned an invalid response.",
-            details={"error": "x402_rpc_invalid"},
-        )
-    receipt = body.get("result")
+
+
+async def verify_usdc_transfer(
+    fetcher: Any,
+    settings: Settings,
+    tx_hash: str,
+    *,
+    required_micro: int,
+) -> dict[str, Any]:
+    """Verify one confirmed Base USDC Transfer receipt through bounded JSON-RPC."""
+    tx = str(tx_hash or "").strip().lower()
+    if not X402_TX_HASH_RE.fullmatch(tx):
+        raise AppError("Invalid Base transaction hash.", details={"error": "invalid_x402_tx_hash"})
+    receiving = str(settings.x402_receiving_address).strip().lower()
+    if not receiving:
+        raise AppError("x402 is not enabled on this server.", details={"error": "x402_disabled"})
+    rpc_url = _validated_rpc_url(settings, fetcher)
+    receipt_request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getTransactionReceipt",
+        "params": [tx],
+    }
+    block_request = {"jsonrpc": "2.0", "id": 2, "method": "eth_blockNumber", "params": []}
+    body = await _rpc_json(fetcher, settings, rpc_url, [receipt_request, block_request])
+    receipt: Any
+    current_block: int | None = None
+    if isinstance(body, list):
+        receipt = _rpc_result(body, 1)
+        if receipt is _MISSING_RPC_RESULT:
+            raise X402RpcUnavailable(
+                "The Base RPC endpoint returned an invalid response.",
+                details={"error": "x402_rpc_invalid"},
+            )
+        if receipt is not None:
+            block_value = _rpc_result(body, 2)
+            if block_value is not _MISSING_RPC_RESULT:
+                current_block = _parse_block_number(block_value)
+    else:
+        # Legacy single-response mocks do not understand batch arrays; repeat the
+        # receipt and block requests individually without relaxing any check.
+        receipt_body = await _rpc_json(fetcher, settings, rpc_url, receipt_request)
+        receipt = _rpc_result(receipt_body, 1)
+        if receipt is _MISSING_RPC_RESULT:
+            raise X402RpcUnavailable(
+                "The Base RPC endpoint returned an invalid response.",
+                details={"error": "x402_rpc_invalid"},
+            )
+        if receipt is not None:
+            block_body = await _rpc_json(fetcher, settings, rpc_url, block_request)
+            block_value = _rpc_result(block_body, 2)
+            if block_value is not _MISSING_RPC_RESULT:
+                current_block = _parse_block_number(block_value)
     if receipt is None:
         return {"ok": False, "error": "x402_tx_pending", "message": "The transaction is not confirmed yet."}
     if not isinstance(receipt, dict):
@@ -408,16 +479,37 @@ async def verify_usdc_transfer(
             "The Base RPC receipt does not include the transaction hash.",
             details={"error": "x402_rpc_invalid"},
         )
+    tx_block = _parse_block_number(receipt.get("blockNumber"))
+    if tx_block is None:
+        raise X402RpcUnavailable(
+            "The Base RPC receipt does not include a valid block number.",
+            details={"error": "x402_rpc_invalid"},
+        )
+    if current_block is None:
+        block_body = await _rpc_json(fetcher, settings, rpc_url, block_request)
+        block_value = _rpc_result(block_body, 2)
+        current_block = _parse_block_number(block_value) if block_value is not _MISSING_RPC_RESULT else None
+    if current_block is None:
+        raise X402RpcUnavailable(
+            "The Base RPC endpoint returned an invalid block number.",
+            details={"error": "x402_rpc_invalid"},
+        )
+    required_confirmations = int(getattr(settings, "x402_min_confirmations", 2))
+    confirmations = max(0, current_block - tx_block + 1) if current_block >= tx_block else 0
+    if confirmations < required_confirmations:
+        return {
+            "ok": False,
+            "error": "x402_tx_confirming",
+            "confirmations": confirmations,
+            "required_confirmations": required_confirmations,
+        }
     status = str(receipt.get("status") or "").lower()
     if status != "0x1":
         return {"ok": False, "error": "x402_tx_failed", "message": "The transaction did not succeed on-chain."}
     logs = receipt.get("logs")
     if not isinstance(logs, list):
         logs = []
-    if len(logs) > X402_MAX_RPC_LOGS:
-        logs = logs[:X402_MAX_RPC_LOGS]
-    paid_micro = 0
-    payer = ""
+    matching_transfers: list[tuple[int, str]] = []
     for log in logs:
         if not isinstance(log, dict):
             continue
@@ -440,9 +532,20 @@ async def verify_usdc_transfer(
             continue
         if value <= 0:
             continue
-        if not payer:
-            payer = _topic_address(topics[1])
-        paid_micro += value
+        matching_transfers.append((value, _topic_address(topics[1])))
+    if not matching_transfers:
+        return {
+            "ok": False,
+            "error": "x402_no_transfer",
+            "message": "No USDC transfer to the receiving address was found in this transaction.",
+        }
+    if len(matching_transfers) > 1:
+        return {
+            "ok": False,
+            "error": "x402_ambiguous_multi_transfer",
+            "message": "Transaction contains multiple USDC transfers to the receiving address; submit one unambiguous transfer per payment.",
+        }
+    paid_micro, payer = matching_transfers[0]
     if paid_micro < int(required_micro):
         return {
             "ok": False,

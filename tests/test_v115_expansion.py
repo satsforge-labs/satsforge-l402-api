@@ -543,12 +543,12 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     report = store.report(btc_eur_rate=75_000.0)
     assert report["collected_cash_sats"] == 5010
     assert report["collected_cash_eur"] == pytest.approx(3.758, abs=1e-6)
-    assert report["deferred_revenue_sats"] == 5465
+    assert report["deferred_revenue_sats"] == 4965
     assert report["realized_revenue_sats"] == 45
     assert report["realized_revenue_eur"] == pytest.approx(0.0346, abs=1e-6)
     digest_accounting = report["digest"]["accounting"]
     assert digest_accounting["collected_cash_sats"] == 5010
-    assert digest_accounting["deferred_revenue_sats"] == 5465
+    assert digest_accounting["deferred_revenue_sats"] == 4965
     assert digest_accounting["realized_revenue_sats"] == 45
     assert report["goal_basis"] == "realized_revenue"
     assert report["eur_remaining_to_goal"] == pytest.approx(15.0 - report["realized_revenue_eur"], abs=1e-4)
@@ -556,7 +556,7 @@ def test_hash_chain_eur_ledger_accounting_and_csv_export(
     assert report["digest"]["goal"]["total_eur"] == report["realized_revenue_eur"]
     funnel = store.funnel_report(btc_eur_rate=75_000.0)
     assert funnel["collected_cash_sats"] == 5010
-    assert funnel["deferred_revenue_sats"] == 5465
+    assert funnel["deferred_revenue_sats"] == 4965
     assert funnel["realized_revenue_sats"] == 45
     assert funnel["goal_basis"] == "realized_revenue"
     assert funnel["distance_to_goal_eur"] == pytest.approx(15.0 - funnel["realized_revenue_eur"], abs=1e-4)
@@ -1205,7 +1205,7 @@ def test_goal_badge_and_milestone_use_realized_revenue_not_unspent_topup(tmp_pat
         # 5,000 sats at 1,000,000 EUR/BTC = EUR 50.00 collected cash, but it is deferred.
         assert report["collected_cash_eur"] == pytest.approx(50.0)
         assert report["realized_revenue_eur"] == 0.0
-        assert report["deferred_revenue_eur"] == pytest.approx(55.0)
+        assert report["deferred_revenue_eur"] == pytest.approx(50.0)
         assert report["goal_exceeded"] is False
         assert report["eur_remaining_to_goal"] == pytest.approx(1.0)
         assert report["digest"]["goal"]["goal_exceeded"] is False

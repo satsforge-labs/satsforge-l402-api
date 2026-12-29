@@ -457,10 +457,22 @@ class PaymentsMixin:
                     else provider
                 )
                 credited_sats = topup_credited_sats(int(amount_sats))
+                bonus_sats = max(0, int(credited_sats) - int(amount_sats))
                 conn.execute(
                     "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
-                    "provider, created_at, activated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payment_id, payment_hash, int(amount_sats), int(credited_sats), actual_provider, now, now, stored_expiry),
+                    "bonus_remaining_sats, provider, created_at, activated_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        payment_id,
+                        payment_hash,
+                        int(amount_sats),
+                        int(credited_sats),
+                        bonus_sats,
+                        actual_provider,
+                        now,
+                        now,
+                        stored_expiry,
+                    ),
                 )
                 amount_eur = sats_to_eur(int(amount_sats), rate)
                 prev_hash, row_hash = self._append_ledger_in_tx(
@@ -549,8 +561,8 @@ class PaymentsMixin:
                     return PrepaidReservation(True, None, balance, available, wait=True)
                 hold_id = uuid.uuid4().hex
                 conn.execute(
-                    "INSERT INTO prepaid_holds(hold_id, payment_id, amount_sats, endpoint, created_at) "
-                    "VALUES(?, ?, ?, ?, ?)",
+                    "INSERT INTO prepaid_holds(hold_id, payment_id, amount_sats, endpoint, created_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, 'held')",
                     (hold_id, payment_id, int(amount_sats), endpoint, now),
                 )
                 return PrepaidReservation(True, hold_id, balance, available - int(amount_sats))
@@ -572,7 +584,8 @@ class PaymentsMixin:
             now = self._now()
             with self._write_transaction(conn):
                 hold = conn.execute(
-                    "SELECT payment_id, amount_sats, endpoint FROM prepaid_holds WHERE hold_id = ?",
+                    "SELECT payment_id, amount_sats, endpoint FROM prepaid_holds "
+                    "WHERE hold_id = ? AND status = 'held'",
                     (hold_id,),
                 ).fetchone()
                 if hold is None:
@@ -582,24 +595,30 @@ class PaymentsMixin:
                 amount = int(hold["amount_sats"])
                 endpoint = str(hold["endpoint"])
                 charged_endpoint = endpoint
-                conn.execute("DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,))
+                cursor = conn.execute(
+                    "DELETE FROM prepaid_holds WHERE hold_id = ? AND status = 'held'", (hold_id,)
+                )
+                if int(cursor.rowcount or 0) != 1:
+                    return None
                 row = conn.execute(
-                    "SELECT balance_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
+                    "SELECT balance_sats, bonus_remaining_sats, expires_at FROM prepaid_macaroons "
+                    "WHERE payment_id = ?",
                     (payment_id,),
                 ).fetchone()
                 if row is None or int(row["balance_sats"]) < amount:
                     return None
                 if row["expires_at"] is not None and int(now) >= int(row["expires_at"]):
-                    conn.execute(
-                        "DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,)
-                    )
                     return None
                 new_balance = int(row["balance_sats"]) - amount
+                new_bonus = min(int(row["bonus_remaining_sats"] or 0), new_balance)
                 new_expiry = int(now) + self._prepaid_expiry_seconds
-                conn.execute(
-                    "UPDATE prepaid_macaroons SET balance_sats = ?, expires_at = ? WHERE payment_id = ?",
-                    (new_balance, new_expiry, payment_id),
+                cursor = conn.execute(
+                    "UPDATE prepaid_macaroons SET balance_sats = ?, bonus_remaining_sats = ?, "
+                    "expires_at = ? WHERE payment_id = ? AND balance_sats >= ?",
+                    (new_balance, new_bonus, new_expiry, payment_id, amount),
                 )
+                if int(cursor.rowcount or 0) != 1:
+                    return None
                 exact_eur = round(sats_to_eur(amount, rate), 8)
                 prev_hash, row_hash = self._append_ledger_in_tx(
                     conn,
@@ -639,7 +658,9 @@ class PaymentsMixin:
     def release_prepaid_hold(self, hold_id: str) -> None:
         def op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
-                conn.execute("DELETE FROM prepaid_holds WHERE hold_id = ?", (hold_id,))
+                conn.execute(
+                    "DELETE FROM prepaid_holds WHERE hold_id = ? AND status = 'held'", (hold_id,)
+                )
 
         self._run("release the prepaid hold", op)
 

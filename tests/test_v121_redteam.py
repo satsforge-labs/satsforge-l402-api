@@ -92,17 +92,33 @@ class ReceiptFetcher(FakeFetcher):
             await asyncio.sleep(self.rpc_delay)
         if self.rpc_error is not None:
             raise self.rpc_error
-        result = None
-        if not self.pending:
-            result = {"status": self.status, "logs": self.logs, "blockNumber": "0x10"}
+        def receipt_result(requested: str) -> dict[str, Any] | None:
+            if self.pending:
+                return None
+            result: dict[str, Any] = {"status": self.status, "logs": self.logs, "blockNumber": "0x10"}
             if not self.omit_transaction_hash:
-                requested = ""
-                if isinstance(payload, dict) and isinstance(payload.get("params"), list) and payload["params"]:
-                    requested = str(payload["params"][0]).lower()
                 result["transactionHash"] = (
-                    self.transaction_hash if self.transaction_hash is not None else requested
+                    self.transaction_hash if self.transaction_hash is not None else requested.lower()
                 )
-        body = {"jsonrpc": "2.0", "id": 1, "result": result}
+            return result
+
+        if isinstance(payload, list):
+            batch = []
+            for item in payload:
+                item = item if isinstance(item, dict) else {}
+                params = item.get("params") if isinstance(item.get("params"), list) else []
+                if item.get("method") == "eth_blockNumber":
+                    result = "0x20"
+                else:
+                    result = receipt_result(str(params[0]) if params else "")
+                batch.append({"jsonrpc": "2.0", "id": item.get("id", 1), "result": result})
+            body = batch
+        else:
+            requested = ""
+            if isinstance(payload, dict) and isinstance(payload.get("params"), list) and payload["params"]:
+                requested = str(payload["params"][0])
+            result = "0x20" if isinstance(payload, dict) and payload.get("method") == "eth_blockNumber" else receipt_result(requested)
+            body = {"jsonrpc": "2.0", "id": 1, "result": result}
         return SimpleNamespace(
             status_code=200,
             body=json.dumps(body).encode("utf-8"),
@@ -957,6 +973,15 @@ def test_bounty_claim_accepts_x402_tx_hash_proof(tmp_path: Path) -> None:
             headers={"X-PAYMENT": tx_hash},
         )
         assert paid.status_code == 200, paid.text
+        prepaid_token = paid.headers.get("x-l402-prepaid-token", "")
+        assert prepaid_token
+        for _ in range(2):
+            extra = client.post(
+                "/v1/extract-metadata",
+                json={"url": "https://example.com"},
+                headers={"Authorization": "L402 " + prepaid_token},
+            )
+            assert extra.status_code == 200, extra.text
         receipt_token = paid.headers[RECEIPT_HEADER]
         receipt_id = _receipt_id_from_response(paid)
         verified = client.post("/v1/verify-receipt", json={"receipt": receipt_token})

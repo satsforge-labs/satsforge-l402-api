@@ -43,20 +43,32 @@ class FakeX402Fetcher(FakeFetcher):
         self.logs: list[dict] = []
         self.status = "0x1"
 
-    async def request_json(self, method, url, *, headers=None, payload=None, **kw):
-        tx_hash = "0x" + "11" * 32
-        if isinstance(payload, dict) and isinstance(payload.get("params"), list) and payload["params"]:
-            tx_hash = str(payload["params"][0]).lower()
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "status": self.status,
-                "logs": self.logs,
-                "blockNumber": "0x10",
-                "transactionHash": tx_hash,
-            },
+    def _receipt(self, tx_hash: str) -> dict:
+        return {
+            "status": self.status,
+            "logs": self.logs,
+            "blockNumber": "0x10",
+            "transactionHash": tx_hash,
         }
+
+    async def request_json(self, method, url, *, headers=None, payload=None, **kw):
+        if isinstance(payload, list):
+            batch = []
+            for item in payload:
+                item = item if isinstance(item, dict) else {}
+                params = item.get("params") if isinstance(item.get("params"), list) else []
+                if item.get("method") == "eth_blockNumber":
+                    result = "0x20"
+                else:
+                    tx_hash = str(params[0]).lower() if params else "0x" + "11" * 32
+                    result = self._receipt(tx_hash)
+                batch.append({"jsonrpc": "2.0", "id": item.get("id", 1), "result": result})
+            body = batch
+        else:
+            tx_hash = "0x" + "11" * 32
+            if isinstance(payload, dict) and isinstance(payload.get("params"), list) and payload["params"]:
+                tx_hash = str(payload["params"][0]).lower()
+            body = {"jsonrpc": "2.0", "id": 1, "result": self._receipt(tx_hash)}
         return SimpleNamespace(
             status_code=200,
             body=json.dumps(body).encode(),

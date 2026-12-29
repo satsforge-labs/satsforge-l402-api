@@ -31,6 +31,7 @@ from .errors import AppError, LightningError, StateStoreError
 from .http_guards import _send_json, encode_json_response
 from .x402 import (
     X402_HEADER_NAMES,
+    X402_TRANSIENT_VERIFICATION_ERRORS,
     build_x402_accepts,
     extract_x402_payment,
     sats_equivalent_for_micro,
@@ -516,10 +517,23 @@ class TopupMixin:
                 headers={"Cache-Control": "no-store"},
             )
             return
-        if reservation_status != "reserved" or not reservation.get("reservation_id"):
+        if reservation_status == "permanently_rejected":
+            await _send_json(
+                scope, receive, send, 402,
+                {
+                    "error": str(reservation.get("error") or "x402_tx_permanently_rejected"),
+                    "message": str(reservation.get("message") or "This Base transaction hash is permanently rejected."),
+                    "payment_rail": "x402_base_usdc",
+                    "tx_hash": tx_hash,
+                    "permanently_rejected": True,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+            return
+        if reservation_status != "reserved" or not reservation.get("claim_token"):
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment state could not be reserved. Try again shortly.")
             return
-        reservation_id = str(reservation["reservation_id"])
+        claim_token = str(reservation["claim_token"])
         reservation_active = True
 
         async def release_reservation() -> None:
@@ -529,7 +543,7 @@ class TopupMixin:
             reservation_active = False
             try:
                 await asyncio.to_thread(
-                    self._store.x402_release_tx_reservation, tx_hash, reservation_id
+                    self._store.x402_release_tx_reservation, tx_hash, claim_token
                 )
             except StateStoreError as exc:
                 logger.warning("Could not release x402 reservation for %s: %s", tx_hash[:18], exc)
@@ -562,24 +576,68 @@ class TopupMixin:
             )
             return
         if not verification.get("ok"):
-            await release_reservation()
+            error = str(verification.get("error") or "x402_payment_invalid")
+            message = str(verification.get("message") or "The on-chain payment is not sufficient.")
+            if error in X402_TRANSIENT_VERIFICATION_ERRORS:
+                await release_reservation()
+                if "message" not in verification:
+                    message = (
+                        "The transaction does not have enough confirmations yet. Retry shortly."
+                        if error == "x402_tx_confirming"
+                        else "The transaction is not confirmed yet."
+                    )
+            else:
+                try:
+                    marked = await asyncio.to_thread(
+                        self._store.x402_reject_tx_permanently,
+                        tx_hash,
+                        claim_token=claim_token,
+                        error=error,
+                        message=message,
+                    )
+                except StateStoreError as exc:
+                    logger.error("Could not record permanent x402 rejection for %s: %s", tx_hash[:18], exc)
+                    reservation_active = False
+                    await self._send_unavailable(
+                        scope, receive, send, "state_store_unavailable",
+                        "The payment state could not be updated. Try again shortly.",
+                    )
+                    return
+                reservation_active = False
+                if marked.get("replay"):
+                    await _send_json(
+                        scope, receive, send, 409,
+                        {"error": "x402_tx_already_used", "message": "This Base transaction hash was already credited and cannot be replayed."},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                    return
+                if marked.get("claim_lost"):
+                    await _send_json(
+                        scope, receive, send, 409,
+                        {"error": "x402_tx_claim_lost", "message": "The transaction reservation is no longer held by this request."},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                    return
             accepts = build_x402_accepts(
                 settings, resource=TOPUP_PATH, price_sats=amount_sats,
                 btc_usd_rate=usd_rate, description="Prepaid top-up via USDC on Base",
             )
+            body_out: dict[str, Any] = {
+                "error": error,
+                "message": message,
+                "payment_rail": "x402_base_usdc",
+                "accepts": accepts,
+                "x402": {"x402Version": 1, "accepts": accepts},
+                "paid_micro_usdc": verification.get("paid_micro_usdc", 0),
+                "required_micro_usdc": required_micro,
+                "tx_hash": tx_hash,
+            }
+            if "confirmations" in verification:
+                body_out["confirmations"] = verification.get("confirmations")
+            if "required_confirmations" in verification:
+                body_out["required_confirmations"] = verification.get("required_confirmations")
             await _send_json(
-                scope, receive, send, 402,
-                {
-                    "error": str(verification.get("error") or "x402_payment_invalid"),
-                    "message": str(verification.get("message") or "The on-chain payment is not sufficient."),
-                    "payment_rail": "x402_base_usdc",
-                    "accepts": accepts,
-                    "x402": {"x402Version": 1, "accepts": accepts},
-                    "paid_micro_usdc": verification.get("paid_micro_usdc", 0),
-                    "required_micro_usdc": required_micro,
-                    "tx_hash": tx_hash,
-                },
-                headers={"Cache-Control": "no-store"},
+                scope, receive, send, 402, body_out, headers={"Cache-Control": "no-store"}
             )
             return
         paid_micro = int(verification.get("paid_micro_usdc") or 0)
@@ -644,6 +702,7 @@ class TopupMixin:
                     payer=str(verification.get("payer") or ""),
                     agent_npub=agent_npub,
                 ),
+                claim_token=claim_token,
             )
         except StateStoreError as exc:
             await release_reservation()
@@ -651,6 +710,14 @@ class TopupMixin:
             await self._send_unavailable(scope, receive, send, "state_store_unavailable", "The payment was verified but could not be recorded. Retry with the same X-PAYMENT.")
             return
         if not result or not result.get("settled"):
+            if result and result.get("claim_lost"):
+                reservation_active = False
+                await _send_json(
+                    scope, receive, send, 409,
+                    {"error": "x402_tx_claim_lost", "message": "The transaction reservation is no longer held by this request."},
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
             await release_reservation()
             await _send_json(
                 scope, receive, send, 409,
