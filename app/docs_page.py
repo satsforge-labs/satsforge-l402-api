@@ -203,3 +203,49 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
         f"img-src 'self' data:; style-src {style_src}; script-src {script_src}"
     )
     return head.replace(placeholder, f'<meta http-equiv="Content-Security-Policy" content="{esc(csp)}">')
+
+
+def build_redoc_page(base_url: str, version: str) -> str:
+    """Build a fully self-hosted API reference page with no external CDN assets."""
+    base = (base_url or "").rstrip("/")
+    rows = []
+    for spec in sorted(ENDPOINTS, key=lambda item: item.path):
+        name = esc(str(getattr(spec, "name", "") or getattr(spec, "summary", spec.path)))
+        method = esc(str(getattr(spec, "method", "GET")).upper())
+        price = int(getattr(spec, "price_sats", 0) or 0)
+        price_label = "Free" if price <= 0 else f"{price} sats"
+        rows.append(
+            "<tr>"
+            f"<td><code>{esc(spec.path)}</code></td>"
+            f"<td>{method}</td>"
+            f"<td>{esc(price_label)}</td>"
+            f"<td>{name}</td>"
+            "</tr>"
+        )
+    table_rows = "\n".join(rows)
+    style = (
+        "body{margin:0 auto;max-width:1040px;padding:32px 20px;background:#090c11;color:#e7edf5;"
+        "font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}"
+        "h1,h2{line-height:1.2}a{color:#7dd3fc}code{color:#fde68a}"
+        "table{width:100%;border-collapse:collapse;margin-top:16px}"
+        "th,td{text-align:left;padding:8px;border-bottom:1px solid #26303d;vertical-align:top}"
+        ".muted{color:#9fb0c3}nav{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0}"
+    )
+    body = (
+        f"<nav><a href=\"{esc(base)}/docs\">Documentation hub</a>"
+        f"<a href=\"{esc(base)}/openapi.json\">OpenAPI JSON</a>"
+        f"<a href=\"{esc(base)}/llms.txt\">llms.txt</a></nav>"
+        f"<h1>SatFetch API reference <span class=\"muted\">v{esc(version)}</span></h1>"
+        "<p class=\"muted\">This reference is served entirely from this host. "
+        "It loads no external scripts, fonts, styles or CDN assets.</p>"
+        "<h2>Endpoints</h2>"
+        "<table><thead><tr><th>Path</th><th>Method</th><th>Price</th><th>Summary</th></tr></thead>"
+        f"<tbody>{table_rows}</tbody></table>"
+    )
+    return (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<title>SatFetch API Reference v{esc(version)}</title>\n"
+        f"<style>{style}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
+    )

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -44,14 +46,7 @@ HTML_CSP_BASE = (
     "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
     "script-src 'none'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
-# FastAPI's Swagger UI and ReDoc pages load their bundled assets from jsDelivr.
-DOCS_CSP = (
-    "default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com https://cdn.jsdelivr.net; "
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-    "font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self'; "
-    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-)
+# All documentation pages are self-hosted with zero external CDN references.
 
 
 def encode_json_response(payload: dict[str, Any]) -> bytes:
@@ -205,12 +200,144 @@ def normalize_network_ip(value: str | None) -> str | None:
     return str(network) if network is not None else None
 
 
+_PRIVACY_HMAC_KEY: str | None = None
+_PRIVACY_HMAC_DEMO = False
+_DEMO_PRIVACY_HMAC_KEY = "l402-demo-mode-identifier-hmac-fallback-v1"
+
+
+def configure_privacy_hmac(secret_key: str | None, *, demo_mode: bool = False) -> None:
+    """Configure the server-side HMAC key used for privacy-safe identifiers.
+
+    Live mode must provide ``L402_SECRET_KEY``; the fixed fallback is only
+    permitted when ``DEMO_MODE=true`` so demo installs still work out of the box.
+    """
+    global _PRIVACY_HMAC_KEY, _PRIVACY_HMAC_DEMO
+    cleaned = str(secret_key or "").strip()
+    _PRIVACY_HMAC_KEY = cleaned or None
+    _PRIVACY_HMAC_DEMO = bool(demo_mode)
+
+
+def _privacy_hmac_key() -> bytes:
+    if _PRIVACY_HMAC_KEY:
+        return _PRIVACY_HMAC_KEY.encode("utf-8")
+    env_key = os.getenv("L402_SECRET_KEY", "").strip()
+    if env_key:
+        return env_key.encode("utf-8")
+    demo_env = os.getenv("DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+    if _PRIVACY_HMAC_DEMO or demo_env:
+        return _DEMO_PRIVACY_HMAC_KEY.encode("utf-8")
+    raise RuntimeError(
+        "L402_SECRET_KEY is required for privacy-safe HMAC identifiers outside DEMO_MODE=true."
+    )
+
+
+def _hmac_sha256_prefix(text: str) -> str:
+    return hmac.new(_privacy_hmac_key(), text.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
 def hash_client_identifier(value: str) -> str:
-    """Return a stable non-reversible key for an exact client network identifier."""
+    """Return a keyed, non-reversible HMAC-SHA256 key for a client identifier."""
     text = str(value or "").strip().lower()
     if not text:
         return ""
-    return hashlib.sha256(f"l402-client:{text}".encode("utf-8")).hexdigest()[:32]
+    return _hmac_sha256_prefix(text)
+
+
+def hash_target_domain(value: str) -> str:
+    """Hash a normalized target domain with the server-side HMAC key."""
+    text = str(value or "").strip().lower().rstrip(".")
+    if not text:
+        return ""
+    return _hmac_sha256_prefix(text)
+
+
+def hash_request_fingerprint(value: str) -> str:
+    """Hash a URL/payload fingerprint with the server-side HMAC key."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    return _hmac_sha256_prefix(text)
+
+
+def classify_user_agent(value: str | None) -> str:
+    """Collapse a User-Agent header to a coarse privacy-safe category."""
+    ua = str(value or "").strip().lower()
+    if not ua:
+        return "other"
+    if any(
+        marker in ua
+        for marker in (
+            "mcp",
+            "model context protocol",
+            "satsforge-mcp",
+            "claude",
+            "cursor",
+            "windsurf",
+            "cline",
+        )
+    ):
+        return "mcp-client"
+    if any(
+        marker in ua
+        for marker in (
+            "bot",
+            "crawler",
+            "spider",
+            "slurp",
+            "bingpreview",
+            "facebookexternalhit",
+            "applebot",
+            "headless",
+            "scrapy",
+        )
+    ):
+        return "bot-crawler"
+    if any(
+        marker in ua
+        for marker in (
+            "mozilla/",
+            "applewebkit",
+            "chrome/",
+            "chromium/",
+            "firefox/",
+            "safari/",
+            "edg/",
+            "opr/",
+        )
+    ):
+        return "browser"
+    if any(
+        marker in ua
+        for marker in (
+            "curl",
+            "wget",
+            "python-requests",
+            "python-httpx",
+            "httpx",
+            "aiohttp",
+            "node-fetch",
+            "axios",
+            "undici",
+            "go-http-client",
+            "okhttp",
+            "java/",
+            "powershell",
+            "httpie",
+            "libwww",
+            "postman",
+            "insomnia",
+            "php/",
+            "node/",
+            "deno",
+            "bun/",
+            "agent/",
+        )
+    ):
+        return "script-client"
+    return "other"
+
+
+user_agent_category = classify_user_agent
 
 
 def normalize_reuse_ip(value: str | None) -> str | None:
@@ -345,7 +472,7 @@ def get_client_ip(
     peer_host = str(client[0]) if client and client[0] else "unknown"
     peer_ip = normalize_client_ip(peer_host, ipv6_prefix=ipv6_prefix) or peer_host
     peer_trusted = _is_trusted_proxy_peer(peer_host, trusted_proxy_ips)
-    if trust_proxy_headers and peer_trusted:
+    if trust_proxy_headers and peer_trusted and int(trusted_proxy_hops) >= 1:
         headers = Headers(scope=scope)
         header_name = (trusted_proxy_header or "").strip().lower()
         if header_name not in _TRUSTED_PROXY_HEADERS:
@@ -356,7 +483,7 @@ def get_client_ip(
             parts: list[str] = []
             for raw_value in headers.getlist("x-forwarded-for"):
                 parts.extend(part.strip() for part in raw_value.split(","))
-            hops = max(1, int(trusted_proxy_hops))
+            hops = int(trusted_proxy_hops)
             index = len(parts) - hops
             # Tailscale Funnel (100.64.0.0/10) may appear as a proxy hop between the
             # Docker bridge peer and the public client. Skip those hops only when the
@@ -600,11 +727,7 @@ class SecurityHeadersMiddleware:
                 if "content-security-policy" not in headers:
                     content_type = headers.get("content-type", "").lower()
                     if content_type.startswith("text/html"):
-                        docs_path = self._docs_enabled and path in (
-                            "/redoc",
-                            "/docs/oauth2-redirect",
-                        )
-                        headers["Content-Security-Policy"] = DOCS_CSP if docs_path else HTML_CSP_BASE
+                        headers["Content-Security-Policy"] = HTML_CSP_BASE
                     else:
                         headers["Content-Security-Policy"] = API_CSP
             await send(message)
@@ -959,6 +1082,19 @@ class RequestLogMiddleware:
         cleaned = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in (value or ""))
         return cleaned[:limit]
 
+    @staticmethod
+    def _log_path(scope: dict[str, Any]) -> str:
+        """Return only the request path; query strings and fragments are never logged."""
+        raw = scope.get("path")
+        if not raw:
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, (bytes, bytearray)):
+                raw = bytes(raw_path).decode("latin-1", errors="replace")
+            else:
+                raw = str(raw_path or "")
+        text = str(raw or "")
+        return text.split("?", 1)[0].split("#", 1)[0]
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -966,7 +1102,7 @@ class RequestLogMiddleware:
         started = time.perf_counter()
         status_holder = {"status": 0}
         method = str(scope.get("method", "GET")).upper()
-        path = str(scope.get("path", ""))
+        path = self._log_path(scope)
         headers = Headers(scope=scope)
         authorization = headers.get("authorization", "")
         user_agent = headers.get("user-agent", "")
@@ -1006,7 +1142,7 @@ class RequestLogMiddleware:
                     elapsed_ms,
                     self._clean(auth_context, 40),
                     net_bucket,
-                    self._clean(user_agent, 80) or "-",
+                    classify_user_agent(user_agent),
                     self._clean(context, 80),
                 )
 

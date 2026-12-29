@@ -365,7 +365,8 @@ def test_host_validation_redirect_slashes_and_docs_switch(tmp_path: Path) -> Non
         assert "cdn.jsdelivr.net" not in docs_csp and "unsafe-inline" not in docs_csp
         redoc = client.get("/redoc")
         assert redoc.status_code == 200
-        assert "cdn.jsdelivr.net" in redoc.headers["content-security-policy"]
+        assert "cdn.jsdelivr.net" not in redoc.headers["content-security-policy"]
+        assert "cdn.jsdelivr.net" not in redoc.text.lower()
 
 
 def test_security_txt_a2a_descriptor_and_mcp_dot_alias(tmp_path: Path) -> None:

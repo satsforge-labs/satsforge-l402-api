@@ -1243,11 +1243,14 @@ def test_metadata_and_markdown_strict_output_caps() -> None:
 
 def test_fingerprint_cooldown_is_global_across_networks_and_expires(tmp_path: Path) -> None:
     clock = [1_700_000_000.0]
+    from app.http_guards import hash_request_fingerprint
+
     store = StateStore(
         tmp_path / "fingerprint.db",
         clock=lambda: clock[0],
         free_calls_per_window=100,
         free_domain_hourly_limit=0,
+        ledger_hmac_key="test-hmac-secret-key",
     )
     store.initialize()
     fingerprint = "f" * 64
@@ -1270,7 +1273,8 @@ def test_fingerprint_cooldown_is_global_across_networks_and_expires(tmp_path: Pa
         assert blocked is None
         raw = sqlite3.connect(str(tmp_path / "ephemeral.db"))
         row = raw.execute(
-            "SELECT blocked_until FROM fingerprint_cooldowns WHERE fingerprint = ?", (fingerprint,)
+            "SELECT blocked_until FROM fingerprint_cooldowns WHERE fingerprint = ?",
+            (hash_request_fingerprint(fingerprint),),
         ).fetchone()
         raw.close()
         assert row is not None and float(row[0]) > clock[0]

@@ -129,6 +129,44 @@ class _PlainHttpError(Exception):
     """Malformed or timed-out upstream response while forwarding plain HTTP."""
 
 
+class _RelayBudget:
+    """Per-connection relay accounting with independent session and outbound caps."""
+
+    __slots__ = ("proxy", "max_session_bytes", "max_outbound_bytes", "bytes_relayed", "outbound_bytes_relayed", "exceeded")
+
+    def __init__(self, proxy: "SafeBrowserProxy", max_session_bytes: int, max_outbound_bytes: int) -> None:
+        self.proxy = proxy
+        self.max_session_bytes = int(max_session_bytes)
+        self.max_outbound_bytes = int(max_outbound_bytes)
+        self.bytes_relayed = 0
+        self.outbound_bytes_relayed = 0
+        self.exceeded = False
+
+    def account(self, size: int) -> bool:
+        if size <= 0:
+            return not self.exceeded
+        if self.exceeded:
+            return False
+        self.bytes_relayed += size
+        if self.bytes_relayed > self.max_session_bytes:
+            self.exceeded = True
+            self.proxy._exceeded = True
+            return False
+        return True
+
+    def account_outbound(self, size: int) -> bool:
+        if size <= 0:
+            return not self.exceeded
+        if self.exceeded:
+            return False
+        self.outbound_bytes_relayed += size
+        if self.outbound_bytes_relayed > self.max_outbound_bytes:
+            self.exceeded = True
+            self.proxy._exceeded = True
+            return False
+        return True
+
+
 class SafeBrowserProxy:
     """HTTP/CONNECT proxy bound to 127.0.0.1 that only reaches validated public IPs."""
 
@@ -159,9 +197,8 @@ class SafeBrowserProxy:
             raise ValueError("max_outbound_bytes must be positive.")
         self._max_session_bytes = limit
         self._max_outbound_bytes = outbound_limit
-        self._bytes_relayed = 0
-        self._outbound_bytes_relayed = 0
         self._exceeded = False
+        self._last_budget = _RelayBudget(self, limit, outbound_limit)
         self._validated_ips = validated_ips if validated_ips is not None else {}
         self._server: asyncio.AbstractServer | None = None
         self._port: int | None = None
@@ -180,7 +217,8 @@ class SafeBrowserProxy:
 
     @property
     def bytes_relayed(self) -> int:
-        return self._bytes_relayed
+        """Bytes relayed by the current or most recent connection."""
+        return self._last_budget.bytes_relayed
 
     @property
     def max_session_bytes(self) -> int:
@@ -192,7 +230,8 @@ class SafeBrowserProxy:
 
     @property
     def outbound_bytes_relayed(self) -> int:
-        return self._outbound_bytes_relayed
+        """Client-to-upstream bytes sent by the current or most recent connection."""
+        return self._last_budget.outbound_bytes_relayed
 
     def set_validated_ips(self, validated_ips: dict[tuple[str, int], str]) -> None:
         """Share the request guard's per-session (host, port) -> public IP pin cache."""
@@ -228,36 +267,26 @@ class SafeBrowserProxy:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
+    def _new_budget(self) -> _RelayBudget:
+        """Create a fresh per-connection byte budget; one exhausted connection never blocks the next."""
+        budget = _RelayBudget(self, self._max_session_bytes, self._max_outbound_bytes)
+        self._last_budget = budget
+        return budget
+
     def _account(self, size: int) -> bool:
-        """Count relayed bytes. Returns False (and marks the session) when over budget."""
-        if size <= 0:
-            return not self._exceeded
-        if self._exceeded:
-            return False
-        self._bytes_relayed += size
-        if self._bytes_relayed > self._max_session_bytes:
-            self._exceeded = True
-            return False
-        return True
+        """Count bytes against the current/most recent connection budget."""
+        return self._last_budget.account(size)
 
     def _account_outbound(self, size: int) -> bool:
-        """Count client-to-upstream bytes. Returns False when the outbound cap is exceeded."""
-        if size <= 0:
-            return not self._exceeded
-        if self._exceeded:
-            return False
-        self._outbound_bytes_relayed += size
-        if self._outbound_bytes_relayed > self._max_outbound_bytes:
-            self._exceeded = True
-            return False
-        return True
+        """Count outbound bytes against the current/most recent connection budget."""
+        return self._last_budget.account_outbound(size)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
         if task is not None:
             self._tasks.add(task)
         try:
-            await self._process(reader, writer)
+            await self._process(reader, writer, self._new_budget())
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -363,20 +392,41 @@ class SafeBrowserProxy:
         except Exception:
             pass
 
+    @classmethod
+    def _half_close_writer(cls, writer: Any) -> None:
+        """Send TCP FIN on one direction while keeping the reverse direction open."""
+        try:
+            can_eof = getattr(writer, "can_write_eof", None)
+            write_eof = getattr(writer, "write_eof", None)
+            if callable(write_eof) and (not callable(can_eof) or bool(can_eof())):
+                write_eof()
+                return
+        except (AttributeError, NotImplementedError, OSError, RuntimeError, ValueError):
+            pass
+        cls._close_writer(writer)
+
     async def _pump(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, outbound: bool = False
-    ) -> None:
-        """Relay bytes in one direction until EOF, error or a session/outbound cap."""
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        outbound: bool = False,
+        budget: _RelayBudget | None = None,
+    ) -> bool:
+        """Relay one direction; clean EOF half-closes the destination and returns True."""
+        active = budget if budget is not None else self._last_budget
+        graceful_eof = False
         try:
             while True:
                 chunk = await asyncio.wait_for(
                     reader.read(_STREAM_CHUNK), timeout=_PROXY_IO_TIMEOUT
                 )
                 if not chunk:
+                    graceful_eof = True
                     break
-                if not self._account(len(chunk)):
+                if not active.account(len(chunk)):
                     break
-                if outbound and not self._account_outbound(len(chunk)):
+                if outbound and not active.account_outbound(len(chunk)):
                     break
                 writer.write(chunk)
                 await writer.drain()
@@ -384,8 +434,11 @@ class SafeBrowserProxy:
             raise
         except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
             pass
-        finally:
+        if graceful_eof:
+            self._half_close_writer(writer)
+        else:
             self._close_writer(writer)
+        return graceful_eof
 
     async def _relay_both(
         self,
@@ -393,17 +446,53 @@ class SafeBrowserProxy:
         client_writer: asyncio.StreamWriter,
         upstream_reader: asyncio.StreamReader,
         upstream_writer: asyncio.StreamWriter,
+        budget: _RelayBudget | None = None,
     ) -> None:
-        tasks = [
-            asyncio.create_task(self._pump(client_reader, upstream_writer, outbound=True)),
-            asyncio.create_task(self._pump(upstream_reader, client_writer)),
-        ]
+        active = budget if budget is not None else self._new_budget()
+        tasks: list[asyncio.Task[bool]] = []
+
+        async def relay_direction(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+            *,
+            outbound: bool,
+        ) -> bool:
+            try:
+                graceful = await self._pump(
+                    reader, writer, outbound=outbound, budget=active
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                graceful = False
+            if not graceful:
+                # A budget/error/timeout abort closes the opposite direction too.
+                # Clean EOF returns True after write_eof(), so the reverse direction
+                # is allowed to finish and deliver its remaining data.
+                for sibling in tasks:
+                    if sibling is not asyncio.current_task() and not sibling.done():
+                        sibling.cancel()
+            return graceful
+
+        tasks.append(
+            asyncio.create_task(
+                relay_direction(client_reader, upstream_writer, outbound=True)
+            )
+        )
+        tasks.append(
+            asyncio.create_task(
+                relay_direction(upstream_reader, client_writer, outbound=False)
+            )
+        )
         try:
-            _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
+            # Each direction runs until its own EOF/error; clean EOF only half-closes
+            # that direction (write_eof), so a one-sided close never truncates the other.
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             self._close_writer(upstream_writer)
             self._close_writer(client_writer)
 
@@ -486,11 +575,13 @@ class SafeBrowserProxy:
         size_error: str,
         incomplete_error: str,
         outbound: bool = False,
+        budget: _RelayBudget | None = None,
     ) -> bool:
         """Relay one chunked HTTP body (request or response). False when over budget."""
+        active = budget if budget is not None else self._last_budget
         while True:
             line = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
-            if not self._account(len(line)) or (outbound and not self._account_outbound(len(line))):
+            if not active.account(len(line)) or (outbound and not active.account_outbound(len(line))):
                 return False
             writer.write(line)
             await writer.drain()
@@ -504,8 +595,8 @@ class SafeBrowserProxy:
             if size == 0:
                 while True:
                     trailer = await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout=_PROXY_IO_TIMEOUT)
-                    if not self._account(len(trailer)) or (
-                        outbound and not self._account_outbound(len(trailer))
+                    if not active.account(len(trailer)) or (
+                        outbound and not active.account_outbound(len(trailer))
                     ):
                         return False
                     writer.write(trailer)
@@ -517,7 +608,7 @@ class SafeBrowserProxy:
                 chunk = await asyncio.wait_for(reader.read(min(_STREAM_CHUNK, remaining)), timeout=_PROXY_IO_TIMEOUT)
                 if not chunk:
                     raise _PlainHttpError(incomplete_error)
-                if not self._account(len(chunk)) or (outbound and not self._account_outbound(len(chunk))):
+                if not active.account(len(chunk)) or (outbound and not active.account_outbound(len(chunk))):
                     return False
                 writer.write(chunk)
                 await writer.drain()
@@ -530,8 +621,10 @@ class SafeBrowserProxy:
         *,
         chunked: bool,
         content_length: int | None,
+        budget: _RelayBudget | None = None,
     ) -> bool:
-        """Forward a bounded request body. Returns False when the session is over budget."""
+        """Forward a bounded request body. Returns False when the connection is over budget."""
+        active = budget if budget is not None else self._last_budget
         if chunked:
             return await self._read_chunked_body(
                 client_reader,
@@ -539,6 +632,7 @@ class SafeBrowserProxy:
                 size_error="Invalid chunk size.",
                 incomplete_error="Incomplete request body.",
                 outbound=True,
+                budget=active,
             )
         if content_length is not None and content_length > 0:
             remaining = content_length
@@ -548,7 +642,7 @@ class SafeBrowserProxy:
                 )
                 if not chunk:
                     raise _PlainHttpError("Incomplete request body.")
-                if not self._account(len(chunk)) or not self._account_outbound(len(chunk)):
+                if not active.account(len(chunk)) or not active.account_outbound(len(chunk)):
                     return False
                 upstream_writer.write(chunk)
                 await upstream_writer.drain()
@@ -561,12 +655,14 @@ class SafeBrowserProxy:
         client_writer: asyncio.StreamWriter,
         *,
         method: str,
+        budget: _RelayBudget | None = None,
     ) -> None:
         """Forward exactly one HTTP response, then return so the sockets can close."""
+        active = budget if budget is not None else self._last_budget
         header_bytes = await asyncio.wait_for(
             upstream_reader.readuntil(b"\r\n\r\n"), timeout=_PROXY_IO_TIMEOUT
         )
-        if not self._account(len(header_bytes)):
+        if not active.account(len(header_bytes)):
             return
         text = header_bytes.decode("latin-1")
         lines = text.split("\r\n")
@@ -655,6 +751,7 @@ class SafeBrowserProxy:
                 client_writer,
                 size_error="Invalid upstream chunk size.",
                 incomplete_error="Incomplete upstream chunk.",
+                budget=active,
             )
             return
 
@@ -667,7 +764,7 @@ class SafeBrowserProxy:
                 )
                 if not chunk:
                     raise _PlainHttpError("Incomplete upstream response body.")
-                if not self._account(len(chunk)):
+                if not active.account(len(chunk)):
                     return
                 client_writer.write(chunk)
                 await client_writer.drain()
@@ -679,7 +776,7 @@ class SafeBrowserProxy:
             chunk = await asyncio.wait_for(upstream_reader.read(_STREAM_CHUNK), timeout=_PROXY_IO_TIMEOUT)
             if not chunk:
                 return
-            if not self._account(len(chunk)):
+            if not active.account(len(chunk)):
                 return
             client_writer.write(chunk)
             await client_writer.drain()
@@ -694,7 +791,9 @@ class SafeBrowserProxy:
         version: str,
         lines: list[str],
         parsed: Any,
+        budget: _RelayBudget | None = None,
     ) -> None:
+        active = budget if budget is not None else self._new_budget()
         if version not in ("HTTP/1.0", "HTTP/1.1"):
             await self._send_error(writer, 400, "Bad Request")
             return
@@ -724,7 +823,7 @@ class SafeBrowserProxy:
         except _PlainHttpError:
             await self._send_error(writer, 400, "Bad Request")
             return
-        if not self._account(len(request_head)) or not self._account_outbound(len(request_head)):
+        if not active.account(len(request_head)) or not active.account_outbound(len(request_head)):
             await self._send_error(writer, 502, "Bad Gateway")
             return
         try:
@@ -745,32 +844,41 @@ class SafeBrowserProxy:
                     up_writer,
                     chunked=transfer_encoding == "chunked",
                     content_length=content_length,
+                    budget=active,
                 )
             except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, _PlainHttpError):
-                if not self._exceeded:
+                if not active.exceeded:
                     await self._send_error(writer, 400, "Bad Request")
                 return
-            if not body_ok or self._exceeded:
+            if not body_ok or active.exceeded:
                 return
             try:
                 response_started = True
-                await self._forward_one_response(up_reader, writer, method=method)
+                await self._forward_one_response(
+                    up_reader, writer, method=method, budget=active
+                )
             except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, _PlainHttpError):
-                if not self._exceeded:
+                if not active.exceeded:
                     # The response head may already be on the wire; close so the client sees EOF.
                     logger.debug("Plain HTTP upstream response failed on port 80.", exc_info=True)
                 return
         except (ConnectionError, OSError):
-            if not response_started and not self._exceeded:
+            if not response_started and not active.exceeded:
                 await self._send_error(writer, 502, "Bad Gateway")
         finally:
             # Always close the upstream port-80 socket as soon as the first response is
             # forwarded (or on any error), so keep-alive connection reuse is impossible.
             self._close_writer(up_writer)
-            if response_started or self._exceeded:
+            if response_started or active.exceeded:
                 self._close_writer(writer)
 
-    async def _process(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _process(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        budget: _RelayBudget | None = None,
+    ) -> None:
+        active = budget if budget is not None else self._new_budget()
         try:
             header_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=_PROXY_IO_TIMEOUT)
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
@@ -823,7 +931,7 @@ class SafeBrowserProxy:
             except (ConnectionError, OSError):
                 up_writer.close()
                 return
-            await self._relay_both(reader, writer, up_reader, up_writer)
+            await self._relay_both(reader, writer, up_reader, up_writer, budget=active)
             return
 
         if method not in ("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"):
@@ -842,4 +950,5 @@ class SafeBrowserProxy:
             version=version,
             lines=lines,
             parsed=parsed,
+            budget=active,
         )

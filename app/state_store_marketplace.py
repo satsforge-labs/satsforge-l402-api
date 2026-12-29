@@ -57,6 +57,7 @@ class MarketplaceMixin:
         name: str,
         description: str,
         target_url: str,
+        target_pinned_ips: tuple[str, ...] | list[str] | str = (),
         price_sats: int,
         payout_macaroon_hash: str = "",
         payout_lightning_address: str = "",
@@ -67,6 +68,14 @@ class MarketplaceMixin:
         price = int(price_sats)
         if price < MARKETPLACE_MIN_PRICE_SATS or price > MARKETPLACE_MAX_PRICE_SATS:
             return {"ok": False, "error": "invalid_price"}
+        if isinstance(target_pinned_ips, str):
+            pinned_text = ",".join(
+                part.strip() for part in target_pinned_ips.split(",") if part.strip()
+            )
+        else:
+            pinned_text = ",".join(
+                str(ip).strip() for ip in target_pinned_ips if str(ip).strip()
+            )
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
@@ -83,14 +92,16 @@ class MarketplaceMixin:
                 if active >= MARKETPLACE_MAX_ACTIVE_TOOLS:
                     return {"ok": False, "error": "limit_reached"}
                 conn.execute(
-                    "INSERT INTO marketplace_tools(slug, name, description, target_url, price_sats, "
-                    "payout_macaroon_hash, payout_lightning_address, payout_pubkey, maker_token_hash, "
-                    "status, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                    "INSERT INTO marketplace_tools(slug, name, description, target_url, "
+                    "target_pinned_ips, price_sats, payout_macaroon_hash, payout_lightning_address, "
+                    "payout_pubkey, maker_token_hash, status, created_at, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
                     (
                         slug,
                         name,
                         description,
                         target_url,
+                        pinned_text,
                         int(price_sats),
                         payout_macaroon_hash,
                         payout_lightning_address,

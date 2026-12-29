@@ -20,6 +20,9 @@ from .errors import StateStoreError
 from .eur import DEFAULT_FALLBACK_BTC_EUR_RATE, sats_to_eur
 from .http_guards import (
     RateLimitResult,
+    configure_privacy_hmac,
+    hash_request_fingerprint,
+    hash_target_domain,
     normalize_network_ip,
     normalize_prefix_ip,
     normalize_reuse_ip,
@@ -102,6 +105,8 @@ class CoreMixin:
         archive_path: Path | None = None,
         ephemeral_db_path: Path | None = None,
         slow_thresholds: dict[str, float] | None = None,
+        paid_network_retention_days: int = 30,
+        privacy_demo_mode: bool = False,
     ) -> None:
         self._db_path = Path(db_path)
         self._ephemeral_db_path = (
@@ -119,6 +124,10 @@ class CoreMixin:
         self._free_web_search_daily_limit = max(0, int(free_web_search_daily_limit))
         self._free_domain_hourly_limit = max(0, int(free_domain_hourly_limit))
         self._prepaid_expiry_seconds = max(1, int(prepaid_expiry_seconds))
+        self._paid_network_retention_days = max(1, int(paid_network_retention_days))
+        self._paid_network_retention_seconds = float(self._paid_network_retention_days * 86_400)
+        if ledger_hmac_key is not None or privacy_demo_mode:
+            configure_privacy_hmac(ledger_hmac_key, demo_mode=privacy_demo_mode)
         self._alert_callback = alert_callback
         self._primary_ledger_key = derive_ledger_key(ledger_hmac_key)
         self._primary_revision_key_id = ledger_revision_key_id(self._primary_ledger_key)
@@ -1011,6 +1020,15 @@ class CoreMixin:
                                 conn.execute(
                                     f"ALTER TABLE try_cache ADD COLUMN {column_name} {column_definition}"
                                 )
+                        marketplace_tool_columns = {
+                            str(row["name"])
+                            for row in conn.execute("PRAGMA table_info(marketplace_tools)").fetchall()
+                        }
+                        if "target_pinned_ips" not in marketplace_tool_columns:
+                            conn.execute(
+                                "ALTER TABLE marketplace_tools ADD COLUMN target_pinned_ips "
+                                "TEXT NOT NULL DEFAULT ''"
+                            )
                         marketplace_call_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(marketplace_calls)").fetchall()
@@ -1349,21 +1367,23 @@ class CoreMixin:
         global_limit = max(0, int(domain_global_limit))
         daily_search_cap = max(0, int(search_cap))
 
+        domain_key = hash_target_domain(domain)
+
         def evaluate(conn: sqlite3.Connection, now: float) -> tuple[PaidGuardResult, list[tuple[str, float]]]:
             checks: list[tuple[str, int, float, str]] = []
-            if domain and token_key and per_token_limit > 0:
+            if domain_key and token_key and per_token_limit > 0:
                 checks.append(
                     (
-                        f"paid:domain:token:{token_key}:{domain}",
+                        f"paid:domain:token:{token_key}:{domain_key}",
                         per_token_limit,
                         3600.0,
                         "paid_domain_rate_limited",
                     )
                 )
-            if domain and global_limit > 0:
+            if domain_key and global_limit > 0:
                 checks.append(
                     (
-                        f"paid:domain:global:{domain}",
+                        f"paid:domain:global:{domain_key}",
                         global_limit,
                         3600.0,
                         "paid_domain_rate_limited",
@@ -1428,12 +1448,13 @@ class CoreMixin:
     ) -> None:
         """Record one successful paid call against domain and daily search counters."""
         domain = (target_domain or "").strip().lower().rstrip(".")
+        domain_key = hash_target_domain(domain)
         token_key = (token_id or "").strip()
         counters: list[tuple[str, float]] = []
-        if domain and token_key and int(domain_limit) > 0:
-            counters.append((f"paid:domain:token:{token_key}:{domain}", 3600.0))
-        if domain and int(domain_global_limit) > 0:
-            counters.append((f"paid:domain:global:{domain}", 3600.0))
+        if domain_key and token_key and int(domain_limit) > 0:
+            counters.append((f"paid:domain:token:{token_key}:{domain_key}", 3600.0))
+        if domain_key and int(domain_global_limit) > 0:
+            counters.append((f"paid:domain:global:{domain_key}", 3600.0))
         if is_search and int(search_cap) > 0:
             counters.append(("paid:web_search", 86400.0))
         if not counters:
@@ -1465,21 +1486,22 @@ class CoreMixin:
         is_search: bool,
     ) -> list[tuple[str, int, float, str]]:
         domain = (target_domain or "").strip().lower().rstrip(".")
+        domain_key = hash_target_domain(domain)
         token_key = (token_id or "").strip()
         checks: list[tuple[str, int, float, str]] = []
-        if domain and token_key and int(domain_limit) > 0:
+        if domain_key and token_key and int(domain_limit) > 0:
             checks.append(
                 (
-                    f"paid:domain:token:{token_key}:{domain}",
+                    f"paid:domain:token:{token_key}:{domain_key}",
                     int(domain_limit),
                     3600.0,
                     "paid_domain_rate_limited",
                 )
             )
-        if domain and int(domain_global_limit) > 0:
+        if domain_key and int(domain_global_limit) > 0:
             checks.append(
                 (
-                    f"paid:domain:global:{domain}",
+                    f"paid:domain:global:{domain_key}",
                     int(domain_global_limit),
                     3600.0,
                     "paid_domain_rate_limited",
@@ -1747,9 +1769,10 @@ class CoreMixin:
 
         Returns the remaining Retry-After seconds when the payload is blocked, else 0.
         """
-        normalized = (fingerprint or "").strip().lower()[:96]
-        if not normalized:
+        raw_fingerprint = (fingerprint or "").strip().lower()[:96]
+        if not raw_fingerprint:
             return 0
+        normalized = hash_request_fingerprint(raw_fingerprint)
 
         def op(conn: sqlite3.Connection) -> int:
             now = self._now()

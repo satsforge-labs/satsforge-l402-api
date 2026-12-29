@@ -62,11 +62,15 @@ class BillingMixin:
         row = conn.execute(sql, tuple(params)).fetchone()
         return dict(row) if row is not None else None
 
-    @staticmethod
     def _is_paying_in_tx(
-        conn: sqlite3.Connection, network: str, token_id: str | None
+        self,
+        conn: sqlite3.Connection,
+        network: str,
+        token_id: str | None,
+        *,
+        now: float | None = None,
     ) -> bool:
-        """Return True when this network or token already has a settled payment."""
+        """Return True when this network or token has a recent settled payment."""
         cleaned_token = (token_id or "").strip()
         if cleaned_token:
             for query in (
@@ -80,15 +84,18 @@ class BillingMixin:
                 if conn.execute(query, (cleaned_token,)).fetchone() is not None:
                     return True
         if network:
+            moment = self._now() if now is None else float(now)
+            cutoff = moment - float(self._paid_network_retention_seconds)
             if conn.execute(
-                "SELECT 1 FROM paid_networks WHERE network = ? LIMIT 1", (network,)
+                "SELECT 1 FROM paid_networks WHERE network = ? AND last_paid_at > ? LIMIT 1",
+                (network, cutoff),
             ).fetchone() is not None:
                 return True
             if conn.execute(
                 "SELECT 1 FROM payments p JOIN challenges c ON c.payment_id = p.payment_id "
                 "WHERE c.network = ? AND lower(COALESCE(p.provider, '')) != 'demo' "
-                "AND lower(COALESCE(c.provider, '')) != 'demo' LIMIT 1",
-                (network,),
+                "AND lower(COALESCE(c.provider, '')) != 'demo' AND p.created_at > ? LIMIT 1",
+                (network, cutoff),
             ).fetchone() is not None:
                 return True
         return False
@@ -203,7 +210,7 @@ class BillingMixin:
             if ip_row["oldest"] is not None:
                 retry = max(1, math.ceil(float(ip_row["oldest"]) + 3600.0 - now))
             return False, retry
-        paying = self._is_paying_in_tx(conn, bucket, token_id)
+        paying = self._is_paying_in_tx(conn, bucket, token_id, now=now)
         if prefix and not paying:
             prefix_open = conn.execute(
                 "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
@@ -446,6 +453,7 @@ class BillingMixin:
         def state_op(conn: sqlite3.Connection) -> None:
             with self._write_transaction(conn):
                 self._refund_due_escrows_in_tx(conn, now, self._prepaid_expiry_seconds)
+                self._scrub_expired_challenge_client_ips_in_tx(conn, now)
                 conn.execute(
                     "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
                     (now - PENDING_INVOICE_TTL_SECONDS,),
@@ -453,6 +461,22 @@ class BillingMixin:
                 conn.execute(
                     "DELETE FROM challenges WHERE status != 'pending' AND expires_at <= ?",
                     (int(now),),
+                )
+                conn.execute(
+                    "DELETE FROM paid_networks WHERE last_paid_at <= ?",
+                    (now - float(self._paid_network_retention_seconds),),
+                )
+                conn.execute("DELETE FROM vault_notes WHERE expires_at <= ?", (now,))
+                conn.execute("DELETE FROM public_reports WHERE expires_at <= ?", (now,))
+                watch_cutoff = now - 30 * 86_400.0
+                conn.execute(
+                    "DELETE FROM watch_checks WHERE watch_id IN "
+                    "(SELECT watch_id FROM watches WHERE expires_at <= ?)",
+                    (watch_cutoff,),
+                )
+                conn.execute("DELETE FROM watches WHERE expires_at <= ?", (watch_cutoff,))
+                conn.execute(
+                    "DELETE FROM signature_replay_guard WHERE expires_at <= ?", (now,)
                 )
                 conn.execute(
                     "DELETE FROM prepaid_holds WHERE created_at <= ?",
@@ -501,6 +525,27 @@ class BillingMixin:
         except sqlite3.Error as exc:
             logger.warning("Could not purge old archive records: %s", exc)
 
+    @staticmethod
+    def _scrub_expired_challenge_client_ips_in_tx(
+        conn: sqlite3.Connection, now: float
+    ) -> int:
+        """Clear exact client IPs from open invoices immediately after expiry."""
+        return conn.execute(
+            "UPDATE challenges SET client_ip = '' WHERE status = 'open' "
+            "AND client_ip != '' AND invoice_expires_at <= ?",
+            (int(now),),
+        ).rowcount
+
+    def scrub_expired_challenge_client_ips(self, now: float | None = None) -> int:
+        """Public helper to clear expired open-invoice client IPs on demand."""
+        moment = self._now() if now is None else float(now)
+
+        def op(conn: sqlite3.Connection) -> int:
+            with self._write_transaction(conn):
+                return self._scrub_expired_challenge_client_ips_in_tx(conn, moment)
+
+        return int(self._run("scrub expired challenge client IPs", op))
+
     def reserve_invoice_slot(
         self,
         client_ip: str,
@@ -541,6 +586,7 @@ class BillingMixin:
             now = self._now()
             now_epoch = int(now)
             with self._write_transaction(conn):
+                self._scrub_expired_challenge_client_ips_in_tx(conn, now)
                 conn.execute(
                     "DELETE FROM challenges WHERE status = 'pending' AND created_at <= ?",
                     (now - PENDING_INVOICE_TTL_SECONDS,),
@@ -649,6 +695,7 @@ class BillingMixin:
             now = self._now()
             now_epoch = float(record.get("now_epoch", self._now()))
             with self._write_transaction(conn):
+                self._scrub_expired_challenge_client_ips_in_tx(conn, now)
                 conn.execute(
                     "DELETE FROM challenges WHERE status != 'pending' AND expires_at <= ?",
                     (int(now),),

@@ -364,6 +364,11 @@ def _pinned_resolution(host: str, port: int, addresses: list[str]) -> Iterator[N
         _PINNED_HOST_ADDRESSES.reset(token)
 
 
+def pinned_host_resolution(host: str, port: int, addresses: list[str]) -> Any:
+    """Public wrapper to pin already validated IP addresses for a task scope."""
+    return _pinned_resolution(host, port, [str(address) for address in addresses])
+
+
 class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """httpcore backend that validates DNS and connects only to the validated IP.
 
@@ -729,10 +734,15 @@ class SafeFetcher:
         if verb not in ("GET", "POST"):
             raise FetchError("Unsupported upstream request method.")
         target = parse_and_validate_url(url)
-        try:
-            resolved_ips = await self._resolver.resolve_public_ips(target.host, target.port)
-        except HostResolutionError as exc:
-            raise FetchError("Could not resolve the upstream hostname.") from exc
+        existing_pins = _PINNED_HOST_ADDRESSES.get()
+        pinned_key = _host_cache_key(target.host, target.port)
+        if existing_pins and existing_pins.get(pinned_key):
+            resolved_ips = list(existing_pins[pinned_key])
+        else:
+            try:
+                resolved_ips = await self._resolver.resolve_public_ips(target.host, target.port)
+            except HostResolutionError as exc:
+                raise FetchError("Could not resolve the upstream hostname.") from exc
 
         request_headers = {
             "User-Agent": self._user_agent,

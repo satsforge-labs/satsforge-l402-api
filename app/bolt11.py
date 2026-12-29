@@ -6,8 +6,14 @@ invoice HRP, BIP-0173 Bech32 checksum and exact satoshi amount have been verifie
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_INDEX = {ch: i for i, ch in enumerate(BECH32_CHARSET)}
@@ -247,17 +253,176 @@ def decode_bolt11_expiry(invoice: str) -> tuple[int, int]:
     return details.timestamp, details.expires_at
 
 
-class SessionSpendTracker:
-    """Thread-safe cumulative sats tracker with reservations for concurrent calls."""
+SESSION_SPEND_WINDOW_SECONDS = 24 * 60 * 60
+_SESSION_STATE_MAX_BYTES = 65_536
+_UNSET = object()
 
-    def __init__(self) -> None:
+
+def _read_session_state(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    if len(raw.encode("utf-8")) > _SESSION_STATE_MAX_BYTES:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_session_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd, temporary = tempfile.mkstemp(prefix=".mcp_session.", dir=str(path.parent))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+class SessionSpendTracker:
+    """Thread-safe cumulative sats tracker with optional 24-hour persistence.
+
+    State is stored under ``L402_MCP_SESSION_STATE_PATH`` (default
+    ``~/.satsforge/mcp_session.json``) with ``0600`` permissions and merged into
+    the existing state file so payment-block state is preserved. Set the env var
+    to an empty string (or pass ``state_path=None``) to disable persistence.
+    """
+
+    def __init__(
+        self,
+        *,
+        state_path: str | Path | None | object = _UNSET,
+        window_seconds: float = SESSION_SPEND_WINDOW_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._spent_sats = 0
         self._reserved_sats = 0
+        self._events: list[tuple[float, int]] = []
+        self._explicit_state_path = state_path
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._clock = clock
+        self._loaded_path: Path | None = None
+        self._loaded_once = False
+
+    def _now(self) -> float:
+        if self._clock is not None:
+            return float(self._clock())
+        return float(time.time())
+
+    def _state_path(self) -> Path | None:
+        if self._explicit_state_path is not _UNSET:
+            if self._explicit_state_path is None:
+                return None
+            text = str(self._explicit_state_path).strip()
+            return Path(text).expanduser() if text else None
+        configured = os.environ.get("L402_MCP_SESSION_STATE_PATH")
+        if configured is not None:
+            text = configured.strip()
+            return Path(text).expanduser() if text else None
+        legacy = os.environ.get("L402_MCP_STATE_FILE", "").strip()
+        if legacy:
+            return Path(legacy).expanduser()
+        return Path.home() / ".satsforge" / "mcp_session.json"
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = float(now) - self._window_seconds
+        self._events = [
+            (timestamp, sats)
+            for timestamp, sats in self._events
+            if timestamp > cutoff and timestamp <= float(now) + 300.0
+        ]
+        self._spent_sats = int(sum(sats for _timestamp, sats in self._events))
+
+    def _sync_locked(self, now: float) -> None:
+        path = self._state_path()
+        if not self._loaded_once or path != self._loaded_path:
+            if path is None:
+                self._events = []
+                self._spent_sats = 0
+            else:
+                data = _read_session_state(path)
+                record = data.get("session_spend")
+                events: list[tuple[float, int]] = []
+                if isinstance(record, dict) and isinstance(record.get("events"), list):
+                    for item in record["events"]:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_at = item.get("at")
+                        raw_sats = item.get("sats")
+                        if (
+                            isinstance(raw_at, bool)
+                            or not isinstance(raw_at, (int, float))
+                            or isinstance(raw_sats, bool)
+                            or not isinstance(raw_sats, (int, float))
+                        ):
+                            continue
+                        amount = int(raw_sats)
+                        if amount > 0:
+                            events.append((float(raw_at), amount))
+                self._events = events
+                self._spent_sats = int(sum(sats for _ts, sats in events))
+            self._loaded_path = path
+            self._loaded_once = True
+        self._prune_locked(now)
+
+    def _persist_locked(self, now: float) -> None:
+        path = self._state_path()
+        if path is None:
+            return
+        try:
+            data = _read_session_state(path)
+            data["session_spend"] = {
+                "window_seconds": int(self._window_seconds),
+                "spent_sats": int(self._spent_sats),
+                "updated_at": float(now),
+                "events": [
+                    {"at": float(timestamp), "sats": int(sats)}
+                    for timestamp, sats in self._events
+                ],
+            }
+            _write_session_state(path, data)
+        except OSError:
+            pass
+
+    def _clear_persisted_locked(self) -> None:
+        path = self._state_path()
+        if path is None:
+            return
+        try:
+            data = _read_session_state(path)
+            data.pop("session_spend", None)
+            _write_session_state(path, data)
+        except OSError:
+            pass
 
     @property
     def spent_sats(self) -> int:
         with self._lock:
+            now = self._now()
+            self._sync_locked(now)
             return self._spent_sats
 
     @property
@@ -265,11 +430,17 @@ class SessionSpendTracker:
         with self._lock:
             return self._reserved_sats
 
+    @property
+    def window_seconds(self) -> float:
+        return self._window_seconds
+
     def reserve(self, amount_sats: int, max_session_sats: int) -> bool:
         """Atomically reserve sats if spent + reserved + amount stays within the cap."""
         if amount_sats <= 0:
             return False
         with self._lock:
+            now = self._now()
+            self._sync_locked(now)
             if self._spent_sats + self._reserved_sats + amount_sats > max_session_sats:
                 return False
             self._reserved_sats += amount_sats
@@ -281,10 +452,19 @@ class SessionSpendTracker:
 
     def commit(self, amount_sats: int) -> None:
         with self._lock:
+            now = self._now()
+            self._sync_locked(now)
             self._reserved_sats = max(0, self._reserved_sats - amount_sats)
-            self._spent_sats += amount_sats
+            if amount_sats > 0:
+                self._events.append((now, int(amount_sats)))
+            self._prune_locked(now)
+            self._persist_locked(now)
 
     def reset(self) -> None:
         with self._lock:
+            self._events = []
             self._spent_sats = 0
             self._reserved_sats = 0
+            self._clear_persisted_locked()
+            self._loaded_path = self._state_path()
+            self._loaded_once = True

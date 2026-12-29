@@ -12,7 +12,7 @@ from typing import Any
 from .catalog import EndpointSpec
 from .errors import AppError, HostResolutionError, InvalidURLError
 from .fix_registry import scan_contribution
-from .security import self_hosts_for, validate_target
+from .security import pinned_host_resolution, self_hosts_for, validate_target
 
 MARKETPLACE_REGISTER_PATH = "/v1/marketplace/register"
 MARKETPLACE_TOOLS_PATH = "/v1/marketplace/tools"
@@ -145,8 +145,13 @@ def scan_marketplace_listing(text: str) -> str | None:
     return None
 
 
-async def validate_marketplace_target(url: str, resolver: Any, *, block_self_host: bool = False) -> str:
-    """Validate a marketplace target: public HTTPS only, no private DNS answers."""
+async def validate_marketplace_target_pinned(
+    url: str,
+    resolver: Any,
+    *,
+    block_self_host: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate a target and return its normalized URL plus the validated IPs to pin."""
     raw = str(url or "").strip()
     # Registration rejects self-targets with a specific error; call time validation
     # blocks them in parse_and_validate_url as well as the explicit host check.
@@ -154,7 +159,7 @@ async def validate_marketplace_target(url: str, resolver: Any, *, block_self_hos
     if target.scheme != "https":
         raise InvalidURLError("Marketplace target_url must use https://.")
     try:
-        await resolver.resolve_public_ips(target.host, target.port)
+        resolved_ips = await resolver.resolve_public_ips(target.host, target.port)
     except HostResolutionError as exc:
         raise AppError(
             "Marketplace target_url must resolve to public IP addresses.",
@@ -165,7 +170,46 @@ async def validate_marketplace_target(url: str, resolver: Any, *, block_self_hos
             "Marketplace target_url could not be resolved.",
             details={"error": "marketplace_target_unresolved"},
         ) from exc
-    return target.normalized
+    pinned = tuple(str(ip).strip() for ip in (resolved_ips or []) if str(ip).strip())
+    if not pinned:
+        raise AppError(
+            "Marketplace target_url must resolve to public IP addresses.",
+            details={"error": "marketplace_target_not_public"},
+        )
+    return target.normalized, pinned
+
+
+async def validate_marketplace_target(url: str, resolver: Any, *, block_self_host: bool = False) -> str:
+    """Validate a marketplace target: public HTTPS only, no private DNS answers."""
+    normalized, _pinned_ips = await validate_marketplace_target_pinned(
+        url, resolver, block_self_host=block_self_host
+    )
+    return normalized
+
+
+async def fetch_marketplace_json(
+    fetcher: Any,
+    target_url: str,
+    pinned_ips: tuple[str, ...] | list[str],
+    *,
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+) -> Any:
+    """Fetch a marketplace target with its already validated IPs pinned for the scope."""
+    target = validate_target(target_url, block_self_host=False)
+    addresses = [str(ip) for ip in pinned_ips if str(ip).strip()]
+    if not addresses:
+        raise AppError(
+            "Marketplace target_url must resolve to public IP addresses.",
+            details={"error": "marketplace_target_not_public"},
+        )
+    with pinned_host_resolution(target.host, target.port, addresses):
+        return await fetcher.request_json(
+            "POST",
+            target.normalized,
+            headers=headers,
+            payload=payload,
+        )
 
 
 def marketplace_public_tool(tool: dict[str, Any], base_url: str) -> dict[str, Any]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import math
 import re
 from pathlib import Path
@@ -101,6 +102,7 @@ def _valid_nwc_relay(value: str) -> bool:
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_PAYLOAD_LIMIT_BYTES = 1_048_576
+logger = logging.getLogger("app.config")
 
 
 class Settings(BaseSettings):
@@ -190,6 +192,8 @@ class Settings(BaseSettings):
     # Separate, more generous upper bound per target domain across all paying tokens.
     paid_domain_global_hourly_limit: int = Field(default=600, ge=0, le=1_000_000)
     paid_web_search_daily_cap: int = Field(default=500, ge=0, le=1_000_000)
+    # paid_networks rows keep only a /24 or /48 bucket and expire after this TTL.
+    paid_network_retention_days: int = Field(default=30, ge=1, le=3650)
 
     # Coarser invoice prefixes prevent one /16 (IPv4) or /32 (IPv6) from exhausting
     # the global bucket. A share of the global bucket stays reserved for networks or
@@ -220,7 +224,7 @@ class Settings(BaseSettings):
     # "X-Forwarded-For" is the Tailscale Funnel default; the hop count selects the entry
     # counted from the right (1 = the hop appended by the local proxy).
     trusted_proxy_header: Literal["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"] = "X-Forwarded-For"
-    trusted_proxy_hops: int = Field(default=1, ge=1, le=20)
+    trusted_proxy_hops: int = Field(default=1, ge=0, le=20)
     # Opt-in: skip 100.64.0.0/10 Tailscale CGNAT hops in X-Forwarded-For. Strict by default.
     trust_tailscale_proxy_hops: bool = False
 
@@ -392,9 +396,13 @@ class Settings(BaseSettings):
 
     @field_validator("trusted_proxy_ips")
     @classmethod
-    def _validate_trusted_proxy_ips(cls, value: str) -> str:
+    def _validate_trusted_proxy_ips(cls, value: str, info: ValidationInfo) -> str:
         entries = [part.strip() for part in value.split(",") if part.strip()]
         if not entries:
+            # A warning is emitted at startup when headers are trusted without peers;
+            # with header trust disabled an empty list remains a configuration error.
+            if info.data.get("trust_proxy_headers"):
+                return ""
             raise ValueError("TRUSTED_PROXY_IPS must list at least one IP or CIDR network.")
         normalized: list[str] = []
         for entry in entries:
@@ -451,6 +459,22 @@ class Settings(BaseSettings):
             require_strong_entropy=not self.demo_mode,
         )
         self.l402_secret_key = SecretStr(secret)
+
+        if self.trust_proxy_headers:
+            entries = [part.strip() for part in self.trusted_proxy_ips.split(",") if part.strip()]
+            if not entries:
+                logger.warning(
+                    "TRUST_PROXY_HEADERS=true with empty TRUSTED_PROXY_IPS: proxy headers "
+                    "will be ignored and the socket peer address is used."
+                )
+            if self.trusted_proxy_hops < 1:
+                logger.warning(
+                    "TRUST_PROXY_HEADERS=true with TRUSTED_PROXY_HOPS=%d < 1: proxy headers "
+                    "will be ignored and the socket peer address is used.",
+                    self.trusted_proxy_hops,
+                )
+        elif self.trusted_proxy_hops < 1:
+            raise ValueError("TRUSTED_PROXY_HOPS must be at least 1.")
 
         if not self.demo_mode:
             renderer_token = self.renderer_internal_token.get_secret_value().strip()
@@ -510,6 +534,23 @@ class Settings(BaseSettings):
     def resolved_integrity_secret(self) -> str:
         """Return INTEGRITY_SECRET or fall back to L402_SECRET_KEY."""
         return self.integrity_secret.get_secret_value().strip() or self.l402_secret_key.get_secret_value().strip()
+
+    @property
+    def proxy_header_warnings(self) -> list[str]:
+        """Return startup warnings for an unsafe TRUST_PROXY_HEADERS configuration."""
+        warnings: list[str] = []
+        if not self.trust_proxy_headers:
+            return warnings
+        entries = [part.strip() for part in self.trusted_proxy_ips.split(",") if part.strip()]
+        if not entries:
+            warnings.append(
+                "TRUST_PROXY_HEADERS=true but TRUSTED_PROXY_IPS is empty; proxy headers are ignored."
+            )
+        if self.trusted_proxy_hops < 1:
+            warnings.append(
+                "TRUST_PROXY_HEADERS=true but TRUSTED_PROXY_HOPS is below 1; proxy headers are ignored."
+            )
+        return warnings
 
     @property
     def resolved_user_agent(self) -> str:

@@ -13,7 +13,11 @@ from .accounting import compute_accounting, goal_progress
 from .catalog import TOPUP_PATH, topup_credited_sats
 from .errors import StateStoreError
 from .eur import sats_to_eur
-from .http_guards import normalize_network_ip
+from .http_guards import (
+    hash_request_fingerprint,
+    hash_target_domain,
+    normalize_network_ip,
+)
 from .state_store_base import (
     FREE_FINGERPRINT_COOLDOWN_SECONDS,
     FREE_FINGERPRINT_LIMIT_PER_MINUTE,
@@ -203,6 +207,10 @@ class PaymentsMixin:
             network = normalize_network_ip(str(challenge["client_ip"] or "")) or ""
         if not network:
             return
+        conn.execute(
+            "DELETE FROM paid_networks WHERE last_paid_at <= ?",
+            (float(now) - float(self._paid_network_retention_seconds),),
+        )
         conn.execute(
             "INSERT INTO paid_networks(network, first_paid_at, last_paid_at, settled_payments) "
             "VALUES(?, ?, ?, 1) ON CONFLICT(network) DO UPDATE SET "
@@ -812,11 +820,13 @@ class PaymentsMixin:
     ) -> tuple[FreeCallReservation | None, str]:
         """Reserve a free call and return (reservation, denial_reason)."""
         bucket = normalize_network_ip(client_ip) or str(client_ip)
-        domain = (target_domain or "").strip().lower().rstrip(".")
-        if domain.startswith("www."):
-            domain = domain[4:]
+        raw_domain = (target_domain or "").strip().lower().rstrip(".")
+        if raw_domain.startswith("www."):
+            raw_domain = raw_domain[4:]
+        domain = hash_target_domain(raw_domain) if raw_domain else ""
         limit = self._free_endpoint_limit(endpoint)
-        fingerprint = (fingerprint or "").strip().lower()[:64]
+        raw_fingerprint = (fingerprint or "").strip().lower()[:64]
+        fingerprint = hash_request_fingerprint(raw_fingerprint) if raw_fingerprint else ""
         exhausted = "free_tier_exhausted"
         duplicate = "duplicate_target_cooldown"
 

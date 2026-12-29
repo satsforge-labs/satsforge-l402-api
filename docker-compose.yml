@@ -18,6 +18,8 @@
 # - Chromium runs with its own sandbox enabled (chromium_sandbox=True). The bundled
 #   seccomp-chrome.json profile permits clone(CLONE_NEWUSER) / unshare for Chromium's
 #   user-namespace sandbox while denying high-risk syscalls and filtering ioctl/prctl.
+#   API-side services (api, renderer-gateway, renderer-egress) use seccomp-api.json,
+#   which forbids clone(CLONE_NEWUSER), unshare() and setns(CLONE_NEWUSER).
 
 name: l402-web-tools
 
@@ -80,6 +82,7 @@ services:
       PAID_PER_DOMAIN_HOURLY_LIMIT: ${PAID_PER_DOMAIN_HOURLY_LIMIT:-60}
       PAID_DOMAIN_GLOBAL_HOURLY_LIMIT: ${PAID_DOMAIN_GLOBAL_HOURLY_LIMIT:-600}
       PAID_WEB_SEARCH_DAILY_CAP: ${PAID_WEB_SEARCH_DAILY_CAP:-500}
+      PAID_NETWORK_RETENTION_DAYS: ${PAID_NETWORK_RETENTION_DAYS:-30}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       INTEGRITY_ENFORCE: ${INTEGRITY_ENFORCE:-true}
       INTEGRITY_SECRET: ${INTEGRITY_SECRET:-}
@@ -152,7 +155,7 @@ services:
       # Strict default-deny seccomp allowlist: Python/Uvicorn/SQLite syscalls are allowed,
       # socket() is limited to AF_UNIX/AF_INET/AF_INET6, ioctl blocks TIOCSTI/TIOCLINUX,
       # prctl is filtered to safe options, and every other syscall returns EPERM.
-      - seccomp=./seccomp-chrome.json
+      - seccomp=./seccomp-api.json
     # The container health check is inherited from the image HEALTHCHECK in the Dockerfile.
     networks:
       - l402_net
@@ -189,7 +192,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=./seccomp-chrome.json
+      - seccomp=./seccomp-api.json
     networks:
       - l402_net
       - internal_renderer
@@ -236,7 +239,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=./seccomp-chrome.json
+      - seccomp=./seccomp-api.json
     networks:
       - internal_renderer
       - renderer_egress

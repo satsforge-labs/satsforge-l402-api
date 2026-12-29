@@ -174,12 +174,14 @@ from .marketplace import (
     MARKETPLACE_SLUG_RE,
     MARKETPLACE_TIMEOUT_SECONDS,
     MARKETPLACE_TOOLS_PATH,
+    fetch_marketplace_json,
     marketplace_fee,
     marketplace_overview,
     marketplace_public_tool,
     same_marketplace_host,
     scan_marketplace_listing,
     validate_marketplace_target,
+    validate_marketplace_target_pinned,
 )
 from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
@@ -221,6 +223,7 @@ from .http_guards import (
     RequestLogMiddleware,
     SecurityHeadersMiddleware,
     SqliteRateLimiter,
+    configure_privacy_hmac,
     get_client_ip,
     normalize_network_ip,
     ApiCorsMiddleware,
@@ -233,7 +236,7 @@ from .developer_assets import (
     build_install_sh,
     build_skill_md,
 )
-from .docs_page import build_docs_index
+from .docs_page import build_docs_index, build_redoc_page
 from .report_page import build_report_not_found_page, build_report_page, report_page_csp
 from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
 from .v12_service import (
@@ -443,6 +446,11 @@ def create_app(
     """Application factory. Dependencies can be injected for tests."""
     _configure_logging()
     settings = settings or Settings()
+    configure_privacy_hmac(
+        settings.l402_secret_key.get_secret_value(), demo_mode=settings.demo_mode
+    )
+    for warning in settings.proxy_header_warnings:
+        logger.warning("%s", warning)
     verify_integrity(
         secret=settings.resolved_integrity_secret,
         enforce=settings.integrity_enforce or not settings.demo_mode,
@@ -468,6 +476,8 @@ def create_app(
         invoice_global_burst=settings.max_invoices_global_burst,
         invoice_global_refill_per_hour=settings.max_invoices_global_per_hour,
         invoice_paying_reserve_fraction=settings.invoice_paying_reserve_percent / 100.0,
+        paid_network_retention_days=settings.paid_network_retention_days,
+        privacy_demo_mode=settings.demo_mode,
     )
     converter = eur_converter or SatsEurConverter(
         settings.fallback_btc_eur_rate,
@@ -587,6 +597,8 @@ def create_app(
             logger.warning(
                 "DEMO_MODE is enabled: payments are simulated with a fixed test preimage; no real sats are collected."
             )
+        for warning in settings.proxy_header_warnings:
+            logger.warning("%s", warning)
         logger.info(
             "Starting %s v%s: provider=%s base_url=%s rate_limit=%d/%ds",
             settings.app_name,
@@ -853,7 +865,7 @@ def create_app(
         description=openapi_description(settings),
         openapi_url="/openapi.json",
         docs_url=None,
-        redoc_url="/redoc" if docs_enabled else None,
+        redoc_url=None,
         redirect_slashes=False,
         lifespan=lifespan,
         openapi_tags=[
@@ -1715,7 +1727,7 @@ def create_app(
     async def marketplace_register(
         payload: MarketplaceRegisterRequest, request: Request
     ) -> JSONResponse:
-        target_url = await validate_marketplace_target(
+        target_url, target_pinned_ips = await validate_marketplace_target_pinned(
             payload.target_url, request.app.state.marketplace_resolver
         )
         if same_marketplace_host(
@@ -1743,6 +1755,7 @@ def create_app(
             name=payload.name,
             description=payload.description,
             target_url=target_url,
+            target_pinned_ips=target_pinned_ips,
             price_sats=int(payload.price_sats),
             payout_macaroon_hash=payout_hash,
             payout_lightning_address=payload.payout_lightning_address or "",
@@ -1929,7 +1942,7 @@ def create_app(
                 parsed_target = parse_and_validate_url(stored_target)
             if parsed_target.scheme != "https":
                 raise InvalidURLError("Marketplace target_url must use https://.")
-            target_url = await validate_marketplace_target(
+            target_url, pinned_target_ips = await validate_marketplace_target_pinned(
                 stored_target,
                 request.app.state.marketplace_resolver,
                 block_self_host=True,
@@ -1947,9 +1960,10 @@ def create_app(
         fetcher = request.app.state.marketplace_fetcher
         try:
             upstream = await asyncio.wait_for(
-                fetcher.request_json(
-                    "POST",
+                fetch_marketplace_json(
+                    fetcher,
                     target_url,
+                    pinned_target_ips,
                     headers={
                         "Content-Type": "application/json",
                         "Accept": "application/json",
@@ -4192,6 +4206,53 @@ def create_app(
     @app.api_route("/docs", methods=["HEAD"], include_in_schema=False)
     async def docs_page_head() -> Response:
         return _docs_page_response(include_body=False)
+
+    def _redoc_page_response() -> Response:
+        content = build_redoc_page(settings.public_base_url, settings.api_version)
+        encoded = content.encode("utf-8")
+        return Response(
+            content=encoded,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=300",
+                "Content-Security-Policy": document_page_csp(content),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get(
+        "/redoc",
+        tags=["discovery"],
+        summary="Self-hosted API reference page",
+        include_in_schema=False,
+    )
+    async def redoc_page() -> Response:
+        if not docs_enabled:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "docs_disabled", "message": "API documentation is disabled."},
+            )
+        return _redoc_page_response()
+
+    @app.api_route("/redoc", methods=["HEAD"], include_in_schema=False)
+    async def redoc_page_head() -> Response:
+        if not docs_enabled:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "docs_disabled", "message": "API documentation is disabled."},
+            )
+        content = build_redoc_page(settings.public_base_url, settings.api_version)
+        encoded = content.encode("utf-8")
+        return Response(
+            content=b"",
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=300",
+                "Content-Security-Policy": document_page_csp(content),
+                "Content-Length": str(len(encoded)),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/docs/index.html", tags=["discovery"], summary="Self-contained SatFetch static documentation page", include_in_schema=False)
     async def docs_index_html() -> Response:

@@ -536,6 +536,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         name TEXT NOT NULL,
         description TEXT NOT NULL,
         target_url TEXT NOT NULL,
+        target_pinned_ips TEXT NOT NULL DEFAULT '',
         price_sats INTEGER NOT NULL CHECK (price_sats BETWEEN 10 AND 2000),
         payout_macaroon_hash TEXT NOT NULL DEFAULT '',
         payout_lightning_address TEXT NOT NULL DEFAULT '',

@@ -1,0 +1,1151 @@
+{
+  "comment": "API-side profile for api, renderer-gateway and renderer-egress: based on seccomp-chrome.json without clone(CLONE_NEWUSER), unshare(), or setns(CLONE_NEWUSER). Strict default-deny seccomp allowlist for the L402 Web Tools API container on x86_64 and aarch64 (Debian Bookworm glibc, Python 3.14, Uvicorn, SQLite WAL, Playwright and headless Chromium with chromium_sandbox=True). defaultAction SCMP_ACT_ERRNO with defaultErrnoRet 1 (EPERM) rejects every syscall not explicitly allowlisted. High-risk syscalls are deliberately NOT allowlisted and fail with EPERM: ptrace, bpf, io_uring_setup, io_uring_enter, io_uring_register, userfaultfd, keyctl, add_key, request_key, perf_event_open, kexec_load, kexec_file_load, init_module, finit_module, delete_module, mount, umount, umount2, pivot_root, swapon, swapoff, reboot, process_vm_readv, process_vm_writev, open_by_handle_at, name_to_handle_at, acct, quotactl, settimeofday, clock_settime, adjtimex, clock_adjtime, syslog, uselib, personality, sethostname, setdomainname. The includes.arches values use Docker's Go architecture names (amd64, x32); using SCMP_ARCH_* names there makes Docker silently drop the rule. clone is allowed only with exact namespace flag sets that exclude CLONE_NEWUSER (no namespace flags, CLONE_NEWPID only, CLONE_NEWNET only, or CLONE_NEWPID|CLONE_NEWNET) while the masked flag set includes CLONE_NEWTIME (0x80); unshare is denied completely; setns is allowed only with an exact nstype of CLONE_NEWPID (536870912) or CLONE_NEWNET (1073741824) and never nstype 0 or CLONE_NEWUSER; clone3 returns ENOSYS (38) so glibc and Chromium fall back to the argument-filtered clone rules. socket() is limited to AF_UNIX, AF_INET and AF_INET6; AF_INET/AF_INET6 raw, packet (AF_PACKET) and other domains are denied, and socketpair() is limited to AF_UNIX. chroot remains allowed for compatibility inside the API containers; mount, umount2 and pivot_root are denied. cap_drop: ALL and no-new-privileges remain enabled. ioctl() has no generic allow rule: only an explicit safe request allowlist (terminal size, pgrp, non-blocking and close-on-exec descriptor ioctls) is permitted; TIOCSTI (0x5412) and TIOCLINUX (0x541C) are explicitly denied with EPERM and every other ioctl request falls through to EPERM. prctl() allows only the safe option numbers used by glibc, Python and the Chromium sandbox.",
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": [
+        "SCMP_ARCH_X86",
+        "SCMP_ARCH_X32"
+      ]
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": [
+        "SCMP_ARCH_ARM"
+      ]
+    }
+  ],
+  "syscalls": [
+    {
+      "comment": "Core file I/O, directories, metadata, extended attributes and pipe/splice syscalls.",
+      "names": [
+        "read",
+        "write",
+        "close",
+        "close_range",
+        "open",
+        "openat",
+        "openat2",
+        "creat",
+        "fstat",
+        "newfstatat",
+        "stat",
+        "lstat",
+        "statx",
+        "lseek",
+        "_llseek",
+        "pread64",
+        "pwrite64",
+        "readv",
+        "writev",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2",
+        "access",
+        "faccessat",
+        "faccessat2",
+        "pipe",
+        "pipe2",
+        "dup",
+        "dup2",
+        "dup3",
+        "fcntl",
+        "flock",
+        "fsync",
+        "fdatasync",
+        "sync",
+        "syncfs",
+        "truncate",
+        "ftruncate",
+        "fallocate",
+        "copy_file_range",
+        "sendfile",
+        "splice",
+        "tee",
+        "getdents",
+        "getdents64",
+        "getcwd",
+        "chdir",
+        "fchdir",
+        "rename",
+        "renameat",
+        "renameat2",
+        "mkdir",
+        "mkdirat",
+        "rmdir",
+        "unlink",
+        "unlinkat",
+        "link",
+        "linkat",
+        "symlink",
+        "symlinkat",
+        "readlink",
+        "readlinkat",
+        "chmod",
+        "fchmod",
+        "fchmodat",
+        "fchmodat2",
+        "chown",
+        "fchown",
+        "fchownat",
+        "lchown",
+        "umask",
+        "utime",
+        "utimes",
+        "utimensat",
+        "futimesat",
+        "statfs",
+        "fstatfs",
+        "getxattr",
+        "lgetxattr",
+        "fgetxattr",
+        "setxattr",
+        "lsetxattr",
+        "fsetxattr",
+        "listxattr",
+        "llistxattr",
+        "flistxattr",
+        "removexattr",
+        "lremovexattr",
+        "fremovexattr",
+        "chroot",
+        "sync_file_range",
+        "readahead",
+        "fadvise64",
+        "fadvise64_64"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Memory management, shared memory, futexes and pkeys needed by glibc, Python, SQLite and Chromium IPC.",
+      "names": [
+        "brk",
+        "mmap",
+        "mmap2",
+        "munmap",
+        "mprotect",
+        "mremap",
+        "madvise",
+        "msync",
+        "mincore",
+        "mlock",
+        "mlock2",
+        "mlockall",
+        "munlock",
+        "munlockall",
+        "membarrier",
+        "memfd_create",
+        "mseal",
+        "map_shadow_stack",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "futex",
+        "futex_waitv",
+        "pkey_alloc",
+        "pkey_free",
+        "pkey_mprotect"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Threads, processes, TLS setup, signals, credentials, scheduling, clocks, timers and self-sandboxing.",
+      "names": [
+        "rseq",
+        "set_tid_address",
+        "set_robust_list",
+        "get_robust_list",
+        "getpid",
+        "getppid",
+        "gettid",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid",
+        "getgroups",
+        "setgroups",
+        "setuid",
+        "setgid",
+        "setreuid",
+        "setregid",
+        "setresuid",
+        "setresgid",
+        "getresuid",
+        "getresgid",
+        "setfsuid",
+        "setfsgid",
+        "setpgid",
+        "getpgid",
+        "getpgrp",
+        "setsid",
+        "getsid",
+        "times",
+        "getrlimit",
+        "setrlimit",
+        "prlimit64",
+        "getrusage",
+        "sched_yield",
+        "sched_getaffinity",
+        "sched_setaffinity",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_get_priority_max",
+        "sched_get_priority_min",
+        "sched_getattr",
+        "sched_setattr",
+        "sched_rr_get_interval",
+        "getpriority",
+        "setpriority",
+        "uname",
+        "sysinfo",
+        "capget",
+        "capset",
+        "getcpu",
+        "getrandom",
+        "restart_syscall",
+        "seccomp",
+        "execve",
+        "execveat",
+        "exit",
+        "exit_group",
+        "wait4",
+        "waitid",
+        "kill",
+        "tkill",
+        "tgkill",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "rt_sigsuspend",
+        "rt_sigpending",
+        "rt_sigtimedwait",
+        "rt_sigqueueinfo",
+        "rt_tgsigqueueinfo",
+        "sigaltstack",
+        "pause",
+        "fork",
+        "vfork",
+        "alarm",
+        "getitimer",
+        "setitimer",
+        "nanosleep",
+        "clock_nanosleep",
+        "clock_gettime",
+        "clock_getres",
+        "gettimeofday",
+        "time",
+        "timerfd_create",
+        "timerfd_settime",
+        "timerfd_gettime",
+        "timer_create",
+        "timer_delete",
+        "timer_getoverrun",
+        "timer_gettime",
+        "timer_settime",
+        "landlock_add_rule",
+        "landlock_create_ruleset",
+        "landlock_restrict_self"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Event loops, polling, timers, signals and inotify.",
+      "names": [
+        "select",
+        "pselect6",
+        "poll",
+        "ppoll",
+        "epoll_create",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_wait",
+        "epoll_pwait",
+        "epoll_pwait2",
+        "eventfd",
+        "eventfd2",
+        "signalfd",
+        "signalfd4",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "Socket operations on already-created sockets; socket() and socketpair() are constrained separately below.",
+      "names": [
+        "bind",
+        "listen",
+        "accept",
+        "accept4",
+        "connect",
+        "getsockname",
+        "getpeername",
+        "sendto",
+        "recvfrom",
+        "sendmsg",
+        "recvmsg",
+        "sendmmsg",
+        "recvmmsg",
+        "shutdown",
+        "setsockopt",
+        "getsockopt"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "comment": "x86_64/x32 thread-local storage setup; Docker's arch filter names must be Go arch names (amd64, x32), not SCMP_ARCH_* constants, or this rule is silently dropped.",
+      "names": [
+        "arch_prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "includes": {
+        "arches": [
+          "amd64",
+          "x32"
+        ]
+      }
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "AF_UNIX local sockets only; no packet/raw network sockets.",
+      "args": [
+        {
+          "index": 0,
+          "value": 1,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "AF_INET TCP stream sockets.",
+      "args": [
+        {
+          "index": 0,
+          "value": 2,
+          "op": "SCMP_CMP_EQ"
+        },
+        {
+          "index": 1,
+          "value": 15,
+          "valueTwo": 1,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "AF_INET UDP datagram sockets (DNS resolver and QUIC-disabled fallback paths).",
+      "args": [
+        {
+          "index": 0,
+          "value": 2,
+          "op": "SCMP_CMP_EQ"
+        },
+        {
+          "index": 1,
+          "value": 15,
+          "valueTwo": 2,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "AF_INET6 TCP stream sockets.",
+      "args": [
+        {
+          "index": 0,
+          "value": 10,
+          "op": "SCMP_CMP_EQ"
+        },
+        {
+          "index": 1,
+          "value": 15,
+          "valueTwo": 1,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "AF_INET6 UDP datagram sockets.",
+      "args": [
+        {
+          "index": 0,
+          "value": 10,
+          "op": "SCMP_CMP_EQ"
+        },
+        {
+          "index": 1,
+          "value": 15,
+          "valueTwo": 2,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "socketpair"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Local IPC socketpairs only (AF_UNIX).",
+      "args": [
+        {
+          "index": 0,
+          "value": 1,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with no namespace flags (normal threads and processes).",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060416,
+          "valueTwo": 0,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWPID only.",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060416,
+          "valueTwo": 536870912,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWNET only.",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060416,
+          "valueTwo": 1073741824,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "clone with CLONE_NEWPID | CLONE_NEWNET.",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060416,
+          "valueTwo": 1610612736,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "setns"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns into a CLONE_NEWPID namespace only (nstype must be exactly CLONE_NEWPID).",
+      "args": [
+        {
+          "index": 1,
+          "value": 536870912,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "setns"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "setns into a CLONE_NEWNET namespace only (nstype must be exactly CLONE_NEWNET).",
+      "args": [
+        {
+          "index": 1,
+          "value": 1073741824,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21505,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCGETS (0x5401)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21506,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCSETS (0x5402)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21507,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCSETSW (0x5403)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21508,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCSETSF (0x5404)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21513,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCSBRK (0x5409)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21514,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCXONC (0x540A)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21515,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TCFLSH (0x540B)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21516,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCEXCL (0x540C)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21517,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCNXCL (0x540D)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21518,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCSCTTY (0x540E)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21519,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCGPGRP (0x540F)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21520,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCSPGRP (0x5410), used by tini."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21521,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCOUTQ (0x5411)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21523,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCGWINSZ (0x5413)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21524,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCSWINSZ (0x5414)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21531,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow FIONREAD/TIOCINQ (0x541B)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21537,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow FIONBIO (0x5421)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21538,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCNOTTY (0x5422)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21545,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow TIOCGSID (0x5429)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21584,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow FIONCLEX (0x5450)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21585,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow FIOCLEX (0x5451)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21586,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "Allow FIOASYNC (0x5452)."
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "comment": "Block terminal input injection: TIOCSTI (0x5412) returns EPERM.",
+      "args": [
+        {
+          "index": 1,
+          "value": 21522,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 1,
+      "comment": "Block TIOCLINUX (0x541C) console selection and paste with EPERM.",
+      "args": [
+        {
+          "index": 1,
+          "value": 21532,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_SET_PDEATHSIG (1) and PR_GET_PDEATHSIG (2).",
+      "args": [
+        {
+          "index": 0,
+          "value": 1,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_DUMPABLE (3, 4) needed by glibc and Chromium.",
+      "args": [
+        {
+          "index": 0,
+          "value": 3,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 4,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_KEEPCAPS (7, 8) and PR_GET/SET_NAME (15, 16).",
+      "args": [
+        {
+          "index": 0,
+          "value": 7,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 8,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 15,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 16,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET_SECCOMP (21), PR_SET_SECCOMP (22), PR_CAPBSET_READ/DROP (23, 24) for Chromium's sandbox.",
+      "args": [
+        {
+          "index": 0,
+          "value": 21,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 22,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 23,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 24,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_SECUREBITS (27, 28), PR_GET/SET_TIMERSLACK (29, 30).",
+      "args": [
+        {
+          "index": 0,
+          "value": 27,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 28,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 29,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 30,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Allow PR_GET/SET_NO_NEW_PRIVS (39, 38), PR_GET_TID_ADDRESS (40), PR_GET/SET_THP_DISABLE (42, 41) and PR_CAP_AMBIENT (47).",
+      "args": [
+        {
+          "index": 0,
+          "value": 38,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 39,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 40,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 41,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 42,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "prctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 47,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    },
+    {
+      "names": [
+        "clone3"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "comment": "clone3 flags are stored in a user-memory struct that seccomp cannot inspect. Return ENOSYS so glibc and Chromium fall back to the argument-filtered clone rules."
+    }
+  ]
+}

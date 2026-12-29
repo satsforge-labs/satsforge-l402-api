@@ -202,9 +202,11 @@ _PLAIN_LANGUAGE_GUIDES: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "You do not need to sign up. We never ask for your name or email address.",
             "We use no tracking cookies and no advertising.",
-            "In logs and counters we keep only network buckets (/24 or /48) and hashed client keys.",
-            "An open invoice keeps a reuse key (IPv4 or IPv6 /64); we delete it immediately after payment.",
+            "In logs and counters we keep only network buckets (/24 or /48) and keyed HMAC-SHA256 hashes; request logs drop query strings and use a coarse User-Agent category.",
+            "An open invoice keeps a reuse key (IPv4 or IPv6 /64); we delete it immediately after payment or expiry (default 300 seconds).",
             "An invoice expires after 300 seconds by default. A paid single-use token stays valid for 24 hours after that.",
+            "Target domains and fingerprints are keyed hashes, never plaintext browse history. Paid-network rows expire after 30 days by default.",
+            "Watch data lasts 7 or 30 days; vault notes default to 30 days; escrows last up to 24 hours; public reports last 7 days.",
             "Prepaid credit stays valid for 12 months after your last use. We clean up expired prepaid tokens.",
             "You pay with Bitcoin Lightning (L402) or USDC on Base (x402). Your wallet and your key stay with you.",
         ),

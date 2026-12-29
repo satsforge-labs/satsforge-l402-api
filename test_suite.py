@@ -8328,6 +8328,9 @@ async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> Non
     assert len(paid) == 2
     assert client.session_spent_sats == 30
 
+    # Spend persistence spans restarts; reset explicitly before checking a fresh client cap.
+    mcp_server.reset_mcp_session_spend()
+
     # Concurrent calls reserve their amount atomically; only one 15-sat call fits under a 15-sat cap.
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -8361,6 +8364,7 @@ async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> Non
     assert concurrent.session_tracker.reserved_sats == 0
 
     # The session cap is enforced before wallet selection, with a clear cap error even without a wallet.
+    mcp_server.reset_mcp_session_spend()
     transport_nowallet, _ = _mcp_real_transport(INVOICE_5, 5)
     nowallet = mcp_server.L402Client(
         base_url="https://api.example.test",
@@ -8376,6 +8380,8 @@ async def test_mcp_session_spend_cap_blocks_looped_and_concurrent_calls() -> Non
     assert nowallet.session_tracker.reserved_sats == 0
 
     # A failed wallet attempt is uncertain: it keeps its reservation and block.
+    mcp_server.reset_mcp_session_spend()
+
     async def failing_payer(invoice: str) -> str:
         raise RuntimeError("wallet offline")
 

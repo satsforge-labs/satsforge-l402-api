@@ -239,7 +239,7 @@ def test_csp_api_json_and_html_pages_with_script_hash(tmp_path: Path) -> None:
         redoc = client.get("/redoc")
         assert redoc.status_code == 200
         redoc_csp = redoc.headers["content-security-policy"]
-        assert "https://cdn.jsdelivr.net" in redoc_csp
+        assert "https://cdn.jsdelivr.net" not in redoc_csp
         assert "script-src" in redoc_csp and "frame-ancestors 'none'" in redoc_csp
 
         for path in ("/privacy", "/terms", "/legal", "/economics"):
@@ -771,7 +771,8 @@ def test_structured_request_log_uses_network_bucket_only_and_skips_healthz(caplo
         line = lines[0]
         assert "POST /v1/clean-markdown -> 200" in line
         assert "auth=none" in line and "net=203.0.113.0/24" in line
-        assert "ua=agent/1" in line and "context=-" in line
+        assert "ua=script-client" in line and "context=-" in line
+        assert "agent/1" not in line
         assert "203.0.113.77" not in line
         caplog.clear()
         asyncio.run(run({"type": "http", "method": "GET", "path": "/healthz", "headers": [], "client": ("203.0.113.77", 443)}))

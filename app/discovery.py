@@ -2283,6 +2283,8 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
     invoice_ttl = int(settings.invoice_expiry_seconds)
     grace_seconds = int(settings.single_use_token_grace_seconds)
     prepaid_seconds = int(settings.prepaid_macaroon_expiry_seconds)
+    paid_network_days = int(settings.paid_network_retention_days)
+    paid_network_seconds = paid_network_days * 86_400
     grace_hours = grace_seconds // 3600
     prepaid_days = prepaid_seconds // 86400
     return {
@@ -2292,8 +2294,8 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
         "base_url": base,
         "contact": CONTACT_URL,
         "summary": (
-            "Zero-signup API with no tracking cookies, no ads, no raw IP addresses in logs, and only "
-            "network buckets or hashed keys after settlement."
+            "Zero-signup, zero-trace API with no tracking cookies, no ads, no raw IP addresses in logs, "
+            "keyed HMAC-SHA256 identifiers, and no plaintext browse history."
         ),
         "stored_fields": {
             "network_buckets": [
@@ -2305,21 +2307,88 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
                 "honeypot_blocks.network (IPv4 /24 or IPv6 /48 bucket)",
             ],
             "hashed_keys": [
-                "rate_limits.key burst, read and /topup/status buckets (SHA-256 hashed client key)",
-                "invalid_requests.network and upstream_failures.network exact client cooldown keys (SHA-256 hash of IPv4 /32 or IPv6 /64)",
+                "rate_limits.key burst, read and /topup/status buckets (keyed HMAC-SHA256 with L402_SECRET_KEY, 32-hex prefix)",
+                "invalid_requests.network and upstream_failures.network exact client cooldown keys (keyed HMAC-SHA256 of IPv4 /32 or IPv6 /64)",
+                "paid_quota_reservations paid:domain:token and paid:domain:global keys (keyed HMAC-SHA256 of normalized target domain)",
+                "free_calls.target_domain, free_calls.fingerprint and fingerprint_cooldowns.fingerprint (keyed HMAC-SHA256 of normalized domain or URL/payload fingerprint)",
             ],
+            "keyed_hashing": (
+                "All privacy identifiers use HMAC-SHA256(L402_SECRET_KEY, value) truncated to 32 hex "
+                "characters, so database or archive copies are not reversible with rainbow tables. The "
+                "fixed fallback key is permitted only when DEMO_MODE=true; live mode requires the server secret."
+            ),
             "challenge_reuse_key": (
                 "challenges.client_ip stores the IPv4 address or IPv6 /64 reuse key only while an invoice is open "
                 "or unconsumed; settling a single-use token or activating a prepaid token clears client_ip in "
-                "that row immediately. The coarse network and network_prefix buckets stay until cleanup deletes "
-                "the row at expires_at."
+                "that row immediately. When an open invoice expires after INVOICE_EXPIRY_SECONDS (default 300 "
+                "seconds), cleanup executes SET client_ip = '' immediately instead of keeping the exact IPv4 /32 "
+                "for 24 hours. The coarse network and network_prefix buckets stay until cleanup deletes the row at expires_at."
             ),
+            "paid_networks": (
+                "paid_networks keeps only the IPv4 /24 or IPv6 /48 bucket, first_paid_at, last_paid_at and "
+                "settled_payments. Rows expire after PAID_NETWORK_RETENTION_DAYS (default 30 days, 2,592,000 "
+                "seconds) from last_paid_at and are deleted by cleanup and before new inserts."
+            ),
+            "request_logs": (
+                "Request logs contain only method, path without query string, status, elapsed ms, coarse "
+                "network bucket, auth context and a coarse User-Agent category (browser, mcp-client, "
+                "bot-crawler, script-client, other). Raw User-Agent strings and query strings are never logged."
+            ),
+            "endpoint_data": {
+                "/v1/watch": {
+                    "stored_fields": [
+                        "watch_id", "read_token_hash (SHA-256)", "url", "domain", "duration_days", "price_sats",
+                        "notify", "webhook_url", "nostr_npub", "payment_rail", "status", "created_at",
+                        "expires_at", "next_check_at", "last_checked_at", "last_status", "last_content_sha256",
+                        "last_tls_days", "last_change_at", "last_error", "check_count", "max_checks",
+                        "checks_completed", "consecutive_failures", "webhook_last_sent_at",
+                        "webhook_delivery_count", "webhook_claim_id", "webhook_claim_expires_at",
+                        "watch_checks: checked_at, http_status, content_sha256, tls_days_remaining, changed, error (latest 200 per watch)",
+                    ],
+                    "retention": "Active 7 days (604,800s, 50 sats, max 28 checks) or 30 days (2,592,000s, 150 sats, max 120 checks), checked every 6 hours (21,600s); expired watches are marked expired and stop checking; cleanup deletes expired watches and watch_checks 30 days (2,592,000s) after expires_at.",
+                    "retention_seconds": {"7d": 604800, "30d": 2592000, "check_interval": 21600, "post_expiry_cleanup": 2592000, "check_history_rows_per_watch": 200},
+                },
+                "/v1/vault/put": {
+                    "stored_fields": [
+                        "pubkey", "note_id", "ciphertext (client-encrypted base64, max 64 KB plaintext/90,000 base64 chars)",
+                        "alg (AES-256-GCM or ChaCha20-Poly1305)", "size_bytes", "content_sha256", "created_at", "expires_at",
+                    ],
+                    "retention": "TTL 60 to 2,592,000 seconds, default 30 days (2,592,000 seconds); maximum 50 notes per pubkey; expired notes are deleted at expires_at by vault operations and cleanup.",
+                    "retention_seconds": {"min": 60, "default": 2592000, "max": 2592000, "max_notes_per_pubkey": 50},
+                },
+                "/v1/escrow/*": {
+                    "stored_fields": [
+                        "escrow_id", "client_payment_id", "executor_payment_id", "amount_sats", "fee_sats",
+                        "funded_sats", "description", "expected_sha256", "verifier_pubkey",
+                        "verifier_token_hash (SHA-256)", "status", "result (max 64 KB)", "result_sha256",
+                        "created_at", "expires_at", "updated_at",
+                    ],
+                    "retention": "TTL 60 to 86,400 seconds, default 3,600 seconds; open or submitted escrows are refunded and marked expired at expires_at; payment IDs stay protected until settlement/expiry; escrow rows remain as non-authenticating accounting history without network identifiers.",
+                    "retention_seconds": {"min": 60, "default": 3600, "max": 86400},
+                },
+                "/v1/report/share": {
+                    "stored_fields": [
+                        "report_id", "kind", "target (requested URL)", "score", "content_sha256",
+                        "fetched_at_utc", "report_json (signed report document)", "created_at", "expires_at",
+                    ],
+                    "retention": "REPORT_TTL_SECONDS = 7 days (604,800 seconds); maximum 2,000 stored reports; deleted at expires_at by cleanup and before new inserts.",
+                    "retention_seconds": {"ttl": 604800, "max_stored_reports": 2000},
+                },
+            },
             "retention_seconds": {
                 "pending_invoice_slot": 30,
                 "invoice_expiry_seconds": invoice_ttl,
                 "single_use_token_grace_seconds": grace_seconds,
                 "single_use_token_total_seconds": invoice_ttl + grace_seconds,
                 "prepaid_macaroon_expiry_seconds": prepaid_seconds,
+                "paid_network_retention_seconds": paid_network_seconds,
+                "watch_7d_seconds": 604800,
+                "watch_30d_seconds": 2592000,
+                "watch_expired_cleanup_seconds": 2592000,
+                "vault_note_max_seconds": 2592000,
+                "escrow_max_seconds": 86400,
+                "public_report_seconds": 604800,
+                "signature_replay_guard_seconds": 600,
                 "free_tier_window_seconds": int(settings.free_tier_window_seconds),
                 "in_flight_hold_seconds": 600,
                 "metric_events_seconds": 7 * 86400,
@@ -2342,10 +2411,13 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
                     "(IPv4 /24 and IPv6 /48; invoice prefixes IPv4 /16 and IPv6 /32) in challenges, free_calls, "
                     "paid_networks, honeypot_blocks and the emergency cooldown columns. Exact client keys for burst "
                     "limits, /topup/status limits, parser-fuzz cooldowns and upstream-failure cooldowns are stored "
-                    "as SHA-256 hashes, never as raw addresses. A challenge row keeps the per-client invoice reuse "
+                    "as keyed HMAC-SHA256 hashes with L402_SECRET_KEY, never as raw addresses or unkeyed static "
+                    "SHA-256 values. Target domains and request fingerprints are also keyed HMAC-SHA256 values, "
+                    "so no plaintext browse history is stored. A challenge row keeps the per-client invoice reuse "
                     "key (IPv4 address or IPv6 /64) only while needed for idempotent reuse; settlement or prepaid "
-                    "activation clears that reuse key immediately, leaving only the coarse /24 or /48 and /16 or "
-                    "/32 buckets in the row until it expires."
+                    "activation clears that reuse key immediately, and expiry of an open invoice after "
+                    "INVOICE_EXPIRY_SECONDS clears challenges.client_ip with SET client_ip = '' immediately, "
+                    "leaving only the coarse /24 or /48 and /16 or /32 buckets in the row until it expires."
                 ),
             },
             {
@@ -2364,7 +2436,8 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
                     "as non-authenticating accounting history so ledger integrity and foreign keys remain valid; "
                     "an expired macaroon is rejected and its balance is never spendable. paid_networks keeps only the /24 or "
                     "/48 network bucket with first/last payment timestamps and a settled-call counter; those rows "
-                    "do not expire automatically."
+                    f"expire after PAID_NETWORK_RETENTION_DAYS ({paid_network_days} days, {paid_network_seconds} seconds) "
+                    "from the last payment and are deleted by cleanup."
                 ),
             },
             {
@@ -2387,11 +2460,41 @@ def build_privacy(settings: Settings) -> dict[str, Any]:
                 ),
             },
             {
+                "heading": "Request logs",
+                "text": (
+                    "Structured request logs contain only method, path without query strings, status, elapsed "
+                    "milliseconds, coarse network bucket, auth context and a coarse User-Agent category "
+                    "(browser, mcp-client, bot-crawler, script-client or other). Raw User-Agent strings and query "
+                    "strings are never logged."
+                ),
+            },
+            {
+                "heading": "Watch, vault, escrow and report data",
+                "text": (
+                    "/v1/watch stores the monitored URL/domain, SHA-256 read_token_hash, optional webhook or "
+                    "Nostr notification target, check state and the latest 200 watch_checks rows per watch; "
+                    "watches run 7 days (604,800 seconds) or 30 days (2,592,000 seconds) with checks every 6 hours "
+                    "(max 28 or 120), are marked expired at expires_at, and expired watches/checks are deleted by "
+                    "cleanup 30 days (2,592,000 seconds) after expires_at. /v1/vault/put stores only client-encrypted "
+                    "ciphertext (max 64 KB, 50 notes per pubkey) with pubkey, note_id, alg, size_bytes, "
+                    "content_sha256, created_at and expires_at; TTL is 60 to 2,592,000 seconds (default 30 days) "
+                    "and expired notes are deleted at expires_at. /v1/escrow/* stores escrow_id, client/executor "
+                    "payment IDs, amounts, fee, funded_sats, description, expected_sha256, verifier_pubkey, "
+                    "SHA-256 verifier_token_hash, status, result up to 64 KB, result_sha256 and timestamps; "
+                    "lifetime is 60 to 86,400 seconds (default 3,600 seconds), open/submitted escrows refund at "
+                    "expires_at, and rows remain as non-authenticating accounting history without network "
+                    "identifiers. /v1/report/share stores report_id, kind, target URL, score, content_sha256, "
+                    "fetched_at_utc, report_json, created_at and expires_at; reports expire after 7 days "
+                    "(604,800 seconds), capped at 2,000 reports, and are deleted at expires_at."
+                ),
+            },
+            {
                 "heading": "Target data",
                 "text": (
                     "URLs requested through the tools are processed to deliver the result and are kept only "
-                    "inside transient rate-limit, free-tier and request-fingerprint windows. Request bodies and "
-                    "results are not sold or shared. Public counters at / and /economics are aggregate and anonymous."
+                    "inside transient rate-limit, free-tier and request-fingerprint windows; target domains and "
+                    "request fingerprints are keyed HMAC-SHA256 values, not plaintext browse history. Request "
+                    "bodies and results are not sold or shared. Public counters at / and /economics are aggregate and anonymous."
                 ),
             },
         ],

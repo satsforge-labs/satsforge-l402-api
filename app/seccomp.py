@@ -1,4 +1,4 @@
-"""Validate the renderer seccomp profile without third-party dependencies.
+"""Validate the renderer and API seccomp profiles without third-party dependencies.
 
 Run directly with ``python -m app.seccomp`` or ``python -m app.seccomp path/to/profile.json``.
 """
@@ -13,6 +13,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PROFILE = ROOT / "seccomp-chrome.json"
+API_PROFILE = ROOT / "seccomp-api.json"
 
 TIOCSTI = 0x5412
 TIOCLINUX = 0x541C
@@ -36,6 +37,10 @@ ALLOWED_NAMESPACE_FLAGS = frozenset(
     }
 )
 ALLOWED_SETNS_TYPES = frozenset({CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET})
+ALLOWED_API_NAMESPACE_FLAGS = frozenset(
+    {0, CLONE_NEWPID, CLONE_NEWNET, CLONE_NEWPID | CLONE_NEWNET}
+)
+ALLOWED_API_SETNS_TYPES = frozenset({CLONE_NEWPID, CLONE_NEWNET})
 
 # prctl options the renderer may need. Anything outside this set fails validation.
 PRCTL_ALLOWED_OPTIONS = frozenset(
@@ -69,10 +74,13 @@ DANGEROUS_UNCONDITIONAL = frozenset(
 )
 
 
-def validate_profile(profile: Any) -> list[str]:
+def validate_profile(profile: Any, *, api_profile: bool | None = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(profile, dict):
         return ["profile must be a JSON object"]
+    if api_profile is None:
+        comment = str(profile.get("comment", "")).lower()
+        api_profile = "api-side profile" in comment or "seccomp-api" in comment
     if profile.get("defaultAction") != "SCMP_ACT_ERRNO":
         errors.append("defaultAction must be SCMP_ACT_ERRNO")
     if int(profile.get("defaultErrnoRet", -1)) != 1:
@@ -225,15 +233,36 @@ def validate_profile(profile: Any) -> list[str]:
                 errors.append(f"setns allow rule uses a forbidden nstype: {nstype}")
                 continue
             setns_types.add(nstype)
-    for name in ("clone", "unshare"):
-        if namespace_flags[name] != set(ALLOWED_NAMESPACE_FLAGS):
-            errors.append(
-                f"{name} allow rules must cover exactly the 8 allowed namespace flag combinations"
-            )
-    if setns_types != set(ALLOWED_SETNS_TYPES):
-        errors.append(
-            "setns allow rules must cover exactly CLONE_NEWUSER, CLONE_NEWPID and CLONE_NEWNET"
+    if api_profile:
+        if namespace_flags["unshare"]:
+            errors.append("API profile may not allow unshare()")
+        user_clone = sorted(
+            flag for flag in namespace_flags["clone"] if flag & CLONE_NEWUSER
         )
+        if user_clone:
+            errors.append("API profile may not allow clone() with CLONE_NEWUSER")
+        unexpected_clone = sorted(
+            namespace_flags["clone"] - ALLOWED_API_NAMESPACE_FLAGS
+        )
+        if unexpected_clone:
+            errors.append(f"API profile clone() rules exceed the allowed set: {unexpected_clone}")
+        if not namespace_flags["clone"]:
+            errors.append("API profile is missing the restricted clone() allow rules")
+        if CLONE_NEWUSER in setns_types:
+            errors.append("API profile may not allow setns(CLONE_NEWUSER)")
+        unexpected_setns = sorted(setns_types - ALLOWED_API_SETNS_TYPES)
+        if unexpected_setns:
+            errors.append(f"API profile setns() rules exceed the allowed set: {unexpected_setns}")
+    else:
+        for name in ("clone", "unshare"):
+            if namespace_flags[name] != set(ALLOWED_NAMESPACE_FLAGS):
+                errors.append(
+                    f"{name} allow rules must cover exactly the 8 allowed namespace flag combinations"
+                )
+        if setns_types != set(ALLOWED_SETNS_TYPES):
+            errors.append(
+                "setns allow rules must cover exactly CLONE_NEWUSER, CLONE_NEWPID and CLONE_NEWNET"
+            )
     return errors
 
 
@@ -242,7 +271,7 @@ def load_profile(path: Path = DEFAULT_PROFILE) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate seccomp-chrome.json")
+    parser = argparse.ArgumentParser(description="Validate a seccomp profile JSON allowlist")
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     args = parser.parse_args(argv)
     try:

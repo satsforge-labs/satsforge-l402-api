@@ -813,7 +813,12 @@ def test_create_watch_limit_is_atomic_and_cleans_expired_watches(tmp_path: Path)
     assert store.count_active_watches() == 250
 
     with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("UPDATE watches SET expires_at = 1 WHERE watch_id = ?", ("w_0000000000000000",))
+        row = conn.execute(
+            "SELECT watch_id FROM watches WHERE status = 'active' ORDER BY watch_id LIMIT 1"
+        ).fetchone()
+        assert row is not None
+        expired_watch_id = str(row[0])
+        conn.execute("UPDATE watches SET expires_at = 1 WHERE watch_id = ?", (expired_watch_id,))
         conn.commit()
     replacement = _watch_record("w_ffffffffffffffff")
     replacement["url"] = "https://replacement.example.com/"
@@ -825,7 +830,7 @@ def test_create_watch_limit_is_atomic_and_cleans_expired_watches(tmp_path: Path)
     status_row = db_rows(
         tmp_path,
         "SELECT status FROM watches WHERE watch_id = ?",
-        ("w_0000000000000000",),
+        (expired_watch_id,),
     )
     assert status_row == [{"status": "expired"}]
 

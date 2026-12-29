@@ -638,6 +638,7 @@ def test_redteam_manifest_audit_chain_and_file_hygiene(tmp_path: Path) -> None:
         assert (ROOT / ".github" / "workflows" / workflow).exists()
     for asset in (
         "seccomp-chrome.json",
+        "seccomp-api.json",
         "app/renderer_gateway.py",
         "app/report_page.py",
         "app/page_security.py",

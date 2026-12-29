@@ -38,6 +38,8 @@ from MCP tool calls. The /topup page generates a ready-to-copy config.
 Environment:
     L402_API_BASE_URL       Base URL of the API (default: https://satsforge.tail55ceab.ts.net)
     L402_MCP_NWC_URL        Optional NWC connection string for real Lightning payments
+    L402_MCP_NWC_URL_FILE   Optional file containing the NWC URI (0600 on POSIX); avoids
+                            exposing the wallet secret in process environment
     L402_MCP_MAX_PRICE_SATS Maximum price per call in sats (default: 100)
     L402_MCP_MAX_SESSION_SATS Cumulative Lightning spend cap for the MCP session in sats
                             (default: 500, integer >= 0)
@@ -46,7 +48,10 @@ Environment:
     L402_PREPAID_TOKEN      Optional prepaid token for check_balance (read from env only)
     L402_MACAROON           Optional prepaid token for check_balance (read from env only)
     L402_MCP_NETWORK        BOLT-11 network (mainnet default; testnet, regtest or signet opt-in)
-    L402_MCP_STATE_FILE     Optional state file path (default ~/.satsforge/mcp_session.json)
+    L402_MCP_STATE_FILE     Optional payment-block state file path
+                            (default ~/.satsforge/mcp_session.json)
+    L402_MCP_SESSION_STATE_PATH  Optional cumulative spend-state path (0600, 24h window;
+                            default ~/.satsforge/mcp_session.json); set empty to disable
     L402_MCP_RESET_BLOCK    Set to 1 to clear a persisted payment block once at startup
 """
 
@@ -211,8 +216,37 @@ def reset_payment_block() -> bool:
     state = _load_persisted_state()
     if not state:
         return False
-    _write_persisted_state({})
-    return bool(state.get("blocked_until"))
+    had_block = bool(state.get("blocked_until"))
+    for key in ("blocked_at", "blocked_until", "reason", "reserved_sats", "network"):
+        state.pop(key, None)
+    # Preserve cumulative session spend state stored in the same file.
+    _write_persisted_state(state)
+    return had_block
+
+
+def _read_nwc_url_file(path_value: str) -> str:
+    """Read the NWC wallet URI from a restricted secret file."""
+    path = Path(str(path_value)).expanduser()
+    try:
+        stat_result = path.stat()
+    except OSError as exc:
+        raise ValueError(f"L402_MCP_NWC_URL_FILE could not be read: {exc}") from exc
+    if not path.is_file():
+        raise ValueError("L402_MCP_NWC_URL_FILE must point to a regular file.")
+    if os.name == "posix":
+        mode = stat_result.st_mode & 0o777
+        if mode != 0o600:
+            raise ValueError(
+                "L402_MCP_NWC_URL_FILE must have permission mode 0600 on POSIX "
+                f"(found {mode:04o})."
+            )
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"L402_MCP_NWC_URL_FILE could not be read: {exc}") from exc
+    if not value:
+        raise ValueError("L402_MCP_NWC_URL_FILE is empty.")
+    return value
 
 
 def reset_mcp_session_spend() -> None:
@@ -293,10 +327,26 @@ def _validate_api_base_url(value: str) -> str:
     )
 
 
-def _with_content_trust(data: dict[str, Any], response: httpx.Response) -> dict[str, Any]:
+def _needs_untrusted_fallback(path: str) -> bool:
+    """Return True for external-content routes that must fail closed without a trust header."""
+    raw_path = urlsplit(str(path or "")).path or "/"
+    canonical = "/" + posixpath.normpath("/" + raw_path.lstrip("/")).lstrip("/")
+    return (
+        canonical == "/v1/escrow/submit"
+        or canonical == "/v1/webhook-box"
+        or canonical.startswith("/v1/webhook-box/")
+    )
+
+
+def _with_content_trust(
+    data: dict[str, Any],
+    response: httpx.Response,
+    *,
+    force_untrusted: bool = False,
+) -> dict[str, Any]:
     """Add an explicit untrusted-content boundary when the API marks external data."""
     trust = str(response.headers.get("x-content-trust", "")).strip().lower()
-    if trust != "untrusted":
+    if trust != "untrusted" and not force_untrusted:
         return data
     return {
         "content_trust": "untrusted",
@@ -555,8 +605,14 @@ class L402Client:
             raw_authorization = os.getenv("L402_MCP_AUTHORIZATION") or None
         self.prepaid_authorization = self._parse_prepaid_authorization(raw_authorization)
 
-        env_nwc = os.getenv("L402_MCP_NWC_URL") or None
-        self.nwc_url = nwc_url if nwc_url is not None else env_nwc
+        if nwc_url is not None:
+            self.nwc_url = nwc_url or None
+        else:
+            env_nwc_file = (os.getenv("L402_MCP_NWC_URL_FILE") or "").strip()
+            if env_nwc_file:
+                self.nwc_url = _read_nwc_url_file(env_nwc_file)
+            else:
+                self.nwc_url = os.getenv("L402_MCP_NWC_URL") or None
 
         if max_price_sats is None:
             raw_cap = os.getenv("L402_MCP_MAX_PRICE_SATS", str(DEFAULT_MAX_PRICE_SATS))
@@ -663,13 +719,16 @@ class L402Client:
 
     def _persist_payment_block(self, invoice_sats: int, reason: str) -> None:
         now = time.time()
-        state = {
-            "blocked_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
-            "blocked_until": now + SESSION_BLOCK_TTL_SECONDS,
-            "reason": reason,
-            "reserved_sats": int(invoice_sats),
-            "network": self.network,
-        }
+        state = _load_persisted_state()
+        state.update(
+            {
+                "blocked_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+                "blocked_until": now + SESSION_BLOCK_TTL_SECONDS,
+                "reason": reason,
+                "reserved_sats": int(invoice_sats),
+                "network": self.network,
+            }
+        )
         try:
             _write_persisted_state(state)
         except OSError:
@@ -943,7 +1002,9 @@ class L402Client:
             data = _safe_json_object(response)
             if data is None:
                 raise ApiError("The API returned HTTP 200 with a non-JSON body.")
-            return _with_content_trust(data, response)
+            header_trust = str(response.headers.get("x-content-trust", "")).strip()
+            force_untrusted = not header_trust and _needs_untrusted_fallback(path)
+            return _with_content_trust(data, response, force_untrusted=force_untrusted)
         if response.status_code in (401, 402):
             detail = _safe_json_object(response) or {}
             reason = detail.get("reason") if isinstance(detail.get("reason"), str) else (
@@ -1627,8 +1688,9 @@ def main() -> None:
         print(
             "Usage: satsforge-mcp [--help] [--version]\n\n"
             "Run the SatFetch L402 Web Tools MCP stdio server.\n"
-            "Environment: L402_API_BASE_URL, L402_MCP_NWC_URL, L402_MCP_MAX_PRICE_SATS, "
-            "L402_MCP_MAX_SESSION_SATS, L402_MCP_NETWORK, L402_MCP_STATE_FILE."
+            "Environment: L402_API_BASE_URL, L402_MCP_NWC_URL, L402_MCP_NWC_URL_FILE, "
+            "L402_MCP_MAX_PRICE_SATS, L402_MCP_MAX_SESSION_SATS, L402_MCP_NETWORK, "
+            "L402_MCP_STATE_FILE, L402_MCP_SESSION_STATE_PATH."
         )
         return
     if "--version" in sys.argv[1:]:
