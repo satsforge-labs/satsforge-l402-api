@@ -20,6 +20,9 @@ from .catalog import (
     SCREENSHOT_PDF_PATH,
     VAULT_PUT_PATH,
     WEBHOOK_BOX_PATH,
+    STRUCTURED_EXTRACT_PATH,
+    DIFF_MONITOR_PATH,
+    LLMS_AUDIT_PATH,
 )
 from .config import Settings
 from .eur import SATS_PER_BTC
@@ -196,6 +199,9 @@ TOOL_SLUGS: tuple[str, ...] = (
     "anonymous-screenshot",
     "disposable-webhook",
     "agent-memory-escrow",
+    "structured-extract",
+    "diff-monitor",
+    "llms-audit",
 )
 
 _TOOL_META: dict[str, SeoMeta] = {
@@ -262,6 +268,39 @@ _TOOL_META: dict[str, SeoMeta] = {
             "~€0.002–€0.04 per call with Bitcoin Lightning L402."
         ),
         label="AI Agent Vault, Fix Registry & Escrow",
+        changefreq="weekly",
+        priority="0.8",
+    ),
+    "structured-extract": SeoMeta(
+        title="Structured Extract API — Typed JSON from Web Pages via USDC & L402",
+        description=(
+            "Extract typed JSON fields from any public web page with a strict schema and optional CSS selectors. "
+            "25 sats per call / $0.0200 USDC on Base (x402) / ~€0.0188 via Lightning L402; dual-rail range "
+            "$0.002–$0.05 or ~€0.002–€0.04 per call."
+        ),
+        label="Structured Extract API",
+        changefreq="weekly",
+        priority="0.8",
+    ),
+    "diff-monitor": SeoMeta(
+        title="Diff Monitor API — Stateless Page Change Detection with USDC & L402",
+        description=(
+            "Statelessly monitor a public page and diff clean Markdown against your previous snapshot or hash. "
+            "20 sats per call / $0.0160 USDC on Base (x402) / ~€0.0150 via Lightning L402; dual-rail range "
+            "$0.002–$0.05 or ~€0.002–€0.04 per call, nothing stored."
+        ),
+        label="Diff Monitor API",
+        changefreq="weekly",
+        priority="0.8",
+    ),
+    "llms-audit": SeoMeta(
+        title="LLMs.txt & AI-Readiness GEO Audit — USDC on Base (x402) & L402",
+        description=(
+            "Audit how discoverable your site is for AI agents and LLM search: llms.txt, robots.txt AI "
+            "crawlers, JSON-LD, clean markdown and security headers scored 0–100. 30 sats / $0.0240 USDC on Base "
+            "(x402) / ~€0.0225 via Lightning L402; dual-rail range $0.002–$0.05 or ~€0.002–€0.04."
+        ),
+        label="AI-Readiness & GEO Audit",
         changefreq="weekly",
         priority="0.8",
     ),
@@ -681,6 +720,214 @@ TOOL_PAGES: dict[str, dict[str, Any]] = {
             ("Community Marketplace", "/about", "Third-party L402 tools with a 10% platform fee."),
             ("Open the Web App", "/app", "Try tools and the Community Marketplace in your browser."),
             ("Full API reference", "/llms.txt", "Exact payloads for vault, fix, reputation and escrow."),
+        ],
+    },
+    "structured-extract": {
+        "slug": "structured-extract",
+        "eyebrow": "SCHEMA-DRIVEN JSON EXTRACTION API — ALWAYS PAID",
+        "h1": "Structured Extract API: Typed JSON from Any Web Page for AI Agents",
+        "lead": (
+            "Send a public URL plus a 1–25 field schema and get typed JSON back: strings, numbers, booleans, "
+            "arrays and URLs from JSON-LD, OpenGraph/meta tags, optional CSS selectors, semantic tables/lists "
+            "and clean text. No account or API key: pay 25 sats / $0.0200 USDC on Base (x402) / ~€0.0188 per "
+            "successful call with Lightning L402 or USDC on Base."
+        ),
+        "endpoint": STRUCTURED_EXTRACT_PATH,
+        "price_sats": 25,
+        "price_label": "25 sats",
+        "app_tab": "reader",
+        "features": [
+            (
+                "Strict schema, typed output",
+                "Define 1–25 fields with type string, number, boolean, array or url. The deterministic extractor "
+                "returns fields, missing_fields, sources, content_sha256 and fetched_at_utc without LLM guesswork.",
+            ),
+            (
+                "Selectors plus semantic evidence",
+                "Optional per-field CSS selectors (up to 256 characters, same safe validation as render-extract) "
+                "take priority; JSON-LD, OpenGraph/meta tags, tables, lists and clean text fill the rest.",
+            ),
+            (
+                "SSRF-safe fetch or isolated render",
+                "Pages are fetched through the DNS-pinned SafeFetcher, or through the isolated l402-renderer when "
+                "render_js is true. Private, loopback and self-host targets are blocked; content is marked untrusted.",
+            ),
+        ],
+        "steps": [
+            "Send POST /v1/structured-extract with url, schema and optional selectors or render_js.",
+            "Pay 25 sats via Bitcoin Lightning L402, $0.0200 USDC on Base (x402), or prepaid credit.",
+            "Receive typed fields, missing_fields, sources, content_sha256 and fetched_at_utc with X-Content-Trust: untrusted.",
+        ],
+        "example_body": {
+            "url": "https://example.com/product",
+            "schema": {"title": "string", "price": "number", "in_stock": "boolean"},
+            "selectors": {"price": ".price"},
+            "render_js": False,
+        },
+        "example_note": "Example request body for POST /v1/structured-extract",
+        "faq": [
+            (
+                "Which field types can I request?",
+                "Each schema field uses one of string, number, boolean, array or url. A schema must have 1–25 "
+                "fields; values that cannot be coerced strictly are listed in missing_fields.",
+            ),
+            (
+                "Do I need CSS selectors?",
+                "No. Selectors are optional and evaluated per field name. Without them the deterministic chain uses "
+                "JSON-LD, OpenGraph/meta tags, semantic tables and lists, then clean text label/value lines.",
+            ),
+            (
+                "When should render_js be true?",
+                "Use render_js true for JavaScript-heavy pages such as React or Next.js apps. The page renders in the "
+                "isolated l402-renderer before the same deterministic extraction runs; static pages are faster with false.",
+            ),
+            (
+                "How much does Structured Extract cost?",
+                "25 sats / $0.0200 USDC on Base (x402) / ~€0.0188 per successful call via Lightning L402 or x402. "
+                "The 5,000-sat bundle covers 200 structured extractions, and failed calls cost 0 sats.",
+            ),
+        ],
+        "related": [
+            ("JavaScript Web Scraper", "/tools/js-web-scraper", "Render SPAs and get clean Markdown plus metadata."),
+            ("Metadata extractor", "/tools/js-web-scraper#example", "Inspect JSON-LD, OpenGraph and canonical tags."),
+            ("Full API reference", "/llms.txt", "Exact payloads, error codes and MCP tool descriptions."),
+        ],
+    },
+    "diff-monitor": {
+        "slug": "diff-monitor",
+        "eyebrow": "STATELESS PAGE DIFF API — ALWAYS PAID",
+        "h1": "Diff Monitor API: Stateless Page Change Detection for AI Agents",
+        "lead": (
+            "Check whether a public page changed since your last snapshot without storing anything server-side. "
+            "Send the URL plus an optional previous_markdown (max 100,000 characters) and previous_sha256, and get "
+            "changed, bounded added/removed lines and change_ratio. 20 sats / $0.0160 USDC on Base (x402) / "
+            "~€0.0150 per successful call with Lightning L402 or USDC on Base."
+        ),
+        "endpoint": DIFF_MONITOR_PATH,
+        "price_sats": 20,
+        "price_label": "20 sats",
+        "app_tab": "reader",
+        "features": [
+            (
+                "Fully stateless",
+                "No snapshots are stored in a database. Your agent keeps previous_markdown or previous_sha256 and "
+                "the API recomputes the live page comparison on each call.",
+            ),
+            (
+                "Hash and line diff",
+                "The API fetches the page through the SafeFetcher, builds clean Markdown, returns current_sha256 and "
+                "compares lines with difflib to report changed, added_lines, removed_lines and change_ratio.",
+            ),
+            (
+                "Bounded against diff bombs",
+                "previous_markdown is capped at 100,000 characters and the unified diff emits at most 200 lines total "
+                "with diff_truncated set when more changes exist. Content is marked X-Content-Trust: untrusted.",
+            ),
+        ],
+        "steps": [
+            "Send POST /v1/diff-monitor with url and optionally previous_markdown and previous_sha256.",
+            "Pay 20 sats via Bitcoin Lightning L402, $0.0160 USDC on Base (x402), or prepaid credit.",
+            "Store the returned current_sha256 and Markdown for the next stateless comparison.",
+        ],
+        "example_body": {
+            "url": "https://example.com/pricing",
+            "previous_sha256": "0" * 64,
+            "previous_markdown": "# Old pricing\nStarter plan: $9/month",
+        },
+        "example_note": "Example request body for POST /v1/diff-monitor",
+        "faq": [
+            (
+                "Does Diff Monitor store my snapshots?",
+                "No. The endpoint is fully stateless. You send the previous markdown or hash each time, and nothing "
+                "is saved in a database or file. Keep snapshots in your own agent memory or storage.",
+            ),
+            (
+                "How does hash comparison work?",
+                "current_sha256 is the SHA-256 of the current clean Markdown. When previous_sha256 matches it, "
+                "changed is false and hash_matched is true; otherwise changed is true and the line diff is returned.",
+            ),
+            (
+                "Is there a size limit on previous_markdown?",
+                "Yes. previous_markdown is strictly limited to 100,000 characters and the diff output is capped at 200 "
+                "lines total to protect the worker pool against CPU and memory abuse.",
+            ),
+            (
+                "How much does Diff Monitor cost?",
+                "20 sats / $0.0160 USDC on Base (x402) / ~€0.0150 per successful call via Lightning L402 or x402. "
+                "The 5,000-sat bundle covers 250 diff checks, and failed calls cost 0 sats.",
+            ),
+        ],
+        "related": [
+            ("Clean Markdown", "/tools/js-web-scraper", "Extract the Markdown snapshot that Diff Monitor compares."),
+            ("Full API reference", "/llms.txt", "Exact payloads, limits and MCP tool descriptions."),
+            ("Pricing", "/pricing", "All dual-rail prices in sats, USDC, USD and EUR."),
+        ],
+    },
+    "llms-audit": {
+        "slug": "llms-audit",
+        "eyebrow": "AI-READINESS & GEO AUDIT API — ALWAYS PAID",
+        "h1": "LLMs.txt & AI-Readiness GEO Audit API for AI Search Visibility",
+        "lead": (
+            "Audit how discoverable and usable a domain is for AI agents and LLM search engines. The API inspects "
+            "/llms.txt, /robots.txt AI crawler rules, JSON-LD, clean Markdown, agent/MCP discovery and HTTPS security "
+            "headers, then returns a deterministic 0–100 score and concrete recommendations. 30 sats / $0.0240 USDC "
+            "on Base (x402) / ~€0.0225 per call with Lightning L402 or USDC on Base."
+        ),
+        "endpoint": LLMS_AUDIT_PATH,
+        "price_sats": 30,
+        "price_label": "30 sats",
+        "app_tab": "security",
+        "features": [
+            (
+                "Six weighted checks, 0–100 score",
+                "llms_txt (25), robots_ai_crawlers (15), schema_json_ld (15), clean_markdown_extractable (20), "
+                "agent_or_mcp_discovery (15) and https_and_security_headers (10) produce a deterministic ai_readiness_score.",
+            ),
+            (
+                "Bounded, same-origin SafeFetcher probes",
+                "The URL is validated first, then at most four same-origin discovery resources are fetched through the "
+                "SSRF-safe SafeFetcher under asyncio.Semaphore(4): /llms.txt, /robots.txt, agent.json and mcp.json.",
+            ),
+            (
+                "Concrete recommendations and shareable proof",
+                "Every failed check adds a concrete remediation step. Set share=true to create a public read-only "
+                "/report/{id} page with a 144-bit ID and strict script-src 'none' CSP.",
+            ),
+        ],
+        "steps": [
+            "Send POST /v1/llms-audit with url and optional share=true.",
+            "Pay 30 sats via Bitcoin Lightning L402, $0.0240 USDC on Base (x402), or prepaid credit.",
+            "Read ai_readiness_score, weighted checks, recommendations and content_sha256; share the /report/{id} link when share is true.",
+        ],
+        "example_body": {"url": "https://example.com", "share": False},
+        "example_note": "Example request body for POST /v1/llms-audit",
+        "faq": [
+            (
+                "What does the AI-readiness score measure?",
+                "Six weighted checks: llms.txt (25), robots.txt AI crawler access (15), valid JSON-LD (15), machine-"
+                "readable clean Markdown (20), agent/MCP discovery metadata (15) and HTTPS security headers (10).",
+            ),
+            (
+                "How many requests does LLMs Audit make?",
+                "One root page fetch plus at most four same-origin discovery probes (/llms.txt, /robots.txt, "
+                "/.well-known/agent.json, /.well-known/mcp.json), bounded by asyncio.Semaphore(4). Redirects to other "
+                "origins are discarded.",
+            ),
+            (
+                "What does share=true do?",
+                "It stores a public read-only proof report at GET /report/{report_id} with a 144-bit unguessable ID, "
+                "escaped fields and a script-src 'none' Content-Security-Policy. Reports expire after 7 days.",
+            ),
+            (
+                "How much does LLMs Audit cost?",
+                "30 sats / $0.0240 USDC on Base (x402) / ~€0.0225 per successful call via Lightning L402 or x402. "
+                "The 5,000-sat bundle covers 166 audits, and failed calls cost 0 sats.",
+            ),
+        ],
+        "related": [
+            ("DNS, SPF, DMARC & SSL Checker", "/tools/dns-ssl-checker", "Verify the transport and DNS security baseline."),
+            ("Full API reference", "/llms.txt", "Exact payloads, response fields and MCP tool descriptions."),
+            ("Open the Web App", "/app", "Try paid tools and the Community Marketplace in your browser."),
         ],
     },
 }

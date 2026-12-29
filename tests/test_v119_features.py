@@ -307,7 +307,7 @@ def test_x402_payment_required_headers_and_discovery_alias(tmp_path: Path) -> No
         assert x402.json() == alias.json() == l402.json()
         document = x402.json()
         assert document["version"] == "1.2.2"
-        assert isinstance(document["endpoints"], list) and len(document["endpoints"]) == 16
+        assert isinstance(document["endpoints"], list) and len(document["endpoints"]) == 19
         paths = {entry["path"] for entry in document["endpoints"]}
         assert {SITE_REPORT_PATH, SCREENSHOT_PDF_PATH, "/v1/pdf-to-markdown", WEBHOOK_BOX_PATH, FIX_LOOKUP_PATH, AGENT_REPUTATION_PATH, VAULT_PUT_PATH} <= paths
         assert all("price_sats" in entry and "price_usd" in entry for entry in document["endpoints"])

@@ -161,6 +161,13 @@ _SAFE_DEFAULT_ARGUMENTS: dict[str, dict[str, Any]] = {
     "watch": {"url": _SAFE_PUBLIC_URL, "duration": "7d", "notify": "none"},
     "batch_markdown": {"urls": [_SAFE_PUBLIC_URL]},
     "report_share": {"url": _SAFE_PUBLIC_URL},
+    "structured_extract": {
+        "url": _SAFE_PUBLIC_URL,
+        "schema": {"title": "string"},
+        "render_js": False,
+    },
+    "diff_monitor": {"url": _SAFE_PUBLIC_URL},
+    "llms_audit": {"url": _SAFE_PUBLIC_URL, "share": False},
     "fix_contribute": {
         "error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED",
         "ecosystem": "python",
@@ -189,6 +196,9 @@ _TOOL_KEYWORD_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("watch", ("watch", "watchdog", "monitor", "site watch", "ssl watch")),
     ("report_share", ("shareable", "proof report", "share report", "report share")),
     ("batch_markdown", ("batch", "multiple urls", "batch markdown", "bulk markdown")),
+    ("structured_extract", ("structured extract", "structured extraction", "extract json", "schema extraction", "typed fields", "product price extraction")),
+    ("diff_monitor", ("diff monitor", "page diff", "monitor page changes", "has page changed", "compare snapshot", "content diff")),
+    ("llms_audit", ("llms audit", "llms.txt", "ai readiness", "geo audit", "llm seo", "agent discoverability", "ai search audit")),
     ("webhook_box", ("webhook", "inbox", "capture request")),
     ("fix_lookup", ("fix lookup", "verified fix", "agent fix", "error message", "find fix", "look up fix", "fix registry")),
     ("agent_reputation", ("reputation", "trust score", "attestation", "nostr pubkey")),

@@ -40,6 +40,10 @@ Bitcoin Lightning (L402) or USDC on Base (x402, when enabled).
   `GET /v1/watch/{{watch_id}}?read_token=...` for free.
 - `POST /v1/batch-markdown`: up to 5 URLs in parallel for 40 sats (0 sats if all fail).
 - `POST /v1/report/share`: shareable public proof report for 15 sats at `GET /report/{{report_id}}`.
+- Commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats, typed JSON
+  from a 1-25 field schema with optional selectors and render_js), `POST /v1/diff-monitor` (20 sats,
+  stateless clean Markdown diff with previous_markdown/previous_sha256) and `POST /v1/llms-audit`
+  (30 sats, AI-readiness & GEO score 0-100 with optional share report).
 - `POST /v1/clean-markdown` (10), `extract-metadata` (5), `render-extract` (35),
   `dns-ssl-audit` (15), `site-report` (50), `screenshot-pdf` (50), `web-search` (20),
   `pdf-to-markdown` (10), `fix-lookup` (10), `agent-reputation` (10), `vault/put` (5).

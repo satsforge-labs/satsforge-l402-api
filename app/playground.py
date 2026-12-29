@@ -396,6 +396,12 @@ def build_playground_page(settings: Settings) -> str:
     metadata_eur = _format_eur(sats_to_eur(metadata.price_sats, eur_rate))
     audit_usd = _format_usd(sats_to_usd(audit.price_sats, usd_rate))
     audit_eur = _format_eur(sats_to_eur(audit.price_sats, eur_rate))
+    p20_usd = _format_usd(sats_to_usd(20, usd_rate))
+    p20_eur = _format_eur(sats_to_eur(20, eur_rate))
+    p25_usd = _format_usd(sats_to_usd(25, usd_rate))
+    p25_eur = _format_eur(sats_to_eur(25, eur_rate))
+    p30_usd = _format_usd(sats_to_usd(30, usd_rate))
+    p30_eur = _format_eur(sats_to_eur(30, eur_rate))
     bundle_usd = _format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate))
     bundle_eur = _format_eur(sats_to_eur(HERO_TOPUP_SATS, eur_rate))
     calls = topup_value_breakdown(HERO_TOPUP_SATS)
@@ -541,6 +547,31 @@ def build_playground_page(settings: Settings) -> str:
     <h3>MCP configuration (uvx)</h3>
     <p class="muted">Pinned server command: <code>{mcp_command}</code>. Set <code>L402_API_BASE_URL</code> and <code>L402_MCP_AUTHORIZATION</code> for paid calls, or <code>L402_MCP_NWC_URL</code> for automatic Lightning payments.</p>
     <pre id="pg-mcp"></pre>
+  </section>
+  <section class="card" id="new-agent-tools">
+    <p class="eyebrow">New commercial AI-agent endpoints (always paid)</p>
+    <h2>Structured Extract, Diff Monitor and LLMs Audit</h2>
+    <p class="muted">These three endpoints are always paid and work through the API, MCP stdio tools (<code>structured_extract</code>, <code>diff_monitor</code>, <code>llms_audit</code>), remote MCP and A2A JSON-RPC. Pay with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats.</p>
+    <div class="grid">
+      <article class="card">
+        <h3>Structured Extract &mdash; 25 sats</h3>
+        <p class="muted small">25 sats / {p25_usd} USDC on Base (x402) / {p25_eur} per call. Typed JSON from a 1&ndash;25 field schema with optional CSS selectors and render_js.</p>
+        <p><code>POST /v1/structured-extract</code></p>
+        <p><a href="{base}/tools/structured-extract">Open Structured Extract guide</a></p>
+      </article>
+      <article class="card">
+        <h3>Diff Monitor &mdash; 20 sats</h3>
+        <p class="muted small">20 sats / {p20_usd} USDC on Base (x402) / {p20_eur} per call. Stateless clean Markdown diff against previous_markdown or previous_sha256, capped at 200 lines.</p>
+        <p><code>POST /v1/diff-monitor</code></p>
+        <p><a href="{base}/tools/diff-monitor">Open Diff Monitor guide</a></p>
+      </article>
+      <article class="card">
+        <h3>AI-Readiness &amp; GEO Audit &mdash; 30 sats</h3>
+        <p class="muted small">30 sats / {p30_usd} USDC on Base (x402) / {p30_eur} per call. Deterministic 0&ndash;100 score for llms.txt, robots.txt AI crawlers, JSON-LD, clean Markdown, agent/MCP discovery and security headers.</p>
+        <p><code>POST /v1/llms-audit</code></p>
+        <p><a href="{base}/tools/llms-audit">Open LLMs Audit guide</a></p>
+      </article>
+    </div>
   </section>
   <section class="card" id="tool-pages">
     <h2>Tool landing pages</h2>

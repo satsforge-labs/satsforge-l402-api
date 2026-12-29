@@ -62,7 +62,7 @@ def _directive(csp: str, name: str) -> str:
 def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in PUBLIC_HTML_ROUTES}
-    assert len(pages) == 19
+    assert len(pages) == 22
     for path, response in pages.items():
         assert response.status_code == 200, path
         html = response.text

@@ -302,6 +302,9 @@ ESCROW_VERIFY_PATH = "/v1/escrow/verify"
 VAULT_PUT_PATH = "/v1/vault/put"
 VAULT_GET_PATH = "/v1/vault/get"
 VAULT_DELETE_PATH = "/v1/vault/delete"
+STRUCTURED_EXTRACT_PATH = "/v1/structured-extract"
+DIFF_MONITOR_PATH = "/v1/diff-monitor"
+LLMS_AUDIT_PATH = "/v1/llms-audit"
 HOOK_PATH_PREFIX = "/hook/"
 
 
@@ -317,6 +320,191 @@ def _url_schema(description: str = "Public http:// or https:// URL on the standa
 
 
 _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
+    EndpointSpec(
+        id="structured-extract",
+        path=STRUCTURED_EXTRACT_PATH,
+        method="POST",
+        name="Structured Extract",
+        price_sats=25,
+        summary="Extract typed JSON fields from a public web page using a field schema and optional CSS selectors.",
+        description=(
+            "Fetches a public page through the SSRF-protected SafeFetcher (or the isolated l402-renderer "
+            "when render_js is true), validates a strict 1-25 field schema (string, number, boolean, "
+            "array, url), and deterministically extracts matching values from JSON-LD, OpenGraph/meta tags, "
+            "optional CSS selectors (up to 256 chars each), semantic tables/lists and clean text. Returns "
+            "typed fields, missing_fields, sources, content_sha256 and fetched_at_utc with "
+            "X-Content-Trust: untrusted. Always paid (25 sats)."
+        ),
+        input_field="structured_extract",
+        input_example={
+            "url": "https://example.com/product",
+            "schema": {"title": "string", "price": "number"},
+            "selectors": {"price": ".price"},
+            "render_js": False,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "schema": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 25,
+                    "additionalProperties": {"type": "string", "enum": ["string", "number", "boolean", "array", "url"]},
+                    "description": "Field schema: 1-25 field names mapped to string, number, boolean, array or url.",
+                },
+                "selectors": {
+                    "type": "object",
+                    "maxProperties": 25,
+                    "additionalProperties": {"type": "string", "maxLength": 256},
+                    "description": "Optional CSS selector per schema field name; maximum 256 characters each.",
+                },
+                "render_js": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Render JavaScript in the isolated l402-renderer before extracting fields.",
+                },
+            },
+            "required": ["url", "schema"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "render_js",
+            "fields",
+            "missing_fields",
+            "sources",
+            "content_sha256",
+            "fetched_at_utc",
+            "word_count",
+        ),
+        mcp_tool="structured_extract",
+    ),
+    EndpointSpec(
+        id="diff-monitor",
+        path=DIFF_MONITOR_PATH,
+        method="POST",
+        name="Diff Monitor",
+        price_sats=20,
+        summary="Statelessly monitor a public page and diff its clean Markdown against your previous snapshot or hash.",
+        description=(
+            "Fetches the live page through the SSRF-protected SafeFetcher, converts it to clean Markdown "
+            "and compares it with an optional previous_markdown snapshot (maximum 100,000 characters) and "
+            "previous_sha256. Returns changed, previous_sha256, current_sha256, added_lines, removed_lines "
+            "(capped at 200 diff lines), change_ratio and content_sha256. Fully stateless: nothing is stored "
+            "server-side. Always paid (20 sats)."
+        ),
+        input_field="diff_monitor",
+        input_example={
+            "url": "https://example.com/pricing",
+            "previous_sha256": "0" * 64,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "previous_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "maxLength": 64,
+                    "description": "Optional SHA-256 of the previous clean markdown snapshot (64 lowercase hex).",
+                },
+                "previous_markdown": {
+                    "type": "string",
+                    "maxLength": 100000,
+                    "description": "Optional previous clean markdown snapshot; maximum 100,000 characters.",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "changed",
+            "hash_matched",
+            "previous_sha256",
+            "current_sha256",
+            "content_sha256",
+            "fetched_at_utc",
+            "added_lines",
+            "removed_lines",
+            "added_count",
+            "removed_count",
+            "change_ratio",
+            "diff_truncated",
+            "word_count",
+            "cache_hint",
+        ),
+        mcp_tool="diff_monitor",
+    ),
+    EndpointSpec(
+        id="llms-audit",
+        path=LLMS_AUDIT_PATH,
+        method="POST",
+        name="AI-Readiness & GEO Audit",
+        price_sats=30,
+        summary="Audit how discoverable and usable a site is for AI agents and LLM search engines, with a 0-100 score.",
+        description=(
+            "Validates the target URL and uses only the SSRF-protected SafeFetcher (max 4 same-origin "
+            "subrequests under asyncio.Semaphore(4)) to inspect /, /llms.txt, /robots.txt, "
+            "/.well-known/agent.json and /.well-known/mcp.json. Computes a deterministic 0-100 "
+            "ai_readiness_score with weighted checks (llms_txt, robots_ai_crawlers, schema_json_ld, "
+            "clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers), concrete "
+            "recommendations and content_sha256. Set share=true to create a public /report/{id} report. "
+            "Always paid (30 sats)."
+        ),
+        input_field="llms_audit",
+        input_example={"url": "https://example.com", "share": False},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "share": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Create a public read-only /report/{report_id} page for the audit.",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "final_url",
+            "title",
+            "ai_readiness_score",
+            "checks",
+            "recommendations",
+            "summary",
+            "content_sha256",
+            "fetched_at_utc",
+            "report_id",
+            "report_url",
+            "expires_at",
+            "share",
+        ),
+        mcp_tool="llms_audit",
+    ),
     EndpointSpec(
         id="pdf-to-markdown",
         path=PDF_TO_MARKDOWN_PATH,
@@ -684,6 +872,9 @@ _WEAPON_ORDER = (
     FIX_LOOKUP_PATH,
     AGENT_REPUTATION_PATH,
     VAULT_PUT_PATH,
+    STRUCTURED_EXTRACT_PATH,
+    DIFF_MONITOR_PATH,
+    LLMS_AUDIT_PATH,
 )
 _ALL_ENDPOINTS: tuple[EndpointSpec, ...] = (*_BASE_ENDPOINTS, *_NEW_ENDPOINTS)
 _BY_PATH_FOR_ORDER = {spec.path: spec for spec in _ALL_ENDPOINTS}
@@ -942,6 +1133,9 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "watch": "watchdogs (50 sats)",
         "batch_markdown": "batch markdown calls (40 sats)",
         "report_share": "shareable proof reports (15 sats)",
+        "structured_extract": "structured schema extractions (25 sats)",
+        "diff_monitor": "stateless diff monitor calls (20 sats)",
+        "llms_audit": "AI-readiness GEO audits (30 sats)",
     }
     calls = topup_value_breakdown(amount_sats)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
@@ -1045,7 +1239,12 @@ _SCHEMA_FIELD_HINTS: dict[str, str] = {
     "domain": "Public domain name to audit, without scheme or path (for example example.com).",
     "query": "Search query text with the keywords, topic or question to look up on the live web.",
     "max_results": "Maximum number of ranked search results to return, from 1 to 10; default 5.",
-    "selectors": "Optional map of output keys to CSS selectors (max 5 keys, 3 selectors per key, 200 chars each) for structured extraction.",
+    "selectors": "Optional map of output keys to CSS selectors (max 5 keys, 3 selectors per key, 200 chars each) for structured extraction; on structured_extract use one selector per schema field (max 256 chars each).",
+    "schema": "Field schema for structured_extract: 1-25 field names mapped to one of string, number, boolean, array or url.",
+    "render_js": "Set true to render the page in the isolated l402-renderer before structured extraction; default false.",
+    "previous_sha256": "Optional SHA-256 (64 lowercase hex) of the previous clean markdown snapshot for diff_monitor.",
+    "previous_markdown": "Optional previous clean markdown snapshot for diff_monitor, at most 100,000 characters.",
+    "share": "Set true on llms_audit to also store a public read-only /report/{report_id} report; default false.",
     "full_page": "Set true to capture the full scrollable page instead of the viewport only.",
     "format": "Output format: 'png' for a screenshot image or 'pdf' for a printable PDF document.",
     "mode": "Pipeline mode: 'domain_deep_dive' for DNS/TLS, metadata, screenshot and Markdown, or 'research_brief' for a multi-source research brief.",

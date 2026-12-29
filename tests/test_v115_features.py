@@ -672,7 +672,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     assert 160 <= len(readme.splitlines()) <= 280
     assert 45 <= len(security.splitlines()) <= 75
     assert HERO_TOPUP_SATS == 5000 and TOPUP_AMOUNTS == (5000, 500, 100)
-    assert [spec.price_sats for spec in sorted(ENDPOINTS, key=lambda s: s.price_sats)] == [5, 5, 10, 10, 10, 10, 15, 15, 20, 20, 35, 40, 50, 50, 50, 75]
+    assert [spec.price_sats for spec in sorted(ENDPOINTS, key=lambda s: s.price_sats)] == [5, 5, 10, 10, 10, 10, 15, 15, 20, 20, 20, 25, 30, 35, 40, 50, 50, 50, 75]
     assert topup_value_breakdown(5000) == {
         spec.mcp_tool: 5000 // spec.price_sats
         for spec in sorted(ENDPOINTS, key=lambda s: (s.price_sats, s.id))

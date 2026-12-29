@@ -48,12 +48,18 @@ NEW_PATHS = (
     "/v1/escrow/create",
     "/v1/escrow/submit",
     "/v1/escrow/verify",
+    "/v1/structured-extract",
+    "/v1/diff-monitor",
+    "/v1/llms-audit",
     "/app",
 )
 PAID_402_PROBES: tuple[tuple[str, dict[str, Any]], ...] = (
     ("/v1/render-extract", {"url": "https://example.com"}),
     ("/v1/site-report", {"url": "https://example.com"}),
     ("/v1/screenshot-pdf", {"url": "https://example.com", "format": "png", "full_page": False}),
+    ("/v1/structured-extract", {"url": "https://example.com", "schema": {"title": "string"}}),
+    ("/v1/diff-monitor", {"url": "https://example.com", "previous_markdown": "# Old"}),
+    ("/v1/llms-audit", {"url": "https://example.com", "share": False}),
 )
 FORBIDDEN_PAGE_TOKENS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
 REQUIRED_SECURITY_HEADERS = (

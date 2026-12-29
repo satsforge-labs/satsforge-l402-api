@@ -13,8 +13,9 @@ endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it a
 `Authorization: L402 <macaroon>:<preimage>`. Failed paid calls cost 0 sats (Fair Billing).
 The public base URL comes from `PUBLIC_BASE_URL` in `.env`, so moving to `https://satfetch.dev`
 is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/demo-terminal.svg`.
-v1.2.2 adds EVM wallet ownership proofs for x402, atomic signature replay protection, stricter TTLs and SSRF checks, CGNAT/XFF hardening, MCP schema upgrades and an automated GitHub Release workflow.
-
+v1.2.2 adds three always-paid AI-agent endpoints (`structured-extract`, `diff-monitor`,
+`llms-audit`), EVM wallet ownership proofs for x402, atomic signature replay protection,
+stricter TTLs/SSRF checks, CGNAT/XFF hardening, MCP schema upgrades and an automated release workflow.
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
 Streamable HTTP endpoint at `POST <PUBLIC_BASE_URL>/mcp` (L402 via `Authorization: L402 ...`).
@@ -47,12 +48,14 @@ and [`/cursor.json`](https://satsforge.tail55ceab.ts.net/cursor.json).
 
 Copy-paste starters live in [`examples/quickstart/`](examples/quickstart):
 `python_self_funding.py`, `ts_mcp_agent.ts` and `curl_l402.sh` (each 30 lines or fewer).
-
 ## Pricing
 | Endpoint | Price (sats) | Returns |
 | --- | ---: | --- |
 | `POST /v1/site-report` | 50 | All-in-1 Site Audit: DNS/TLS, headers, metadata, Markdown, links, score |
 | `POST /v1/screenshot-pdf` | 50 | Full-page PNG or PDF from isolated Chromium with SHA-256 proof |
+| `POST /v1/llms-audit` | 30 sats | AI-Readiness & GEO audit 0-100; optional public share report (always paid) |
+| `POST /v1/structured-extract` | 25 sats | Typed JSON from a 1-25 field schema + optional selectors (always paid) |
+| `POST /v1/diff-monitor` | 20 sats | Stateless Markdown hash/line diff, 100,000-char snapshot, max 200 lines (always paid) |
 | `POST /v1/render-extract` | 35 sats | Rendered Markdown, metadata and optional `selectors` JSON (always paid) |
 | `POST /v1/webhook-box` | 20 sats | Disposable webhook inbox: 25 requests, 64 KB, 1 hour, `read_token` |
 | `POST /v1/web-search` | 20 sats | Ranked live results with title, URL, snippet and rank |
@@ -77,7 +80,6 @@ Featured products:
 
 Pipelines never use the free tier: 402 from call #1 and atomic settlement after success.
 `GET /v1/watch/{watch_id}` is free with the `read_token`.
-
 ## Free tier and free tools
 - `GET/POST /v1/try/{tool}` (0 sats): cached real output from a fixed safe input (`example.com`)
   for each tool, so agents can inspect output without spending their 5 free calls.
@@ -88,7 +90,6 @@ Pipelines never use the free tier: 402 from call #1 and atomic settlement after 
 - Free discovery: `/docs`, `/llms.txt`, `/llms-full.txt`, `/SKILL.md` (alias `/skill.md`), `/openapi.json`,
   `/pricing`, `/a2a`, `/sitemap.xml`, `/robots.txt`, `/.well-known/*`, `/install.sh`, `/claude-desktop.json`,
   `/cursor.json` and `GET /public-stats`; `/report/{report_id}` is public but noindex (`noindex, nofollow`).
-
 ## Prepaid top-up bonuses
 | Top-up | Spendable credit | Bonus |
 | ---: | ---: | ---: |
@@ -192,8 +193,6 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 | --- | --- | --- |
 | Cost | pay per sat, EUR 0/month | Monthly plan |
 | Access | No API key; works with Claude or Cursor | API key |
-
 ## Policies and contact
 Fair billing, refunds and privacy: `/legal`, `/privacy`, `/terms`, `/.well-known/security.txt`. Support and security disclosures: `satsforge-labs@proton.me` or <https://github.com/satsforge-labs/satsforge-l402-api/issues>.
-
 Version 1.2.2 (from `APP_VERSION` in `app/config.py`).

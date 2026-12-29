@@ -24,8 +24,8 @@ _MAX_SELECTORS = MAX_SELECTOR_KEYS
 _MAX_SELECTORS_PER_KEY = MAX_SELECTORS_PER_KEY
 
 
-def _validate_css_selector(selector: str, key: str) -> str:
-    cleaned = validate_css_selector_rules(selector, key)
+def _validate_css_selector(selector: str, key: str, *, max_length: int = 200) -> str:
+    cleaned = validate_css_selector_rules(selector, key, max_length=max_length)
     try:
         BeautifulSoup("", "html.parser").select(cleaned)
     except Exception as exc:
@@ -266,6 +266,251 @@ class RenderExtractResponse(BaseModel):
     )
     wait_until: str = Field(description="Page load condition used by the headless browser.")
     render_time_ms: int = Field(ge=0, description="Time spent rendering the page in milliseconds.")
+
+
+class StructuredExtractRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/product",
+                    "schema": {"title": "string", "price": "number", "in_stock": "boolean"},
+                    "selectors": {"price": ".price"},
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    schema_: dict[str, Literal["string", "number", "boolean", "array", "url"]] = Field(
+        ...,
+        alias="schema",
+        min_length=1,
+        max_length=25,
+        description=(
+            "Map of 1 to 25 printable field names to expected types: string, number, boolean, array or url. "
+            "Field names are 1-64 printable characters without leading or trailing whitespace."
+        ),
+    )
+    selectors: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Optional CSS selector per schema field name (maximum 256 characters per selector, "
+            "same safe selector policy as /v1/render-extract)."
+        ),
+        json_schema_extra={
+            "maxProperties": 25,
+            "additionalProperties": {"type": "string", "maxLength": 256},
+        },
+    )
+    render_js: bool = Field(
+        default=False,
+        description="Render the page in the isolated l402-renderer before extraction (slower, for JS-heavy pages).",
+    )
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("render_js", mode="before")
+    @classmethod
+    def _strict_render_js(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("render_js must be a JSON boolean.")
+        return value
+
+    @staticmethod
+    def _valid_field_name(key: Any) -> bool:
+        return (
+            isinstance(key, str)
+            and 1 <= len(key) <= 64
+            and key == key.strip()
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in key)
+        )
+
+    @field_validator("schema_", mode="after")
+    @classmethod
+    def _validate_schema_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        if not 1 <= len(value) <= 25:
+            raise ValueError("schema must contain 1 to 25 fields.")
+        for key in value:
+            if not cls._valid_field_name(key):
+                raise ValueError(
+                    "schema field names must be 1-64 printable characters without leading or trailing whitespace."
+                )
+        return value
+
+    @field_validator("selectors", mode="after")
+    @classmethod
+    def _validate_selectors(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if len(value) > 25:
+            raise ValueError("selectors may contain at most 25 entries.")
+        cleaned: dict[str, str] = {}
+        for key, selector in value.items():
+            if not cls._valid_field_name(key):
+                raise ValueError(
+                    "Selector keys must be 1-64 printable characters without leading or trailing whitespace."
+                )
+            cleaned[key] = _validate_css_selector(selector, key, max_length=256)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _selectors_match_schema(self) -> "StructuredExtractRequest":
+        if self.selectors:
+            unknown = sorted(set(self.selectors) - set(self.schema_))
+            if unknown:
+                raise ValueError(
+                    "selectors keys must also be present in schema: " + ", ".join(unknown[:5])
+                )
+        return self
+
+
+class DiffMonitorRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "previous_sha256": "0" * 64,
+                    "previous_markdown": "# Old pricing\nStarter plan: $9/month",
+                }
+            ]
+        },
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    previous_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        max_length=64,
+        description="Optional SHA-256 (64 lowercase hex chars) of the previous clean markdown snapshot.",
+    )
+    previous_markdown: str | None = Field(
+        default=None,
+        max_length=100_000,
+        description="Optional previous clean markdown snapshot (maximum 100,000 characters).",
+    )
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("previous_markdown", mode="after")
+    @classmethod
+    def _validate_previous_markdown(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("previous_markdown must not contain NUL characters.")
+        return value
+
+
+class LlmsAuditRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {"url": "https://example.com", "share": False}
+            ]
+        },
+    )
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="Public http:// or https:// URL on the standard port (80 or 443).",
+    )
+    share: bool = Field(
+        default=False,
+        description="Store a public read-only AI-readiness report at GET /report/{report_id}.",
+    )
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("share", mode="before")
+    @classmethod
+    def _strict_share(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("share must be a JSON boolean.")
+        return value
+
+
+class StructuredExtractResponse(BaseModel):
+    requested_url: str
+    url: str = Field(description="Final URL after redirects.")
+    title: str | None = Field(default=None)
+    render_js: bool = Field(description="Whether the isolated JS renderer supplied the HTML.")
+    fields: dict[str, Any] = Field(description="Extracted values that matched the requested schema.")
+    missing_fields: list[str] = Field(description="Schema fields that could not be extracted with the requested type.")
+    sources: dict[str, str] = Field(description="Which evidence layer supplied each extracted field.")
+    content_sha256: str = Field(description="SHA-256 of the fetched or rendered source HTML.")
+    fetched_at_utc: str
+    word_count: int = Field(ge=0)
+
+
+class DiffMonitorResponse(BaseModel):
+    requested_url: str
+    url: str = Field(description="Final URL after redirects.")
+    title: str | None = Field(default=None)
+    changed: bool = Field(description="True when current markdown differs from the previous snapshot or hash.")
+    hash_matched: bool = Field(description="True when previous_sha256 equals current_sha256.")
+    previous_sha256: str | None = Field(default=None)
+    current_sha256: str = Field(description="SHA-256 of the current clean markdown.")
+    content_sha256: str = Field(description="SHA-256 of the fetched source HTML.")
+    fetched_at_utc: str
+    added_lines: list[str] = Field(description="Added lines from the unified diff, capped at 200 total diff lines.")
+    removed_lines: list[str] = Field(description="Removed lines from the unified diff, capped at 200 total diff lines.")
+    added_count: int = Field(ge=0)
+    removed_count: int = Field(ge=0)
+    change_ratio: float = Field(ge=0.0, le=1.0, description="SequenceMatcher similarity ratio between previous and current lines.")
+    diff_truncated: bool = Field(description="True when more than 200 diff lines were available.")
+    word_count: int = Field(ge=0)
+    cache_hint: str = Field(description="Stateless recomputation hint for the next diff monitor call.")
+
+
+class LlmsAuditResponse(BaseModel):
+    requested_url: str
+    url: str = Field(description="Final URL after redirects of the audited root page.")
+    final_url: str = Field(description="Final URL after redirects.")
+    title: str | None = Field(default=None)
+    ai_readiness_score: int = Field(ge=0, le=100, description="Deterministic weighted AI-readiness score (0-100).")
+    checks: dict[str, Any] = Field(description="Weighted checks with passed, weight, score and detail.")
+    recommendations: list[str] = Field(description="Concrete prioritized remediation steps.")
+    summary: str
+    content_sha256: str = Field(description="SHA-256 of the audited root HTML.")
+    fetched_at_utc: str
+    report_id: str | None = Field(default=None)
+    report_url: str | None = Field(default=None)
+    expires_at: str | None = Field(default=None)
+    share: dict[str, Any] | bool = Field(default=False)
 
 
 class SearchResult(BaseModel):

@@ -85,6 +85,51 @@ def _structured_job(html: str, selectors: dict[str, str | list[str]]) -> dict[st
     return extract_structured_data(html, selectors)
 
 
+def _schema_extract_job(
+    html: str,
+    url: str,
+    schema: dict[str, str],
+    selectors: dict[str, str],
+    markdown: str,
+) -> dict[str, Any]:
+    from .new_weapons import extract_schema_fields
+
+    _check_html_size(html)
+    return extract_schema_fields(html, url, schema, selectors, markdown)
+
+
+def _markdown_diff_job(current_markdown: str, previous_markdown: str | None) -> dict[str, Any]:
+    from .new_weapons import compute_markdown_diff
+
+    return compute_markdown_diff(current_markdown, previous_markdown)
+
+
+def _llms_audit_job(
+    html: str,
+    status_code: int,
+    final_url: str,
+    page_headers: dict[str, str],
+    markdown: str,
+    word_count: int,
+    title: str | None,
+    resources: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    from .new_weapons import build_llms_audit_result
+
+    _check_html_size(html)
+    return build_llms_audit_result(
+        page_url=final_url,
+        final_url=final_url,
+        status_code=status_code,
+        page_headers=page_headers,
+        html=html,
+        markdown=markdown,
+        word_count=word_count,
+        title=title,
+        resources=resources,
+    )
+
+
 def _worker_initializer() -> None:
     """Apply hard per-worker resource limits on Linux before any HTML is parsed."""
     if not sys.platform.startswith("linux"):
@@ -296,6 +341,46 @@ async def run_extract_structured(
 ) -> dict[str, Any]:
     """Run CSS selector extraction in the bounded process pool."""
     return await _run(_structured_job, html, selectors)
+
+
+async def run_schema_extract(
+    html: str,
+    url: str,
+    schema: dict[str, str],
+    selectors: dict[str, str],
+    markdown: str,
+) -> dict[str, Any]:
+    """Run schema-driven deterministic extraction in the bounded process pool."""
+    return await _run(_schema_extract_job, html, url, schema, selectors, markdown)
+
+
+async def run_markdown_diff(current_markdown: str, previous_markdown: str | None) -> dict[str, Any]:
+    """Run the bounded line diff in the extraction worker."""
+    return await _run(_markdown_diff_job, current_markdown, previous_markdown)
+
+
+async def run_llms_audit(
+    html: str,
+    status_code: int,
+    final_url: str,
+    page_headers: dict[str, str],
+    markdown: str,
+    word_count: int,
+    title: str | None,
+    resources: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Run deterministic AI-readiness scoring in the bounded process pool."""
+    return await _run(
+        _llms_audit_job,
+        html,
+        status_code,
+        final_url,
+        page_headers,
+        markdown,
+        word_count,
+        title,
+        resources,
+    )
 
 
 async def prewarm_extraction_pool() -> None:

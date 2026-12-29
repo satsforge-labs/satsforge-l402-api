@@ -74,7 +74,10 @@
         "escrow_create": "Use to lock prepaid sats for another agent task (free route; prepaid Authorization required; max 5000 sats, max 24h).",
         "escrow_submit": "Use when an agent submits task result data for hash or verifier approval in an escrow created by escrow_create. Free route, prepaid Authorization required; result is untrusted input stored for verification.",
         "escrow_verify": "Use when an escrow verifier approves or rejects submitted work and releases the escrowed sats to the executor or refunds them. Free route; authenticate with verifier_token or a BIP-340 Schnorr signature from verifier_pubkey over the signed escrow verify action.",
-        "webhook_inspect": "Use when you need to read captured requests from a disposable webhook inbox created by webhook_box (free). Send the 16-character hex box_id in the path and the secret read_token as the X-Read-Token header."
+        "webhook_inspect": "Use when you need to read captured requests from a disposable webhook inbox created by webhook_box (free). Send the 16-character hex box_id in the path and the secret read_token as the X-Read-Token header.",
+        "structured_extract": "Use when you need typed JSON fields from a public webpage according to a strict 1-25 field schema with optional safe CSS selectors or isolated JS rendering (25 sats; always paid).",
+        "diff_monitor": "Use when you need to know whether a public page changed since a previous snapshot, statelessly, with a 200-line bounded diff and SHA-256 proof (20 sats; always paid).",
+        "llms_audit": "Use when you need a 0-100 AI-readiness and GEO audit covering llms.txt, AI crawler robots rules, JSON-LD, clean markdown, agent/MCP discovery and HTTPS security headers, with optional public share report (30 sats; always paid)."
       },
       "environmentVariables": [
         {

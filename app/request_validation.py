@@ -37,8 +37,11 @@ from .models import (
     FixLookupRequest,
     MarketplaceCallRequest,
     MarketplaceRegisterRequest,
+    DiffMonitorRequest,
+    LlmsAuditRequest,
     RenderExtractRequest,
     ScreenshotPdfRequest,
+    StructuredExtractRequest,
     TopupRequest,
     UrlRequest,
     VaultPutRequest,
@@ -162,6 +165,18 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         return
     if spec.input_field == "render":
         _check_semantics(spec, RenderExtractRequest.model_validate_json(body))
+        return
+    if spec.input_field == "structured_extract":
+        parsed_structured = StructuredExtractRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_structured.url)
+        return
+    if spec.input_field == "diff_monitor":
+        parsed_diff = DiffMonitorRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_diff.url)
+        return
+    if spec.input_field == "llms_audit":
+        parsed_llms = LlmsAuditRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_llms.url)
         return
     if spec.input_field == "search":
         _check_semantics(spec, WebSearchRequest.model_validate_json(body))

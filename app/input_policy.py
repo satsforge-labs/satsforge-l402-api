@@ -392,16 +392,18 @@ def _balanced_delimiters(selector: str) -> bool:
     return quote_char is None and not stack
 
 
-def validate_css_selector_rules(selector: str, key: str) -> str:
+def validate_css_selector_rules(
+    selector: str, key: str, *, max_length: int = MAX_SELECTOR_LENGTH
+) -> str:
     """Apply the shared selector policy. CSS syntax itself is checked by the API model."""
     if not isinstance(selector, str):
         raise ValueError(f"Selector for '{key}' must be a string.")
     cleaned = selector.strip()
     if not cleaned:
         raise ValueError(f"Selector for '{key}' must not be empty.")
-    if len(cleaned) > MAX_SELECTOR_LENGTH:
+    if len(cleaned) > max_length:
         raise ValueError(
-            f"Selector for '{key}' is too long (maximum {MAX_SELECTOR_LENGTH} characters)."
+            f"Selector for '{key}' is too long (maximum {max_length} characters)."
         )
     reject_control_chars(cleaned, f"Selector for '{key}'")
     if selector_segment_count(cleaned) > MAX_SELECTOR_SEGMENTS:
@@ -490,6 +492,78 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         _require_clean_text(url, "The URL")
         validate_url_target(url.strip())
         validate_render_selectors(payload.get("selectors"))
+    elif field == "structured_extract":
+        extra = set(payload) - {"url", "schema", "selectors", "render_js"}
+        if extra or "url" not in payload or "schema" not in payload:
+            raise AppError("The request needs url and schema and may contain selectors and render_js.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        schema = payload.get("schema")
+        if not isinstance(schema, dict) or not 1 <= len(schema) <= 25:
+            raise AppError("schema must be an object with 1 to 25 fields.")
+        allowed_types = {"string", "number", "boolean", "array", "url"}
+        for key, value in schema.items():
+            if (
+                not isinstance(key, str)
+                or not 1 <= len(key) <= 64
+                or key != key.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in key)
+            ):
+                raise AppError(
+                    "schema field names must be 1-64 printable characters without leading or trailing whitespace."
+                )
+            if not isinstance(value, str) or value not in allowed_types:
+                raise AppError(f"schema field '{key}' must use one of: array, boolean, number, string, url.")
+        selectors = payload.get("selectors")
+        if selectors is not None:
+            if not isinstance(selectors, dict) or len(selectors) > len(schema):
+                raise AppError("selectors must be an object with at most one selector per schema field.")
+            for key, value in selectors.items():
+                if not isinstance(key, str) or key not in schema:
+                    raise AppError(f"selectors contains '{key}' which is not in schema.")
+                if not isinstance(value, str):
+                    raise AppError(f"Selector for '{key}' must be a string.")
+                try:
+                    validate_css_selector_rules(value, str(key), max_length=256)
+                except ValueError as exc:
+                    raise AppError(str(exc)) from exc
+        if "render_js" in payload and not isinstance(payload.get("render_js"), bool):
+            raise AppError("render_js must be a boolean.")
+    elif field == "diff_monitor":
+        if not set(payload) <= {"url", "previous_sha256", "previous_markdown"} or "url" not in payload:
+            raise AppError("The request needs url and may contain previous_sha256 and previous_markdown.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        previous_sha256 = payload.get("previous_sha256")
+        if previous_sha256 is not None:
+            if (
+                not isinstance(previous_sha256, str)
+                or len(previous_sha256) != 64
+                or any(ch not in "0123456789abcdef" for ch in previous_sha256)
+            ):
+                raise AppError("previous_sha256 must be 64 lowercase hex characters.")
+        previous_markdown = payload.get("previous_markdown")
+        if previous_markdown is not None:
+            if not isinstance(previous_markdown, str) or len(previous_markdown) > 100_000:
+                raise AppError("previous_markdown must be a string of at most 100000 characters.")
+            if "\x00" in previous_markdown:
+                raise AppError("previous_markdown must not contain NUL characters.")
+    elif field == "llms_audit":
+        if not set(payload) <= {"url", "share"} or "url" not in payload:
+            raise AppError("The request needs url and may contain share.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        if "share" in payload and not isinstance(payload.get("share"), bool):
+            raise AppError("share must be a boolean.")
     elif field == "search":
         if not set(payload) <= {"query", "max_results"} or "query" not in payload:
             raise AppError("The request needs query and may contain max_results.")

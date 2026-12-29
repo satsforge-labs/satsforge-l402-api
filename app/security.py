@@ -809,6 +809,22 @@ class SafeFetcher:
         """Fetch a page with one hard deadline covering DNS, connect, redirects and body."""
         return await self._fetch_with_deadline(url, require_html=require_html)
 
+    async def fetch_same_origin(
+        self,
+        url: str,
+        *,
+        origin: str,
+        require_html: bool = True,
+    ) -> FetchedPage:
+        """Fetch a bounded probe and refuse any initial or redirected cross-origin hop before egress."""
+        allowed = parse_and_validate_url(origin)
+        allowed_origin = (allowed.scheme.lower(), allowed.host.lower(), int(allowed.port))
+        return await self._fetch_with_deadline(
+            url,
+            require_html=require_html,
+            allowed_origin=allowed_origin,
+        )
+
     async def fetch_binary(
         self,
         url: str,
@@ -869,6 +885,7 @@ class SafeFetcher:
         method: str = "GET",
         body: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
+        allowed_origin: tuple[str, str, int] | None = None,
     ) -> FetchedPage:
         try:
             async with asyncio.timeout(self._timeout):
@@ -878,6 +895,7 @@ class SafeFetcher:
                     method=method,
                     body=body,
                     extra_headers=extra_headers,
+                    allowed_origin=allowed_origin,
                 )
         except TimeoutError as exc:
             raise UpstreamTimeoutError("The upstream server did not respond in time.") from exc
@@ -892,8 +910,16 @@ class SafeFetcher:
         extra_headers: dict[str, str] | None = None,
         max_bytes: int | None = None,
         allowed_media_types: tuple[str, ...] | None = None,
+        allowed_origin: tuple[str, str, int] | None = None,
     ) -> FetchedPage | RawResponse:
         target = parse_and_validate_url(url)
+        if allowed_origin is not None and (
+            target.scheme.lower(), target.host.lower(), int(target.port)
+        ) != allowed_origin:
+            raise FetchError(
+                "Cross-origin request refused for a same-origin probe.",
+                details={"reason": "cross_origin_redirect"},
+            )
         redirects = 0
         while True:
             try:
@@ -920,7 +946,15 @@ class SafeFetcher:
                 if not location:
                     raise FetchError("The upstream server sent a redirect without a Location header.")
                 next_url = urljoin(target.normalized, location)
-                target = parse_and_validate_url(next_url)
+                next_target = parse_and_validate_url(next_url)
+                if allowed_origin is not None and (
+                    next_target.scheme.lower(), next_target.host.lower(), int(next_target.port)
+                ) != allowed_origin:
+                    raise FetchError(
+                        "Cross-origin redirect refused for a same-origin probe.",
+                        details={"reason": "cross_origin_redirect"},
+                    )
+                target = next_target
                 if raw.status in (301, 302, 303) and method != "GET":
                     method = "GET"
                     body = None

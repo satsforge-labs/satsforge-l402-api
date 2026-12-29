@@ -24,6 +24,9 @@ from .catalog import (
     VAULT_PUT_PATH,
     WATCH_PATH,
     WEBHOOK_BOX_PATH,
+    STRUCTURED_EXTRACT_PATH,
+    DIFF_MONITOR_PATH,
+    LLMS_AUDIT_PATH,
     topup_credited_sats,
 )
 from .marketplace import (
@@ -86,6 +89,9 @@ _ALWAYS_PAID_PATHS = frozenset(
         BATCH_MARKDOWN_PATH,
         REPORT_SHARE_PATH,
         VAULT_PUT_PATH,
+        STRUCTURED_EXTRACT_PATH,
+        DIFF_MONITOR_PATH,
+        LLMS_AUDIT_PATH,
         MARKETPLACE_REGISTER_PATH,
         f"{_MARKETPLACE_CALL_PREFIX}{{slug}}",
     }

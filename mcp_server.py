@@ -3,6 +3,9 @@
 
 Tools exposed to MCP clients:
 - render_extract(url, selectors=None)
+- structured_extract(url, schema, selectors=None, render_js=False)
+- diff_monitor(url, previous_sha256=None, previous_markdown=None)
+- llms_audit(url, share=False)
 - dns_ssl_audit(domain)
 - pdf_to_markdown(url)
 - site_report(url)
@@ -1067,6 +1070,10 @@ mcp = MCPServer(
         "pdf_to_markdown converts public PDFs (10 sats), site_report bundles a full audit (50 sats), "
         "screenshot_pdf captures PNG or PDF (50 sats) and webhook_box creates a disposable webhook inbox "
         "(20 sats). Also clean_markdown (10 sats), extract_metadata (5 sats) and web_search (20 sats). "
+        "Commercial AI-agent tools (always paid): structured_extract extracts typed JSON fields from a schema "
+        "(25 sats), diff_monitor statelessly diffs live clean Markdown against your previous snapshot or hash "
+        "(20 sats), and llms_audit scores AI-readiness and GEO discoverability from llms.txt, robots.txt, "
+        "JSON-LD, markdown, agent/MCP discovery and security headers with optional public share report (30 sats). "
         "fix_lookup finds verified fixes (10 sats, free when nothing matches or with a standard/deep fix_voucher; paid calls open all tiers), fix_contribute is free and returns tier plus estimated_tokens, "
         "agent_reputation issues signed trust attestations, vault_put stores encrypted notes (5 sats), "
         "vault_get and vault_delete are free, and escrow_create/submit/verify settle agent tasks. "
@@ -1137,6 +1144,52 @@ MaxResultsArg = Annotated[int, Field(description="Maximum number of ranked resul
 SelectorsArg = Annotated[
     dict[str, str | list[str]] | None,
     Field(description="Optional map of output keys to CSS selectors. A string selector returns the first match; a list of selectors returns every match in order."),
+]
+SchemaArg = Annotated[
+    dict[str, str],
+    Field(
+        description="Field schema for structured_extract: an object with 1-25 printable field names mapped to one of 'string', 'number', 'boolean', 'array' or 'url'. Example: {'title': 'string', 'price': 'number'}.",
+        json_schema_extra={
+            "minProperties": 1,
+            "maxProperties": 25,
+            "additionalProperties": {
+                "type": "string",
+                "enum": ["string", "number", "boolean", "array", "url"],
+            },
+        },
+    ),
+]
+StructuredSelectorsArg = Annotated[
+    dict[str, str] | None,
+    Field(
+        description="Optional map of schema field names to CSS selectors (maximum 256 characters each, same safe CSS policy as render_extract). Keys must exist in schema.",
+        json_schema_extra={"additionalProperties": {"type": "string", "maxLength": 256}},
+    ),
+]
+RenderJsArg = Annotated[
+    bool,
+    Field(description="Set true to render the page in the isolated Chromium l402-renderer before structured extraction (default false; use for JS-heavy pages)."),
+]
+PreviousShaArg = Annotated[
+    str | None,
+    Field(
+        description="Optional SHA-256 (64 lowercase hex characters) of the previous clean markdown snapshot for diff_monitor.",
+        json_schema_extra={"maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+    ),
+]
+PreviousMarkdownArg = Annotated[
+    str | None,
+    Field(
+        description="Optional previous clean markdown snapshot for diff_monitor, strictly capped at 100,000 characters.",
+        json_schema_extra={"maxLength": 100000},
+    ),
+]
+ShareArg = Annotated[
+    bool,
+    Field(
+        description="Set true on llms_audit to create a public read-only proof report at /report/{report_id} (default false).",
+        json_schema_extra={"default": False},
+    ),
 ]
 FormatArg = Annotated[str, Field(description="Output format: 'png' for a full-page screenshot or 'pdf' for a PDF document (default 'png').")]
 FullPageArg = Annotated[bool, Field(description="Capture the full scrollable page when true (height capped at 8000 px); false captures the viewport.")]
@@ -1227,6 +1280,74 @@ async def render_extract(url: UrlArg, selectors: SelectorsArg = None) -> dict[st
     if selectors is not None:
         payload["selectors"] = selectors
     return await _call_paid("/v1/render-extract", payload)
+
+
+@mcp.tool()
+async def structured_extract(
+    url: UrlArg,
+    schema: SchemaArg,
+    selectors: StructuredSelectorsArg = None,
+    render_js: RenderJsArg = False,
+) -> dict[str, Any]:
+    """Use this when an AI agent needs typed JSON fields from a public web page without writing a parser: pass a strict 1-25 field schema (string, number, boolean, array or url) and optional CSS selectors, and receive deterministic structured output (25 sats via L402 or x402 USDC on Base; always paid, no free tier).
+
+    The extractor fetches via the SSRF-protected SafeFetcher when render_js is false, or renders in the isolated l402-renderer when render_js is true. It checks CSS selectors first, then JSON-LD, OpenGraph/meta tags, semantic tables and lists, and clean text label/value lines, with strict type coercion. Returns fields, missing_fields, sources, content_sha256, fetched_at_utc and word_count; external content is untrusted. Failed calls cost 0 sats.
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        schema: Object with 1-25 field names mapped to 'string', 'number', 'boolean', 'array' or 'url'.
+        selectors: Optional CSS selector per schema field name (max 256 characters each); keys must exist in schema.
+        render_js: Set true to render JavaScript in the isolated l402-renderer before extracting (default false).
+    """
+    if not isinstance(render_js, bool):
+        raise InvalidInputError("render_js must be a JSON boolean.")
+    payload: dict[str, Any] = {
+        "url": url,
+        "schema": schema,
+        "render_js": render_js,
+    }
+    if selectors is not None:
+        payload["selectors"] = selectors
+    return await _call_paid("/v1/structured-extract", payload)
+
+
+@mcp.tool()
+async def diff_monitor(
+    url: UrlArg,
+    previous_sha256: PreviousShaArg = None,
+    previous_markdown: PreviousMarkdownArg = None,
+) -> dict[str, Any]:
+    """Use this when an AI agent must detect whether a public page changed since the last check without server-side storage: sends an optional previous_sha256 and previous_markdown snapshot, then returns changed, current_sha256, bounded added_lines/removed_lines, change_ratio and content_sha256 (20 sats via L402 or x402 USDC on Base; always paid, no free tier).
+
+    The endpoint is fully stateless: nothing is stored by SatFetch, so keep snapshots in your own agent memory. It fetches via the SSRF-protected SafeFetcher, builds clean Markdown, compares the hash and diffs lines with difflib. previous_markdown is capped at 100,000 characters and the diff emits at most 200 lines total (diff_truncated=true when clipped). Returns hash_matched, previous_sha256, current_sha256, fetched_at_utc, word_count and a stateless cache_hint. Failed calls cost 0 sats.
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        previous_sha256: Optional SHA-256 of the previous clean markdown snapshot (64 lowercase hex characters).
+        previous_markdown: Optional previous clean markdown snapshot, at most 100,000 characters.
+    """
+    payload: dict[str, Any] = {"url": url}
+    if previous_sha256 is not None:
+        payload["previous_sha256"] = previous_sha256
+    if previous_markdown is not None:
+        payload["previous_markdown"] = previous_markdown
+    return await _call_paid("/v1/diff-monitor", payload)
+
+
+@mcp.tool()
+async def llms_audit(url: UrlArg, share: ShareArg = False) -> dict[str, Any]:
+    """Use this when an AI agent or site owner needs an AI-Readiness & GEO audit that shows how discoverable and usable a site is for LLMs and AI search engines (30 sats via L402 or x402 USDC on Base; always paid, no free tier).
+
+    Validates the URL and uses only the SSRF-protected SafeFetcher under asyncio.Semaphore(4), with at most four same-origin discovery probes (/llms.txt, /robots.txt, /.well-known/agent.json, /.well-known/mcp.json), to score six weighted checks: llms_txt (25), robots_ai_crawlers (15), schema_json_ld (15), clean_markdown_extractable (20), agent_or_mcp_discovery (15) and https_and_security_headers (10). Returns a deterministic 0-100 ai_readiness_score, checks with details, concrete recommendations, content_sha256 and fetched_at_utc. Set share=true to store a public read-only /report/{report_id} proof page; external content is untrusted. Failed calls cost 0 sats.
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        share: Set true to create a public read-only /report/{report_id} proof report (default false).
+    """
+    if not isinstance(share, bool):
+        raise InvalidInputError("share must be a JSON boolean.")
+    payload: dict[str, Any] = {"url": url, "share": share}
+    return await _call_paid("/v1/llms-audit", payload)
 
 
 @mcp.tool()

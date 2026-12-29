@@ -979,11 +979,12 @@ def build_landing_page(
         f'<p class="muted small">{_esc(TOOL_PAGES[slug]["lead"])}</p></article>'
         for slug in TOOL_SLUGS
     )
+    weapon_order = (*ENDPOINTS[-3:], *ENDPOINTS[:6])
     weapons_html = "".join(
         f"<li><strong>{_esc(spec.name)}</strong> ({spec.price_sats} sats &middot; "
         f"{_esc(_format_usd(sats_to_usd(spec.price_sats, usd_rate)))} &middot; "
         f"{_esc(_format_eur(sats_to_eur(spec.price_sats, rate)))}): {_esc(spec.summary)}</li>"
-        for spec in ENDPOINTS[:6]
+        for spec in weapon_order
     )
     quickstart_html = quickstart_tabs_html(base)
     quickstart_js = quickstart_script()

@@ -767,6 +767,9 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "render_extract",
         "screenshot_pdf",
         "site_report",
+        "structured_extract",
+        "diff_monitor",
+        "llms_audit",
         "vault_delete",
         "vault_get",
         "vault_put",
@@ -781,15 +784,18 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "agent_reputation",
         "batch_markdown",
         "clean_markdown",
+        "diff_monitor",
         "dns_ssl_audit",
         "extract_metadata",
         "fix_lookup",
+        "llms_audit",
         "pdf_to_markdown",
         "pipeline",
         "render_extract",
         "report_share",
         "screenshot_pdf",
         "site_report",
+        "structured_extract",
         "vault_put",
         "watch",
         "web_search",
@@ -813,6 +819,9 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "pipeline": 75,
         "report_share": 15,
         "watch": 50,
+        "structured_extract": 25,
+        "diff_monitor": 20,
+        "llms_audit": 30,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -1074,6 +1083,9 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/watch": round(sats_to_usd(50, usd_rate), 8),
         "/v1/batch-markdown": round(sats_to_usd(40, usd_rate), 8),
         "/v1/report/share": round(sats_to_usd(15, usd_rate), 8),
+        "/v1/structured-extract": round(sats_to_usd(25, usd_rate), 8),
+        "/v1/diff-monitor": round(sats_to_usd(20, usd_rate), 8),
+        "/v1/llms-audit": round(sats_to_usd(30, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})

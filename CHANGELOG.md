@@ -3,6 +3,8 @@
 Notable changes to the L402 Web Tools API are documented here.
 
 ## [1.2.2] - 2026-12-29
+- Batch E commercial AI-agent endpoints (always paid): `POST /v1/structured-extract` (25 sats) extracts typed JSON from a strict 1-25 field schema (string, number, boolean, array, url) with optional 256-char CSS selectors and isolated `render_js`; `POST /v1/diff-monitor` (20 sats) statelessly compares live clean Markdown with `previous_markdown` (max 100,000 chars) and `previous_sha256` using bounded 200-line diffs; `POST /v1/llms-audit` (30 sats) scores AI-readiness and GEO discoverability 0-100 from six weighted checks with concrete recommendations and optional public `/report/{id}` share report (`script-src 'none'`).
+- Batch E ecosystem integration: catalog/always-paid paths, main routes with `X-Content-Trust: untrusted` and `Cache-Control: no-store`, A2A skills and safe examples, MCP stdio tools `structured_extract`, `diff_monitor` and `llms_audit`, discovery manifests, English high-contrast tool landing pages in the sitemap, docs, README/SECURITY/THREAT_MODEL and `scripts/verify_live.py`, plus `tests/test_v122_new_weapons.py`.
 - EVM wallet ownership proof: pure-Python secp256k1 recovery, Keccak-256 and EIP-191 personal_sign verification for x402 bounty claims; mismatched payer returns 403 receipt_not_owned.
 - Atomic SQLite signature replay guard for signed vault, escrow, marketplace earnings and agent reputation actions; strict expires_at SQL checks, 144-bit report IDs and marketplace TOCTOU SSRF protection.
 - Stricter free-tier User-Agent filter for bare HTTP libraries and headless runners, CGNAT XFF hardening behind TRUST_TAILSCALE_PROXY_HOPS, Base RPC fallback, full security headers on honeypot 404s and no X-Powered-By header.

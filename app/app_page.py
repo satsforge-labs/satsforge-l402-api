@@ -83,6 +83,8 @@ def build_app_page(settings: "Settings") -> str:
     p20 = _price_triplet(20, usd_rate, eur_rate)
     p35 = _price_triplet(35, usd_rate, eur_rate)
     p50 = _price_triplet(50, usd_rate, eur_rate)
+    p25 = _price_triplet(25, usd_rate, eur_rate)
+    p30 = _price_triplet(30, usd_rate, eur_rate)
     p100 = _price_triplet(100, usd_rate, eur_rate)
     p500 = _price_triplet(500, usd_rate, eur_rate)
     p525 = _price_triplet(525, usd_rate, eur_rate)
@@ -112,6 +114,40 @@ def build_app_page(settings: "Settings") -> str:
   <section class="card" id="quickstart-tabs">
     {quickstart_tabs_html(base)}
     <p class="muted small">Remote Streamable HTTP MCP: <code>POST {base}/mcp</code> &middot; Server skill: <a href="{base}/SKILL.md">SKILL.md</a> &middot; Install: <a href="{base}/install.sh">install.sh</a>.</p>
+  </section>
+
+  <section class="card" id="new-agent-tools" aria-labelledby="new-tools-title">
+    <div class="section-head">
+      <div><p class="eyebrow">New in v1.2.2</p><h2 id="new-tools-title">Commercial AI-Agent Tools — Always Paid</h2></div>
+      <span class="badge badge-blue">USDC on Base (x402) + Lightning (L402)</span>
+    </div>
+    <p class="muted">Three new always-paid endpoints for autonomous agents. Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Diff Monitor {p20}; AI-Readiness &amp; GEO Audit {p30}.</p>
+    <div class="grid">
+      <article class="card">
+        <p class="eyebrow">25 sats &middot; always paid</p>
+        <h3>Structured Extract</h3>
+        <p class="muted">Typed JSON fields from a 1&ndash;25 field schema (string, number, boolean, array, url) with optional CSS selectors and isolated render_js.</p>
+        <p><code>POST /v1/structured-extract</code></p>
+        <p class="small">{p25} &middot; USDC on Base (x402) or Lightning L402</p>
+        <p><a href="{base}/tools/structured-extract">Structured Extract guide</a> &middot; <a href="{base}/llms.txt">API reference</a></p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">20 sats &middot; always paid</p>
+        <h3>Diff Monitor</h3>
+        <p class="muted">Stateless page change detection: compares live clean Markdown with previous_markdown (max 100,000 chars) or previous_sha256 and caps the diff at 200 lines.</p>
+        <p><code>POST /v1/diff-monitor</code></p>
+        <p class="small">{p20} &middot; USDC on Base (x402) or Lightning L402</p>
+        <p><a href="{base}/tools/diff-monitor">Diff Monitor guide</a> &middot; <a href="{base}/llms.txt">API reference</a></p>
+      </article>
+      <article class="card">
+        <p class="eyebrow">30 sats &middot; always paid</p>
+        <h3>AI-Readiness &amp; GEO Audit</h3>
+        <p class="muted">Deterministic 0&ndash;100 score for llms.txt, robots.txt AI crawlers, JSON-LD, clean Markdown, agent/MCP discovery and HTTPS security headers, with optional public share report.</p>
+        <p><code>POST /v1/llms-audit</code></p>
+        <p class="small">{p30} &middot; USDC on Base (x402) or Lightning L402</p>
+        <p><a href="{base}/tools/llms-audit">LLMs Audit guide</a> &middot; <a href="{base}/llms.txt">API reference</a></p>
+      </article>
+    </div>
   </section>
 
   <section class="card" id="topup-card" aria-labelledby="topup-title">

@@ -1748,6 +1748,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/watch": 50,
             "/v1/batch-markdown": 40,
             "/v1/report/share": 15,
+            "/v1/structured-extract": 25,
+            "/v1/diff-monitor": 20,
+            "/v1/llms-audit": 30,
         }
         assert index_data["free_tier"]["calls_per_window"] == 0
         assert index_data["prepaid_topup"]["amounts_sats"] == [5000, 500, 100]
@@ -1817,6 +1820,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/watch": 50,
             "/v1/batch-markdown": 40,
             "/v1/report/share": 15,
+    "/v1/structured-extract": 25,
+            "/v1/diff-monitor": 20,
+            "/v1/llms-audit": 30,
         }
         assert plugin_data["x-l402"]["demo_mode"] is True
         assert plugin_data["x-l402"]["prepaid"]["amounts_sats"] == [5000, 500, 100]
@@ -1845,6 +1851,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "watch",
             "batch_markdown",
             "report_share",
+            "structured_extract",
+            "diff_monitor",
+            "llms_audit",
         ])
         tools_by_name = {tool["name"]: tool for tool in manifest_data["tools"]}
         assert {tool["name"]: tool["price_sats"] for tool in manifest_data["tools"]} == {
@@ -1864,6 +1873,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "watch": 50,
             "batch_markdown": 40,
             "report_share": 15,
+            "structured_extract": 25,
+            "diff_monitor": 20,
+            "llms_audit": 30,
         }
         assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
         assert tools_by_name["dns_ssl_audit"]["input_schema"]["required"] == ["domain"]
@@ -2991,6 +3003,9 @@ async def test_mcp_server_exposes_five_tools_with_prices() -> None:
         "render_extract",
         "screenshot_pdf",
         "site_report",
+        "structured_extract",
+        "diff_monitor",
+        "llms_audit",
         "vault_delete",
         "vault_get",
         "vault_put",
@@ -5983,6 +5998,9 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
         "watch": ("/v1/watch", 50),
         "batch_markdown": ("/v1/batch-markdown", 40),
         "report_share": ("/v1/report/share", 15),
+        "structured_extract": ("/v1/structured-extract", 25),
+        "diff_monitor": ("/v1/diff-monitor", 20),
+        "llms_audit": ("/v1/llms-audit", 30),
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
     assert set(skills) == set(expected_skills)
@@ -6039,6 +6057,9 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         "/v1/watch": 50,
         "/v1/batch-markdown": 40,
         "/v1/report/share": 15,
+        "/v1/structured-extract": 25,
+        "/v1/diff-monitor": 20,
+        "/v1/llms-audit": 30,
     }
     assert set(endpoints) == set(expected)
     for path, price in expected.items():
@@ -6233,7 +6254,7 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
     data = models_data
     assert data["object"] == "list"
     entries = data["data"]
-    assert len(entries) == 16
+    assert len(entries) == 19
     by_id = {entry["id"]: entry for entry in entries}
     expected = {
         "render_extract": ("/v1/render-extract", 35),
@@ -6252,6 +6273,9 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
         "watch": ("/v1/watch", 50),
         "batch_markdown": ("/v1/batch-markdown", 40),
         "report_share": ("/v1/report/share", 15),
+        "structured_extract": ("/v1/structured-extract", 25),
+        "diff_monitor": ("/v1/diff-monitor", 20),
+        "llms_audit": ("/v1/llms-audit", 30),
     }
     assert set(by_id) == set(expected)
     for tool_id, (path, price) in expected.items():
@@ -9181,6 +9205,9 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         "/v1/watch": 50,
         "/v1/batch-markdown": 40,
         "/v1/report/share": 15,
+        "/v1/structured-extract": 25,
+        "/v1/diff-monitor": 20,
+        "/v1/llms-audit": 30,
     }
     hero = topup_hero_bundle()
     assert hero["amount_sats"] == 5000
@@ -9268,6 +9295,9 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
             "fix_lookup": 10,
             "agent_reputation": 10,
             "vault_put": 5,
+            "structured_extract": 25,
+            "diff_monitor": 20,
+            "llms_audit": 30,
         }
         assert manifest["payment"]["prepaid"]["hero_bundle"] == hero
         assert "BIP-0173 Bech32 checksum" in manifest["payment"]["automatic_payment"]
@@ -9291,7 +9321,7 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         assert about["version"] == "1.2.2"
         assert about["prices_sats"] == expected_prices
         assert about["prepaid_topup"] == hero
-        assert about["prices_note"] == "Prices stay fixed at 5, 10, 15, 20, 35 and 50 sats."
+        assert about["prices_note"] == "Prices stay fixed in sats per endpoint (5 to 75 sats); see prices_sats."
         assert about["public_stats"]["total_sats"] == 5000
         assert about["contact"] == "https://github.com/satsforge-labs/satsforge-l402-api/issues"
         for path in ("/about", "/economics", "/terms", "/privacy", "/legal"):

@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 import warnings
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -89,6 +89,9 @@ from .catalog import (
     VAULT_GET_PATH,
     VAULT_PUT_PATH,
     WEBHOOK_BOX_PATH,
+    STRUCTURED_EXTRACT_PATH,
+    DIFF_MONITOR_PATH,
+    LLMS_AUDIT_PATH,
     format_topup_amounts,
 )
 from .config import Settings
@@ -181,6 +184,7 @@ from .marketplace import (
 from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
 from .prompt_guard import injection_summary
+from .new_weapons import audit_findings
 from .provenance import sha256_bytes, sha256_text, utc_now_iso
 from .reputation import (
     build_attestation,
@@ -197,6 +201,9 @@ from .extraction import (
     prewarm_extraction_pool,
     run_clean_markdown,
     run_extract_metadata,
+    run_schema_extract,
+    run_markdown_diff,
+    run_llms_audit,
 )
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
@@ -320,6 +327,12 @@ from .models import (
     VaultPutRequest,
     WebSearchRequest,
     WebSearchResponse,
+    StructuredExtractRequest,
+    StructuredExtractResponse,
+    DiffMonitorRequest,
+    DiffMonitorResponse,
+    LlmsAuditRequest,
+    LlmsAuditResponse,
 )
 from .alerts import AlertNotifier
 from .badge import BADGE_CSP, build_sustainability_svg
@@ -2315,6 +2328,289 @@ def create_app(
             data.update(share["inline"])
             return JSONResponse(content=data)
         return model
+
+    # ------------------------------------------------------------------
+    # v1.2.2 commercial AI-agent endpoints (always paid)
+    # ------------------------------------------------------------------
+
+    structured_spec = ENDPOINTS_BY_PATH[STRUCTURED_EXTRACT_PATH]
+
+    @app.post(
+        STRUCTURED_EXTRACT_PATH,
+        tags=["paid"],
+        summary=(
+            f"{structured_spec.name} ({structured_spec.price_sats} sats): schema-driven JSON extraction "
+            "for AI agents"
+        ),
+        description=(
+            f"{structured_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+        response_model=StructuredExtractResponse,
+    )
+    async def structured_extract_endpoint(
+        payload: StructuredExtractRequest, request: Request, response: Response
+    ) -> StructuredExtractResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_clean_markdown(html, final_url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        schema_map = dict(payload.schema_)
+        selectors_map = dict(payload.selectors or {})
+        result = await run_schema_extract(html, final_url, schema_map, selectors_map, markdown)
+        title_value = extracted.get("title")
+        title = title_value if isinstance(title_value, str) else result.get("title")
+        return StructuredExtractResponse(
+            requested_url=requested_url,
+            url=final_url,
+            title=title if isinstance(title, str) else None,
+            render_js=bool(payload.render_js),
+            fields=result.get("fields") if isinstance(result.get("fields"), dict) else {},
+            missing_fields=[str(item) for item in (result.get("missing_fields") or [])],
+            sources=result.get("sources") if isinstance(result.get("sources"), dict) else {},
+            content_sha256=sha256_text(html),
+            fetched_at_utc=utc_now_iso(),
+            word_count=word_count,
+        )
+
+    diff_spec = ENDPOINTS_BY_PATH[DIFF_MONITOR_PATH]
+
+    @app.post(
+        DIFF_MONITOR_PATH,
+        tags=["paid"],
+        summary=(
+            f"{diff_spec.name} ({diff_spec.price_sats} sats): stateless page diff monitoring "
+            "for AI agents"
+        ),
+        description=(
+            f"{diff_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+        response_model=DiffMonitorResponse,
+    )
+    async def diff_monitor_endpoint(
+        payload: DiffMonitorRequest, request: Request, response: Response
+    ) -> DiffMonitorResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+        extracted = await run_clean_markdown(page.text, page.url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        current_sha256 = sha256_text(markdown)
+        previous_markdown = payload.previous_markdown
+        previous_sha256 = payload.previous_sha256
+        if previous_sha256 is None and previous_markdown is not None:
+            previous_sha256 = sha256_text(previous_markdown)
+        hash_matched = previous_sha256 is not None and previous_sha256 == current_sha256
+        if previous_markdown is not None:
+            diff = await run_markdown_diff(markdown, previous_markdown)
+            lines_differ = markdown.splitlines() != previous_markdown.splitlines()
+        elif previous_sha256 is not None:
+            diff = {
+                "added_lines": [],
+                "removed_lines": [],
+                "added_count": 0,
+                "removed_count": 0,
+                "change_ratio": 1.0 if hash_matched else 0.0,
+                "diff_truncated": False,
+            }
+            lines_differ = False
+        else:
+            diff = await run_markdown_diff(markdown, None)
+            lines_differ = bool(diff.get("added_count") or diff.get("removed_count"))
+        if previous_sha256 is not None:
+            changed = (not hash_matched) or lines_differ
+        else:
+            changed = lines_differ
+        title_value = extracted.get("title")
+        title = title_value if isinstance(title_value, str) else None
+        return DiffMonitorResponse(
+            requested_url=page.requested_url,
+            url=page.url,
+            title=title,
+            changed=bool(changed),
+            hash_matched=bool(hash_matched),
+            previous_sha256=previous_sha256,
+            current_sha256=current_sha256,
+            content_sha256=sha256_text(page.text),
+            fetched_at_utc=utc_now_iso(),
+            added_lines=[str(line) for line in (diff.get("added_lines") or [])][:200],
+            removed_lines=[str(line) for line in (diff.get("removed_lines") or [])][:200],
+            added_count=int(diff.get("added_count") or 0),
+            removed_count=int(diff.get("removed_count") or 0),
+            change_ratio=max(0.0, min(1.0, float(diff.get("change_ratio") or 0.0))),
+            diff_truncated=bool(diff.get("diff_truncated")),
+            word_count=word_count,
+            cache_hint=(
+                "Stateless: store current_sha256 and/or the clean markdown on your side and send it as "
+                "previous_sha256 or previous_markdown on your next diff_monitor call; SatFetch stores "
+                "no snapshots for this endpoint."
+            ),
+        )
+
+    llms_spec = ENDPOINTS_BY_PATH[LLMS_AUDIT_PATH]
+
+    @app.post(
+        LLMS_AUDIT_PATH,
+        tags=["paid"],
+        summary=(
+            f"{llms_spec.name} ({llms_spec.price_sats} sats): AI-readiness and GEO audit "
+            "for AI agents"
+        ),
+        description=(
+            f"{llms_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+        response_model=LlmsAuditResponse,
+    )
+    async def llms_audit_endpoint(
+        payload: LlmsAuditRequest, request: Request, response: Response
+    ) -> LlmsAuditResponse:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        target = parse_and_validate_url(payload.url)
+
+        def _origin(parts: Any) -> tuple[str, str, int]:
+            scheme = str(parts.scheme).lower()
+            host = str(parts.hostname or "").lower()
+            port = parts.port
+            if port is None:
+                port = 443 if scheme == "https" else 80
+            return scheme, host, int(port)
+
+        target_parts = urlsplit(target.normalized)
+        target_origin = _origin(target_parts)
+        origin_base = f"{target_parts.scheme}://{target_parts.netloc}"
+        root_page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+        extracted = await run_clean_markdown(root_page.text, root_page.url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        title_value = extracted.get("title")
+        title = title_value if isinstance(title_value, str) else None
+
+        resource_paths = (
+            "/llms.txt",
+            "/robots.txt",
+            "/.well-known/agent.json",
+            "/.well-known/mcp.json",
+        )
+        semaphore = asyncio.Semaphore(4)
+
+        async def _probe(path: str) -> tuple[str, dict[str, Any]]:
+            async with semaphore:
+                try:
+                    probe_url = urljoin(origin_base + "/", path.lstrip("/"))
+                    probe_target = parse_and_validate_url(probe_url)
+                    if _origin(urlsplit(probe_target.normalized)) != target_origin:
+                        return path, {"ok": False, "reason": "origin_mismatch"}
+                    same_origin_fetch = getattr(request.app.state.fetcher, "fetch_same_origin", None)
+                    if callable(same_origin_fetch):
+                        page = await same_origin_fetch(
+                            probe_url, origin=origin_base, require_html=False
+                        )
+                    else:
+                        page = await request.app.state.fetcher.fetch(probe_url, require_html=False)
+                    if page.status_code != 200:
+                        return path, {"ok": False, "status_code": int(page.status_code)}
+                    final_parts = urlsplit(page.url)
+                    if _origin(final_parts) != target_origin:
+                        return path, {"ok": False, "reason": "cross_origin_redirect"}
+                    limit = 100_000 if path in ("/llms.txt", "/robots.txt") else 200_000
+                    return path, {
+                        "ok": True,
+                        "status_code": int(page.status_code),
+                        "url": page.url,
+                        "content_type": page.content_type,
+                        "text": str(page.text or "")[:limit],
+                        "size_bytes": int(page.size_bytes),
+                    }
+                except AppError:
+                    return path, {"ok": False}
+
+        probed = await asyncio.gather(*[_probe(path) for path in resource_paths])
+        resources = {path: data for path, data in probed}
+        audit = await run_llms_audit(
+            root_page.text,
+            int(root_page.status_code),
+            root_page.url,
+            {str(key): str(value) for key, value in dict(root_page.headers).items()},
+            markdown,
+            word_count,
+            title,
+            resources,
+        )
+        score = int(audit.get("ai_readiness_score") or 0)
+        content_sha256 = sha256_text(root_page.text)
+        fetched_at = utc_now_iso()
+        report_id: str | None = None
+        report_url: str | None = None
+        expires_at: str | None = None
+        share_value: dict[str, Any] | bool = False
+        if payload.share:
+            host_label = urlsplit(root_page.url).netloc or payload.url
+            share = await _create_shared_report(
+                request,
+                kind="llms_audit",
+                target=root_page.url or payload.url,
+                score=score,
+                summary=str(audit.get("summary") or ""),
+                content_sha256=content_sha256,
+                fetched_at_utc=fetched_at,
+                findings=audit_findings(audit),
+                security_headers={
+                    str(key).lower(): {"present": True, "ok": True}
+                    for key, value in dict(root_page.headers).items()
+                    if str(key).lower()
+                    in {
+                        "strict-transport-security",
+                        "content-security-policy",
+                        "x-frame-options",
+                        "x-content-type-options",
+                        "referrer-policy",
+                        "permissions-policy",
+                    }
+                    and str(value).strip()
+                },
+                title=f"AI readiness audit: {host_label}",
+            )
+            inline = share["inline"]
+            report_id = str(inline.get("report_id") or "")
+            report_url = str(inline.get("report_url") or "")
+            expires_at = str(inline.get("expires_at") or "")
+            share_value = inline.get("share") if isinstance(inline.get("share"), dict) else True
+        return LlmsAuditResponse(
+            requested_url=root_page.requested_url,
+            url=root_page.url,
+            final_url=root_page.url,
+            title=title,
+            ai_readiness_score=max(0, min(100, score)),
+            checks=audit.get("checks") if isinstance(audit.get("checks"), dict) else {},
+            recommendations=[str(item) for item in (audit.get("recommendations") or [])],
+            summary=str(audit.get("summary") or ""),
+            content_sha256=content_sha256,
+            fetched_at_utc=fetched_at,
+            report_id=report_id,
+            report_url=report_url,
+            expires_at=expires_at,
+            share=share_value,
+        )
 
     def _client_network(request: Request) -> str:
         client_ip = get_client_ip(

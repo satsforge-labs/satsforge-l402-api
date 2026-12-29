@@ -147,6 +147,9 @@ a voucher and paid L402/x402/prepaid calls always return every approved match re
 tier. The free-tier allowlist stays strict: fix-lookup without auth returns `402
 missing_authorization` unless a valid fix voucher passes the tier check.
 
+### v1.2.2 commercial AI-agent endpoints
+`POST /v1/structured-extract` (25 sats), `POST /v1/diff-monitor` (20 sats) and `POST /v1/llms-audit` (30 sats) are always paid and strict (`extra=forbid`). All three validate targets with `parse_and_validate_url` before work and use only the SSRF-safe `SafeFetcher`; structured-extract with `render_js=true` uses only the isolated renderer, validated before call. Structured extraction runs in the bounded worker pool, caps schemas at 25 fields, selectors at 256 chars with the shared CSS policy and extracts deterministically from JSON-LD, meta tags, selectors, tables, lists and clean text without dynamic regexes. Diff Monitor stores nothing, caps `previous_markdown` at 100,000 chars, bounds SequenceMatcher input to 500 lines per side and emits at most 200 diff lines. LLMs Audit fetches the requested page plus at most four same-origin sub-requests (`/llms.txt`, `/robots.txt`, `/.well-known/agent.json`, `/.well-known/mcp.json`) under `asyncio.Semaphore(4)`; `SafeFetcher.fetch_same_origin` refuses cross-origin redirects before egress, and the audit returns a deterministic 0-100 score. Shared reports use 144-bit IDs, `html.escape(..., quote=True)` and `script-src 'none'`. Responses carry `X-Content-Trust: untrusted` and `Cache-Control: no-store`.
+
 ### Renderer isolation
 Chromium runs in a separate container behind `renderer_gateway.py` with a half-closed socket
 policy (`FIRST_COMPLETED`), seccomp profiles for amd64 and arm64, HMAC timestamp/nonce checks

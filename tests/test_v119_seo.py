@@ -269,7 +269,7 @@ def test_every_public_page_url_has_a_route(tmp_path: Path) -> None:
         "/docs",
         *TOOL_ROUTES,
     }
-    assert len(TOOL_ROUTES) == 6
+    assert len(TOOL_ROUTES) == 9
 
 
 def test_sitemap_covers_every_public_page_with_valid_metadata(tmp_path: Path) -> None:
