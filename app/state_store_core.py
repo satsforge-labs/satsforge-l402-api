@@ -951,6 +951,14 @@ class CoreMixin:
                             conn.execute(
                                 "ALTER TABLE x402_payments ADD COLUMN received_sats INTEGER NOT NULL DEFAULT 0"
                             )
+                        for column_name, column_definition in (
+                            ("block_number", "INTEGER NOT NULL DEFAULT 0"),
+                            ("block_hash", "TEXT NOT NULL DEFAULT ''"),
+                        ):
+                            if column_name not in x402_columns:
+                                conn.execute(
+                                    f"ALTER TABLE x402_payments ADD COLUMN {column_name} {column_definition}"
+                                )
                         x402_reservation_columns = {
                             str(row["name"])
                             for row in conn.execute("PRAGMA table_info(x402_tx_reservations)").fetchall()

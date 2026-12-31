@@ -34,7 +34,7 @@ from .x402 import (
     X402_HEADER_NAMES,
     X402_TRANSIENT_VERIFICATION_ERRORS,
     build_x402_accepts,
-    extract_x402_payment,
+    extract_x402_payment_details,
     sats_equivalent_for_micro,
     usdc_micro_for_sats,
     verify_usdc_transfer,
@@ -511,12 +511,35 @@ class TopupMixin:
                 headers={"Cache-Control": "no-store"},
             )
             return
-        tx_hash, header_error = extract_x402_payment(headers)
+        tx_hash, header_error, quote_token = extract_x402_payment_details(headers)
         if header_error or not tx_hash:
             await self._issue_challenge(
                 scope, receive, send, spec=TOPUP_SPEC, reason="x402_payment_required", amount_sats=amount_sats
             )
             return
+        quote_payload: dict[str, Any] | None = None
+        if quote_token is not None:
+            try:
+                quote_payload = self._x402_quotes.verify(
+                    quote_token,
+                    endpoint=TOPUP_PATH,
+                    amount_sats=amount_sats,
+                    price_sats=amount_sats,
+                )
+            except AppError as exc:
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    400,
+                    {
+                        "error": str(getattr(exc, "error_code", "invalid_x402_quote")),
+                        "message": exc.message,
+                        "payment_rail": "x402_base_usdc",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
         if getattr(self, "_fetcher", None) is None:
             await _send_json(
                 scope, receive, send, 503,
@@ -579,7 +602,10 @@ class TopupMixin:
         except Exception:
             await release_reservation()
             raise
-        required_micro = usdc_micro_for_sats(amount_sats, usd_rate)
+        if quote_payload is not None:
+            required_micro = int(quote_payload["required_micro_usdc"])
+        else:
+            required_micro = usdc_micro_for_sats(amount_sats, usd_rate)
         try:
             verification = await verify_usdc_transfer(
                 self._fetcher, settings, tx_hash, required_micro=required_micro
@@ -647,6 +673,7 @@ class TopupMixin:
             accepts = build_x402_accepts(
                 settings, resource=TOPUP_PATH, price_sats=amount_sats,
                 btc_usd_rate=usd_rate, description="Prepaid top-up via USDC on Base",
+                quote_service=self._x402_quotes,
             )
             body_out: dict[str, Any] = {
                 "error": error,
@@ -667,7 +694,10 @@ class TopupMixin:
             )
             return
         paid_micro = int(verification.get("paid_micro_usdc") or 0)
-        paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
+        if quote_payload is not None:
+            paid_sats_equivalent = int(quote_payload["price_sats"])
+        else:
+            paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
         received_sats = max(int(amount_sats), int(paid_sats_equivalent))
         overpayment_sats = max(0, paid_sats_equivalent - amount_sats)
         bonus = topup_credited_sats(amount_sats) - amount_sats
@@ -729,6 +759,8 @@ class TopupMixin:
                     agent_npub=agent_npub,
                 ),
                 claim_token=claim_token,
+                block_number=verification.get("block_number"),
+                block_hash=str(verification.get("block_hash") or ""),
             )
         except StateStoreError as exc:
             await release_reservation()

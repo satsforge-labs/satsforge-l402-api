@@ -59,7 +59,7 @@ from .x402 import (
     X402_HEADER_NAMES,
     X402_TRANSIENT_VERIFICATION_ERRORS,
     build_x402_accepts,
-    extract_x402_payment,
+    extract_x402_payment_details,
     sats_equivalent_for_micro,
     usdc_micro_for_sats,
     verify_usdc_transfer,
@@ -330,6 +330,7 @@ class PaidMixin:
             price_sats=int(spec.price_sats),
             btc_usd_rate=usd_rate,
             description=f"{spec.name} via USDC on Base",
+            quote_service=self._x402_quotes,
         )
         payload: dict[str, Any] = {
             "error": error,
@@ -356,7 +357,7 @@ class PaidMixin:
     ) -> None:
         settings = self._service.settings
         agent_npub = request_agent_npub(scope)
-        tx_hash, header_error = extract_x402_payment(headers)
+        tx_hash, header_error, quote_token = extract_x402_payment_details(headers)
         if header_error or not tx_hash:
             await self._send_x402_rejected(
                 scope, receive, send, spec, "invalid_x402_payment",
@@ -364,6 +365,27 @@ class PaidMixin:
                 status_code=400,
             )
             return
+        quote_payload: dict[str, Any] | None = None
+        if quote_token is not None:
+            quote_endpoint = TOPUP_PATH if spec.kind == "prepaid" else spec.path
+            try:
+                quote_payload = self._x402_quotes.verify(
+                    quote_token,
+                    endpoint=quote_endpoint,
+                    price_sats=int(spec.price_sats),
+                    amount_sats=int(spec.price_sats) if spec.kind == "prepaid" else None,
+                )
+            except AppError as exc:
+                await self._send_x402_rejected(
+                    scope,
+                    receive,
+                    send,
+                    spec,
+                    str(getattr(exc, "error_code", "invalid_x402_quote")),
+                    exc.message,
+                    status_code=400,
+                )
+                return
         if getattr(self, "_fetcher", None) is None:
             await self._send_x402_rejected(scope, receive, send, spec, "x402_unavailable", "x402 verification is not available.", status_code=503)
             return
@@ -419,7 +441,10 @@ class PaidMixin:
         except BaseException:
             await release_tx_reservation()
             raise
-        required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
+        if quote_payload is not None:
+            required_micro = int(quote_payload["required_micro_usdc"])
+        else:
+            required_micro = usdc_micro_for_sats(int(spec.price_sats), usd_rate)
         try:
             verification = await verify_usdc_transfer(
                 self._fetcher, settings, tx_hash, required_micro=required_micro
@@ -506,8 +531,38 @@ class PaidMixin:
                 },
             )
             return
+        try:
+            lease_refreshed = await asyncio.to_thread(
+                self._store.x402_refresh_tx_lease, tx_hash, claim_token, extend_seconds=300
+            )
+        except StateStoreError as exc:
+            await release_tx_reservation()
+            logger.error("Could not refresh x402 lease for %s: %s", tx_hash[:18], exc)
+            await self._send_unavailable(
+                scope,
+                receive,
+                send,
+                "state_store_unavailable",
+                "The payment state could not be updated. Try again shortly.",
+            )
+            return
+        if not lease_refreshed:
+            reservation_active = False
+            await self._send_x402_rejected(
+                scope,
+                receive,
+                send,
+                spec,
+                "x402_tx_claim_lost",
+                "The transaction reservation is no longer held by this request.",
+                status_code=409,
+            )
+            return
         paid_micro = int(verification.get("paid_micro_usdc") or 0)
-        paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
+        if quote_payload is not None:
+            paid_sats_equivalent = int(quote_payload["price_sats"])
+        else:
+            paid_sats_equivalent = sats_equivalent_for_micro(paid_micro, usd_rate)
         try:
             quota_ok, quota_reservation_id = await self._reserve_paid_cost_guards(
                 scope, receive, send, spec, body, token_id="x402:" + tx_hash[2:34]
@@ -524,7 +579,7 @@ class PaidMixin:
         claim_lost_detected = False
 
         async def settle(response_body: bytes) -> dict[str, str] | None:
-            nonlocal claim_lost_detected
+            nonlocal claim_lost_detected, reservation_active
             waiver = _billing_waiver(spec, response_body)
             if waiver is not None:
                 await self._release_paid_quota_safely(quota_reservation_id)
@@ -547,6 +602,8 @@ class PaidMixin:
                         btc_eur_rate=btc_eur_rate,
                         receipt=None,
                         claim_token=claim_token,
+                        block_number=verification.get("block_number"),
+                        block_hash=str(verification.get("block_hash") or ""),
                     )
                 except StateStoreError as exc:
                     logger.error("State store error on waived x402 %s: %s", spec.path, exc)
@@ -608,6 +665,8 @@ class PaidMixin:
                     leftover=leftover,
                     claim_token=claim_token,
                     marketplace=self._marketplace_context(spec),
+                    block_number=verification.get("block_number"),
+                    block_hash=str(verification.get("block_hash") or ""),
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)

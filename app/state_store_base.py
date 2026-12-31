@@ -249,6 +249,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         credited_sats INTEGER NOT NULL CHECK (credited_sats > 0),
         received_sats INTEGER NOT NULL DEFAULT 0 CHECK (received_sats >= 0),
         endpoint TEXT NOT NULL,
+        block_number INTEGER NOT NULL DEFAULT 0,
+        block_hash TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL
     )
     """,

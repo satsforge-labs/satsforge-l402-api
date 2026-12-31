@@ -64,6 +64,7 @@ class BatchRpcFetcher(FakeFetcher):
             "status": self.status,
             "logs": self.logs,
             "blockNumber": self.receipt_block,
+            "blockHash": "0x" + "b1" * 32,
             "transactionHash": tx_hash,
         }
 
@@ -158,7 +159,7 @@ def test_x402_confirmation_depth_returns_confirming_and_releases_reservation(tmp
     required = usdc_micro_for_sats(5, rate)
     settings = _x402_settings(tmp_path, rate)
     tx_hash = "0x" + "22" * 32
-    fetcher = BatchRpcFetcher(logs=[_transfer(micro=required)], receipt_block="0x10", latest_block="0x0f")
+    fetcher = BatchRpcFetcher(logs=[_transfer(micro=required)], receipt_block="0x10", latest_block="0x0e")
     zero = asyncio.run(
         verify_usdc_transfer(fetcher, settings, tx_hash, required_micro=required)
     )
@@ -166,7 +167,7 @@ def test_x402_confirmation_depth_returns_confirming_and_releases_reservation(tmp
         "ok": False,
         "error": "x402_tx_confirming",
         "confirmations": 0,
-        "required_confirmations": 2,
+        "required_confirmations": 3,
     }
     fetcher.latest_block = "0x10"
     one = asyncio.run(
@@ -176,7 +177,7 @@ def test_x402_confirmation_depth_returns_confirming_and_releases_reservation(tmp
         "ok": False,
         "error": "x402_tx_confirming",
         "confirmations": 1,
-        "required_confirmations": 2,
+        "required_confirmations": 3,
     }
 
     app_tx = "0x" + "23" * 32
@@ -196,11 +197,11 @@ def test_x402_confirmation_depth_returns_confirming_and_releases_reservation(tmp
         assert confirming.status_code == 402, confirming.text
         body = confirming.json()
         assert body["error"] == "x402_tx_confirming"
-        assert body["confirmations"] == 1 and body["required_confirmations"] == 2
+        assert body["confirmations"] == 1 and body["required_confirmations"] == 3
         assert db_rows(tmp_path / "app", "SELECT tx_hash FROM x402_tx_reservations") == []
         assert app_fetcher.rpc_calls == 1
 
-        app_fetcher.latest_block = "0x11"
+        app_fetcher.latest_block = "0x12"
         retried = client.post(
             "/v1/extract-metadata",
             json={"url": "https://example.com"},
@@ -607,10 +608,10 @@ def test_compose_env_and_config_share_base_mainnet_rpc_url(tmp_path: Path) -> No
         assert "https://mainnet.base.org" in text
         assert "https://base.org" not in text
     assert "X402_BASE_RPC_URL: ${X402_BASE_RPC_URL:-https://mainnet.base.org}" in compose
-    assert "X402_MIN_CONFIRMATIONS: ${X402_MIN_CONFIRMATIONS:-2}" in compose
-    assert "X402_MIN_CONFIRMATIONS=2" in env_example
+    assert "X402_MIN_CONFIRMATIONS: ${X402_MIN_CONFIRMATIONS:-3}" in compose
+    assert "X402_MIN_CONFIRMATIONS=3" in env_example
     settings = make_settings(tmp_path)
-    assert settings.x402_min_confirmations == 2
+    assert settings.x402_min_confirmations == 3
     with pytest.raises(ValidationError):
         make_settings(tmp_path, x402_min_confirmations=0)
     with pytest.raises(ValidationError):

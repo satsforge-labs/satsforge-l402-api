@@ -33,7 +33,7 @@ from .middleware_helpers import (
     logger,
 )
 from .receipts import ReceiptService, build_receipt
-from .x402 import build_x402_accepts
+from .x402 import X402QuoteService, build_x402_accepts
 
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -70,6 +70,7 @@ class CoreMixin:
         self._usd_converter = usd_converter
         self._fetcher = fetcher
         self._receipts = receipts or ReceiptService(self._service.settings)
+        self._x402_quotes = X402QuoteService(self._service.settings, now_fn=self._service.now)
         # All invoice coalescing, token reservations and prepaid holds live in SQLite,
         # so multiple API workers and replicas coordinate without in-process state.
 
@@ -586,6 +587,7 @@ class CoreMixin:
             price_sats=int(amount_sats or 0) if is_prepaid else spec.price_sats,
             btc_usd_rate=await self._usd_rate(),
             description=f"{spec.name} via USDC on Base",
+            quote_service=self._x402_quotes,
         )
         if accepts:
             body["accepts"] = accepts

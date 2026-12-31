@@ -379,6 +379,7 @@ def test_batch_c_x402_fallback_rpc_on_network_and_5xx(tmp_path: Path) -> None:
                         "status": "0x1",
                         "logs": [usdc_log(ADDR, required)],
                         "blockNumber": "0x10",
+                        "blockHash": "0x" + "9c" * 32,
                         "transactionHash": tx_hash,
                     },
                 },

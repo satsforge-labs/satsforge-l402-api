@@ -48,6 +48,7 @@ class FakeX402Fetcher(FakeFetcher):
             "status": self.status,
             "logs": self.logs,
             "blockNumber": "0x10",
+            "blockHash": "0x" + "7a" * 32,
             "transactionHash": tx_hash,
         }
 

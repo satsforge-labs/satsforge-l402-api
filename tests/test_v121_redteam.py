@@ -99,7 +99,12 @@ class ReceiptFetcher(FakeFetcher):
         def receipt_result(requested: str) -> dict[str, Any] | None:
             if self.pending:
                 return None
-            result: dict[str, Any] = {"status": self.status, "logs": self.logs, "blockNumber": "0x10"}
+            result: dict[str, Any] = {
+                "status": self.status,
+                "logs": self.logs,
+                "blockNumber": "0x10",
+                "blockHash": "0x" + "8b" * 32,
+            }
             if not self.omit_transaction_hash:
                 result["transactionHash"] = (
                     self.transaction_hash if self.transaction_hash is not None else requested.lower()

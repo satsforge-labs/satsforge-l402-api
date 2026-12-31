@@ -171,6 +171,7 @@ from .marketplace import (
     MARKETPLACE_MAX_REQUEST_BYTES,
     MARKETPLACE_REGISTER_FEE_SATS,
     MARKETPLACE_REGISTER_PATH,
+    MARKETPLACE_REGISTER_SPEC,
     MARKETPLACE_RESPONSE_MAX_BYTES,
     MARKETPLACE_SLUG_RE,
     MARKETPLACE_TIMEOUT_SECONDS,
@@ -251,7 +252,15 @@ from .v12_service import (
     run_pipeline,
     run_url_safety,
 )
-from .x402 import build_x402_accepts, usdc_micro_for_sats, x402_enabled
+from .x402 import (
+    X402_QUOTE_HEADER,
+    X402_QUOTE_PATH,
+    X402QuoteRequest,
+    X402QuoteService,
+    build_x402_accepts,
+    usdc_micro_for_sats,
+    x402_enabled,
+)
 from .page_security import (
     app_page_csp,
     document_page_csp,
@@ -350,7 +359,7 @@ from .badge import BADGE_CSP, build_sustainability_svg
 from .drill import drill_summary, run_recovery_drill
 from .remote_renderer import RemoteRenderer
 from .renderer import PlaywrightRenderer
-from .request_validation import validation_error_payload
+from .request_validation import resolve_priced_spec, validation_error_payload
 from .search_service import WebSearchService
 from .state_store import StateStore, StateStoreError, canonical_signature_payload
 from .security import (
@@ -2052,6 +2061,123 @@ def create_app(
             snapshot.source,
             btc_usd_rate=usd_snapshot.rate,
             usd_rate_source=usd_snapshot.source,
+        )
+
+    @app.post(
+        X402_QUOTE_PATH,
+        tags=["discovery"],
+        summary="Create a signed short-lived x402 USDC rate-lock quote for autonomous agent tools (free)",
+        description=(
+            "Returns a signed HMAC-SHA256 x402 rate-lock quote valid for 600 seconds for "
+            "autonomous agents that pay with USDC on Base instead of L402 Lightning. "
+            "The quote binds the endpoint, sats price, exact USDC micro amount, BTC/USD rate, "
+            "timestamps and key id. Send it with X-PAYMENT/PAYMENT-SIGNATURE through the "
+            "X-X402-Quote header or the JSON envelope quote field so spot-rate drift cannot "
+            "change the required amount before the on-chain transfer confirms."
+        ),
+        responses={
+            400: {"description": "x402 is disabled, the endpoint is unknown or the amount is invalid."},
+            422: {"description": "Malformed request body."},
+        },
+    )
+    async def x402_quote_endpoint(payload: X402QuoteRequest, request: Request) -> Any:
+        if not x402_enabled(settings):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "x402_disabled",
+                    "message": "The x402 rail is not enabled on this server.",
+                    "payment_rail": "x402_base_usdc",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        endpoint = payload.endpoint.strip()
+        if endpoint == TOPUP_PATH:
+            if payload.amount_sats is None or int(payload.amount_sats) not in TOPUP_AMOUNTS:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_x402_quote_request",
+                        "message": "amount_sats must be one of 5000, 500 or 100 for /v1/topup.",
+                        "allowed_amounts_sats": list(TOPUP_AMOUNTS),
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            price_sats = int(payload.amount_sats)
+        else:
+            spec = ENDPOINTS_BY_PATH.get(endpoint)
+            if spec is None and endpoint == MARKETPLACE_REGISTER_PATH:
+                spec = MARKETPLACE_REGISTER_SPEC
+            if spec is None or str(spec.method).upper() != "POST":
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_x402_quote_request",
+                        "message": "Unknown paid endpoint. Use a documented POST /v1/... endpoint or /v1/topup.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            if payload.request is not None:
+                try:
+                    request_body = json.dumps(
+                        payload.request, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+                    spec = resolve_priced_spec(spec, request_body)
+                except (ValueError, TypeError):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_x402_quote_request",
+                            "message": "request is not a valid body for this endpoint.",
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
+            if payload.amount_sats is not None and int(payload.amount_sats) != int(spec.price_sats):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_x402_quote_request",
+                        "message": "amount_sats must equal the resolved endpoint price when supplied.",
+                        "price_sats": int(spec.price_sats),
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            price_sats = int(spec.price_sats)
+        try:
+            usd_rate = float(await usd_converter.get_rate())
+            if not math.isfinite(usd_rate) or usd_rate <= 0:
+                raise ValueError("invalid BTC/USD rate")
+        except Exception:
+            usd_rate = float(settings.fallback_btc_usd_rate)
+        required_micro = usdc_micro_for_sats(price_sats, usd_rate)
+        quote_service = X402QuoteService(settings, now_fn=request.app.state.l402.now)
+        quote = quote_service.issue(
+            endpoint=endpoint,
+            price_sats=price_sats,
+            required_micro_usdc=required_micro,
+            btc_usd_rate=usd_rate,
+        )
+        body_out = {
+            "endpoint": endpoint,
+            "price_sats": quote["price_sats"],
+            "required_micro_usdc": quote["required_micro_usdc"],
+            "btc_usd_rate": quote["btc_usd_rate"],
+            "issued_at": quote["issued_at"],
+            "expires_at": quote["expires_at"],
+            "expires_in_seconds": quote["expires_in_seconds"],
+            "ttl_seconds": quote["ttl_seconds"],
+            "quote_id": quote["quote_id"],
+            "kid": quote["kid"],
+            "quote": quote["quote"],
+            "x402_quote": quote["x402_quote"],
+            "header": X402_QUOTE_HEADER,
+            "usage": (
+                "Send the quote in the X-X402-Quote header or inside the X-PAYMENT/PAYMENT-SIGNATURE "
+                "JSON envelope as {\"tx_hash\": \"0x...\", \"quote\": \"<quote>\"}."
+            ),
+        }
+        return JSONResponse(
+            status_code=200, content=body_out, headers={"Cache-Control": "no-store"}
         )
 
     @app.post(

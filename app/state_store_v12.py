@@ -50,6 +50,42 @@ def _claim_lost() -> dict[str, Any]:
     return {"settled": False, "replay": False, "claim_lost": True}
 
 
+def _x402_block_number(value: Any) -> int:
+    """Normalize an optional block number (int, decimal or 0x hex) for x402 records."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise StateStoreError("x402 block_number must be a non-negative integer or 0x hex string.")
+    if isinstance(value, int):
+        if value < 0:
+            raise StateStoreError("x402 block_number must be a non-negative integer or 0x hex string.")
+        return value
+    text = str(value).strip().lower()
+    if not text:
+        return 0
+    try:
+        parsed = int(text, 16) if text.startswith("0x") else int(text)
+    except ValueError as exc:
+        raise StateStoreError(
+            "x402 block_number must be a non-negative integer or 0x hex string."
+        ) from exc
+    if parsed < 0:
+        raise StateStoreError("x402 block_number must be a non-negative integer or 0x hex string.")
+    return parsed
+
+
+def _x402_block_hash(value: Any) -> str:
+    """Validate and normalize an optional Base block hash for x402 records."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if len(text) != 66 or not text.startswith("0x") or any(
+        char not in "0123456789abcdef" for char in text[2:]
+    ):
+        raise StateStoreError("x402 block_hash must be a 0x-prefixed 32-byte hex string.")
+    return text
+
+
 class V12Mixin:
     """SatFetch persistence: watches, reports, x402, bounty, try cache."""
 
@@ -150,6 +186,38 @@ class V12Mixin:
 
         return self._run("release the x402 transaction reservation", op)
 
+    def x402_refresh_tx_lease(
+        self,
+        tx_hash: str,
+        claim_token: str,
+        *,
+        extend_seconds: int = 300,
+    ) -> bool:
+        """Extend an active tx_hash lease only when the caller still owns the claim."""
+        tx = str(tx_hash or "").strip().lower()
+        token = str(claim_token or "").strip()
+        extension = max(30, min(3600, int(extend_seconds)))
+        if not token:
+            return False
+
+        def op(conn: sqlite3.Connection) -> bool:
+            now = self._now()
+            with self._write_transaction(conn):
+                row = conn.execute(
+                    "SELECT claim_token, status, expires_at FROM x402_tx_reservations WHERE tx_hash = ?",
+                    (tx,),
+                ).fetchone()
+                if not _claim_holder(row, token, now):
+                    return False
+                cursor = conn.execute(
+                    "UPDATE x402_tx_reservations SET expires_at = ? WHERE tx_hash = ? "
+                    "AND claim_token = ? AND status = 'reserved'",
+                    (now + extension, tx, token),
+                )
+                return int(cursor.rowcount or 0) == 1
+
+        return self._run("refresh the x402 transaction lease", op)
+
     def x402_reject_tx_permanently(
         self,
         tx_hash: str,
@@ -206,9 +274,13 @@ class V12Mixin:
         btc_eur_rate: float | None = None,
         receipt: dict[str, Any] | None = None,
         claim_token: str | None = None,
+        block_number: int | str | None = None,
+        block_hash: str = "",
     ) -> dict[str, Any]:
         """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
         tx = str(tx_hash or "").strip().lower()
+        normalized_block_number = _x402_block_number(block_number)
+        normalized_block_hash = _x402_block_hash(block_hash)
         rate = self._resolve_rate(btc_eur_rate)
         charged_sats = int(amount_sats)
         booked_sats = int(received_sats) if received_sats is not None else charged_sats
@@ -238,9 +310,19 @@ class V12Mixin:
                     return _claim_lost()
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
-                    "credited_sats, received_sats, endpoint, created_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, '/v1/topup', ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), credited_sats, booked_sats, now),
+                    "credited_sats, received_sats, endpoint, block_number, block_hash, created_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, '/v1/topup', ?, ?, ?)",
+                    (
+                        tx,
+                        X402_RAIL,
+                        str(payer or ""),
+                        int(paid_micro_usdc),
+                        credited_sats,
+                        booked_sats,
+                        normalized_block_number,
+                        normalized_block_hash,
+                        now,
+                    ),
                 )
                 conn.execute(
                     "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "
@@ -317,9 +399,13 @@ class V12Mixin:
         leftover: dict[str, Any] | None = None,
         claim_token: str | None = None,
         marketplace: dict[str, Any] | None = None,
+        block_number: int | str | None = None,
+        block_hash: str = "",
     ) -> dict[str, Any]:
         """Claim ``tx_hash`` once and book the call plus any overpayment as prepaid."""
         tx = str(tx_hash or "").strip().lower()
+        normalized_block_number = _x402_block_number(block_number)
+        normalized_block_hash = _x402_block_hash(block_hash)
         rate = self._resolve_rate(btc_eur_rate)
         payment_id = "x402:" + tx[2:34]
         charged_sats = int(amount_sats)
@@ -359,8 +445,20 @@ class V12Mixin:
                     return _claim_lost()
                 conn.execute(
                     "INSERT INTO x402_payments(tx_hash, payment_rail, payer, paid_micro_usdc, "
-                    "credited_sats, received_sats, endpoint, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (tx, X402_RAIL, str(payer or ""), int(paid_micro_usdc), charged_sats, booked_sats, endpoint, now),
+                    "credited_sats, received_sats, endpoint, block_number, block_hash, created_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        tx,
+                        X402_RAIL,
+                        str(payer or ""),
+                        int(paid_micro_usdc),
+                        charged_sats,
+                        booked_sats,
+                        endpoint,
+                        normalized_block_number,
+                        normalized_block_hash,
+                        now,
+                    ),
                 )
                 conn.execute(
                     "DELETE FROM x402_tx_reservations WHERE tx_hash = ? AND claim_token = ? "

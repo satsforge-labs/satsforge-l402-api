@@ -10,12 +10,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
+import hmac
 import ipaddress
 import json
 import math
 import re
-from typing import Any
+import secrets
+import time
+from typing import Any, Callable
 from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from .bounded_json import BoundedJSONError, loads_bounded
 from .catalog import FIX_VOUCHER_TIER_NOTE, FIX_VOUCHER_TIERS
@@ -28,6 +34,16 @@ class X402RpcUnavailable(AppError):
     status_code = 503
     error_code = "x402_rpc_unavailable"
 
+
+class X402QuoteInvalid(AppError):
+    status_code = 400
+    error_code = "invalid_x402_quote"
+
+
+class X402QuoteExpired(AppError):
+    status_code = 400
+    error_code = "x402_quote_expired"
+
 X402_NETWORK = "eip155:8453"
 X402_USDC_CONTRACT = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 X402_USDC_DECIMALS = 6
@@ -36,7 +52,32 @@ X402_TRANSFER_TOPIC0 = (
 )
 X402_TX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 X402_HEADER_NAMES = ("x-payment", "payment-signature")
+X402_QUOTE_HEADER = "X-X402-Quote"
+X402_QUOTE_PATH = "/v1/x402/quote"
+X402_QUOTE_TTL_SECONDS = 600
+X402_QUOTE_VERSION = 1
+X402_QUOTE_MAX_LENGTH = 2048
+X402_BLOCK_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
 X402_TRANSIENT_VERIFICATION_ERRORS = frozenset({"x402_tx_pending", "x402_tx_confirming"})
+_X402_QUOTE_ENDPOINT_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,127}$")
+_X402_QUOTE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_X402_QUOTE_KID_RE = re.compile(r"^[0-9a-f]{8}$")
+_X402_QUOTE_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_X402_QUOTE_KEY_DOMAIN = b"satsforge-x402-quote-key-v1\x00"
+_X402_QUOTE_SIG_DOMAIN = b"satsforge-x402-quote-sig-v1\x00"
+_X402_QUOTE_FIELDS = frozenset(
+    {
+        "v",
+        "quote_id",
+        "endpoint",
+        "price_sats",
+        "required_micro_usdc",
+        "btc_usd_rate",
+        "issued_at",
+        "expires_at",
+        "kid",
+    }
+)
 
 # Keccak-256 (Ethereum) and secp256k1 public-key recovery live here in pure Python so
 # x402 bounty ownership checks need no external crypto dependency.
@@ -244,6 +285,230 @@ def sats_equivalent_for_micro(micro_usdc: int, btc_usd_rate: float) -> int:
     return int(math.floor((usd / rate) * 100_000_000.0))
 
 
+class X402QuoteRequest(BaseModel):
+    """Request body for the free POST /v1/x402/quote rate-lock endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    endpoint: str = Field(
+        ...,
+        min_length=2,
+        max_length=128,
+        pattern=r"^/[A-Za-z0-9._/-]+$",
+        description="Paid endpoint path such as /v1/extract-metadata, or /v1/topup.",
+    )
+    amount_sats: int | None = Field(
+        default=None,
+        ge=1,
+        le=1_000_000,
+        description=(
+            "Required for /v1/topup (5000, 500 or 100). Optional for single endpoints "
+            "when it equals the resolved endpoint price."
+        ),
+    )
+    request: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional JSON body of the eventual paid request. Used to resolve dynamic "
+            "prices before signing, such as schema mode on /v1/clean-markdown, render_js "
+            "on /v1/diff and /v1/diff-monitor, pipeline mode, or watch duration."
+        ),
+    )
+
+
+def _quote_canonical(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _quote_b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _quote_b64decode(text: str) -> bytes | None:
+    if not text or len(text) > 4096 or not _X402_QUOTE_B64URL_RE.fullmatch(text):
+        return None
+    padded = text + "=" * (-len(text) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+
+
+class X402QuoteService:
+    """Issues and verifies HMAC-SHA256 signed x402 rate-lock quote tokens.
+
+    Quotes are signed with L402_SECRET_KEY, verify against L402_PREVIOUS_SECRET_KEYS
+    during rotation and honor L402_REVOKED_KEY_IDS. The payload is canonical JSON
+    bound to the endpoint, sats price, USDC micro amount, BTC/USD rate and timestamps.
+    """
+
+    def __init__(self, settings: Settings, now_fn: Callable[[], float] | None = None) -> None:
+        from .receipts import key_id, legacy_key_id, parse_key_id_list, parse_secret_list
+
+        self._now_fn = now_fn or time.time
+        secret = settings.l402_secret_key.get_secret_value()
+        self._secrets = tuple(
+            dict.fromkeys([secret, *parse_secret_list(settings.l402_previous_secret_keys)])
+        )
+        self._signing_secret = secret
+        self._key_id = key_id
+        self._legacy_key_id = legacy_key_id
+        self._secrets_by_kid: dict[str, str] = {}
+        for item in self._secrets:
+            self._secrets_by_kid[key_id(item)] = item
+            self._secrets_by_kid.setdefault(legacy_key_id(item), item)
+        self._revoked_kids = parse_key_id_list(settings.l402_revoked_key_ids)
+        self.primary_kid = key_id(secret)
+
+    def now(self) -> int:
+        return int(self._now_fn())
+
+    def _sign(self, payload_bytes: bytes, secret: str) -> bytes:
+        key = hmac.new(secret.encode("utf-8"), _X402_QUOTE_KEY_DOMAIN, hashlib.sha256).digest()
+        return hmac.new(key, _X402_QUOTE_SIG_DOMAIN + payload_bytes, hashlib.sha256).digest()
+
+    def issue(
+        self,
+        *,
+        endpoint: str,
+        price_sats: int,
+        required_micro_usdc: int,
+        btc_usd_rate: float,
+        ttl_seconds: int = X402_QUOTE_TTL_SECONDS,
+    ) -> dict[str, Any]:
+        """Create a signed rate-lock quote with a 600-second default TTL."""
+        normalized_endpoint = str(endpoint or "").strip()
+        if (
+            not _X402_QUOTE_ENDPOINT_RE.fullmatch(normalized_endpoint)
+            or ".." in normalized_endpoint
+            or "//" in normalized_endpoint
+        ):
+            raise ValueError("x402 quote endpoint must be a clean absolute path.")
+        price = int(price_sats)
+        micro = int(required_micro_usdc)
+        rate = float(btc_usd_rate)
+        if price <= 0 or micro <= 0 or not math.isfinite(rate) or rate <= 0:
+            raise ValueError("x402 quote amounts and rate must be positive.")
+        ttl = max(1, min(X402_QUOTE_TTL_SECONDS, int(ttl_seconds)))
+        issued_at = self.now()
+        expires_at = issued_at + ttl
+        payload: dict[str, Any] = {
+            "v": X402_QUOTE_VERSION,
+            "quote_id": secrets.token_hex(8),
+            "endpoint": normalized_endpoint,
+            "price_sats": price,
+            "required_micro_usdc": micro,
+            "btc_usd_rate": rate,
+            "issued_at": issued_at,
+            "expires_at": expires_at,
+            "kid": self.primary_kid,
+        }
+        payload_bytes = _quote_canonical(payload)
+        signature = self._sign(payload_bytes, self._signing_secret)
+        token = f"{_quote_b64encode(payload_bytes)}.{_quote_b64encode(signature)}"
+        return {
+            **payload,
+            "quote": token,
+            "x402_quote": token,
+            "ttl_seconds": ttl,
+            "expires_in_seconds": ttl,
+            "header": X402_QUOTE_HEADER,
+        }
+
+    def verify(
+        self,
+        token: Any,
+        *,
+        endpoint: str | None = None,
+        amount_sats: int | None = None,
+        price_sats: int | None = None,
+    ) -> dict[str, Any]:
+        """Verify a quote token and its endpoint/amount binding; return its payload."""
+
+        def invalid(message: str = "The x402 quote is invalid or does not match this request.") -> X402QuoteInvalid:
+            return X402QuoteInvalid(message, details={"error": "invalid_x402_quote"})
+
+        if not isinstance(token, str):
+            raise invalid()
+        text = token.strip()
+        if not text or len(text) > X402_QUOTE_MAX_LENGTH:
+            raise invalid()
+        parts = text.split(".")
+        if len(parts) != 2:
+            raise invalid()
+        payload_bytes = _quote_b64decode(parts[0])
+        signature = _quote_b64decode(parts[1])
+        if (
+            payload_bytes is None
+            or signature is None
+            or len(signature) != 32
+            or len(payload_bytes) > 4096
+        ):
+            raise invalid()
+        try:
+            payload = loads_bounded(payload_bytes, max_bytes=4096, max_depth=4)
+        except (BoundedJSONError, ValueError):
+            raise invalid() from None
+        if not isinstance(payload, dict) or set(payload.keys()) != _X402_QUOTE_FIELDS:
+            raise invalid()
+        quote_id = payload.get("quote_id")
+        kid = payload.get("kid")
+        rate_value = payload.get("btc_usd_rate")
+        if (
+            type(payload.get("v")) is not int
+            or payload.get("v") != X402_QUOTE_VERSION
+            or not isinstance(quote_id, str)
+            or not _X402_QUOTE_ID_RE.fullmatch(quote_id)
+            or not isinstance(payload.get("endpoint"), str)
+            or not _X402_QUOTE_ENDPOINT_RE.fullmatch(str(payload.get("endpoint")))
+            or type(payload.get("price_sats")) is not int
+            or int(payload["price_sats"]) <= 0
+            or type(payload.get("required_micro_usdc")) is not int
+            or int(payload["required_micro_usdc"]) <= 0
+            or isinstance(rate_value, bool)
+            or not isinstance(rate_value, (int, float))
+            or not math.isfinite(float(rate_value))
+            or float(rate_value) <= 0
+            or type(payload.get("issued_at")) is not int
+            or int(payload["issued_at"]) <= 0
+            or type(payload.get("expires_at")) is not int
+            or int(payload["expires_at"]) <= int(payload["issued_at"])
+            or int(payload["expires_at"]) - int(payload["issued_at"]) > X402_QUOTE_TTL_SECONDS
+            or not isinstance(kid, str)
+            or not _X402_QUOTE_KID_RE.fullmatch(kid)
+        ):
+            raise invalid()
+        if kid in self._revoked_kids:
+            raise invalid("The x402 quote signing key is revoked.")
+        secret = self._secrets_by_kid.get(kid)
+        if secret is None:
+            raise invalid("The x402 quote signing key is unknown.")
+        if (
+            self._key_id(secret) in self._revoked_kids
+            or self._legacy_key_id(secret) in self._revoked_kids
+        ):
+            raise invalid("The x402 quote signing key is revoked.")
+        if not hmac.compare_digest(signature, self._sign(payload_bytes, secret)):
+            raise invalid("The x402 quote signature is invalid.")
+        now = self.now()
+        if int(payload["issued_at"]) > now + 30:
+            raise invalid("The x402 quote is not valid yet.")
+        if now >= int(payload["expires_at"]):
+            raise X402QuoteExpired(
+                "The x402 quote expired. Request a new quote before paying.",
+                details={"error": "x402_quote_expired"},
+            )
+        if endpoint is not None:
+            expected_endpoint = str(endpoint).strip()
+            if str(payload["endpoint"]) != expected_endpoint:
+                raise invalid("The x402 quote was issued for a different endpoint.")
+        if amount_sats is not None and int(payload["price_sats"]) != int(amount_sats):
+            raise invalid("The x402 quote was issued for a different top-up amount.")
+        if price_sats is not None and int(payload["price_sats"]) != int(price_sats):
+            raise invalid("The x402 quote was issued for a different price.")
+        return {**payload, "quote": text}
+
+
 def build_x402_accepts(
     settings: Settings,
     *,
@@ -251,13 +516,37 @@ def build_x402_accepts(
     price_sats: int,
     btc_usd_rate: float,
     description: str = "",
+    quote_service: X402QuoteService | None = None,
+    now_fn: Callable[[], float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build the x402 ``accepts`` array for a 402 response or /.well-known/x402."""
+    """Build the x402 ``accepts`` array with an embedded signed rate-lock quote."""
     if not x402_enabled(settings):
         return []
     amount = usdc_micro_for_sats(price_sats, btc_usd_rate)
     base = str(settings.public_base_url).rstrip("/")
-    entry = {
+    resource_path = resource
+    if resource.startswith(("http://", "https://")):
+        resource_path = urlsplit(resource).path
+    resource_path = resource_path or "/"
+    extra: dict[str, Any] = {
+        "name": "USD Coin",
+        "symbol": "USDC",
+        "version": "2",
+        "decimals": X402_USDC_DECIMALS,
+    }
+    quote_expires_at: int | None = None
+    if int(price_sats) > 0:
+        quoter = quote_service if quote_service is not None else X402QuoteService(settings, now_fn=now_fn)
+        quote = quoter.issue(
+            endpoint=resource_path,
+            price_sats=int(price_sats),
+            required_micro_usdc=amount,
+            btc_usd_rate=btc_usd_rate,
+        )
+        quote_expires_at = int(quote["expires_at"])
+        extra["quote"] = quote["quote"]
+        extra["quote_expires_at"] = quote_expires_at
+    entry: dict[str, Any] = {
         "scheme": "exact",
         "network": X402_NETWORK,
         "amount": str(amount),
@@ -268,8 +557,10 @@ def build_x402_accepts(
         "description": description or f"SatFetch API call ({int(price_sats)} sats equivalent in USDC on Base)",
         "mimeType": "application/json",
         "maxTimeoutSeconds": 300,
-        "extra": {"name": "USD Coin", "symbol": "USDC", "version": "2", "decimals": X402_USDC_DECIMALS},
+        "extra": extra,
     }
+    if quote_expires_at is not None:
+        entry["quote_expires_at"] = quote_expires_at
     return [entry]
 
 
@@ -327,6 +618,10 @@ def x402_discovery_document(settings: Settings, btc_usd_rate: float, endpoints: 
             "-d '{\"url\":\"https://example.com\"}'"
         ),
         "x402_header": "X-PAYMENT: 0x<64-hex Base mainnet USDC transfer tx_hash>",
+        "x402_quote": (
+            f"curl -sS -X POST {base}{X402_QUOTE_PATH} -H 'Content-Type: application/json' "
+            "-d '{\"endpoint\":\"/v1/extract-metadata\"}'"
+        ),
         "remote_mcp_tools_call": (
             f"curl -sS -X POST {base}/mcp -H 'Content-Type: application/json' -H 'Accept: application/json' "
             "-H 'Authorization: L402 <macaroon>:<preimage>' "
@@ -358,14 +653,17 @@ def x402_discovery_document(settings: Settings, btc_usd_rate: float, endpoints: 
         "rails": ["l402_lightning", *(["x402_base_usdc"] if enabled else [])],
         "headers": {
             "payment": "X-PAYMENT or PAYMENT-SIGNATURE (Base mainnet tx_hash or base64 JSON payload with tx_hash)",
+            "quote": f"{X402_QUOTE_HEADER} or the quote field inside the X-PAYMENT JSON envelope",
             "response": "X-PAYMENT-RESPONSE",
             "prepaid_token": "X-L402-Prepaid-Token",
         },
         "endpoints": {
             "topup": f"{base}/v1/topup",
             "topup_rail_value": "x402",
+            "quote": f"{base}{X402_QUOTE_PATH}",
             "discovery": f"{base}/.well-known/x402",
         },
+        "quote_ttl_seconds": X402_QUOTE_TTL_SECONDS,
         "note": (
             "x402 is disabled until X402_RECEIVING_ADDRESS is set. When enabled, confirmed USDC "
             "transfers on Base are credited through the same ledger (payment_rail=x402_base_usdc)."
@@ -400,33 +698,59 @@ def _decode_payment_header(raw: str) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict):
         return None
+    quote_value: Any = payload.get("quote") if "quote" in payload else None
     for key in ("tx_hash", "transactionHash", "transaction_hash", "hash"):
         value = payload.get(key)
         if isinstance(value, str) and X402_TX_HASH_RE.fullmatch(value.strip().lower()):
-            return {"tx_hash": value.strip().lower(), "raw": payload}
+            return {"tx_hash": value.strip().lower(), "raw": payload, "quote": quote_value}
     nested = payload.get("payload")
     if isinstance(nested, dict):
+        if "quote" in nested:
+            quote_value = nested.get("quote")
         for key in ("tx_hash", "transactionHash", "transaction_hash", "hash"):
             value = nested.get(key)
             if isinstance(value, str) and X402_TX_HASH_RE.fullmatch(value.strip().lower()):
-                return {"tx_hash": value.strip().lower(), "raw": payload}
+                return {"tx_hash": value.strip().lower(), "raw": payload, "quote": quote_value}
     # Some clients send the tx hash as the base64 payload string itself.
     if candidate.lower().startswith("0x") and X402_TX_HASH_RE.fullmatch(candidate.lower()):
         return {"tx_hash": candidate.lower()}
     return None
 
 
-def extract_x402_payment(headers: Any) -> tuple[str | None, str | None]:
-    """Return ``(tx_hash, error)`` from X-PAYMENT or PAYMENT-SIGNATURE headers."""
+def extract_x402_payment_details(headers: Any) -> tuple[str | None, str | None, Any]:
+    """Return ``(tx_hash, error, quote)`` from X-PAYMENT/PAYMENT-SIGNATURE and X-X402-Quote."""
+    quote_header: Any = None
+    if hasattr(headers, "get"):
+        raw_quote = headers.get("x-x402-quote")
+        if raw_quote is None:
+            raw_quote = headers.get("X-X402-Quote")
+        if raw_quote is not None:
+            quote_text = str(raw_quote).strip()
+            quote_header = quote_text or None
     for name in X402_HEADER_NAMES:
         raw = headers.get(name) if hasattr(headers, "get") else None
         if not raw:
             continue
         decoded = _decode_payment_header(str(raw))
         if decoded is not None:
-            return str(decoded["tx_hash"]), None
-        return None, f"The {name} header is not a valid Base mainnet tx_hash or x402 payment payload."
-    return None, None
+            quote = decoded.get("quote")
+            if isinstance(quote, str):
+                quote = quote.strip() or None
+            if quote is None:
+                quote = quote_header
+            return str(decoded["tx_hash"]), None, quote
+        return (
+            None,
+            f"The {name} header is not a valid Base mainnet tx_hash or x402 payment payload.",
+            None,
+        )
+    return None, None, quote_header
+
+
+def extract_x402_payment(headers: Any) -> tuple[str | None, str | None]:
+    """Return ``(tx_hash, error)`` from X-PAYMENT or PAYMENT-SIGNATURE headers."""
+    tx_hash, error, _quote = extract_x402_payment_details(headers)
+    return tx_hash, error
 
 
 def _topic_address(topic: Any) -> str:
@@ -705,6 +1029,12 @@ async def _verify_usdc_transfer_on_rpc(
             "The Base RPC receipt does not include a valid block number.",
             details={"error": "x402_rpc_invalid"},
         )
+    block_hash = str(receipt.get("blockHash") or "").strip().lower()
+    if not X402_BLOCK_HASH_RE.fullmatch(block_hash):
+        raise X402RpcUnavailable(
+            "The Base RPC receipt does not include a valid block hash.",
+            details={"error": "x402_rpc_invalid"},
+        )
     if current_block is None:
         block_body = await _rpc_json(fetcher, settings, rpc_url, block_request)
         block_value = _rpc_result(block_body, 2)
@@ -714,7 +1044,7 @@ async def _verify_usdc_transfer_on_rpc(
             "The Base RPC endpoint returned an invalid block number.",
             details={"error": "x402_rpc_invalid"},
         )
-    required_confirmations = int(getattr(settings, "x402_min_confirmations", 2))
+    required_confirmations = int(getattr(settings, "x402_min_confirmations", 3))
     confirmations = max(0, current_block - tx_block + 1) if current_block >= tx_block else 0
     if confirmations < required_confirmations:
         return {
@@ -750,8 +1080,8 @@ async def _verify_usdc_transfer_on_rpc(
             value = int(data[2:66], 16)
         except ValueError:
             continue
-        if value <= 0:
-            continue
+        # Record every matching Transfer log, including value == 0, so one non-zero
+        # transfer plus a zero-value transfer to the receiver is rejected as ambiguous.
         matching_transfers.append((value, _topic_address(topics[1])))
     if not matching_transfers:
         return {
@@ -781,4 +1111,5 @@ async def _verify_usdc_transfer_on_rpc(
         "paid_micro_usdc": paid_micro,
         "required_micro_usdc": int(required_micro),
         "block_number": str(receipt.get("blockNumber") or ""),
+        "block_hash": block_hash,
     }
