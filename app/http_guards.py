@@ -25,6 +25,7 @@ from .catalog import (
     is_error_rate_limited,
     is_topup_failure_cooldown_exempt,
 )
+from .config import normalize_cors_origin
 from .errors import StateStoreError
 
 logger = logging.getLogger("app.api")
@@ -1254,10 +1255,23 @@ class BodySizeLimitMiddleware:
 
 
 # ---------------------------------------------------------------------------
-# API-only CORS (never applied to HTML pages)
+# API-only CORS (strict origin allowlist, wildcard only for public discovery)
 # ---------------------------------------------------------------------------
 
-_CORS_EXACT_PATHS = frozenset({"/openapi.json", "/llms.txt", "/a2a", "/mcp", "/v1/message:send"})
+_CORS_PUBLIC_EXACT_PATHS = frozenset(
+    {
+        "/openapi.json",
+        "/llms.txt",
+        "/llms-full.txt",
+        "/v1/models",
+        "/pricing",
+        "/public-stats",
+    }
+)
+_CORS_PROTECTED_EXACT_PATHS = frozenset({"/mcp", "/a2a", "/v1/message:send"})
+_CORS_PUBLIC_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_CORS_PUBLIC_ALLOW_HEADERS = "Accept, Content-Type, X-Requested-With, X-MCP-Protocol-Version"
+_CORS_DEMO_HOSTS = frozenset({"localhost", "127.0.0.1"})
 _CORS_EXPOSED_HEADERS = (
     "WWW-Authenticate, X-L402-Price-Sats, X-L402-Pricing-Sats, X-L402-Paid-Sats, "
     "X-L402-Charged-Sats, X-L402-Balance-Remaining, X-L402-Receipt, X-L402-Topup-Hint, "
@@ -1273,64 +1287,224 @@ _CORS_ALLOW_HEADERS = (
 )
 
 
-def is_cors_api_path(path: str) -> bool:
-    """Return True only for machine/API paths that may carry CORS headers."""
+def is_cors_public_path(path: str, method: str) -> bool:
+    """Return True for read-only discovery routes that may use wildcard CORS."""
+    if str(method or "GET").upper() not in _CORS_PUBLIC_METHODS:
+        return False
     raw = str(path or "")
-    if raw in _CORS_EXACT_PATHS:
+    return raw in _CORS_PUBLIC_EXACT_PATHS or raw.startswith("/.well-known/")
+
+
+def is_cors_protected_path(path: str) -> bool:
+    """Return True for paid API/MCP routes that never use wildcard CORS."""
+    raw = str(path or "")
+    if raw in _CORS_PROTECTED_EXACT_PATHS:
         return True
-    return raw.startswith("/v1/") or raw.startswith("/.well-known/")
+    return raw.startswith("/v1/") or raw.startswith("/mcp/") or raw.startswith("/a2a/")
 
 
 class ApiCorsMiddleware:
-    """Allow cross-origin agent/browser API calls, never HTML pages, without credentials."""
+    """Strict CORS: public discovery is wildcard, paid API/MCP reflects allowlisted origins only."""
 
-    def __init__(self, app: Any) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        public_base_url: str = "",
+        cors_allowed_origins: str = "",
+        demo_mode: bool = False,
+    ) -> None:
         self.app = app
+        self._demo_mode = bool(demo_mode)
+        allowed: set[str] = set()
+        base_origin = normalize_cors_origin(str(public_base_url or "").strip().rstrip("/"))
+        if base_origin:
+            allowed.add(base_origin)
+        for entry in str(cors_allowed_origins or "").split(","):
+            origin = normalize_cors_origin(entry.strip().rstrip("/"))
+            if origin:
+                allowed.add(origin)
+        self._allowed_origins = frozenset(allowed)
+
+    def _origin_allowed(self, origin: str) -> bool:
+        normalized = normalize_cors_origin(origin)
+        if normalized is None:
+            return False
+        if normalized in self._allowed_origins:
+            return True
+        if self._demo_mode:
+            parts = urlsplit(normalized)
+            return parts.scheme == "http" and (parts.hostname or "").lower() in _CORS_DEMO_HOSTS
+        return False
+
+    @staticmethod
+    def _read_origin(scope: dict[str, Any]) -> tuple[str, bool]:
+        origin = ""
+        found = False
+        for name, value in scope.get("headers") or []:
+            if name.lower() == b"origin":
+                found = True
+                origin = value.decode("latin-1", errors="replace").strip()
+                break
+        return origin, found
+
+    @staticmethod
+    def _append_vary_origin(headers: list[tuple[bytes, bytes]]) -> None:
+        vary_values = [
+            value.decode("latin-1", errors="replace")
+            for name, value in headers
+            if name.lower() == b"vary"
+        ]
+        if any(
+            part.strip().lower() == "origin"
+            for value in vary_values
+            for part in value.split(",")
+        ):
+            return
+        headers.append((b"vary", b"Origin"))
+
+    @staticmethod
+    async def _send_preflight(
+        headers: list[tuple[bytes, bytes]], send: Any
+    ) -> None:
+        await send({"type": "http.response.start", "status": 204, "headers": headers})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    @staticmethod
+    async def _send_forbidden_preflight(send: Any) -> None:
+        body = (
+            b'{"error":"cors_origin_not_allowed",'
+            b'"message":"Origin is not allowed for this API route."}'
+        )
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 403,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                    (b"vary", b"Origin"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or not is_cors_api_path(str(scope.get("path", ""))):
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+        path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET")).upper()
-        if method == "OPTIONS":
-            headers = scope.get("headers") or []
-            origin = ""
-            for name, value in headers:
-                if name.lower() == b"origin":
-                    origin = value.decode("latin-1", errors="replace")
-                    break
-            if not origin:
-                await self.app(scope, receive, send)
-                return
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 204,
-                    "headers": [
+        public_read = is_cors_public_path(path, method)
+        protected = is_cors_protected_path(path)
+        if not public_read and not protected:
+            await self.app(scope, receive, send)
+            return
+        origin, has_origin = self._read_origin(scope)
+        if public_read:
+            if method == "OPTIONS":
+                if not has_origin:
+                    await self.app(scope, receive, send)
+                    return
+                await self._send_preflight(
+                    [
                         (b"access-control-allow-origin", b"*"),
-                        (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
-                        (b"access-control-allow-headers", _CORS_ALLOW_HEADERS.encode("ascii")),
-                        (b"access-control-expose-headers", _CORS_EXPOSED_HEADERS.encode("ascii")),
+                        (b"access-control-allow-methods", b"GET, HEAD, OPTIONS"),
+                        (
+                            b"access-control-allow-headers",
+                            _CORS_PUBLIC_ALLOW_HEADERS.encode("ascii"),
+                        ),
                         (b"access-control-max-age", b"600"),
                         (b"cache-control", b"no-store"),
                         (b"content-length", b"0"),
                     ],
-                }
-            )
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    send,
+                )
+                return
+
+            async def send_public(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    headers = [
+                        (name, value)
+                        for name, value in (message.get("headers") or [])
+                        if name.lower()
+                        not in {
+                            b"access-control-allow-origin",
+                            b"access-control-allow-credentials",
+                            b"access-control-allow-headers",
+                            b"access-control-allow-methods",
+                            b"access-control-expose-headers",
+                        }
+                    ]
+                    content_type = next(
+                        (
+                            value.decode("latin-1", errors="replace").lower()
+                            for name, value in headers
+                            if name.lower() == b"content-type"
+                        ),
+                        "",
+                    )
+                    if not content_type.startswith("text/html"):
+                        headers.append((b"access-control-allow-origin", b"*"))
+                    message = dict(message)
+                    message["headers"] = headers
+                await send(message)
+
+            await self.app(scope, receive, send_public)
             return
 
-        async def send_with_cors(message: dict[str, Any]) -> None:
+        if method == "OPTIONS" and has_origin:
+            if not self._origin_allowed(origin):
+                await self._send_forbidden_preflight(send)
+                return
+            origin_bytes = origin.encode("latin-1", errors="replace")
+            await self._send_preflight(
+                [
+                    (b"access-control-allow-origin", origin_bytes),
+                    (b"vary", b"Origin"),
+                    (b"access-control-allow-methods", b"GET, POST, OPTIONS"),
+                    (b"access-control-allow-headers", _CORS_ALLOW_HEADERS.encode("ascii")),
+                    (b"access-control-expose-headers", _CORS_EXPOSED_HEADERS.encode("ascii")),
+                    (b"access-control-max-age", b"600"),
+                    (b"cache-control", b"no-store"),
+                    (b"content-length", b"0"),
+                ],
+                send,
+            )
+            return
+
+        approved = bool(has_origin and origin and self._origin_allowed(origin))
+        origin_bytes = origin.encode("latin-1", errors="replace")
+
+        async def send_protected(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
-                headers = list(message.get("headers") or [])
-                existing = {name.lower() for name, _ in headers}
-                if b"access-control-allow-origin" not in existing:
-                    headers.append((b"access-control-allow-origin", b"*"))
+                headers = [
+                    (name, value)
+                    for name, value in (message.get("headers") or [])
+                    if name.lower()
+                    not in {
+                        b"access-control-allow-origin",
+                        b"access-control-allow-credentials",
+                        b"access-control-allow-headers",
+                        b"access-control-allow-methods",
+                        b"access-control-expose-headers",
+                    }
+                ]
+                if has_origin:
+                    self._append_vary_origin(headers)
+                if approved:
+                    headers.append((b"access-control-allow-origin", origin_bytes))
                     headers.append((b"access-control-allow-methods", b"GET, POST, OPTIONS"))
-                    headers.append((b"access-control-allow-headers", _CORS_ALLOW_HEADERS.encode("ascii")))
-                    headers.append((b"access-control-expose-headers", _CORS_EXPOSED_HEADERS.encode("ascii")))
+                    headers.append(
+                        (b"access-control-allow-headers", _CORS_ALLOW_HEADERS.encode("ascii"))
+                    )
+                    headers.append(
+                        (b"access-control-expose-headers", _CORS_EXPOSED_HEADERS.encode("ascii"))
+                    )
                 message = dict(message)
                 message["headers"] = headers
             await send(message)
 
-        await self.app(scope, receive, send_with_cors)
+        await self.app(scope, receive, send_protected)
+

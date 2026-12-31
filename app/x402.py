@@ -329,9 +329,13 @@ def _quote_b64decode(text: str) -> bytes | None:
         return None
     padded = text + "=" * (-len(text) % 4)
     try:
-        return base64.urlsafe_b64decode(padded.encode("ascii"))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
     except (binascii.Error, ValueError, UnicodeEncodeError):
         return None
+    # Reject non-canonical encodings whose unused trailing bits differ.
+    if _quote_b64encode(decoded) != text:
+        return None
+    return decoded
 
 
 class X402QuoteService:

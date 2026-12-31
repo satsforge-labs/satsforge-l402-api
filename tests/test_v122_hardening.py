@@ -892,7 +892,7 @@ def test_remote_mcp_abort_is_shielded_and_idempotent(tmp_path: Path) -> None:
             assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
             assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM x402_tx_reservations") == [{"n": 0}]
             assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM x402_payments") == [{"n": 1}]
-            retry_headers = {key: value for key, value in headers.items() if key != "X-PAYMENT"}
+            retry_headers = dict(headers)
             retry = await client.post("/mcp", json=body, headers=retry_headers)
             return retry, len(fetcher.calls), [len(fetcher.calls)]
 

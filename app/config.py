@@ -23,6 +23,44 @@ BRAND_TAGLINE: str = (
 DEFAULT_DEMO_PREIMAGE = "0123456789abcdef" * 4
 DEFAULT_L402_SECRET_KEY = "demo-only-insecure-secret-change-me-0000000000000000000000000000"
 _INSECURE_SECRET_MARKERS = ("change-me", "replace-with", "insecure", "demo", "placeholder")
+# Known CI/example values that must never pass production startup validation.
+_KNOWN_PLACEHOLDER_SECRETS = frozenset(
+    {
+        "f5d329aa626e3217ee6f411c5ae39305063448fa031b98b8fdc4c99b759b5542",
+        "4b82ae061c93d64577594f2726143355aebd048f4f2d471276f609f4a05859a0",
+        "4bba82500a04107f26186ecbee352d4ab9194d59addb5d389517c06590e34583",
+        "fake-lnbits-invoice-key-not-real",
+        "replace-with-a-long-random-secret-at-least-32-characters",
+    }
+)
+
+
+def normalize_cors_origin(value: str | None) -> str | None:
+    """Return a canonical scheme://host[:port] origin, or None when invalid."""
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 512:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in raw):
+        return None
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.path or parts.query or parts.fragment:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    netloc = host if port is None else f"{host}:{port}"
+    return f"{scheme}://{netloc}"
 
 
 def _has_repeating_pattern(value: str) -> bool:
@@ -67,7 +105,11 @@ def _validate_secret_value(
         raise ValueError(f"{name} must be at least 32 characters long.")
     if not allow_placeholder:
         lowered = value.lower()
-        if lowered == DEFAULT_DEMO_PREIMAGE or any(marker in lowered for marker in _INSECURE_SECRET_MARKERS):
+        if (
+            lowered == DEFAULT_DEMO_PREIMAGE
+            or lowered in _KNOWN_PLACEHOLDER_SECRETS
+            or any(marker in lowered for marker in _INSECURE_SECRET_MARKERS)
+        ):
             raise ValueError(
                 f"{name} contains a placeholder or demo value. "
                 "Set a random secret of at least 32 characters before disabling DEMO_MODE."
@@ -118,6 +160,8 @@ class Settings(BaseSettings):
     app_name: str = BRAND_NAME
     api_version: str = Field(default_factory=lambda: APP_VERSION)
     public_base_url: str = "https://satsforge.tail55ceab.ts.net"
+    # Optional comma-separated browser origins allowed for paid API/MCP CORS reflection.
+    cors_allowed_origins: str = ""
     # Optional Google Search Console verification token, rendered only on the homepage.
     google_site_verification: str = ""
     # Optional comma-separated extra public hosts that outbound URL tools must block.
@@ -296,6 +340,23 @@ class Settings(BaseSettings):
         if parts.query or parts.fragment or parts.path not in ("", "/"):
             raise ValueError("PUBLIC_BASE_URL must be a base URL without path, query or fragment.")
         return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _validate_cors_allowed_origins(cls, value: str) -> str:
+        origins: list[str] = []
+        for raw in str(value or "").split(","):
+            entry = raw.strip().rstrip("/")
+            if not entry:
+                continue
+            origin = normalize_cors_origin(entry)
+            if origin is None:
+                raise ValueError(
+                    "CORS_ALLOWED_ORIGINS entries must be scheme://host[:port] origins "
+                    "without paths, query strings or credentials."
+                )
+            origins.append(origin)
+        return ",".join(dict.fromkeys(origins))
 
     @field_validator("google_site_verification")
     @classmethod
@@ -480,6 +541,12 @@ class Settings(BaseSettings):
             renderer_token = self.renderer_internal_token.get_secret_value().strip()
             _validate_secret_value(renderer_token, "RENDERER_INTERNAL_TOKEN", allow_placeholder=False)
             self.renderer_internal_token = SecretStr(renderer_token)
+            integrity_secret = self.integrity_secret.get_secret_value().strip()
+            if integrity_secret:
+                _validate_secret_value(
+                    integrity_secret, "INTEGRITY_SECRET", allow_placeholder=False
+                )
+                self.integrity_secret = SecretStr(integrity_secret)
             if self.lightning_provider == "lnbits":
                 if not self.lnbits_url:
                     raise ValueError("LNBITS_URL is required when LIGHTNING_PROVIDER=lnbits and DEMO_MODE=false.")
@@ -520,6 +587,11 @@ class Settings(BaseSettings):
                 if len(secrets) != 1 or not _HEX64_RE.fullmatch(secrets[0].strip().lower()):
                     raise ValueError(
                         "ALBY_NWC_URL must include a 64-hex secret= query parameter."
+                    )
+                nwc_secret = secrets[0].strip().lower()
+                if nwc_secret == "0" * 64 or nwc_secret in _KNOWN_PLACEHOLDER_SECRETS:
+                    raise ValueError(
+                        "ALBY_NWC_URL secret= must not be a placeholder or example value."
                     )
                 self.alby_nwc_url = SecretStr(nwc_url)
 

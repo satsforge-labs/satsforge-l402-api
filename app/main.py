@@ -231,6 +231,7 @@ from .http_guards import (
     SqliteRateLimiter,
     configure_privacy_hmac,
     get_client_ip,
+    normalize_client_ip,
     normalize_network_ip,
     ApiCorsMiddleware,
 )
@@ -401,6 +402,22 @@ def _configure_logging() -> None:
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
     _logging_configured = True
+
+
+def _derive_mcp_caller_scope(secret_key: bytes, *, credential: str, client_ip: str) -> str:
+    """Derive a domain-separated, keyed HMAC scope for remote MCP idempotency."""
+    cleaned_credential = str(credential or "").strip()
+    if cleaned_credential:
+        label = "credential"
+        material = cleaned_credential
+    else:
+        label = "client-ip"
+        material = str(client_ip or "").strip() or "unknown"
+    return hmac.new(
+        secret_key,
+        f"satsfetch:mcp-caller-scope:{label}:v1\x00{material}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _request_log_path(request: Request) -> str:
@@ -1845,12 +1862,8 @@ def create_app(
                     "The signing pubkey is not the registered payout pubkey for this tool."
                 )
             candidates = (
-                f"satsforge-marketplace:v1:earnings:{payload.slug}:{payload.action}",
-                f"satsforge-marketplace:v1:{payload.action}:{payload.slug}",
                 f"satsforge-marketplace:v1:{payload.action}:{payload.pubkey}:{payload.slug}",
                 f"satsforge-marketplace:v1:earnings:{payload.pubkey}:{payload.slug}:{payload.action}",
-                f"satsforge-marketplace:v1:{payload.slug}:{payload.action}",
-                f"satsforge-marketplace:v1:earnings:{payload.pubkey}:{payload.slug}",
             )
             verified_signature = False
             for message in candidates:
@@ -4804,10 +4817,36 @@ def create_app(
         idempotency_storage_key = ""
         request_hash = ""
         if idempotency_key:
-            idempotency_storage_key = hashlib.sha256(
-                idempotency_key.encode("utf-8")
+            secret_key = settings.l402_secret_key.get_secret_value().encode("utf-8")
+            credential = (
+                (request.headers.get("authorization") or "").strip()
+                or (request.headers.get("x-payment") or "").strip()
+                or (request.headers.get("payment-signature") or "").strip()
+            )
+            normalized_ip = ""
+            if not credential:
+                client_ip = get_client_ip(
+                    request.scope,
+                    settings.trust_proxy_headers,
+                    trusted_proxy_header=settings.trusted_proxy_header,
+                    trusted_proxy_hops=settings.trusted_proxy_hops,
+                    trusted_proxy_ips=settings.trusted_proxy_ips,
+                    trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
+                    ipv6_prefix=64,
+                )
+                normalized_ip = (
+                    normalize_client_ip(client_ip, ipv6_prefix=64) or client_ip or "unknown"
+                )
+            caller_scope = _derive_mcp_caller_scope(
+                secret_key, credential=credential, client_ip=normalized_ip
+            )
+            idempotency_storage_key = hmac.new(
+                secret_key,
+                f"{caller_scope}:{idempotency_key}".encode("utf-8"),
+                hashlib.sha256,
             ).hexdigest()
             fingerprint = {
+                "caller_scope": caller_scope,
                 "id": request_id,
                 "path": path,
                 "method": http_method,
@@ -5245,8 +5284,13 @@ def create_app(
         trusted_proxy_ips=settings.trusted_proxy_ips,
         trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
     )
-    # Last added runs first: API-only CORS, then the machine-readable error contract.
-    app.add_middleware(ApiCorsMiddleware)
+    # Last added runs first: strict API/MCP CORS, then the machine-readable error contract.
+    app.add_middleware(
+        ApiCorsMiddleware,
+        public_base_url=settings.public_base_url,
+        cors_allowed_origins=settings.cors_allowed_origins,
+        demo_mode=settings.demo_mode,
+    )
     app.add_middleware(AgentErrorFieldsMiddleware, x402_enabled=x402_enabled(settings))
 
     return app
