@@ -139,9 +139,34 @@ class LnbitsBackend:
         try:
             response = await self._client.post(url, json=payload, headers=self._headers())
         except httpx.HTTPError as exc:
-            raise LightningError("LNbits invoice request failed: network error.") from exc
+            raise LightningError(
+                "LNbits invoice request failed: network error.", status_code=503
+            ) from exc
         if response.status_code not in (200, 201):
-            raise LightningError(f"LNbits invoice creation failed with HTTP {response.status_code}.")
+            retry_after = 5
+            try:
+                parsed_retry = int(float(response.headers.get("retry-after", "5")))
+                retry_after = min(300, max(1, parsed_retry))
+            except (TypeError, ValueError):
+                pass
+            if response.status_code == 429:
+                raise LightningError(
+                    "LNbits invoice creation was rate-limited (HTTP 429).",
+                    reason="lightning_rate_limited",
+                    retry_after_seconds=retry_after,
+                    status_code=429,
+                )
+            if response.status_code >= 500 or response.status_code == 503:
+                raise LightningError(
+                    f"LNbits invoice creation is unavailable (HTTP {response.status_code}).",
+                    reason="lightning_unavailable",
+                    retry_after_seconds=retry_after,
+                    status_code=response.status_code,
+                )
+            raise LightningError(
+                f"LNbits invoice creation failed with HTTP {response.status_code}.",
+                status_code=response.status_code,
+            )
         try:
             data = loads_bounded(response.content, max_bytes=262_144, max_depth=32)
         except (BoundedJSONError, ValueError) as exc:

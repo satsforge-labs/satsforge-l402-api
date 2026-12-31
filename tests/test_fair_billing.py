@@ -64,7 +64,7 @@ def test_http_200_charges_exactly_once_and_replay_is_refused(tmp_path: Path) -> 
     [
         (SSRFBlockedError("blocked"), 403),
         (FetchError("upstream failed"), 502),
-        (UpstreamTimeoutError("timed out"), 504),
+        (UpstreamTimeoutError("timed out"), 502),
         (UpstreamTooLargeError("too large"), 502),
     ],
 )
@@ -131,7 +131,7 @@ def test_failed_free_call_consumes_a_free_slot(tmp_path: Path) -> None:
     payload = {"url": "https://example.com/article"}
     with TestClient(app) as client:
         failed = client.post("/v1/clean-markdown", json=payload)
-        assert failed.status_code == 504
+        assert failed.status_code == 502
         assert app.state.store.free_quota("testclient", "/v1/clean-markdown").remaining == 4
         fetcher.error = None
         ok = client.post("/v1/clean-markdown", json=payload)

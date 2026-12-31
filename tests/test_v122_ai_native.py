@@ -55,6 +55,8 @@ HIGH_INVOICE_LIMITS = {
     "max_open_invoices_per_ip": 100,
     "max_open_invoices_per_network": 100,
     "max_invoices_per_ip_per_hour": 1000,
+    "unpaid_max_open_invoices_per_network": 100,
+    "unpaid_max_invoices_per_network_per_hour": 1000,
     "max_open_invoices_per_prefix": 1000,
     "max_invoices_per_prefix_per_hour": 5000,
     "max_invoices_global_burst": 10000,

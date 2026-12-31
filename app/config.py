@@ -223,7 +223,11 @@ class Settings(BaseSettings):
     # (burst plus sustained hourly refill) and the NWC make_invoice concurrency limit.
     max_open_invoices_per_ip: int = Field(default=3, ge=1, le=100)
     max_open_invoices_per_network: int = Field(default=8, ge=1, le=100)
-    max_invoices_per_ip_per_hour: int = Field(default=6, ge=1, le=1000)
+    max_invoices_per_ip_per_hour: int = Field(default=12, ge=1, le=1000)
+    # Strict caps for networks that have not settled a first payment yet. They
+    # are enforced independently of the raised paying-network configuration.
+    unpaid_max_open_invoices_per_network: int = Field(default=3, ge=1, le=100)
+    unpaid_max_invoices_per_network_per_hour: int = Field(default=12, ge=1, le=1000)
     max_invoices_global_burst: int = Field(default=120, ge=1, le=10_000)
     max_invoices_global_per_hour: int = Field(default=120, ge=1, le=10_000)
     invoice_concurrency: int = Field(default=2, ge=1, le=20)
@@ -240,8 +244,8 @@ class Settings(BaseSettings):
     paid_network_retention_days: int = Field(default=30, ge=1, le=3650)
 
     # Coarser invoice prefixes prevent one /16 (IPv4) or /32 (IPv6) from exhausting
-    # the global bucket. A share of the global bucket stays reserved for networks or
-    # tokens with settled payments.
+    # the global bucket. A share of the global bucket stays reserved exclusively for
+    # checkout (POST /v1/topup) and first-time payers.
     max_open_invoices_per_prefix: int = Field(default=12, ge=1, le=10_000)
     max_invoices_per_prefix_per_hour: int = Field(default=15, ge=1, le=100_000)
     invoice_paying_reserve_percent: int = Field(default=20, ge=0, le=90)

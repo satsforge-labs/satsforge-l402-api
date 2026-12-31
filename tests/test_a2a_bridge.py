@@ -545,7 +545,7 @@ def test_a2a_fair_billing_consumes_free_slot_and_preserves_paid_failures(tmp_pat
 
         paid_fetcher.error = UpstreamTimeoutError("too slow")
         timeout = client.post("/a2a", json=paid_envelope, headers=paid_headers)
-        assert timeout.status_code == 504
+        assert timeout.status_code == 502
         error, data = _error_data(timeout)
         assert error["code"] == -32000 and data["error"] == "upstream_timeout"
         assert paid_app.state.store.total_sats == 0

@@ -3260,7 +3260,7 @@ def test_free_tier_invalid_input_is_free_and_accepted_failures_consume_calls(tmp
         assert client.post("/v1/clean-markdown", json=payload).status_code == 502
         assert app.state.store.free_quota("testclient").remaining == 4
         fetcher.error = UpstreamTimeoutError("too slow")
-        assert client.post("/v1/clean-markdown", json=payload).status_code == 504
+        assert client.post("/v1/clean-markdown", json=payload).status_code == 502
         assert app.state.store.free_quota("testclient").remaining == 3
         # A 422 extraction error after a successful fetch also consumes its accepted slot.
         fetcher.error = None
@@ -3761,6 +3761,8 @@ async def test_api_concurrent_prepaid_calls_never_overdraw_balance(tmp_path: Pat
         max_open_invoices_per_prefix=20,
         max_invoices_per_ip_per_hour=100,
         max_invoices_per_prefix_per_hour=100,
+        unpaid_max_open_invoices_per_network=100,
+        unpaid_max_invoices_per_network_per_hour=100,
     )
     renderer = FakeRenderer(delay=0.05)
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=renderer)
@@ -3814,7 +3816,7 @@ def test_fair_billing_failed_single_use_and_prepaid_calls_are_not_charged(tmp_pa
 
         fetcher.error = UpstreamTimeoutError("too slow")
         timeout = client.post("/v1/clean-markdown", json=payload, headers=headers)
-        assert timeout.status_code == 504
+        assert timeout.status_code == 502
         assert timeout.json()["error"] == "upstream_timeout"
         assert app.state.store.total_sats == 0
 
@@ -3852,10 +3854,11 @@ def test_fair_billing_failed_single_use_and_prepaid_calls_are_not_charged(tmp_pa
         assert db_rows(tmp_path, "SELECT COUNT(*) AS n FROM prepaid_holds") == [{"n": 0}]
 
         fetcher._html = SAMPLE_ARTICLE_HTML
-        # render unavailable (503) does not charge either.
+        # render unavailable (502) does not charge either.
         renderer.error = RenderUnavailableError("engine missing")
         unavailable = client.post("/v1/render-extract", json=render_url, headers=prepaid_headers)
-        assert unavailable.status_code == 503 and unavailable.json()["error"] == "render_unavailable"
+        assert unavailable.status_code == 502 and unavailable.json()["error"] == "render_unavailable"
+        assert unavailable.headers["x-l402-fair-billing"] == "all_parts_failed"
         assert app.state.store.prepaid_balance(macaroon_payment_id(topup)) == 65
         renderer.error = None
         # web-search with malformed upstream page does not charge.
@@ -3973,8 +3976,8 @@ def test_render_extract_validation_ssrf_and_failure_errors(tmp_path: Path) -> No
         # Failure modes with fair billing: failed render leaves the token unused.
         for error, status, code in (
             (RenderError("boom"), 502, "render_failed"),
-            (RenderUnavailableError("missing"), 503, "render_unavailable"),
-            (UpstreamTimeoutError("slow"), 504, "upstream_timeout"),
+            (RenderUnavailableError("missing"), 502, "render_unavailable"),
+            (UpstreamTimeoutError("slow"), 502, "upstream_timeout"),
             (UpstreamTooLargeError("big"), 502, "upstream_too_large"),
         ):
             renderer.error = error
@@ -7277,7 +7280,13 @@ def test_lifespan_shutdown_closes_pooled_browser_and_checkpoints_sqlite(
 def test_http_hardening_headers_l402_hints_and_no_store(tmp_path: Path) -> None:
     # This test exercises headers across all endpoints from one client IP; raise the
     # invoice-flooding cap so open challenges do not interfere with the header checks.
-    settings = make_settings(tmp_path, max_open_invoices_per_ip=10, max_invoices_per_ip_per_hour=20)
+    settings = make_settings(
+        tmp_path,
+        max_open_invoices_per_ip=10,
+        max_invoices_per_ip_per_hour=20,
+        unpaid_max_open_invoices_per_network=100,
+        unpaid_max_invoices_per_network_per_hour=100,
+    )
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
 
     def assert_security_headers(response: Any) -> None:
@@ -8995,7 +9004,13 @@ def test_v113_free_tier_domain_render_ua_global_and_indexes(tmp_path: Path) -> N
         assert light.headers["x-free-calls-remaining"] == "4"
 
     # Empty and default scripting User-Agents skip the free tier and get 402 directly.
-    ua_settings = make_free_settings(tmp_path / "ua", max_open_invoices_per_ip=10, max_open_invoices_per_network=10)
+    ua_settings = make_free_settings(
+        tmp_path / "ua",
+        max_open_invoices_per_ip=10,
+        max_open_invoices_per_network=10,
+        unpaid_max_open_invoices_per_network=100,
+        unpaid_max_invoices_per_network_per_hour=100,
+    )
     ua_app = make_app(ua_settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     with TestClient(ua_app) as client:
         for user_agent in ("", "curl/8.5.0", "python-requests/2.32.3", "go-http-client/1.1", "Wget/1.21.4", "CURL/8.0"):

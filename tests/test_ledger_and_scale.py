@@ -531,15 +531,17 @@ def test_invoice_token_bucket_burst_refill_alert_reuse_and_network_limit(tmp_pat
             max_per_ip_hour=6,
         )
         assert slot.allowed is True and slot.pending_id is not None
-    assert alerts and alerts[0][0] == INVOICE_BUCKET_ALERT_EVENT
-    assert alerts[0][2]["usage_pct"] >= 80.0
-    assert alerts[0][2]["tokens_remaining"] <= 1.0
+    # 20% remaining is not below the new 15% low-bucket alert threshold.
+    assert alerts == []
 
     fifth = store.reserve_invoice_slot(
         "198.52.100.50", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
     )
     assert fifth.allowed is True
     assert len([alert for alert in alerts if alert[0] == INVOICE_BUCKET_ALERT_EVENT]) == 1
+    assert alerts[0][0] == INVOICE_BUCKET_ALERT_EVENT == "invoice_bucket_low"
+    assert alerts[0][2]["usage_pct"] >= 85.0
+    assert alerts[0][2]["tokens_remaining"] <= 1.5
     denied = store.reserve_invoice_slot(
         "198.53.100.51", "/v1/clean-markdown", 10, "single", max_open=3, max_per_ip_hour=6
     )

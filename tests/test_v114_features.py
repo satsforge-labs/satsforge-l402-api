@@ -182,6 +182,8 @@ def test_v114_quick_topup_in_every_402_and_openapi_schema(tmp_path: Path) -> Non
         tmp_path,
         max_open_invoices_per_ip=100,
         max_invoices_per_ip_per_hour=100,
+        unpaid_max_open_invoices_per_network=100,
+        unpaid_max_invoices_per_network_per_hour=100,
         max_invoices_global_per_hour=100,
     )
     app = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor(), renderer=FakeRenderer())

@@ -10,6 +10,7 @@ import logging
 import math
 import sqlite3
 import uuid
+from .catalog import TOPUP_PATH
 from .http_guards import (
     normalize_network_ip,
     normalize_prefix_ip,
@@ -18,11 +19,15 @@ from .http_guards import (
 from .state_store_base import (
     ARCHIVE_RETENTION_SECONDS,
     INVOICE_BUCKET_ALERT_EVENT,
+    INVOICE_BUCKET_LOW_ALERT_INTERVAL_SECONDS,
+    INVOICE_BUCKET_LOW_ALERT_THRESHOLD,
     IN_FLIGHT_TTL_SECONDS,
     InvoiceSlotReservation,
     METRIC_RETENTION_SECONDS,
     PENDING_INVOICE_TTL_SECONDS,
     RATE_LIMIT_RETENTION_SECONDS,
+    UNPAID_NETWORK_MAX_OPEN,
+    UNPAID_NETWORK_MAX_PER_HOUR,
 )
 
 
@@ -116,30 +121,39 @@ class BillingMixin:
         return max(1, burst), max(0.01, refill)
 
     def _update_invoice_bucket_alert(
-        self, conn: sqlite3.Connection, burst: int, tokens_after: float
+        self, conn: sqlite3.Connection, burst: int, tokens_after: float, now: float
     ) -> None:
-        low = tokens_after <= float(burst) * 0.2 + 1e-9
+        threshold = float(burst) * INVOICE_BUCKET_LOW_ALERT_THRESHOLD
+        if tokens_after >= threshold - 1e-9:
+            return
         row = conn.execute(
-            "SELECT value FROM meta WHERE key = 'invoice_bucket_alerted'"
+            "SELECT value FROM meta WHERE key = 'invoice_bucket_low_last_alert_at'"
         ).fetchone()
-        alerted = row is not None and str(row["value"]) == "1"
-        if low and not alerted:
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES('invoice_bucket_alerted', '1') "
-                "ON CONFLICT(key) DO UPDATE SET value = '1'"
-            )
-            details = {
-                "tokens_remaining": round(tokens_after, 3),
-                "burst": int(burst),
-                "usage_pct": round((1.0 - tokens_after / float(burst)) * 100.0, 1),
-            }
-            with self._invoice_alert_lock:
-                self._pending_invoice_alerts.append(details)
-        elif alerted and tokens_after >= float(burst) * 0.5:
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES('invoice_bucket_alerted', '0') "
-                "ON CONFLICT(key) DO UPDATE SET value = '0'"
-            )
+        last_alert_at: float | None = None
+        if row is not None:
+            try:
+                last_alert_at = float(row["value"])
+            except (TypeError, ValueError):
+                last_alert_at = None
+        if (
+            last_alert_at is not None
+            and float(now) - last_alert_at < INVOICE_BUCKET_LOW_ALERT_INTERVAL_SECONDS
+        ):
+            return
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('invoice_bucket_low_last_alert_at', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(float(now)),),
+        )
+        details = {
+            "tokens_remaining": round(tokens_after, 3),
+            "burst": int(burst),
+            "usage_pct": round((1.0 - tokens_after / float(burst)) * 100.0, 1),
+            "capacity_pct": round((tokens_after / float(burst)) * 100.0, 1),
+            "alert_interval_seconds": int(INVOICE_BUCKET_LOW_ALERT_INTERVAL_SECONDS),
+        }
+        with self._invoice_alert_lock:
+            self._pending_invoice_alerts.append(details)
 
     def _drain_invoice_alerts(self) -> None:
         with self._invoice_alert_lock:
@@ -149,7 +163,7 @@ class BillingMixin:
         for details in alerts:
             self._emit_alert(
                 INVOICE_BUCKET_ALERT_EVENT,
-                "Global invoice quota token bucket reached 80% usage.",
+                "Global invoice quota token bucket dropped below 15% capacity.",
                 details,
             )
 
@@ -174,12 +188,26 @@ class BillingMixin:
         pending_ip_hour: int = 0,
         pending_global_hour: int = 0,
         consume: bool = True,
+        checkout: bool = False,
+        unpaid_max_open_network: int | None = None,
+        unpaid_max_per_hour: int | None = None,
     ) -> tuple[bool, int]:
         now_epoch = int(now)
         hour_ago = now - 3600.0
         prefix = normalize_prefix_ip(bucket) or ""
         exact_key = (client_key or "").strip() or bucket
+        paying = self._is_paying_in_tx(conn, bucket, token_id, now=now)
         network_cap = max(1, int(max_open_network if max_open_network is not None else max_open))
+        unpaid_network_cap = max(
+            1,
+            int(
+                unpaid_max_open_network
+                if unpaid_max_open_network is not None
+                else UNPAID_NETWORK_MAX_OPEN
+            ),
+        )
+        if not paying:
+            network_cap = min(network_cap, unpaid_network_cap)
         exact_open = conn.execute(
             "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
             "WHERE client_ip = ? AND ((status = 'open' AND invoice_expires_at > ?) "
@@ -205,12 +233,22 @@ class BillingMixin:
             "WHERE network = ? AND created_at > ?",
             (bucket, hour_ago),
         ).fetchone()
-        if int(ip_row["n"]) + pending_ip_hour >= max_per_ip_hour:
+        hourly_cap = max(1, int(max_per_ip_hour))
+        if not paying:
+            unpaid_hourly_cap = max(
+                1,
+                int(
+                    unpaid_max_per_hour
+                    if unpaid_max_per_hour is not None
+                    else UNPAID_NETWORK_MAX_PER_HOUR
+                ),
+            )
+            hourly_cap = min(hourly_cap, unpaid_hourly_cap)
+        if int(ip_row["n"]) + pending_ip_hour >= hourly_cap:
             retry = 60
             if ip_row["oldest"] is not None:
                 retry = max(1, math.ceil(float(ip_row["oldest"]) + 3600.0 - now))
             return False, retry
-        paying = self._is_paying_in_tx(conn, bucket, token_id, now=now)
         if prefix and not paying:
             prefix_open = conn.execute(
                 "SELECT COUNT(*) AS n, MIN(invoice_expires_at) AS soonest FROM challenges "
@@ -249,13 +287,14 @@ class BillingMixin:
             if paying_reserve_fraction is None
             else min(0.9, max(0.0, float(paying_reserve_fraction)))
         )
-        # Strict separation: the reserved slice is a hard floor for everyone who is
-        # not a paying network or token holder. Unauthenticated 0-sat callers must
-        # leave at least this many tokens in the global bucket at all times.
+        # Strict separation: the protected slice is a hard checkout floor.
+        # Only checkout (POST /v1/topup and prepaid activation, the entry path
+        # for first-time payers) may consume it. Anonymous scans, failed
+        # challenge retries and repeat paying networks must leave it intact.
         reserved_floor = 0.0
-        if not paying and fraction > 0.0 and burst > 1:
+        if not checkout and fraction > 0.0 and burst > 1:
             reserved_floor = float(max(1, int(burst * fraction)))
-        # A non-paying caller must leave one extra token on top of the floor.
+        # Every non-checkout caller must leave one extra token on top.
         required = 1.0 + reserved_floor
         available = tokens - float(pending_global_hour)
         if available < required:
@@ -276,7 +315,7 @@ class BillingMixin:
             "ON CONFLICT(id) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at",
             (tokens_after, float(now)),
         )
-        self._update_invoice_bucket_alert(conn, burst, tokens_after)
+        self._update_invoice_bucket_alert(conn, burst, tokens_after, now)
         return True, 0
 
     def reusable_challenge(
@@ -324,10 +363,20 @@ class BillingMixin:
         pending_open: int = 0,
         pending_ip_hour: int = 0,
         pending_global_hour: int = 0,
+        endpoint: str = "",
+        kind: str = "",
+        checkout: bool | None = None,
+        unpaid_max_open_network: int | None = None,
+        unpaid_max_per_hour: int | None = None,
     ) -> tuple[bool, int]:
         """Return (allowed, retry_after_seconds) for creating a new invoice."""
         bucket = normalize_network_ip(client_ip) or str(client_ip)
         exact_key = normalize_reuse_ip(client_ip) or str(client_ip)
+        is_checkout = bool(
+            checkout
+            if checkout is not None
+            else (str(kind) == "prepaid" or str(endpoint).strip() == TOPUP_PATH)
+        )
 
         def op(conn: sqlite3.Connection) -> tuple[bool, int]:
             return self._invoice_quota_in_tx(
@@ -349,6 +398,9 @@ class BillingMixin:
                 pending_ip_hour=pending_ip_hour,
                 pending_global_hour=pending_global_hour,
                 consume=False,
+                checkout=is_checkout,
+                unpaid_max_open_network=unpaid_max_open_network,
+                unpaid_max_per_hour=unpaid_max_per_hour,
             )
 
         return self._run("read the invoice quota", op)
@@ -565,15 +617,18 @@ class BillingMixin:
         paying_reserve_fraction: float | None = None,
         token_id: str | None = None,
         exclude_demo: bool = False,
+        checkout: bool | None = None,
+        unpaid_max_open_network: int | None = None,
+        unpaid_max_per_hour: int | None = None,
     ) -> InvoiceSlotReservation:
         """Atomically reuse an idempotent challenge or reserve an invoice slot.
 
         Only an open challenge with the same explicit Idempotency-Key is reused.
         Every genuinely new invoice consumes one token. Per-IP, per-network and
         per-prefix limits stay strict; paying networks and verified token holders
-        skip the prefix caps. The reserved share is a hard floor for everyone else,
-        so unauthenticated 0-sat callers can never spend it. All workers share the
-        SQLite WAL bucket state.
+        skip the prefix caps. The reserved share is a hard checkout floor for
+        /v1/topup and prepaid activation, so anonymous scans and repeat paying
+        calls never spend it. All workers share the SQLite WAL bucket state.
         """
         bucket = normalize_network_ip(client_ip) or str(client_ip)
         prefix = normalize_prefix_ip(bucket) or ""
@@ -581,6 +636,11 @@ class BillingMixin:
         idem_key = str(idempotency_key or "").strip()
         max_open = max(1, int(max_open))
         max_per_ip_hour = max(1, int(max_per_ip_hour))
+        is_checkout = bool(
+            checkout
+            if checkout is not None
+            else (str(kind) == "prepaid" or str(endpoint).strip() == TOPUP_PATH)
+        )
 
         def op(conn: sqlite3.Connection) -> InvoiceSlotReservation:
             now = self._now()
@@ -630,6 +690,9 @@ class BillingMixin:
                     paying_reserve_fraction=paying_reserve_fraction,
                     token_id=token_id,
                     consume=True,
+                    checkout=is_checkout,
+                    unpaid_max_open_network=unpaid_max_open_network,
+                    unpaid_max_per_hour=unpaid_max_per_hour,
                 )
                 if not allowed:
                     return InvoiceSlotReservation(allowed=False, retry_after=retry_after)
@@ -676,6 +739,9 @@ class BillingMixin:
         max_prefix_per_hour: int = 15,
         paying_reserve_fraction: float | None = None,
         token_id: str | None = None,
+        checkout: bool | None = None,
+        unpaid_max_open_network: int | None = None,
+        unpaid_max_per_hour: int | None = None,
     ) -> bool:
         """Persist a freshly created invoice challenge and return True when stored.
 
@@ -690,6 +756,14 @@ class BillingMixin:
         reuse_key = normalize_reuse_ip(raw_client_ip) or raw_client_ip
         provider = str(record.get("provider") or "").strip()
         idem_key = str(idempotency_key or record.get("idempotency_key") or "").strip()
+        is_checkout = bool(
+            checkout
+            if checkout is not None
+            else (
+                str(record.get("kind") or "") == "prepaid"
+                or str(record.get("endpoint") or "").strip() == TOPUP_PATH
+            )
+        )
 
         def op(conn: sqlite3.Connection) -> bool:
             now = self._now()
@@ -765,6 +839,9 @@ class BillingMixin:
                             paying_reserve_fraction=paying_reserve_fraction,
                             token_id=token_id,
                             consume=True,
+                            checkout=is_checkout,
+                            unpaid_max_open_network=unpaid_max_open_network,
+                            unpaid_max_per_hour=unpaid_max_per_hour,
                         )
                         if not allowed:
                             return False
@@ -794,6 +871,7 @@ class BillingMixin:
                 return True
 
         saved = self._run("save the invoice challenge", op)
+        self._drain_invoice_alerts()
         return bool(saved)
 
     def challenge_for_payment(self, payment_id: str) -> dict[str, Any] | None:

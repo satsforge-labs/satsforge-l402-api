@@ -43,6 +43,40 @@ _GLOBAL_SUBFETCH_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asynci
 logger = logging.getLogger("satfetch.v12")
 
 
+def pro_rata_billing_fields(
+    *,
+    price_sats: int,
+    succeeded: int,
+    total: int,
+    all_failed_reason: str = "all_parts_failed",
+) -> dict[str, Any]:
+    """Return explicit settlement fields for batch and pipeline responses."""
+    price = max(1, int(price_sats))
+    ok = max(0, int(succeeded))
+    count = max(0, int(total))
+    if count > 0 and 0 < ok < count:
+        charged = max(1, (price * ok) // count)
+        return {
+            "partial": True,
+            "charged_sats": charged,
+            "refunded_sats": price - charged,
+            "fair_billing_reason": "partial_pro_rata",
+        }
+    if ok == 0 and count > 0:
+        return {
+            "partial": False,
+            "charged_sats": 0,
+            "refunded_sats": 0,
+            "fair_billing_reason": all_failed_reason,
+        }
+    return {
+        "partial": False,
+        "charged_sats": price,
+        "refunded_sats": 0,
+        "fair_billing_reason": None,
+    }
+
+
 @asynccontextmanager
 async def _global_subfetch_slot():
     """Bound shared sub-fetches, audits, searches and renders across all pipelines."""
@@ -181,7 +215,7 @@ async def run_research_brief(
     succeeded = sum(1 for source in sources if source.get("ok"))
     if succeeded == 0:
         raise FetchError("None of the top search results could be fetched and extracted.")
-    return {
+    result: dict[str, Any] = {
         "mode": "research_brief",
         "price_sats": 110,
         "query": query,
@@ -203,6 +237,10 @@ async def run_research_brief(
             "sources": sources,
         },
     }
+    result.update(
+        pro_rata_billing_fields(price_sats=110, succeeded=succeeded, total=len(sources))
+    )
+    return result
 
 
 async def run_pipeline(
@@ -279,7 +317,7 @@ async def run_batch_markdown(
     results = await asyncio.gather(*(_one(i, target) for i, target in enumerate(targets)))
     succeeded = sum(1 for item in results if item.get("ok"))
     failed = len(results) - succeeded
-    return {
+    result = {
         "results": results,
         "total": len(results),
         "succeeded": succeeded,
@@ -292,6 +330,15 @@ async def run_batch_markdown(
             for finding in (item.get("prompt_injection_findings") or [])
         ],
     }
+    result.update(
+        pro_rata_billing_fields(
+            price_sats=40,
+            succeeded=succeeded,
+            total=len(results),
+            all_failed_reason="all_urls_failed",
+        )
+    )
+    return result
 
 
 def _local_url_findings(url: str) -> tuple[Any | None, list[dict[str, str]]]:

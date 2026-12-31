@@ -495,7 +495,7 @@ def test_marketplace_proxy_rejections_do_not_credit_maker(tmp_path: Path) -> Non
         fetcher.status = 200
         fetcher.error = UpstreamTimeoutError("slow provider")
         timeout = call()
-        assert timeout.status_code == 504, timeout.text
+        assert timeout.status_code == 502, timeout.text
 
         fetcher.error = None
         fetcher.body = b"x" * (262144 + 1)

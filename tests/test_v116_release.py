@@ -674,7 +674,8 @@ def test_coarse_invoice_prefix_limits_and_paying_reserve(tmp_path: Path) -> None
     finally:
         hourly.close()
 
-    # The global bucket reserves a slice for a network with settled payments.
+    # The global bucket reserves a checkout slice; repeat paying calls cannot
+    # spend it, but POST /v1/topup can.
     reserve = StateStore(
         tmp_path / "reserve.db",
         clock=lambda: 1_700_000_000.0,
@@ -743,7 +744,18 @@ def test_coarse_invoice_prefix_limits_and_paying_reserve(tmp_path: Path) -> None
             max_open_prefix=1,
             max_prefix_per_hour=1,
         )
-        assert paying.allowed is True and paying.pending_id is not None
+        assert paying.allowed is False and paying.retry_after >= 1
+        checkout = reserve.reserve_invoice_slot(
+            "203.0.113.100",
+            "/v1/topup",
+            100,
+            "prepaid",
+            max_open=3,
+            max_per_ip_hour=6,
+            max_open_prefix=1,
+            max_prefix_per_hour=1,
+        )
+        assert checkout.allowed is True and checkout.pending_id is not None
     finally:
         reserve.close()
 
@@ -1158,7 +1170,7 @@ def test_paying_network_skips_unpaid_prefix_caps_and_demo_networks_do_not_count(
         )
         assert allowed_paying.allowed is True and allowed_paying.pending_id is not None
 
-        # Demo-provider settlements never enter paid_networks or the paying reserve.
+        # Demo-provider settlements never enter paid_networks or the checkout floor.
         demo_hash = seed_challenge("demo-payment", "198.18.0.10", "demo")
         assert (
             store.reserve_token(
@@ -1612,20 +1624,6 @@ def test_unauthenticated_invoice_bucket_never_touches_paying_reserve(tmp_path: P
             conn.close()
         assert abs(float(tokens) - 2.0) < 1e-9
 
-        # A paying network can use one reserved token.
-        paying = store.reserve_invoice_slot(
-            "198.51.101.99",
-            "/v1/extract-metadata",
-            5,
-            "single",
-            max_open=3,
-            max_per_ip_hour=6,
-            max_open_prefix=1,
-            max_prefix_per_hour=1,
-        )
-        assert paying.allowed is True and paying.pending_id is not None
-
-        # A settled prepaid token holder on a fresh network can use the last reserved token.
         activated = store.activate_prepaid(
             payment_id="prepaid-holder",
             payment_hash="b" * 64,
@@ -1633,18 +1631,60 @@ def test_unauthenticated_invoice_bucket_never_touches_paying_reserve(tmp_path: P
             provider="lnbits",
         )
         assert activated.activated_now is True
-        holder = store.reserve_invoice_slot(
+
+        # Repeat paying networks and settled token holders get no checkout-floor
+        # bypass for ordinary paid endpoints.
+        for blocked_ip, token_id in (
+            ("198.51.101.99", None),
+            ("203.0.113.50", "prepaid-holder"),
+        ):
+            denied_floor = store.reserve_invoice_slot(
+                blocked_ip,
+                "/v1/extract-metadata",
+                5,
+                "single",
+                max_open=3,
+                max_per_ip_hour=6,
+                max_open_prefix=1,
+                max_prefix_per_hour=1,
+                token_id=token_id,
+            )
+            assert denied_floor.allowed is False and denied_floor.retry_after >= 1
+
+        # POST /v1/topup (prepaid checkout) may consume the protected floor.
+        first_checkout = store.reserve_invoice_slot(
             "203.0.113.50",
-            "/v1/extract-metadata",
-            5,
-            "single",
+            "/v1/topup",
+            100,
+            "prepaid",
             max_open=3,
             max_per_ip_hour=6,
-            max_open_prefix=1,
-            max_prefix_per_hour=1,
-            token_id="prepaid-holder",
+            max_open_prefix=12,
+            max_prefix_per_hour=30,
         )
-        assert holder.allowed is True and holder.pending_id is not None
+        assert first_checkout.allowed is True and first_checkout.pending_id is not None
+        second_checkout = store.reserve_invoice_slot(
+            "203.0.113.51",
+            "/v1/topup",
+            100,
+            "prepaid",
+            max_open=3,
+            max_per_ip_hour=6,
+            max_open_prefix=12,
+            max_prefix_per_hour=30,
+        )
+        assert second_checkout.allowed is True and second_checkout.pending_id is not None
+        third_checkout = store.reserve_invoice_slot(
+            "203.0.113.52",
+            "/v1/topup",
+            100,
+            "prepaid",
+            max_open=3,
+            max_per_ip_hour=6,
+            max_open_prefix=12,
+            max_prefix_per_hour=30,
+        )
+        assert third_checkout.allowed is False
 
         conn = sqlite3.connect(str(tmp_path / "strict-reserve.db"))
         try:

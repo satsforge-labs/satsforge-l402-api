@@ -276,6 +276,7 @@ class V12Mixin:
         claim_token: str | None = None,
         block_number: int | str | None = None,
         block_hash: str = "",
+        client_ip: str = "",
     ) -> dict[str, Any]:
         """Claim ``tx_hash`` once and credit a reusable prepaid macaroon."""
         tx = str(tx_hash or "").strip().lower()
@@ -364,6 +365,7 @@ class V12Mixin:
                     "VALUES(?, ?, '/v1/topup', ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?, ?)",
                     (payment_id, payment_hash, booked_sats, provider, now, rate, amount_eur, prev_hash, row_hash, provider),
                 )
+                self._record_paid_network_address_in_tx(conn, client_ip, now, provider)
                 self._refresh_ledger_revision_in_tx(conn)
                 return {
                     "settled": True,
@@ -401,6 +403,7 @@ class V12Mixin:
         marketplace: dict[str, Any] | None = None,
         block_number: int | str | None = None,
         block_hash: str = "",
+        client_ip: str = "",
     ) -> dict[str, Any]:
         """Claim ``tx_hash`` once and book the call plus any overpayment as prepaid."""
         tx = str(tx_hash or "").strip().lower()
@@ -543,6 +546,7 @@ class V12Mixin:
                         raise StateStoreError(
                             f"Marketplace settlement failed: {credited.get('error')}"
                         )
+                self._record_paid_network_address_in_tx(conn, client_ip, now, provider)
                 self._refresh_ledger_revision_in_tx(conn)
                 total, total_eur, milestone_now = self._apply_milestone_in_tx(conn, rate)
                 return {

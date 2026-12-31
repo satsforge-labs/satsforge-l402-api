@@ -19,12 +19,17 @@ reservation.
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from starlette.datastructures import MutableHeaders
 
 from .errors import StateStoreError
+
+# Bound the buffered billable response so settlement cannot be held open by
+# an unbounded stream. Larger responses are released without charging.
+MAX_BILLING_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 @dataclass
@@ -42,6 +47,8 @@ def build_billing_send_wrapper(
     release: Callable[[], Any],
     send_state_error: Callable[[], Awaitable[None]],
     on_failed: Callable[[int], None] | None = None,
+    max_body_bytes: int | None = None,
+    send_overflow_error: Callable[[], Awaitable[None]] | None = None,
 ) -> Callable[[dict[str, Any]], Awaitable[None]]:
     """Build a ``send`` wrapper that settles on HTTP 2xx and releases on any other status.
 
@@ -57,9 +64,40 @@ def build_billing_send_wrapper(
 
     pending_start: dict[str, Any] | None = None
     body_chunks: list[bytes] = []
+    body_size = 0
+    oversized = False
+    limit = max(1, int(MAX_BILLING_RESPONSE_BYTES if max_body_bytes is None else max_body_bytes))
+
+    async def _send_overflow() -> None:
+        if send_overflow_error is not None:
+            await send_overflow_error()
+            return
+        payload = json.dumps(
+            {
+                "error": "response_too_large_to_settle",
+                "message": "The upstream response exceeded the bounded billable size and was not charged.",
+                "charged_sats": 0,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 502,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                    (b"x-l402-paid-sats", b"0"),
+                    (b"x-l402-charged-sats", b"0"),
+                    (b"x-l402-fair-billing", b"all_parts_failed"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
 
     async def send_wrapper(message: dict[str, Any]) -> None:
-        nonlocal pending_start, body_chunks
+        nonlocal pending_start, body_chunks, body_size, oversized
         if state.suppress:
             return
         message_type = message.get("type")
@@ -69,6 +107,8 @@ def build_billing_send_wrapper(
                 pending_start = dict(message)
                 pending_start["headers"] = list(message.get("headers", []))
                 body_chunks = []
+                body_size = 0
+                oversized = False
                 return
             await _release()
             state.finalized = True
@@ -77,13 +117,28 @@ def build_billing_send_wrapper(
             await send(message)
             return
         if message_type == "http.response.body" and pending_start is not None:
-            body_chunks.append(bytes(message.get("body", b"") or b""))
+            chunk = bytes(message.get("body", b"") or b"")
+            if not oversized:
+                body_size += len(chunk)
+                if body_size > limit:
+                    oversized = True
+                    body_chunks = []
+                else:
+                    body_chunks.append(chunk)
             if message.get("more_body", False):
                 return
             response_body = b"".join(body_chunks)
             start = pending_start
             pending_start = None
             body_chunks = []
+            if oversized:
+                body_size = 0
+                oversized = False
+                await _release()
+                state.finalized = True
+                state.suppress = True
+                await _send_overflow()
+                return
             try:
                 extra_headers = await settle(response_body)
             except StateStoreError:

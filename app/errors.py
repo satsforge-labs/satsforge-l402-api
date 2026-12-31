@@ -65,7 +65,7 @@ class FetchError(AppError):
 
 
 class UpstreamTimeoutError(FetchError):
-    status_code = 504
+    status_code = 502
     error_code = "upstream_timeout"
 
 
@@ -95,7 +95,7 @@ class RenderError(AppError):
 
 
 class RenderUnavailableError(AppError):
-    status_code = 503
+    status_code = 502
     error_code = "render_unavailable"
 
 
@@ -115,7 +115,7 @@ class PageTooTallError(RenderOutputLimitError):
 
 class RenderBusyError(RenderUnavailableError):
     """The render queue is full; retry shortly."""
-
+    status_code = 503
     error_code = "render_busy"
 
     def __init__(self, message: str = "The render queue is busy. Retry shortly.") -> None:
@@ -192,24 +192,28 @@ class LightningError(Exception):
         *,
         reason: str = "lightning_unavailable",
         retry_after_seconds: int | None = None,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
 
 
 class LightningTimeoutError(LightningError):
     """The Lightning backend did not answer within its hard timeout."""
 
     def __init__(self, message: str = "The Lightning backend timed out.") -> None:
-        super().__init__(message, reason="lightning_backend_timeout")
+        super().__init__(message, reason="lightning_backend_timeout", status_code=503)
 
 
 class LightningCircuitOpenError(LightningError):
     """Repeated invoice failures opened the backend circuit breaker."""
 
     def __init__(self, message: str = "The Lightning backend is temporarily paused.") -> None:
-        super().__init__(message, reason="lightning_circuit_open", retry_after_seconds=30)
+        super().__init__(
+            message, reason="lightning_circuit_open", retry_after_seconds=30, status_code=503
+        )
 
 
 class StateStoreError(Exception):

@@ -188,23 +188,17 @@ class PaymentsMixin:
 
         return self._run("reserve the payment token", op)
 
-    def _record_paid_network_in_tx(
-        self, conn: sqlite3.Connection, payment_id: str, now: float, provider: str = ""
+    def _record_paid_network_address_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        client_ip: str,
+        now: float,
+        provider: str = "",
     ) -> None:
-        challenge = conn.execute(
-            "SELECT network, client_ip, provider FROM challenges WHERE payment_id = ?",
-            (payment_id,),
-        ).fetchone()
-        if challenge is None:
+        if str(provider or "").strip().lower() == "demo":
             return
-        if (
-            str(provider or "").strip().lower() == "demo"
-            or str(challenge["provider"] or "").strip().lower() == "demo"
-        ):
-            return
-        network = str(challenge["network"] or "").strip()
-        if not network:
-            network = normalize_network_ip(str(challenge["client_ip"] or "")) or ""
+        raw = str(client_ip or "").strip()
+        network = normalize_network_ip(raw) or raw
         if not network:
             return
         conn.execute(
@@ -219,6 +213,33 @@ class PaymentsMixin:
             (network, now, now),
         )
 
+    def _record_paid_network_in_tx(
+        self, conn: sqlite3.Connection, payment_id: str, now: float, provider: str = ""
+    ) -> None:
+        challenge = conn.execute(
+            "SELECT network, client_ip, provider FROM challenges WHERE payment_id = ?",
+            (payment_id,),
+        ).fetchone()
+        if challenge is None:
+            return
+        if (
+            str(provider or "").strip().lower() == "demo"
+            or str(challenge["provider"] or "").strip().lower() == "demo"
+        ):
+            return
+        address = (
+            str(challenge["network"] or "").strip()
+            or str(challenge["client_ip"] or "").strip()
+        )
+        if not address:
+            return
+        self._record_paid_network_address_in_tx(
+            conn,
+            address,
+            now,
+            provider or str(challenge["provider"] or ""),
+        )
+
     def settle_token(
         self,
         payment_id: str,
@@ -227,8 +248,13 @@ class PaymentsMixin:
         receipt: dict[str, Any] | None = None,
         charged_sats: int | None = None,
         marketplace: dict[str, Any] | None = None,
+        refund: dict[str, Any] | None = None,
     ) -> SettlementResult | None:
-        """Mark a reserved token as spent and book the payment exactly once."""
+        """Mark a reserved token as spent and book the payment exactly once.
+
+        A partial pro-rata charge books the unused part of the single-use token
+        as prepaid balance in the same transaction, so no paid credit is lost.
+        """
         rate = self._resolve_rate(btc_eur_rate)
         settled_endpoint = ""
 
@@ -252,6 +278,29 @@ class PaymentsMixin:
                 amount_sats = reserved_sats if charged_sats is None else int(charged_sats)
                 if amount_sats <= 0 or amount_sats > reserved_sats:
                     raise StateStoreError("Charged amount exceeds the reserved token amount.")
+                expected_refund = reserved_sats - amount_sats
+                refund_sats = 0
+                if refund is not None:
+                    if not isinstance(refund, dict):
+                        raise StateStoreError("Refund macaroon metadata is invalid.")
+                    try:
+                        refund_amount = int(refund["amount_sats"])
+                        refund_balance = int(refund["balance_sats"])
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise StateStoreError("Refund macaroon metadata is invalid.") from exc
+                    if (
+                        refund_amount < 0
+                        or refund_amount != refund_balance
+                        or refund_amount != expected_refund
+                    ):
+                        raise StateStoreError(
+                            "Refund amount must equal the reserved amount minus the charge."
+                        )
+                    refund_sats = refund_amount
+                elif expected_refund > 0:
+                    raise StateStoreError(
+                        "Partial settlement requires a prepaid refund macaroon."
+                    )
                 endpoint = str(row["endpoint"])
                 settled_endpoint = endpoint
                 amount_eur = sats_to_eur(amount_sats, rate)
@@ -282,6 +331,52 @@ class PaymentsMixin:
                         row_hash,
                     ),
                 )
+                if refund_sats > 0 and refund is not None:
+                    refund_id = str(refund["payment_id"])
+                    provider = str(row["provider"] or "") or "l402"
+                    refund_eur = sats_to_eur(refund_sats, rate)
+                    prev_hash, row_hash = self._append_ledger_in_tx(
+                        conn,
+                        event_type="prepaid_topup",
+                        endpoint=endpoint,
+                        sats=refund_sats,
+                        rate=rate,
+                        payment_id=refund_id,
+                        created_at=now,
+                        receipt=None,
+                    )
+                    conn.execute(
+                        "INSERT INTO payments(payment_id, payment_hash, endpoint, amount_sats, provider, "
+                        "kind, created_at, btc_eur_rate, amount_eur, prev_hash, row_hash) "
+                        "VALUES(?, ?, ?, ?, ?, 'prepaid_topup', ?, ?, ?, ?, ?)",
+                        (
+                            refund_id,
+                            str(refund["payment_hash"]),
+                            endpoint,
+                            refund_sats,
+                            provider,
+                            now,
+                            rate,
+                            refund_eur,
+                            prev_hash,
+                            row_hash,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, "
+                        "balance_sats, bonus_remaining_sats, provider, created_at, activated_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        (
+                            refund_id,
+                            str(refund["payment_hash"]),
+                            int(refund["amount_sats"]),
+                            refund_sats,
+                            provider,
+                            now,
+                            now,
+                            int(refund["expires_at"]),
+                        ),
+                    )
                 if marketplace:
                     credited = self._credit_marketplace_call_in_tx(
                         conn,

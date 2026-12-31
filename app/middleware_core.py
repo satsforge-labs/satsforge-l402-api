@@ -33,7 +33,7 @@ from .middleware_helpers import (
     logger,
 )
 from .receipts import ReceiptService, build_receipt
-from .x402 import X402QuoteService, build_x402_accepts
+from .x402 import X402QuoteService, build_x402_accepts, x402_enabled
 
 
 _IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -119,7 +119,89 @@ class CoreMixin:
     @staticmethod
     def _lightning_failure_reason(exc: LightningError) -> str | None:
         reason = getattr(exc, "reason", None)
-        return reason if reason in ("lightning_backend_timeout", "lightning_circuit_open") else None
+        return reason if reason in (
+            "lightning_backend_timeout",
+            "lightning_circuit_open",
+            "lightning_rate_limited",
+        ) else None
+
+    @staticmethod
+    def _x402_fail_open_eligible(exc: LightningError) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        if status_code in (429, 503):
+            return True
+        reason = str(getattr(exc, "reason", "") or "")
+        return reason in (
+            "lightning_unavailable",
+            "lightning_rate_limited",
+            "lightning_backend_timeout",
+            "lightning_circuit_open",
+        )
+
+    async def _send_x402_checkout_fallback(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+        *,
+        spec: EndpointSpec,
+        amount_sats: int,
+        error: LightningError,
+    ) -> bool:
+        """Offer the x402 USDC rail when Lightning invoice creation is down."""
+        settings = self._service.settings
+        if not x402_enabled(settings) or not self._x402_fail_open_eligible(error):
+            return False
+        is_prepaid = spec.kind == "prepaid"
+        price_sats = int(amount_sats or 0) if is_prepaid else int(spec.price_sats)
+        resource = TOPUP_PATH if is_prepaid else spec.path
+        accepts = build_x402_accepts(
+            settings,
+            resource=resource,
+            price_sats=price_sats,
+            btc_usd_rate=await self._usd_rate(),
+            description=f"{spec.name} via USDC on Base",
+            quote_service=self._x402_quotes,
+        )
+        if not accepts:
+            return False
+        quote = str(accepts[0].get("extra", {}).get("quote") or "")
+        headers = {
+            "Cache-Control": "no-store",
+            "X-L402-Price-Sats": str(price_sats),
+            "X-L402-Pricing-Sats": str(price_sats),
+            "X-L402-Topup-Url": f"{settings.public_base_url}{TOPUP_PATH}",
+            "X-L402-App-Url": f"{settings.public_base_url}/app",
+        }
+        if quote:
+            headers["X-X402-Quote"] = quote
+        upstream_reason = str(getattr(error, "reason", "") or "lightning_unavailable")
+        payload: dict[str, Any] = {
+            "error": "payment_required",
+            "reason": "lightning_unavailable",
+            "message": (
+                "Lightning invoice creation is temporarily unavailable. "
+                "Pay with USDC on Base via x402 instead."
+            ),
+            "endpoint": spec.path,
+            "method": spec.method,
+            "price_sats": price_sats,
+            "currency": "sat",
+            "payment_rail": "x402_base_usdc",
+            "lightning_status": "unavailable",
+            "lightning_failure_reason": upstream_reason,
+            "accepts": accepts,
+            "x402": {
+                "x402Version": 1,
+                "accepts": accepts,
+                "x402_quote": quote,
+            },
+            "x402_quote": quote,
+            "quote": quote,
+        }
+        await self._record_metric_safely("challenge_402", spec.path)
+        await _send_json(scope, receive, send, 402, payload, headers=headers)
+        return True
 
     async def _send_paid_guard_rejection(
         self,
@@ -424,6 +506,8 @@ class CoreMixin:
             "max_open": settings.max_open_invoices_per_ip,
             "max_open_network": settings.max_open_invoices_per_network,
             "max_per_ip_hour": settings.max_invoices_per_ip_per_hour,
+            "unpaid_max_open_network": settings.unpaid_max_open_invoices_per_network,
+            "unpaid_max_per_hour": settings.unpaid_max_invoices_per_network_per_hour,
             "max_global_hour": settings.max_invoices_global_per_hour,
             "global_burst": settings.max_invoices_global_burst,
             "global_refill_per_hour": settings.max_invoices_global_per_hour,
@@ -432,6 +516,7 @@ class CoreMixin:
             "paying_reserve_fraction": settings.invoice_paying_reserve_percent / 100.0,
             "token_id": token_id,
             "idempotency_key": idempotency_key,
+            "checkout": is_prepaid,
         }
         loop = asyncio.get_running_loop()
         wait_deadline = loop.time() + 25.0
@@ -557,6 +642,15 @@ class CoreMixin:
             if lightning_error is not None:
                 await self._delete_challenge_safely(pending_id)
                 logger.error("Lightning invoice creation failed on %s: %s", spec.path, lightning_error)
+                if await self._send_x402_checkout_fallback(
+                    scope,
+                    receive,
+                    send,
+                    spec=spec,
+                    amount_sats=amount,
+                    error=lightning_error,
+                ):
+                    return
                 await self._send_unavailable(
                     scope,
                     receive,

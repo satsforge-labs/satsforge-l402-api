@@ -311,7 +311,7 @@ def test_single_use_token_survives_invoice_expiry_and_upstream_5xx(tmp_path: Pat
         headers = auth_headers(challenge)
 
         failed = client.post("/v1/clean-markdown", json=payload, headers=headers)
-        assert failed.status_code == 504
+        assert failed.status_code == 502
         assert app.state.store.total_sats == 0
         assert app.state.store.payment_count == 0
 
@@ -424,7 +424,7 @@ def test_failed_paid_search_calls_do_not_consume_daily_cap(tmp_path: Path) -> No
             failed = client.post(
                 "/v1/web-search", json=payload, headers=auth_headers(second_challenge)
             )
-            assert failed.status_code == 504
+            assert failed.status_code == 502
         fetcher.error = None
         ok_second = client.post(
             "/v1/web-search", json=payload, headers=auth_headers(second_challenge)
@@ -501,7 +501,7 @@ def test_error_rate_limit_throttles_repeated_failing_queries(tmp_path: Path) -> 
     with TestClient(app) as client:
         for _ in range(3):
             failed = client.post("/v1/clean-markdown", json=payload)
-            assert failed.status_code == 504, failed.text
+            assert failed.status_code == 502, failed.text
         limited = client.post("/v1/clean-markdown", json=payload)
         assert limited.status_code == 429
         assert limited.json()["error"] == "rate_limit_exceeded"

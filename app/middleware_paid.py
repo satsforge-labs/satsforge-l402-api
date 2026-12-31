@@ -55,6 +55,7 @@ from .receipts import (
     normalized_request_target,
     receipt_store_fields,
 )
+from .v12_service import pro_rata_billing_fields
 from .x402 import (
     X402_HEADER_NAMES,
     X402_TRANSIENT_VERIFICATION_ERRORS,
@@ -215,17 +216,20 @@ def _fair_billing(spec: EndpointSpec, response_body: bytes) -> tuple[int, str | 
                 continue
             total = int(candidate.get("total") or 0)
             succeeded = int(candidate.get("succeeded") or 0)
-            if total > 0 and 0 < succeeded < total:
-                charged = max(1, (price * succeeded) // total)
-                return charged, "partial_pro_rata", price - charged
-            return price, None, 0
-        if candidate.get("mode") != "research_brief" and "source_count" not in candidate:
-            continue
-        total = int(candidate.get("source_count") or 0)
-        succeeded = int(candidate.get("succeeded") or 0)
-        if total > 0 and 0 < succeeded < total:
-            charged = max(1, (price * succeeded) // total)
-            return charged, "partial_pro_rata", price - charged
+        else:
+            if candidate.get("mode") != "research_brief" and "source_count" not in candidate:
+                continue
+            total = int(candidate.get("source_count") or 0)
+            succeeded = int(candidate.get("succeeded") or 0)
+        fields = pro_rata_billing_fields(
+            price_sats=price, succeeded=succeeded, total=total
+        )
+        if fields["partial"]:
+            return (
+                int(fields["charged_sats"]),
+                str(fields["fair_billing_reason"]),
+                int(fields["refunded_sats"]),
+            )
         return price, None, 0
     return price, None, 0
 
@@ -357,6 +361,12 @@ class PaidMixin:
     ) -> None:
         settings = self._service.settings
         agent_npub = request_agent_npub(scope)
+        client_ip = get_client_ip(
+            scope,
+            settings.trust_proxy_headers,
+            trusted_proxy_header=settings.trusted_proxy_header,
+            trusted_proxy_hops=settings.trusted_proxy_hops,
+        )
         tx_hash, header_error, quote_token = extract_x402_payment_details(headers)
         if header_error or not tx_hash:
             await self._send_x402_rejected(
@@ -604,6 +614,7 @@ class PaidMixin:
                         claim_token=claim_token,
                         block_number=verification.get("block_number"),
                         block_hash=str(verification.get("block_hash") or ""),
+                        client_ip=client_ip,
                     )
                 except StateStoreError as exc:
                     logger.error("State store error on waived x402 %s: %s", spec.path, exc)
@@ -667,6 +678,7 @@ class PaidMixin:
                     marketplace=self._marketplace_context(spec),
                     block_number=verification.get("block_number"),
                     block_hash=str(verification.get("block_hash") or ""),
+                    client_ip=client_ip,
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1140,13 +1152,25 @@ class PaidMixin:
                 }
             if not await self._commit_paid_quota_before_settlement(quota_reservation_id):
                 return None
-            charged_sats, fair_reason, _refunded_sats = _fair_billing(spec, response_body)
+            charged_sats, fair_reason, refunded_sats = _fair_billing(spec, response_body)
             receipt_payload, receipt_token = self._build_receipt(
                 endpoint=spec.path,
                 target_text=target_text,
                 response_body=response_body,
                 sats_charged=charged_sats,
             )
+            refund: dict[str, Any] | None = None
+            prepaid_token = ""
+            if refunded_sats > 0:
+                minted = self._service.create_prepaid_token(caveat_amount_sats=100)
+                refund = {
+                    "payment_id": minted["payment_id"],
+                    "payment_hash": minted["payment_hash"],
+                    "amount_sats": int(refunded_sats),
+                    "balance_sats": int(refunded_sats),
+                    "expires_at": int(minted["expires_at"]),
+                }
+                prepaid_token = str(minted["token"])
             btc_eur_rate = await self._converter.get_rate()
             try:
                 settled = await asyncio.to_thread(
@@ -1160,6 +1184,7 @@ class PaidMixin:
                     ),
                     charged_sats=charged_sats,
                     marketplace=self._marketplace_context(spec),
+                    refund=refund,
                 )
             except StateStoreError as exc:
                 logger.error("State store error on %s: %s", spec.path, exc)
@@ -1177,6 +1202,11 @@ class PaidMixin:
             }
             if fair_reason:
                 headers["X-L402-Fair-Billing"] = fair_reason
+                if refunded_sats > 0:
+                    headers["X-L402-Refunded-Sats"] = str(refunded_sats)
+            if prepaid_token:
+                headers["X-L402-Prepaid-Token"] = prepaid_token
+                headers["X-L402-Balance-Remaining"] = str(refunded_sats)
             if settled.milestone_reached_now:
                 headers["X-Revenue-Milestone"] = f"level-1-{settings.revenue_goal_eur:.2f}-eur"
             logger.info(

@@ -249,6 +249,7 @@ from .terminal_demo import TERMINAL_DEMO_SVG, TERMINAL_DEMO_SVG_PATH
 from .v12_service import (
     deliver_watch_webhook,
     perform_watch_check,
+    pro_rata_billing_fields,
     run_batch_markdown,
     run_pipeline,
     run_url_safety,
@@ -951,7 +952,12 @@ def create_app(
         content: dict[str, Any] = dict(exc.details)
         content["error"] = exc.error_code
         content["message"] = exc.message
-        return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers or None)
+        headers = dict(exc.headers or {})
+        if exc.status_code == 502:
+            content.setdefault("charged_sats", 0)
+            headers.setdefault("X-L402-Fair-Billing", "all_parts_failed")
+            headers.setdefault("X-L402-Charged-Sats", "0")
+        return JSONResponse(status_code=exc.status_code, content=content, headers=headers or None)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -989,8 +995,14 @@ def create_app(
             content={
                 "error": "extraction_timeout",
                 "message": "HTML parsing exceeded the 2.0 second deadline.",
+                "charged_sats": 0,
             },
-            headers={**SECURITY_HEADERS, "Cache-Control": "no-store"},
+            headers={
+                **SECURITY_HEADERS,
+                "Cache-Control": "no-store",
+                "X-L402-Charged-Sats": "0",
+                "X-L402-Fair-Billing": "all_parts_failed",
+            },
         )
 
     @app.exception_handler(Exception)
@@ -3768,7 +3780,10 @@ def create_app(
                     "error": "pipeline_failed",
                     "mode": payload.mode,
                     "message": exc.message,
+                    "partial": False,
                     "charged_sats": 0,
+                    "refunded_sats": 0,
+                    "fair_billing_reason": "all_parts_failed",
                 },
                 headers={
                     "X-Content-Trust": "untrusted",
@@ -3778,6 +3793,20 @@ def create_app(
                     "X-L402-Fair-Billing": "all_parts_failed",
                 },
             )
+        if payload.mode == "research_brief":
+            total_sources = int(result.get("source_count") or 0)
+            succeeded_sources = int(result.get("succeeded") or 0)
+            price_sats = int(result.get("price_sats") or PIPELINE_PRICES.get("research_brief", 110))
+            fields = pro_rata_billing_fields(
+                price_sats=price_sats,
+                succeeded=succeeded_sources,
+                total=total_sources,
+            )
+            result.update(fields)
+            response.headers["X-L402-Charged-Sats"] = str(fields["charged_sats"])
+            if fields["partial"]:
+                response.headers["X-L402-Fair-Billing"] = "partial_pro_rata"
+                response.headers["X-L402-Refunded-Sats"] = str(fields["refunded_sats"])
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
         return result
 
@@ -3946,10 +3975,24 @@ def create_app(
             max_tokens=payload.max_tokens,
             focus_query=payload.focus_query,
         )
-        if int(result.get("succeeded") or 0) == 0:
+        total_urls = int(result.get("total") or len(payload.urls))
+        succeeded_urls = int(result.get("succeeded") or 0)
+        batch_price = int(ENDPOINTS_BY_PATH[BATCH_MARKDOWN_PATH].price_sats)
+        if succeeded_urls == 0:
+            fields = pro_rata_billing_fields(
+                price_sats=batch_price,
+                succeeded=0,
+                total=total_urls,
+                all_failed_reason="all_urls_failed",
+            )
             return JSONResponse(
                 status_code=502,
-                content={**result, "error": "all_urls_failed", "charged_sats": 0},
+                content={
+                    **result,
+                    **fields,
+                    "error": "all_urls_failed",
+                    "charged_sats": 0,
+                },
                 headers={
                     "X-Content-Trust": "untrusted",
                     "Cache-Control": "no-store",
@@ -3958,6 +4001,16 @@ def create_app(
                     "X-L402-Fair-Billing": "all_urls_failed",
                 },
             )
+        fields = pro_rata_billing_fields(
+            price_sats=batch_price,
+            succeeded=succeeded_urls,
+            total=total_urls,
+        )
+        result.update(fields)
+        response.headers["X-L402-Charged-Sats"] = str(fields["charged_sats"])
+        if fields["partial"]:
+            response.headers["X-L402-Fair-Billing"] = "partial_pro_rata"
+            response.headers["X-L402-Refunded-Sats"] = str(fields["refunded_sats"])
         response.headers.update(injection_summary(result.get("prompt_injection_findings")))
         return result
 
@@ -4961,26 +5014,52 @@ def create_app(
         outcome: tuple[int, dict[str, Any], dict[str, str]] | None = None
         failure: Exception | None = None
         cancelled = False
-        try:
-            while True:
-                try:
-                    outcome = await asyncio.shield(operation)
-                    break
-                except asyncio.CancelledError:
-                    cancelled = True
-                    if operation.done():
-                        break
-                except Exception as exc:
-                    failure = exc
-                    break
-        finally:
+
+        async def cancel_operation_and_wait() -> None:
+            if not operation.done():
+                operation.cancel()
             while not operation.done():
                 try:
                     await asyncio.shield(operation)
                 except asyncio.CancelledError:
-                    cancelled = True
+                    continue
                 except Exception:
                     break
+
+        if not idempotency_key:
+            try:
+                while not operation.done():
+                    if await probe.is_disconnected():
+                        await cancel_operation_and_wait()
+                        raise asyncio.CancelledError()
+                    await asyncio.wait({operation}, timeout=0.05)
+                outcome = operation.result()
+            except asyncio.CancelledError:
+                await cancel_operation_and_wait()
+                raise
+            except Exception as exc:
+                failure = exc
+        else:
+            try:
+                while True:
+                    try:
+                        outcome = await asyncio.shield(operation)
+                        break
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        if operation.done():
+                            break
+                    except Exception as exc:
+                        failure = exc
+                        break
+            finally:
+                while not operation.done():
+                    try:
+                        await asyncio.shield(operation)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception:
+                        break
         if cancelled:
             raise asyncio.CancelledError()
         if failure is not None or outcome is None:
