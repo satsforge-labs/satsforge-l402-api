@@ -6,11 +6,17 @@ reviewed on its own without changing the database contract.
 
 from __future__ import annotations
 
+import json
 import math
 import uuid
 from datetime import datetime, timezone
 from .accounting import compute_accounting, goal_progress
-from .catalog import TOPUP_PATH, topup_credited_sats
+from .catalog import (
+    PREPAID_DELEGATE_FEE_SATS,
+    PREPAID_DELEGATE_PATH,
+    TOPUP_PATH,
+    topup_credited_sats,
+)
 from .errors import StateStoreError
 from .eur import sats_to_eur
 from .http_guards import (
@@ -666,6 +672,15 @@ class PaymentsMixin:
                     return PrepaidReservation(False, None, 0, 0)
                 if row["expires_at"] is not None and int(now) >= int(row["expires_at"]):
                     return PrepaidReservation(False, None, 0, 0)
+                delegation = conn.execute(
+                    "SELECT status, expires_at FROM prepaid_delegations WHERE child_payment_id = ?",
+                    (payment_id,),
+                ).fetchone()
+                if delegation is not None and (
+                    str(delegation["status"]) != "active"
+                    or int(now) >= int(delegation["expires_at"])
+                ):
+                    return PrepaidReservation(False, None, 0, 0)
                 balance = int(row["balance_sats"])
                 held_row = conn.execute(
                     "SELECT COALESCE(SUM(amount_sats), 0) AS held, COUNT(*) AS active FROM prepaid_holds "
@@ -737,7 +752,14 @@ class PaymentsMixin:
                     return None
                 new_balance = int(row["balance_sats"]) - amount
                 new_bonus = min(int(row["bonus_remaining_sats"] or 0), new_balance)
-                new_expiry = int(now) + self._prepaid_expiry_seconds
+                delegated = conn.execute(
+                    "SELECT 1 FROM prepaid_delegations WHERE child_payment_id = ?",
+                    (payment_id,),
+                ).fetchone()
+                if delegated is not None and row["expires_at"] is not None:
+                    new_expiry = int(row["expires_at"])
+                else:
+                    new_expiry = int(now) + self._prepaid_expiry_seconds
                 cursor = conn.execute(
                     "UPDATE prepaid_macaroons SET balance_sats = ?, bonus_remaining_sats = ?, "
                     "expires_at = ? WHERE payment_id = ? AND balance_sats >= ?",
@@ -802,6 +824,291 @@ class PaymentsMixin:
                 )
 
         self._run("release the prepaid hold", op)
+
+    def prepaid_delegation_for(self, payment_id: str) -> dict[str, Any] | None:
+        """Return delegation metadata for a child prepaid token, or None."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT child_payment_id, parent_payment_id, max_sats, fee_sats, "
+                "allowed_endpoints, allowed_domains, created_at, expires_at, status, "
+                "revoked_at, returned_sats FROM prepaid_delegations WHERE child_payment_id = ?",
+                (str(payment_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            allowed_endpoints: list[str] = []
+            allowed_domains: list[str] = []
+            try:
+                raw_endpoints = json.loads(str(row["allowed_endpoints"] or "[]"))
+                if isinstance(raw_endpoints, list):
+                    allowed_endpoints = [str(item) for item in raw_endpoints if isinstance(item, str)]
+            except (TypeError, ValueError):
+                allowed_endpoints = []
+            try:
+                raw_domains = json.loads(str(row["allowed_domains"] or "[]"))
+                if isinstance(raw_domains, list):
+                    allowed_domains = [str(item) for item in raw_domains if isinstance(item, str)]
+            except (TypeError, ValueError):
+                allowed_domains = []
+            status = str(row["status"])
+            expires_at = int(row["expires_at"])
+            if status == "active" and int(self._now()) >= expires_at:
+                status = "expired"
+            return {
+                "child_payment_id": str(row["child_payment_id"]),
+                "parent_payment_id": str(row["parent_payment_id"]),
+                "max_sats": int(row["max_sats"]),
+                "fee_sats": int(row["fee_sats"]),
+                "allowed_endpoints": allowed_endpoints,
+                "allowed_domains": allowed_domains,
+                "created_at": float(row["created_at"]),
+                "expires_at": expires_at,
+                "status": status,
+                "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+                "returned_sats": int(row["returned_sats"]),
+            }
+
+        return self._run("read prepaid delegation", op)
+
+    def delegate_prepaid(
+        self,
+        *,
+        parent_payment_id: str,
+        child_payment_id: str,
+        child_payment_hash: str,
+        max_sats: int,
+        ttl_seconds: int,
+        allowed_endpoints: list[str] | None = None,
+        allowed_domains: list[str] | None = None,
+        fee_sats: int = PREPAID_DELEGATE_FEE_SATS,
+    ) -> dict[str, Any]:
+        """Atomically debit the parent, credit the child and record delegation bounds."""
+        amount = int(max_sats)
+        ttl = int(ttl_seconds)
+        fee = int(fee_sats)
+        endpoints = list(dict.fromkeys(str(item) for item in (allowed_endpoints or [])))
+        domains = list(dict.fromkeys(str(item) for item in (allowed_domains or [])))
+        rate = self._resolve_rate(None)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            now_i = int(now)
+            with self._write_transaction(conn):
+                parent = conn.execute(
+                    "SELECT payment_id, payment_hash, balance_sats, bonus_remaining_sats, "
+                    "realized_credit_sats, provider, expires_at FROM prepaid_macaroons "
+                    "WHERE payment_id = ?",
+                    (str(parent_payment_id),),
+                ).fetchone()
+                if parent is None:
+                    return {"ok": False, "error": "prepaid_not_found"}
+                if parent["expires_at"] is not None and now_i >= int(parent["expires_at"]):
+                    return {"ok": False, "error": "prepaid_expired"}
+                nested = conn.execute(
+                    "SELECT 1 FROM prepaid_delegations WHERE child_payment_id = ?",
+                    (str(parent_payment_id),),
+                ).fetchone()
+                if nested is not None:
+                    return {"ok": False, "error": "nested_delegation_forbidden"}
+                if conn.execute(
+                    "SELECT 1 FROM prepaid_macaroons WHERE payment_id = ?",
+                    (str(child_payment_id),),
+                ).fetchone() is not None:
+                    return {"ok": False, "error": "delegation_exists"}
+                balance = int(parent["balance_sats"])
+                bonus = min(int(parent["bonus_remaining_sats"] or 0), balance)
+                total_debit = fee + amount
+                if balance < total_debit:
+                    return {
+                        "ok": False,
+                        "error": "insufficient_balance",
+                        "balance_sats": balance,
+                        "required_sats": total_debit,
+                    }
+                realized_credit = int(parent["realized_credit_sats"] or 0)
+                charged = int(
+                    conn.execute(
+                        "SELECT COALESCE(SUM(amount_sats), 0) AS charged FROM prepaid_charges "
+                        "WHERE payment_id = ?",
+                        (str(parent_payment_id),),
+                    ).fetchone()["charged"]
+                )
+                if realized_credit > 0:
+                    old_parent_deferred = max(
+                        0, balance - max(0, realized_credit - charged)
+                    )
+                else:
+                    old_parent_deferred = max(0, balance - bonus)
+                new_balance = balance - total_debit
+                new_bonus = min(bonus, new_balance)
+                cursor = conn.execute(
+                    "UPDATE prepaid_macaroons SET balance_sats = ?, bonus_remaining_sats = ? "
+                    "WHERE payment_id = ? AND balance_sats >= ?",
+                    (new_balance, new_bonus, str(parent_payment_id), total_debit),
+                )
+                if int(cursor.rowcount or 0) != 1:
+                    return {"ok": False, "error": "insufficient_balance", "balance_sats": balance, "required_sats": total_debit}
+                if realized_credit > 0:
+                    new_parent_deferred = max(
+                        0, new_balance - max(0, realized_credit - (charged + fee))
+                    )
+                else:
+                    new_parent_deferred = max(0, new_balance - new_bonus)
+                target_child_deferred = max(
+                    0, old_parent_deferred - fee - new_parent_deferred
+                )
+                child_deferred = min(amount, target_child_deferred)
+                child_bonus = amount - child_deferred
+                expires_at = now_i + ttl
+                child_provider = str(parent["provider"] or "") or "delegated"
+                conn.execute(
+                    "INSERT INTO prepaid_macaroons(payment_id, payment_hash, amount_sats, balance_sats, "
+                    "realized_credit_sats, provider, created_at, activated_at, expires_at, bonus_remaining_sats) "
+                    "VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                    (
+                        str(child_payment_id),
+                        str(child_payment_hash),
+                        amount,
+                        amount,
+                        child_provider,
+                        now,
+                        now,
+                        expires_at,
+                        child_bonus,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO prepaid_delegations(child_payment_id, parent_payment_id, max_sats, "
+                    "fee_sats, allowed_endpoints, allowed_domains, created_at, expires_at, status) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'active')",
+                    (
+                        str(child_payment_id),
+                        str(parent_payment_id),
+                        amount,
+                        fee,
+                        json.dumps(endpoints, separators=(",", ":")),
+                        json.dumps(domains, separators=(",", ":")),
+                        now,
+                        expires_at,
+                    ),
+                )
+                exact_eur = round(sats_to_eur(fee, rate), 8)
+                prev_hash, row_hash = self._append_ledger_in_tx(
+                    conn,
+                    event_type="prepaid_charge",
+                    endpoint=PREPAID_DELEGATE_PATH,
+                    sats=fee,
+                    rate=rate,
+                    payment_id=str(parent_payment_id),
+                    created_at=now,
+                    eur_amount=exact_eur,
+                )
+                conn.execute(
+                    "INSERT INTO prepaid_charges(payment_id, endpoint, amount_sats, created_at, "
+                    "btc_eur_rate, eur_amount, prev_hash, row_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(parent_payment_id),
+                        PREPAID_DELEGATE_PATH,
+                        fee,
+                        now,
+                        rate,
+                        exact_eur,
+                        prev_hash,
+                        row_hash,
+                    ),
+                )
+                self._refresh_ledger_revision_in_tx(conn)
+                self._apply_milestone_in_tx(conn, rate)
+                return {
+                    "ok": True,
+                    "parent_payment_id": str(parent_payment_id),
+                    "payment_id": str(child_payment_id),
+                    "parent_balance_sats": new_balance,
+                    "balance_sats": amount,
+                    "max_sats": amount,
+                    "fee_sats": fee,
+                    "expires_at": expires_at,
+                    "allowed_endpoints": endpoints,
+                    "allowed_domains": domains,
+                }
+
+        result = self._run("delegate prepaid balance", op)
+        if result.get("ok"):
+            self._bump_mutation()
+            self._record_metric_safely("paid_call", PREPAID_DELEGATE_PATH)
+        return result
+
+    def revoke_prepaid_delegation(
+        self, *, child_payment_id: str, caller_payment_id: str
+    ) -> dict[str, Any]:
+        """Revoke a child prepaid token and return its unused balance to the parent."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = self._now()
+            with self._write_transaction(conn):
+                delegation = conn.execute(
+                    "SELECT parent_payment_id, status, returned_sats FROM prepaid_delegations "
+                    "WHERE child_payment_id = ?",
+                    (str(child_payment_id),),
+                ).fetchone()
+                if delegation is None:
+                    return {"ok": False, "error": "delegation_not_found"}
+                parent_id = str(delegation["parent_payment_id"])
+                if str(caller_payment_id) not in (parent_id, str(child_payment_id)):
+                    return {"ok": False, "error": "delegation_forbidden"}
+                if str(delegation["status"]) != "active":
+                    return {
+                        "ok": True,
+                        "already_revoked": True,
+                        "child_payment_id": str(child_payment_id),
+                        "parent_payment_id": parent_id,
+                        "returned_sats": 0,
+                    }
+                child = conn.execute(
+                    "SELECT balance_sats, bonus_remaining_sats FROM prepaid_macaroons WHERE payment_id = ?",
+                    (str(child_payment_id),),
+                ).fetchone()
+                parent = conn.execute(
+                    "SELECT balance_sats, bonus_remaining_sats, expires_at FROM prepaid_macaroons WHERE payment_id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if parent is None:
+                    return {"ok": False, "error": "prepaid_not_found"}
+                returned = int(child["balance_sats"]) if child is not None else 0
+                child_bonus = min(int(child["bonus_remaining_sats"] or 0), returned) if child is not None else 0
+                parent_balance = int(parent["balance_sats"])
+                parent_bonus = min(int(parent["bonus_remaining_sats"] or 0), parent_balance)
+                new_parent_balance = parent_balance + returned
+                new_parent_bonus = min(parent_bonus + child_bonus, new_parent_balance)
+                conn.execute(
+                    "UPDATE prepaid_macaroons SET balance_sats = ?, bonus_remaining_sats = ? "
+                    "WHERE payment_id = ?",
+                    (new_parent_balance, new_parent_bonus, parent_id),
+                )
+                if child is not None:
+                    conn.execute(
+                        "UPDATE prepaid_macaroons SET balance_sats = 0, bonus_remaining_sats = 0 "
+                        "WHERE payment_id = ?",
+                        (str(child_payment_id),),
+                    )
+                conn.execute(
+                    "UPDATE prepaid_delegations SET status = 'revoked', revoked_at = ?, returned_sats = ? "
+                    "WHERE child_payment_id = ?",
+                    (now, returned, str(child_payment_id)),
+                )
+                self._refresh_ledger_revision_in_tx(conn)
+                return {
+                    "ok": True,
+                    "already_revoked": False,
+                    "child_payment_id": str(child_payment_id),
+                    "parent_payment_id": parent_id,
+                    "returned_sats": returned,
+                    "parent_balance_sats": new_parent_balance,
+                }
+
+        result = self._run("revoke prepaid delegation", op)
+        if result.get("ok") and not result.get("already_revoked"):
+            self._bump_mutation()
+        return result
 
     # ------------------------------------------------------------------
     # Free tier: rolling window per client network (IPv4 /24, IPv6 /48) and endpoint

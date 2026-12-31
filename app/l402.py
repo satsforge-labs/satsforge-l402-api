@@ -39,7 +39,15 @@ _SINGLE_CAVEAT_KEYS = frozenset({"payment_id", "payment_hash", "amount_sats", "r
 _PREPAID_CAVEAT_KEYS = frozenset(
     {"kind", "payment_id", "payment_hash", "amount_sats", "resource", "expires_at", "invoice_expires_at"}
 )
-_ALLOWED_CAVEAT_KEYS = _SINGLE_CAVEAT_KEYS | _PREPAID_CAVEAT_KEYS | frozenset({"kid"})
+_DELEGATED_PREPAID_CAVEAT_KEYS = _PREPAID_CAVEAT_KEYS | frozenset(
+    {"delegated", "parent_payment_id", "max_sats"}
+)
+_ALLOWED_CAVEAT_KEYS = (
+    _SINGLE_CAVEAT_KEYS
+    | _PREPAID_CAVEAT_KEYS
+    | _DELEGATED_PREPAID_CAVEAT_KEYS
+    | frozenset({"kid"})
+)
 
 # _key_id is shared with receipts (imported above) so macaroons and receipts use the same kid.
 
@@ -85,6 +93,9 @@ class ParsedToken:
     resource: str | None = None
     expires_at: int | None = None
     invoice_expires_at: int | None = None
+    delegated: bool = False
+    parent_payment_id: str | None = None
+    max_sats: int | None = None
     preimage: str | None = field(default=None, repr=False)
 
 
@@ -333,6 +344,55 @@ class L402Service:
             "created_at": now_s,
         }
 
+    def create_delegated_prepaid_token(
+        self,
+        *,
+        parent_payment_id: str,
+        max_sats: int,
+        ttl_seconds: int = 3600,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Mint a bounded child prepaid macaroon for multi-agent delegation."""
+        amount = int(max_sats)
+        if amount < 10 or amount > 5000:
+            raise ValueError("Delegated max_sats must be between 10 and 5000.")
+        ttl = int(ttl_seconds)
+        if ttl < 60 or ttl > 86400:
+            raise ValueError("Delegated ttl_seconds must be between 60 and 86400.")
+        now_s = float(self._now()) if now is None else float(now)
+        now_i = int(now_s)
+        expires_at = now_i + ttl
+        payment_id = uuid.uuid4().hex
+        preimage = secrets.token_hex(32)
+        payment_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
+        macaroon = self._create_macaroon(
+            payment_id,
+            {
+                "kind": "prepaid",
+                "payment_id": payment_id,
+                "payment_hash": payment_hash,
+                "amount_sats": str(amount),
+                "resource": PREPAID_RESOURCE,
+                "expires_at": str(expires_at),
+                "invoice_expires_at": str(expires_at),
+                "delegated": "1",
+                "parent_payment_id": str(parent_payment_id),
+                "max_sats": str(amount),
+                "kid": self._primary_kid,
+            },
+        )
+        return {
+            "payment_id": payment_id,
+            "payment_hash": payment_hash,
+            "preimage": preimage,
+            "macaroon": macaroon,
+            "token": f"{macaroon}:{preimage}",
+            "expires_at": expires_at,
+            "created_at": now_s,
+            "parent_payment_id": str(parent_payment_id),
+            "max_sats": amount,
+        }
+
     def parse_authorization(self, authorization: str | None, *, for_activation: bool = False) -> ParsedToken:
         """Verify the macaroon signature, caveats, expiry and preimage hash locally.
 
@@ -424,6 +484,7 @@ class L402Service:
                 return ParsedToken(valid=False, reason="invalid_macaroon")
 
         kind = caveats.get("kind", "single")
+        delegated = False
         if kind == "single":
             keys = set(caveats)
             if keys not in (_SINGLE_CAVEAT_KEYS, _SINGLE_CAVEAT_KEYS | {"kid"}):
@@ -431,7 +492,23 @@ class L402Service:
                 return ParsedToken(valid=False, reason="invalid_macaroon")
         elif kind == "prepaid":
             keys = set(caveats)
-            if keys not in (_PREPAID_CAVEAT_KEYS, _PREPAID_CAVEAT_KEYS | {"kid"}):
+            delegated_markers = {"delegated", "parent_payment_id", "max_sats"}
+            present_markers = keys & delegated_markers
+            if present_markers and present_markers != delegated_markers:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+            if present_markers:
+                if caveats.get("delegated") != "1":
+                    self._burn_timing(preimage)
+                    return ParsedToken(valid=False, reason="invalid_macaroon")
+                if keys not in (
+                    _DELEGATED_PREPAID_CAVEAT_KEYS,
+                    _DELEGATED_PREPAID_CAVEAT_KEYS | {"kid"},
+                ):
+                    self._burn_timing(preimage)
+                    return ParsedToken(valid=False, reason="invalid_macaroon")
+                delegated = True
+            elif keys not in (_PREPAID_CAVEAT_KEYS, _PREPAID_CAVEAT_KEYS | {"kid"}):
                 self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
         else:
@@ -454,17 +531,40 @@ class L402Service:
             self._burn_timing(preimage)
             return ParsedToken(valid=False, reason="invalid_macaroon")
 
-        if kind == "prepaid":
+        parent_payment_id: str | None = None
+        max_sats: int | None = None
+        if kind == "prepaid" and delegated:
+            parent_payment_id = str(caveats.get("parent_payment_id") or "")
+            if not re.fullmatch(r"^[0-9a-f]{32}$", parent_payment_id):
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+            try:
+                max_sats = int(caveats["max_sats"])
+            except ValueError:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+            if max_sats < 10 or max_sats > 5000 or amount_sats != max_sats:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+            if caveats["resource"] != PREPAID_RESOURCE:
+                self._burn_timing(preimage)
+                return ParsedToken(valid=False, reason="invalid_macaroon")
+        elif kind == "prepaid":
             if caveats["resource"] != PREPAID_RESOURCE or amount_sats not in TOPUP_AMOUNTS:
                 self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="invalid_macaroon")
 
         now = int(self._now())
         if kind == "prepaid":
-            # Prepaid tokens expire 12 months after the last activity. The database
-            # stores and extends that sliding expiry; the caveat is the initial bound
-            # and only gates top-up invoice activation here.
-            if for_activation and now > invoice_expires_at:
+            if delegated:
+                # Delegated sub-tokens are strictly bounded by their TTL.
+                if now > expires_at:
+                    self._burn_timing(preimage)
+                    return ParsedToken(valid=False, reason="token_expired")
+            elif for_activation and now > invoice_expires_at:
+                # Prepaid tokens expire 12 months after the last activity. The database
+                # stores and extends that sliding expiry; the caveat is the initial bound
+                # and only gates top-up invoice activation here.
                 self._burn_timing(preimage)
                 return ParsedToken(valid=False, reason="token_expired")
         elif now > expires_at:
@@ -493,6 +593,9 @@ class L402Service:
             resource=caveats["resource"],
             expires_at=expires_at,
             invoice_expires_at=invoice_expires_at,
+            delegated=delegated,
+            parent_payment_id=parent_payment_id,
+            max_sats=max_sats,
             preimage=preimage,
         )
 

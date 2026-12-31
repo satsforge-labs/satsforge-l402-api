@@ -226,6 +226,8 @@ _TOOL_KEYWORD_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("report_share", ("shareable", "proof report", "share report", "report share")),
     ("batch_markdown", ("batch", "multiple urls", "batch markdown", "bulk markdown")),
     ("structured_extract", ("structured extract", "structured extraction", "extract json", "schema extraction", "typed fields", "product price extraction")),
+    ("attestation_diff", ("attestation diff", "attestation baseline", "ledger baseline", "ledger verified observation", "chained attestation", "baseline attestation")),
+    ("fact_verify", ("fact verify", "fact verification", "fact check", "verify claims", "factual claims", "claim verification", "verbatim quote")),
     ("diff_monitor", ("diff monitor", "page diff", "monitor page changes", "has page changed", "compare snapshot", "content diff")),
     ("llms_audit", ("llms audit", "llms.txt", "ai readiness", "geo audit", "llm seo", "agent discoverability", "ai search audit")),
     ("webhook_box", ("webhook", "inbox", "capture request")),

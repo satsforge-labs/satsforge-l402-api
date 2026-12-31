@@ -304,6 +304,7 @@ class TopupMixin:
             target_text=f"amount_sats={amount_sats}",
             response_body=encode_json_response(response_payload),
             sats_charged=amount_sats,
+            agent_npub=agent_npub,
         )
         try:
             activation = await asyncio.to_thread(
@@ -732,6 +733,8 @@ class TopupMixin:
             target_text=f"amount_sats={amount_sats};rail=x402",
             response_body=encode_json_response(payload),
             sats_charged=received_sats,
+            agent_npub=agent_npub,
+            payer=str(verification.get("payer") or ""),
         )
         try:
             btc_eur_rate = await self._converter.get_rate()

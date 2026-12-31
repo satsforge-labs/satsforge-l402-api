@@ -28,6 +28,8 @@ from .catalog import (
     DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
+    ATTESTATION_DIFF_PATH,
+    FACT_VERIFY_PATH,
     CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
     topup_credited_sats,
 )
@@ -36,6 +38,7 @@ from .marketplace import (
     MARKETPLACE_REGISTER_PATH,
     marketplace_slug_from_path,
 )
+from .delegation import delegation_policy_violation
 from .errors import AppError, StateStoreError
 from .eur import sats_to_eur
 from .http_guards import _send_json, get_client_ip, normalize_network_ip
@@ -44,6 +47,7 @@ from .middleware_helpers import (
     _is_scripting_user_agent,
     _prevalidation_error,
     _read_request_body,
+    _registrable_domain,
     _replay_body,
     _request_fingerprint,
     _target_domain,
@@ -96,6 +100,8 @@ _ALWAYS_PAID_PATHS = frozenset(
         DIFF_PATH,
         DIFF_MONITOR_PATH,
         LLMS_AUDIT_PATH,
+        ATTESTATION_DIFF_PATH,
+        FACT_VERIFY_PATH,
         MARKETPLACE_REGISTER_PATH,
         f"{_MARKETPLACE_CALL_PREFIX}{{slug}}",
     }
@@ -640,6 +646,8 @@ class PaidMixin:
                 target_text=target_text,
                 response_body=response_body,
                 sats_charged=charged_sats,
+                agent_npub=agent_npub,
+                payer=str(verification.get("payer") or ""),
             )
             received_sats = max(charged_sats, int(paid_sats_equivalent))
             overpayment_sats = max(0, int(paid_sats_equivalent) - charged_sats)
@@ -766,6 +774,8 @@ class PaidMixin:
             "/v1/clean-markdown",
             DIFF_PATH,
             DIFF_MONITOR_PATH,
+            ATTESTATION_DIFF_PATH,
+            FACT_VERIFY_PATH,
         )
         fix_voucher_bypass = spec.path == FIX_LOOKUP_PATH and not authorization and not has_x402_header and not dry_run
         body: bytes | None = None
@@ -1158,6 +1168,7 @@ class PaidMixin:
                 target_text=target_text,
                 response_body=response_body,
                 sats_charged=charged_sats,
+                agent_npub=agent_npub,
             )
             refund: dict[str, Any] | None = None
             prepaid_token = ""
@@ -1291,6 +1302,48 @@ class PaidMixin:
             )
             return
 
+        delegation_info: dict[str, Any] | None = None
+        if getattr(token, "delegated", False):
+            try:
+                delegation_info = await asyncio.to_thread(
+                    self._store.prepaid_delegation_for, payment_id
+                )
+            except StateStoreError as exc:
+                logger.error("State store error on %s: %s", spec.path, exc)
+                await self._send_unavailable(
+                    scope,
+                    receive,
+                    send,
+                    "state_store_unavailable",
+                    "The delegated token state could not be read. Try again shortly.",
+                )
+                return
+            if delegation_info is None:
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    403,
+                    {
+                        "error": "delegated_token_invalid",
+                        "message": "The delegated token has no active delegation record.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
+            violation = delegation_policy_violation(delegation_info, endpoint=spec.path)
+            if violation is not None:
+                error_code, message = violation
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    403,
+                    {"error": error_code, "message": message},
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
+
         body = await _read_request_body(receive)
         if body is None:
             return
@@ -1298,6 +1351,23 @@ class PaidMixin:
         if rejection is not None:
             await self._reject_prevalidation(scope, receive, send, spec, body, rejection)
             return
+        if getattr(token, "delegated", False) and delegation_info:
+            violation = delegation_policy_violation(
+                delegation_info,
+                endpoint=spec.path,
+                target_domain=_target_domain(spec, body),
+            )
+            if violation is not None:
+                error_code, message = violation
+                await _send_json(
+                    scope,
+                    receive,
+                    send,
+                    403,
+                    {"error": error_code, "message": message},
+                    headers={"Cache-Control": "no-store"},
+                )
+                return
 
         loop = asyncio.get_running_loop()
         wait_deadline = loop.time() + 60.0
@@ -1386,6 +1456,8 @@ class PaidMixin:
                 target_text=target_text,
                 response_body=response_body,
                 sats_charged=charged_sats,
+                agent_npub=agent_npub,
+                payer=payment_id,
             )
             btc_eur_rate = await self._converter.get_rate()
             try:

@@ -21,14 +21,23 @@ import hmac
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .bounded_json import BoundedJSONError, loads_bounded
-from .catalog import EndpointSpec
+from .catalog import (
+    ATTESTATION_DIFF_PATH,
+    ATTESTATIONS_FEED_PATH,
+    ATTESTATION_VERIFY_BATCH_PATH,
+    ATTESTATION_VERIFY_PATH,
+    FACT_VERIFY_PATH,
+    PREPAID_DELEGATE_PATH,
+    PREPAID_DELEGATE_REVOKE_PATH,
+    EndpointSpec,
+)
 from .config import Settings
 from .input_policy import reject_control_chars
 from .reputation import (
@@ -44,6 +53,10 @@ RECEIPT_VERSION = 1
 VERIFY_RECEIPT_PATH = "/v1/verify-receipt"
 MAX_RECEIPT_LENGTH = 4096
 OBSERVATION_ATTESTATION_SCHEME = "hmac-sha256+bip340-schnorr"
+ATTESTATION_AUD = "satfetch:observation:v1"
+ATTESTATION_USAGE = "escrow_or_receipt_verify"
+ATTESTATION_TTL_DAYS = 7
+OBSERVATION_HASH_DOMAIN = b"satsforge-observation-chain-v1\x00"
 _ATTESTATION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
@@ -53,7 +66,14 @@ _ATTESTATION_SIGNED_KEYS = (
     "endpoint",
     "url_commitment",
     "content_sha256",
+    "canonical_sha256",
+    "domain_commitment",
     "fetched_at_utc",
+    "expires_at_utc",
+    "aud",
+    "usage",
+    "chain_parent_id",
+    "subject_commitment",
 )
 _ATTESTATION_KEYS = frozenset(
     {
@@ -64,6 +84,7 @@ _ATTESTATION_KEYS = frozenset(
         "schnorr_pubkey",
     }
 )
+OBSERVATION_ATTESTATION_KEYS = _ATTESTATION_KEYS
 _RECEIPT_KEY_DOMAIN = b"satsforge-l402-receipt-key-v1\x00"
 _SIGNATURE_DOMAIN = b"satsforge-l402-receipt-sig-v1\x00"
 _KID_DOMAIN = b"l402-kid-v1"
@@ -187,6 +208,8 @@ def normalized_request_target(spec: EndpointSpec, body: bytes) -> str:
         "structured_extract",
         "diff_monitor",
         "llms_audit",
+        "attestation_diff",
+        "fact_verify",
     ) and isinstance(payload.get("url"), str):
         text = payload["url"].strip()
         try:
@@ -236,6 +259,59 @@ def url_commitment(url: str, secret: str | bytes) -> str:
     return hmac.new(key, canonical, hashlib.sha256).hexdigest()
 
 
+def normalized_domain(value: str) -> str:
+    """Normalize a URL or bare domain into a lowercase ASCII hostname."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    candidate = text if "://" in text else f"//{text}"
+    try:
+        host = (urlsplit(candidate).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            pass
+    return host
+
+
+def domain_commitment(domain: str, secret: str | bytes) -> str:
+    """HMAC-SHA256 of the normalized domain; never exposes the raw domain."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    canonical = normalized_domain(domain).encode("utf-8", errors="ignore")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def verify_domain_commitment(domain: str, commitment: str, secret: str | bytes) -> bool:
+    if not isinstance(commitment, str) or not _HEX64_RE.fullmatch(commitment):
+        return False
+    return hmac.compare_digest(domain_commitment(domain, secret), commitment)
+
+
+def normalized_subject(subject: str) -> str:
+    value = str(subject or "").strip()
+    if value.startswith("0x"):
+        return value.lower()
+    return value
+
+
+def subject_commitment(subject: str, secret: str | bytes) -> str:
+    """HMAC-SHA256 of a subject identifier when present (empty string otherwise)."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    value = normalized_subject(subject).encode("utf-8", errors="ignore")
+    return hmac.new(key, value, hashlib.sha256).hexdigest()
+
+
+def verify_subject_commitment(subject: str, commitment: str, secret: str | bytes) -> bool:
+    if not isinstance(commitment, str) or not _HEX64_RE.fullmatch(commitment):
+        return False
+    return hmac.compare_digest(subject_commitment(subject, secret), commitment)
+
+
 def verify_url_commitment(url: str, commitment: str, secret: str | bytes) -> bool:
     """Recompute the URL commitment from a verifier-supplied URL in constant time."""
     if not isinstance(commitment, str) or not _HEX64_RE.fullmatch(commitment):
@@ -247,6 +323,80 @@ def verify_url_commitment(url: str, commitment: str, secret: str | bytes) -> boo
 def _canonical_attestation_bytes(attestation: dict[str, Any]) -> bytes:
     core = {key: attestation[key] for key in _ATTESTATION_SIGNED_KEYS}
     return json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not _ISO_UTC_RE.fullmatch(value):
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def attestation_expiry_for(fetched_at_utc: str, *, days: int = ATTESTATION_TTL_DAYS) -> str:
+    parsed = _parse_iso_utc(fetched_at_utc)
+    if parsed is None:
+        raise ValueError("fetched_at_utc must be an ISO-8601 UTC timestamp.")
+    return (parsed + timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def observation_attestation_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild the signed attestation object from one ledger row."""
+    return {
+        **{key: row.get(key) for key in _ATTESTATION_SIGNED_KEYS},
+        "scheme": OBSERVATION_ATTESTATION_SCHEME,
+        "hmac_sha256": row.get("hmac_sha256"),
+        "schnorr_signature": row.get("schnorr_signature"),
+        "schnorr_pubkey": row.get("schnorr_pubkey"),
+    }
+
+
+def observation_attestation_expired(
+    attestation: dict[str, Any], *, now_utc: datetime | None = None
+) -> bool:
+    expires = _parse_iso_utc(attestation.get("expires_at_utc"))
+    if expires is None:
+        return True
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc) > expires
+
+
+def observation_row_hash(
+    prev_hash: str, fields: dict[str, Any], key: str | bytes
+) -> str:
+    """HMAC-SHA256 over the previous row hash and every persisted attestation field."""
+    key_bytes = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    material = {
+        "prev_hash": str(prev_hash),
+        **{name: fields.get(name) for name in _OBSERVATION_ROW_FIELDS},
+    }
+    encoded = json.dumps(
+        material, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hmac.new(key_bytes, OBSERVATION_HASH_DOMAIN + encoded, hashlib.sha256).hexdigest()
+
+
+_OBSERVATION_ROW_FIELDS = (
+    "attestation_id",
+    "endpoint",
+    "url_commitment",
+    "domain_commitment",
+    "content_sha256",
+    "canonical_sha256",
+    "fetched_at_utc",
+    "expires_at_utc",
+    "chain_parent_id",
+    "aud",
+    "usage",
+    "kid",
+    "hmac_sha256",
+    "schnorr_signature",
+    "schnorr_pubkey",
+    "subject_commitment",
+)
 
 
 def valid_observation_attestation_shape(value: Any) -> bool:
@@ -263,12 +413,25 @@ def valid_observation_attestation_shape(value: Any) -> bool:
         return False
     if not _is_hex(value.get("content_sha256"), _HEX64_RE):
         return False
-    fetched_at = value.get("fetched_at_utc")
-    if not isinstance(fetched_at, str) or not _ISO_UTC_RE.fullmatch(fetched_at):
+    if not _is_hex(value.get("canonical_sha256"), _HEX64_RE):
         return False
-    try:
-        datetime.strptime(fetched_at, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
+    if not _is_hex(value.get("domain_commitment"), _HEX64_RE):
+        return False
+    fetched_at = value.get("fetched_at_utc")
+    fetched_dt = _parse_iso_utc(fetched_at)
+    if fetched_dt is None:
+        return False
+    expires_at = value.get("expires_at_utc")
+    expires_dt = _parse_iso_utc(expires_at)
+    if expires_dt is None or expires_dt <= fetched_dt:
+        return False
+    if value.get("aud") != ATTESTATION_AUD or value.get("usage") != ATTESTATION_USAGE:
+        return False
+    chain_parent_id = value.get("chain_parent_id")
+    if chain_parent_id is not None and not _is_hex(chain_parent_id, _ATTESTATION_ID_RE):
+        return False
+    subject_value = value.get("subject_commitment")
+    if subject_value is not None and not _is_hex(subject_value, _HEX64_RE):
         return False
     if value.get("scheme") != OBSERVATION_ATTESTATION_SCHEME:
         return False
@@ -390,16 +553,40 @@ class ReceiptService:
         content_sha256: str,
         fetched_at_utc: str,
         attestation_id: str | None = None,
+        canonical_sha256: str | None = None,
+        domain: str | None = None,
+        aud: str = ATTESTATION_AUD,
+        usage: str = ATTESTATION_USAGE,
+        expires_at_utc: str | None = None,
+        chain_parent_id: str | None = None,
+        subject_text: str = "",
+        subject_npub: str = "",
+        subject_payer: str = "",
     ) -> dict[str, Any]:
         """Create a signed Web Proof Oracle observation attestation."""
         secret = self._secrets[0]
+        expiry = expires_at_utc or attestation_expiry_for(fetched_at_utc)
+        subject_value = normalized_subject(
+            subject_text or subject_npub or subject_payer
+        )
         core: dict[str, Any] = {
             "attestation_id": attestation_id or uuid.uuid4().hex[:16],
             "kid": self.primary_kid,
             "endpoint": endpoint,
             "url_commitment": url_commitment(target_text, secret),
             "content_sha256": content_sha256,
+            "canonical_sha256": canonical_sha256 or content_sha256,
+            "domain_commitment": domain_commitment(
+                domain if domain is not None else target_text, secret
+            ),
             "fetched_at_utc": fetched_at_utc,
+            "expires_at_utc": expiry,
+            "aud": aud,
+            "usage": usage,
+            "chain_parent_id": chain_parent_id,
+            "subject_commitment": (
+                subject_commitment(subject_value, secret) if subject_value else None
+            ),
         }
         canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
             "utf-8"
@@ -422,6 +609,9 @@ class ReceiptService:
         expected_endpoint: str | None = None,
         expected_content_sha256: str | None = None,
         expected_url: str | None = None,
+        expected_subject_npub: str | None = None,
+        check_expiry: bool = True,
+        now_utc: datetime | None = None,
     ) -> bool:
         """Verify both HMAC-SHA256 and BIP-340 Schnorr signatures on an attestation."""
         if not valid_observation_attestation_shape(attestation):
@@ -429,6 +619,8 @@ class ReceiptService:
         assert isinstance(attestation, dict)
         secret = self._attestation_secret(str(attestation["kid"]))
         if secret is None:
+            return False
+        if check_expiry and observation_attestation_expired(attestation, now_utc=now_utc):
             return False
         if expected_endpoint is not None and not hmac.compare_digest(
             str(attestation["endpoint"]), expected_endpoint
@@ -442,6 +634,12 @@ class ReceiptService:
             expected_url, str(attestation["url_commitment"]), secret
         ):
             return False
+        if expected_subject_npub is not None:
+            commitment = attestation.get("subject_commitment")
+            if not isinstance(commitment, str) or not verify_subject_commitment(
+                expected_subject_npub, commitment, secret
+            ):
+                return False
         canonical = _canonical_attestation_bytes(attestation)
         expected_hmac = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(str(attestation["hmac_sha256"]), expected_hmac):
@@ -517,18 +715,31 @@ def build_receipt(
     sats_charged: int,
     ts: int,
     receipt_id: str | None = None,
+    agent_npub: str = "",
+    payer: str = "",
+    canonical_sha256: str | None = None,
+    chain_parent_id: str | None = None,
+    observation_attestation: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Build a receipt payload and its signed token."""
     if receipt_id is None:
         receipt_id = uuid.uuid4().hex[:16]
     response_sha256 = sha256_hex(response_body)
     fetched_at_utc = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    attestation = service.sign_observation_attestation(
-        endpoint=endpoint,
-        target_text=target_text,
-        content_sha256=response_sha256,
-        fetched_at_utc=fetched_at_utc,
-    )
+    if isinstance(observation_attestation, dict) and valid_observation_attestation_shape(
+        observation_attestation
+    ):
+        attestation = dict(observation_attestation)
+    else:
+        attestation = service.sign_observation_attestation(
+            endpoint=endpoint,
+            target_text=target_text,
+            content_sha256=response_sha256,
+            canonical_sha256=canonical_sha256,
+            fetched_at_utc=fetched_at_utc,
+            chain_parent_id=chain_parent_id,
+            subject_text=normalized_subject(agent_npub or payer),
+        )
     payload: dict[str, Any] = {
         "v": RECEIPT_VERSION,
         "receipt_id": receipt_id,
@@ -562,6 +773,7 @@ def receipt_store_fields(
         "tx_hash": str(tx_hash or "").strip().lower(),
         "payer": str(payer or "").strip().lower(),
         "agent_npub": str(agent_npub or "").strip(),
+        "observation_attestation": payload.get("observation_attestation"),
     }
 
 

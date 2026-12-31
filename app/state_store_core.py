@@ -412,6 +412,9 @@ class CoreMixin:
                     float(receipt.get("ts", created_at)),
                 ),
             )
+            attestation = receipt.get("observation_attestation")
+            if isinstance(attestation, dict):
+                self._append_observation_attestation_in_tx(conn, attestation)
         return prev_hash, row_hash
 
     def _backfill_ledger_in_tx(
@@ -1221,6 +1224,25 @@ class CoreMixin:
                                     conn.execute(_integrity_trigger_sql("receipts", action))
                             conn.execute(
                                 "INSERT INTO meta(key, value) VALUES('receipt_integrity_triggers_v1', '1') "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                            )
+                        attestation_triggers_migrated = conn.execute(
+                            "SELECT 1 FROM meta WHERE key = 'observation_integrity_triggers_v1'"
+                        ).fetchone()
+                        if attestation_triggers_migrated is None:
+                            existing_attestation_triggers = {
+                                str(trigger_row["name"])
+                                for trigger_row in conn.execute(
+                                    "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                    "AND tbl_name = 'observation_attestations'"
+                                ).fetchall()
+                            }
+                            for action in _INTEGRITY_TRIGGER_ACTIONS:
+                                trigger_name = _integrity_trigger_name("observation_attestations", action)
+                                if trigger_name not in existing_attestation_triggers:
+                                    conn.execute(_integrity_trigger_sql("observation_attestations", action))
+                            conn.execute(
+                                "INSERT INTO meta(key, value) VALUES('observation_integrity_triggers_v1', '1') "
                                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
                             )
                         accounting = compute_accounting(conn, self._fallback_rate, self._now())

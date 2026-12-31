@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections import Counter
 from typing import Any
 
@@ -33,6 +34,10 @@ _KEYED_NONCE_RE = re.compile(
     r"(?i)\b(nonce|csrf|request[_-]?id|session[_-]?id|trace[_-]?id)(\s*[=:]\s*)[A-Za-z0-9._~-]{6,}\b"
 )
 _MULTI_SPACE_RE = re.compile(r"[ \t\f\v]+")
+_ZERO_WIDTH_BIDI_RE = re.compile(
+    "[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]"
+)
+_BLANK_LINES_RE = re.compile(r"\n{3,}")
 _NUMBER_RE = re.compile(
     r"(?<![\w.])(?:[$€£¥]\s?)?\d[\d.,]*(?:\s?(?:%|USD|EUR|GBP|USDC|sats?|sat|BTC|[$€£¥]))?",
     re.IGNORECASE,
@@ -102,6 +107,28 @@ def _is_noise_line(line: str) -> bool:
     if len(stripped) > 320:
         return False
     return any(fragment in lowered for fragment in _NOISE_LINE_FRAGMENTS)
+
+
+def canonicalize_diff_markdown(text: str, *, ignore_noise: bool = True) -> str:
+    """Return the deterministic canonical form used for hashing and diffing.
+
+    Applies NFKC Unicode normalization, CRLF/CR to LF conversion, strips
+    zero-width and bidirectional control characters, normalizes horizontal
+    whitespace, trims blank edge lines and optionally removes dynamic noise.
+    """
+    raw = unicodedata.normalize("NFKC", str(text or ""))
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    raw = raw.replace("\u2028", "\n").replace("\u2029", "\n")
+    raw = _ZERO_WIDTH_BIDI_RE.sub("", raw)
+    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in raw.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    canonical = _BLANK_LINES_RE.sub("\n\n", "\n".join(lines))
+    if ignore_noise:
+        canonical = filter_dynamic_noise(canonical)
+    return canonical
 
 
 def filter_dynamic_noise(markdown: str) -> str:
@@ -262,30 +289,30 @@ def compute_semantic_diff(
     """Compare current Markdown with an optional baseline deterministically."""
     current_raw = current_markdown or ""
     baseline_raw = baseline_markdown
-    current_cmp = filter_dynamic_noise(current_raw) if ignore_noise else current_raw
+    current_cmp = canonicalize_diff_markdown(current_raw, ignore_noise=ignore_noise)
     baseline_cmp = (
-        filter_dynamic_noise(baseline_raw)
-        if (ignore_noise and baseline_raw is not None)
-        else baseline_raw
+        canonicalize_diff_markdown(baseline_raw, ignore_noise=ignore_noise)
+        if baseline_raw is not None
+        else None
     )
+    current_digest = hashlib.sha256(current_raw.encode("utf-8", errors="ignore")).hexdigest()
+    current_canonical_digest = hashlib.sha256(current_cmp.encode("utf-8")).hexdigest()
 
     baseline_state = "missing"
     hash_matched: bool | None = None
     if baseline_raw is not None:
         baseline_state = "provided"
-        hash_matched = current_raw == baseline_raw if not ignore_noise else current_cmp == baseline_cmp
+        hash_matched = current_cmp == baseline_cmp
     elif baseline_sha256:
         baseline_state = "hash_only"
-        current_digest = hashlib.sha256(current_raw.encode("utf-8", errors="ignore")).hexdigest()
-        current_filtered_digest = hashlib.sha256(current_cmp.encode("utf-8")).hexdigest()
-        hash_matched = baseline_sha256 in (current_digest, current_filtered_digest)
+        hash_matched = baseline_sha256 in (current_digest, current_canonical_digest)
     if baseline_raw is None and baseline_state == "hash_only":
         line_result = {
             "added_lines": [],
             "removed_lines": [],
             "added_count": 0,
             "removed_count": 0,
-            "change_ratio": 1.0 if hash_matched else 0.0,
+            "change_ratio": 0.0 if hash_matched else 1.0,
             "diff_truncated": False,
             "lines_compared": len(current_raw.splitlines()),
         }
@@ -328,9 +355,13 @@ def compute_semantic_diff(
         "changed": changed,
         "baseline_state": baseline_state,
         "baseline_sha256": baseline_sha256,
-        "current_sha256": hashlib.sha256(
-            current_raw.encode("utf-8", errors="ignore")
-        ).hexdigest(),
+        "current_sha256": current_digest,
+        "canonical_sha256": current_canonical_digest,
+        "baseline_canonical_sha256": (
+            hashlib.sha256(baseline_cmp.encode("utf-8")).hexdigest()
+            if baseline_cmp is not None
+            else None
+        ),
         "ignore_noise": bool(ignore_noise),
         "hash_matched": hash_matched,
         "added_sections": added_sections,

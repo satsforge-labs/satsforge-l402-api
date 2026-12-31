@@ -481,7 +481,7 @@ def test_diff_monitor_hash_match_diff_detection_and_statelessness(tmp_path: Path
         assert matched_body["current_sha256"] == current_sha
         assert matched_body["added_lines"] == [] and matched_body["removed_lines"] == []
         assert matched_body["added_count"] == 0 and matched_body["removed_count"] == 0
-        assert matched_body["change_ratio"] == 1.0
+        assert matched_body["change_ratio"] == 0.0
 
         old_markdown = "# Old pricing\nStarter plan: $9/month\nLegacy feature line\n"
         changed = _paid_post(
@@ -510,6 +510,7 @@ def test_diff_monitor_hash_match_diff_detection_and_statelessness(tmp_path: Path
         assert wrong_hash.status_code == 200
         wrong_body = wrong_hash.json()
         assert wrong_body["changed"] is True and wrong_body["hash_matched"] is False
+        assert wrong_body["change_ratio"] == 1.0
         assert wrong_body["added_lines"] == [] and wrong_body["removed_lines"] == []
 
     # Stateful storage tables must stay empty for this stateless endpoint.

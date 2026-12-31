@@ -12,6 +12,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -1027,3 +1028,496 @@ def audit_findings(audit: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return findings
+
+
+# ---------------------------------------------------------------------------
+# Batch 5: deterministic fact-claim verification and citation oracle
+# ---------------------------------------------------------------------------
+
+FACT_VERIFY_BUDGET_SECONDS = 0.25
+FACT_VERIFY_MAX_CLAIM_CHARS = 300
+FACT_VERIFY_MAX_QUOTE_CHARS = 300
+
+_CLAIM_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "with",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "at",
+        "by",
+        "from",
+        "as",
+        "that",
+        "this",
+        "it",
+        "its",
+        "their",
+        "our",
+        "your",
+        "per",
+        "into",
+        "has",
+        "have",
+        "had",
+        "does",
+        "do",
+        "did",
+        "can",
+        "could",
+        "will",
+        "would",
+        "should",
+        "than",
+        "then",
+        "there",
+        "here",
+    }
+)
+_CURRENCY_CODES = frozenset({"usd", "eur", "gbp", "usdc", "btc", "sat", "sats"})
+_MONEY_SIGN_CHARS = frozenset({"$", "€", "£", "¥"})
+_ASCII_PUNCT_TO_SPACE = str.maketrans(
+    {chr(index): " " for index in range(128) if not chr(index).isalnum()}
+)
+
+
+def _fact_tokens(text: str, *, limit: int = 512) -> list[str]:
+    raw = unicodedata.normalize("NFKC", str(text or "")).lower()
+    terms: list[str] = []
+    for part in raw.translate(_ASCII_PUNCT_TO_SPACE).split():
+        token = "".join(ch for ch in part if ch.isalnum())
+        if not token or len(token) > 48:
+            continue
+        terms.append(token)
+        if len(terms) >= limit:
+            break
+    return terms
+
+
+def _claim_context_terms(text: str) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for token in _fact_tokens(text, limit=96):
+        if token in _CLAIM_STOPWORDS or any(ch.isdigit() for ch in token):
+            continue
+        if token in seen:
+            continue
+        seen.add(token)
+        result.append(token)
+    return result
+
+
+def _normalize_for_substring(text: str) -> str:
+    raw = unicodedata.normalize("NFKC", str(text or "")).lower()
+    compact = "".join(ch if ch.isalnum() else " " for ch in raw)
+    return " ".join(compact.split())
+
+
+def _strip_leading_article(normalized: str) -> str:
+    for prefix in ("the ", "a ", "an "):
+        if normalized.startswith(prefix):
+            return normalized[len(prefix) :]
+    return normalized
+
+
+def _scan_number(text: str, index: int) -> tuple[str, int] | None:
+    length = len(text)
+    position = index
+    digits_seen = 0
+    while position < length and (text[position].isdigit() or text[position] in ",."):
+        if text[position].isdigit():
+            digits_seen += 1
+        position += 1
+    if digits_seen == 0:
+        return None
+    raw = text[index:position]
+    while raw and raw[-1] in ",.":
+        raw = raw[:-1]
+        position -= 1
+    if not raw or not any(ch.isdigit() for ch in raw):
+        return None
+    if "," in raw and "." in raw:
+        normalized = raw.replace(",", "")
+    elif "," in raw:
+        parts = raw.split(",")
+        if len(parts) > 1 and all(len(part) == 3 for part in parts[1:]):
+            normalized = "".join(parts)
+        else:
+            normalized = raw.replace(",", ".")
+    else:
+        normalized = raw
+    try:
+        value = float(normalized)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    canonical = f"{value:.6f}".rstrip("0").rstrip(".") or "0"
+    return canonical, position
+
+
+def _extract_numeric_tokens(text: str) -> list[tuple[str, str]]:
+    """Extract currency, numeric and ISO-date tokens with exact canonical keys."""
+    raw_text = str(text or "")
+    tokens: list[tuple[str, str]] = []
+    index = 0
+    length = len(raw_text)
+    while index < length:
+        char = raw_text[index]
+        # ISO date token YYYY-MM-DD with digit boundaries.
+        if (
+            char.isdigit()
+            and index + 10 <= length
+            and raw_text[index : index + 4].isdigit()
+            and raw_text[index + 4] == "-"
+            and raw_text[index + 5 : index + 7].isdigit()
+            and raw_text[index + 7] == "-"
+            and raw_text[index + 8 : index + 10].isdigit()
+        ):
+            before = raw_text[index - 1] if index > 0 else ""
+            after = raw_text[index + 10] if index + 10 < length else ""
+            if not (before.isalnum() or before == "-") and not (after.isalnum() or after == "-"):
+                token = raw_text[index : index + 10]
+                tokens.append(("date", token))
+                index += 10
+                continue
+        symbol = ""
+        position = index
+        if char in _MONEY_SIGN_CHARS:
+            symbol = char
+            position = index + 1
+            while position < length and raw_text[position] in " \t":
+                position += 1
+            if position >= length or not raw_text[position].isdigit():
+                index += 1
+                continue
+        if raw_text[position].isdigit():
+            before_index = index - 1 if symbol == "" else position - 1
+            before = raw_text[before_index] if before_index >= 0 else ""
+            if symbol == "" and (before.isalnum() or before in "._"):
+                index += 1
+                continue
+            scanned = _scan_number(raw_text, position)
+            if scanned is None:
+                index += 1
+                continue
+            canonical, end = scanned
+            unit = ""
+            look = end
+            while look < length and raw_text[look] in " \t":
+                look += 1
+            if look < length and raw_text[look] == "%":
+                unit = "%"
+                end = look + 1
+            elif look < length and raw_text[look].isalpha():
+                letter_end = look
+                while letter_end < length and raw_text[letter_end].isalpha() and letter_end - look < 5:
+                    letter_end += 1
+                candidate_unit = raw_text[look:letter_end].lower()
+                if candidate_unit in _CURRENCY_CODES:
+                    unit = candidate_unit
+                    end = letter_end
+            if symbol:
+                key = f"money:{symbol}:{canonical}:{unit}"
+            elif unit in _CURRENCY_CODES or unit == "%":
+                key = f"money::{canonical}:{unit}"
+            else:
+                key = f"number::{canonical}:"
+            tokens.append(("money" if symbol or unit in _CURRENCY_CODES or unit == "%" else "number", key))
+            index = end
+            continue
+        index += 1
+    return tokens
+
+
+def _split_sentence_spans(text: str) -> list[tuple[int, int]]:
+    """Return exact (start, end) spans for sentences/lines without regex."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        boundary = False
+        if char == "\n":
+            boundary = True
+        elif char in ".!?":
+            next_char = text[index + 1] if index + 1 < length else ""
+            prev_char = text[index - 1] if index > 0 else ""
+            if char == "." and prev_char.isdigit() and next_char.isdigit():
+                boundary = False
+            elif next_char and next_char not in " \t\n\r)\"'”’":
+                boundary = False
+            else:
+                boundary = True
+        if boundary:
+            spans.append((start, index + 1))
+            start = index + 1
+        index += 1
+    if start < length:
+        spans.append((start, length))
+    trimmed: list[tuple[int, int]] = []
+    for span_start, span_end in spans:
+        chunk = text[span_start:span_end]
+        left = len(chunk) - len(chunk.lstrip())
+        right_trim = len(chunk) - len(chunk.rstrip())
+        trimmed_start = span_start + left
+        trimmed_end = span_end - right_trim
+        if trimmed_start < trimmed_end:
+            trimmed.append((trimmed_start, trimmed_end))
+    return trimmed
+
+
+def _crop_quote(text: str, max_chars: int, focus_terms: list[str]) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    lowered = cleaned.lower()
+    focus_index = -1
+    for term in focus_terms:
+        if not term:
+            continue
+        found = lowered.find(term.lower())
+        if found >= 0:
+            focus_index = found
+            break
+    if focus_index < 0:
+        focus_index = 0
+    start = max(0, focus_index - max_chars // 3)
+    end = min(len(cleaned), start + max_chars)
+    if end - start < max_chars:
+        start = max(0, end - max_chars)
+    return cleaned[start:end].strip()
+
+
+def verify_claims(
+    markdown: str,
+    claims: list[str],
+    *,
+    timeout_seconds: float = FACT_VERIFY_BUDGET_SECONDS,
+) -> list[dict[str, Any]]:
+    """Deterministically verify claims against clean Markdown passages.
+
+    Uses exact numeric/currency/date tokens, normalized substring checks and
+    BM25 passage scoring. No model calls and no backtracking regexes are used;
+    processing stops inside the strict 250ms wall-clock budget and remaining
+    claims are returned as not_found with null quotes.
+    """
+    from .compaction import parse_markdown_blocks
+
+    started = time.monotonic()
+    budget = max(0.02, min(float(timeout_seconds or FACT_VERIFY_BUDGET_SECONDS), FACT_VERIFY_BUDGET_SECONDS))
+    deadline = started + budget - 0.015
+    normalized_markdown = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = parse_markdown_blocks(normalized_markdown, deadline=deadline)
+    passages: list[dict[str, Any]] = []
+    for block in blocks:
+        if time.monotonic() >= deadline:
+            break
+        heading = str(block.get("heading") or "").strip().strip("#").strip() or "Introduction"
+        body = str(block.get("text") or "")[:50_000]
+        spans = _split_sentence_spans(body)
+        if not spans and body.strip():
+            spans = [(0, len(body))]
+        for start, end in spans:
+            if time.monotonic() >= deadline:
+                break
+            text = body[start:end].strip()
+            if not text:
+                continue
+            tokens = _fact_tokens(text)
+            passages.append(
+                {
+                    "heading": heading,
+                    "text": text,
+                    "norm": _normalize_for_substring(text),
+                    "tokens": tokens,
+                    "token_set": set(tokens),
+                    "numeric": _extract_numeric_tokens(text),
+                }
+            )
+            if len(passages) >= 2500:
+                break
+    for passage in passages:
+        passage["numeric_keys"] = {key for _, key in passage["numeric"]}
+    results: list[dict[str, Any]] = []
+    for claim_index, raw_claim in enumerate(claims):
+        claim = str(raw_claim)
+        fallback = {
+            "claim": claim,
+            "verdict": "not_found",
+            "confidence": 0.0,
+            "quote": None,
+            "section_heading": None,
+        }
+        if time.monotonic() >= deadline:
+            results.extend(
+                {
+                    "claim": str(item),
+                    "verdict": "not_found",
+                    "confidence": 0.0,
+                    "quote": None,
+                    "section_heading": None,
+                }
+                for item in claims[claim_index:]
+            )
+            break
+        claim_norm = _normalize_for_substring(claim)
+        claim_norm_short = _strip_leading_article(claim_norm)
+        claim_tokens = _fact_tokens(claim, limit=96)
+        claim_terms = [
+            token for token in dict.fromkeys(claim_tokens) if token not in _CLAIM_STOPWORDS
+        ][:64]
+        claim_context = _claim_context_terms(claim)
+        claim_numeric = _extract_numeric_tokens(claim)
+        claim_numeric_keys = {key for _, key in claim_numeric}
+        if not claim_terms and not claim_numeric_keys:
+            results.append(fallback)
+            continue
+        # BM25 over claim terms across passages.
+        doc_freq: dict[str, int] = {term: 0 for term in claim_terms}
+        for passage in passages:
+            present = passage["token_set"]
+            for term in claim_terms:
+                if term in present:
+                    doc_freq[term] += 1
+        total_docs = max(1, len(passages))
+        avg_length = (
+            sum(len(passage["tokens"]) for passage in passages) / total_docs
+            if passages
+            else 1.0
+        ) or 1.0
+        idf = {
+            term: math.log(1.0 + (total_docs - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5))
+            for term in claim_terms
+        }
+        best_supported: dict[str, Any] | None = None
+        best_contradicted: dict[str, Any] | None = None
+        for passage_index, passage in enumerate(passages):
+            if time.monotonic() >= deadline:
+                break
+            if passage_index % 32 == 0 and time.monotonic() >= deadline:
+                break
+            tokens = passage["tokens"]
+            counts: dict[str, int] = {}
+            for token in tokens:
+                if token in idf:
+                    counts[token] = counts.get(token, 0) + 1
+            bm25 = 0.0
+            length = len(tokens) or 1
+            for term in claim_terms:
+                freq = counts.get(term, 0)
+                if not freq:
+                    continue
+                denom = freq + 1.2 * (0.75 + 0.25 * length / avg_length)
+                bm25 += idf[term] * (freq * 2.2 / denom)
+            overlap = set(claim_terms) & passage["token_set"]
+            coverage = len(overlap) / len(claim_terms) if claim_terms else 0.0
+            context_set = set(claim_context)
+            context_overlap = context_set & passage["token_set"]
+            context_coverage = (
+                len(context_overlap) / len(context_set) if context_set else 0.0
+            )
+            passage_norm = passage["norm"]
+            substring_match = False
+            if len(claim_norm) >= 6:
+                if claim_norm in passage_norm or claim_norm_short in passage_norm:
+                    substring_match = True
+                elif len(passage_norm) >= 12 and passage_norm in claim_norm:
+                    substring_match = False
+            numeric_match = (not claim_numeric_keys) or claim_numeric_keys <= passage["numeric_keys"]
+            numeric_conflict = bool(claim_numeric_keys) and bool(passage["numeric_keys"]) and not numeric_match
+            quote_focus = claim_terms[:6] + [raw for raw, _ in claim_numeric[:3]]
+            quote = _crop_quote(passage["text"], FACT_VERIFY_MAX_QUOTE_CHARS, quote_focus)
+            base_evidence = (
+                substring_match
+                or (coverage >= 0.72 and numeric_match)
+                or (
+                    coverage >= 0.55
+                    and numeric_match
+                    and bm25 >= 0.45
+                    and (not claim_numeric_keys or context_coverage >= 0.5)
+                )
+            )
+            if base_evidence and (numeric_match or substring_match):
+                score = (
+                    (3.0 if substring_match else 0.0)
+                    + coverage * 2.0
+                    + context_coverage
+                    + min(1.5, bm25 / max(1.0, len(claim_terms)))
+                )
+                confidence = min(
+                    0.99,
+                    0.35
+                    + 0.45 * coverage
+                    + 0.12 * context_coverage
+                    + (0.08 if substring_match else 0.0)
+                    + (0.08 if claim_numeric_keys and numeric_match else 0.0),
+                )
+                candidate = {
+                    "score": score,
+                    "confidence": round(max(0.0, min(1.0, confidence)), 4),
+                    "quote": quote,
+                    "heading": passage["heading"],
+                }
+                if best_supported is None or candidate["score"] > best_supported["score"]:
+                    best_supported = candidate
+            if numeric_conflict and (
+                context_coverage >= 0.8
+                or (len(context_set) <= 2 and context_coverage >= 0.5)
+            ):
+                score = context_coverage * 2.0 + coverage + min(1.5, bm25 / max(1.0, len(claim_terms)))
+                confidence = min(0.95, 0.5 + 0.4 * context_coverage + 0.05)
+                conflicting_focus = [raw for raw, _ in claim_numeric[:3]] + claim_context[:4]
+                quote = _crop_quote(
+                    passage["text"], FACT_VERIFY_MAX_QUOTE_CHARS, conflicting_focus
+                )
+                candidate = {
+                    "score": score,
+                    "confidence": round(max(0.0, min(1.0, confidence)), 4),
+                    "quote": quote,
+                    "heading": passage["heading"],
+                }
+                if best_contradicted is None or candidate["score"] > best_contradicted["score"]:
+                    best_contradicted = candidate
+        if best_supported is not None and (
+            best_contradicted is None
+            or best_supported["confidence"] >= 0.65
+            or best_supported["score"] >= best_contradicted["score"]
+        ):
+            results.append(
+                {
+                    "claim": claim,
+                    "verdict": "supported",
+                    "confidence": best_supported["confidence"],
+                    "quote": best_supported["quote"],
+                    "section_heading": best_supported["heading"],
+                }
+            )
+        elif best_contradicted is not None:
+            results.append(
+                {
+                    "claim": claim,
+                    "verdict": "contradicted",
+                    "confidence": best_contradicted["confidence"],
+                    "quote": best_contradicted["quote"],
+                    "section_heading": best_contradicted["heading"],
+                }
+            )
+        else:
+            results.append(fallback)
+    return results

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 import secrets
 from pymacaroons import Macaroon
 from starlette.datastructures import Headers
 from .a2a import A2A_PATHS
 from .catalog import (
+    ATTESTATION_DIFF_PATH,
     ENDPOINTS_BY_PATH,
+    FACT_VERIFY_PATH,
     TOPUP_PATH,
     TOPUP_SPEC,
 )
@@ -33,6 +37,7 @@ from .middleware_helpers import (
     logger,
 )
 from .receipts import ReceiptService, build_receipt
+from .semantic_diff import canonicalize_diff_markdown
 from .x402 import X402QuoteService, build_x402_accepts, x402_enabled
 
 
@@ -395,7 +400,63 @@ class CoreMixin:
         target_text: str,
         response_body: bytes,
         sats_charged: int,
+        agent_npub: str = "",
+        payer: str = "",
+        canonical_sha256: str | None = None,
+        chain_parent_id: str | None = None,
     ) -> tuple[dict[str, Any], str]:
+        response_payload: Any = None
+        try:
+            parsed_body = json.loads(response_body.decode("utf-8"))
+            if isinstance(parsed_body, dict):
+                response_payload = parsed_body
+        except (UnicodeError, ValueError, TypeError):
+            response_payload = None
+        if chain_parent_id is None and endpoint == ATTESTATION_DIFF_PATH and isinstance(response_payload, dict):
+            att = response_payload.get("observation_attestation")
+            if isinstance(att, dict):
+                candidate = att.get("chain_parent_id")
+                if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{16}", candidate):
+                    chain_parent_id = candidate
+        if canonical_sha256 is None and isinstance(response_payload, dict):
+            candidate_canonical = response_payload.get("canonical_sha256")
+            if endpoint == ATTESTATION_DIFF_PATH:
+                att = response_payload.get("observation_attestation")
+                if isinstance(att, dict) and isinstance(att.get("canonical_sha256"), str):
+                    candidate_canonical = att["canonical_sha256"]
+            if isinstance(candidate_canonical, str) and re.fullmatch(r"[0-9a-f]{64}", candidate_canonical):
+                canonical_sha256 = candidate_canonical
+            elif isinstance(response_payload.get("markdown"), str):
+                canonical_sha256 = hashlib.sha256(
+                    canonicalize_diff_markdown(
+                        response_payload["markdown"], ignore_noise=True
+                    ).encode("utf-8")
+                ).hexdigest()
+        observation_attestation = None
+        if endpoint in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH) and isinstance(response_payload, dict):
+            candidate_content = (
+                response_payload.get("current_sha256")
+                if endpoint == ATTESTATION_DIFF_PATH
+                else response_payload.get("content_sha256")
+            )
+            candidate_fetched = response_payload.get("fetched_at_utc")
+            if (
+                isinstance(candidate_content, str)
+                and re.fullmatch(r"[0-9a-f]{64}", candidate_content)
+                and isinstance(candidate_fetched, str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", candidate_fetched)
+                and isinstance(canonical_sha256, str)
+                and re.fullmatch(r"[0-9a-f]{64}", canonical_sha256)
+            ):
+                observation_attestation = self._receipts.sign_observation_attestation(
+                    endpoint=endpoint,
+                    target_text=target_text,
+                    content_sha256=candidate_content,
+                    canonical_sha256=canonical_sha256,
+                    fetched_at_utc=candidate_fetched,
+                    chain_parent_id=chain_parent_id,
+                    subject_text=str(agent_npub or payer or ""),
+                )
         return build_receipt(
             self._receipts,
             endpoint=endpoint,
@@ -403,6 +464,11 @@ class CoreMixin:
             response_body=response_body,
             sats_charged=sats_charged,
             ts=self._service.now(),
+            agent_npub=agent_npub,
+            payer=payer,
+            canonical_sha256=canonical_sha256,
+            chain_parent_id=chain_parent_id,
+            observation_attestation=observation_attestation,
         )
 
     @staticmethod

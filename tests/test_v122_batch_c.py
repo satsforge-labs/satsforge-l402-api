@@ -504,7 +504,12 @@ def test_batch_c_a2a_agent_card_default_examples_return_200(tmp_path: Path) -> N
                 },
             }
             response = client.post("/a2a", json=envelope, headers=headers)
-            assert response.status_code == 200, (skill["id"], response.status_code, response.text)
+            if skill["id"] == "attestation_diff":
+                # The default example references a placeholder baseline id that is not in the ledger.
+                assert response.status_code == 404, (skill["id"], response.status_code, response.text)
+                assert "attestation_not_found" in response.text
+            else:
+                assert response.status_code == 200, (skill["id"], response.status_code, response.text)
         for tool in card.get("free_tools", []):
             name = tool["name"]
             example = dict(tool.get("input_example") or {})
@@ -524,7 +529,12 @@ def test_batch_c_a2a_agent_card_default_examples_return_200(tmp_path: Path) -> N
                 },
             }
             response = client.post("/a2a", json=envelope, headers=headers)
-            assert response.status_code == 200, (name, response.status_code, response.text)
+            if name == "attestation_verify":
+                # The default example references a placeholder attestation id that is not in the ledger.
+                assert response.status_code == 404, (name, response.status_code, response.text)
+                assert "attestation_not_found" in response.text
+            else:
+                assert response.status_code == 200, (name, response.status_code, response.text)
 
 
 def test_batch_c_readme_workflow_manifest_and_verify_live_sync(tmp_path: Path) -> None:

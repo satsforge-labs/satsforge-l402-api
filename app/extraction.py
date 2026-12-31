@@ -120,6 +120,14 @@ def _semantic_diff_job(
     )
 
 
+def _fact_verify_job(
+    markdown: str, claims: list[str], timeout_seconds: float
+) -> list[dict[str, Any]]:
+    from .new_weapons import verify_claims
+
+    return verify_claims(markdown, claims, timeout_seconds=timeout_seconds)
+
+
 def _llms_audit_job(
     html: str,
     status_code: int,
@@ -299,10 +307,15 @@ async def _discard_pool(expected: ProcessPoolExecutor | None = None) -> None:
         _pool_lock = asyncio.Lock()
 
 
-async def _run(job: Any, *args: Any) -> Any:
+async def _run(job: Any, *args: Any, timeout_seconds: float | None = None) -> Any:
     global _pool_lock
     if _pool_lock is None:
         _pool_lock = asyncio.Lock()
+    effective_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None
+        else float(EXTRACTION_TIMEOUT_SECONDS)
+    )
     loop = asyncio.get_running_loop()
     for attempt in range(2):
         async with _pool_lock:
@@ -311,14 +324,14 @@ async def _run(job: Any, *args: Any) -> Any:
         try:
             return await asyncio.wait_for(
                 loop.run_in_executor(pool, _run_timed_job, job, args),
-                timeout=EXTRACTION_TIMEOUT_SECONDS,
+                timeout=effective_timeout,
             )
         except TimeoutError as exc:
             # A timed-out parse cannot be cancelled in Python, so the pool is replaced.
             # Other requests that shared the stale pool get one fresh retry instead of a 500.
             await _discard_pool(pool)
             raise ExtractionTimeoutError(
-                f"HTML extraction exceeded the {EXTRACTION_TIMEOUT_SECONDS:.1f} second deadline."
+                f"HTML extraction exceeded the {effective_timeout:.1f} second deadline."
             ) from exc
         except MemoryError as exc:
             await _discard_pool(pool)
@@ -390,6 +403,35 @@ async def run_semantic_diff(
         bool(ignore_noise),
         baseline_sha256,
     )
+
+
+async def run_fact_verify(
+    markdown: str,
+    claims: list[str],
+    *,
+    timeout_seconds: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Run deterministic claim verification in the bounded worker pool."""
+    budget = max(0.05, min(float(timeout_seconds), float(EXTRACTION_TIMEOUT_SECONDS)))
+    try:
+        return await _run(
+            _fact_verify_job,
+            markdown,
+            claims,
+            budget,
+            timeout_seconds=budget,
+        )
+    except ExtractionTimeoutError:
+        return [
+            {
+                "claim": str(claim),
+                "verdict": "not_found",
+                "confidence": 0.0,
+                "quote": None,
+                "section_heading": None,
+            }
+            for claim in list(claims)[:10]
+        ]
 
 
 async def run_llms_audit(

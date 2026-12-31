@@ -79,8 +79,16 @@ from .catalog import (
     FIX_LOOKUP_PATH,
     HERO_TOPUP_SATS,
     PDF_TO_MARKDOWN_PATH,
+    ATTESTATION_DIFF_PATH,
+    ATTESTATIONS_FEED_PATH,
+    ATTESTATION_VERIFY_BATCH_PATH,
+    ATTESTATION_VERIFY_PATH,
+    FACT_VERIFY_PATH,
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
+    PREPAID_DELEGATE_FEE_SATS,
+    PREPAID_DELEGATE_PATH,
+    PREPAID_DELEGATE_REVOKE_PATH,
     RENDER_SELECTORS_SCHEMA,
     SCREENSHOT_PDF_PATH,
     SITE_REPORT_PATH,
@@ -101,6 +109,7 @@ from .catalog import (
     format_topup_amounts,
 )
 from .config import Settings
+from .delegation import delegation_policy_violation
 from .discovery import (
     _discovery_links,
     ABOUT_PATH,
@@ -194,6 +203,7 @@ from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
 from .prompt_guard import injection_summary
 from .new_weapons import audit_findings
+from .semantic_diff import canonicalize_diff_markdown
 from .compaction import compact_markdown
 from .markdown_service import count_words
 from .escrow import bind_observation_attestation, verify_escrow_observation_attestation
@@ -216,6 +226,7 @@ from .extraction import (
     run_schema_extract,
     run_markdown_diff,
     run_semantic_diff,
+    run_fact_verify,
     run_llms_audit,
 )
 from .l402 import L402Service
@@ -290,13 +301,18 @@ from .playground import build_playground_page, playground_script_sha256
 from .prepaid_balance import UNAUTHORIZED_BODY, check_prepaid_balance
 from .qr import invoice_qr_svg
 from .receipts import (
+    OBSERVATION_ATTESTATION_KEYS,
     RECEIPT_HEADER,
     VERIFY_RECEIPT_PATH,
     ReceiptService,
     VerifyReceiptRequest,
     VerifyReceiptResponse,
+    observation_attestation_expired,
+    observation_attestation_from_row,
     payment_proof_matches,
     receipt_matches_record,
+    valid_observation_attestation_shape,
+    verify_url_commitment,
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -360,6 +376,10 @@ from .models import (
     DiffMonitorResponse,
     LlmsAuditRequest,
     LlmsAuditResponse,
+    AttestationDiffRequest,
+    FactVerifyRequest,
+    PrepaidDelegateRequest,
+    PrepaidDelegateRevokeRequest,
 )
 from .alerts import AlertNotifier
 from .badge import BADGE_CSP, build_sustainability_svg
@@ -2314,10 +2334,17 @@ def create_app(
         attestation = verified.get("observation_attestation")
         attestation_verified = False
         if isinstance(attestation, dict):
+            # Proof-layer endpoints bind the attestation to the fetched page content,
+            # not the JSON response envelope; signature and endpoint binding still apply.
+            expected_content = (
+                None
+                if str(verified["endpoint"]) in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH)
+                else str(verified["response_sha256"])
+            )
             if not receipts.verify_observation_attestation(
                 attestation,
                 expected_endpoint=str(verified["endpoint"]),
-                expected_content_sha256=str(verified["response_sha256"]),
+                expected_content_sha256=expected_content,
                 expected_url=payload.expected_url,
             ):
                 return JSONResponse(
@@ -2369,6 +2396,657 @@ def create_app(
             status_code=result.status_code,
             headers=result.headers,
         )
+
+    # ------------------------------------------------------------------
+    # Batch 5 free proof, feed and delegation endpoints
+    # ------------------------------------------------------------------
+
+    async def _proof_rate_limit(request: Request, key_prefix: str, limit: int) -> JSONResponse | None:
+        network = _client_network(request)
+        try:
+            rate_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"{key_prefix}:{network}",
+                limit=limit,
+                window_seconds=60.0,
+            )
+        except StateStoreError as exc:
+            logger.error("Proof rate limit check failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_unavailable",
+                    "message": "Proof verification is temporarily unavailable.",
+                    "retry_after_seconds": 5,
+                },
+                headers={"Retry-After": "5"},
+            )
+        if not rate_result.allowed:
+            retry_after = max(1, math.ceil(rate_result.retry_after_seconds))
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "rate_limit_exceeded",
+                    "message": "Too many proof verification requests. Retry later.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+        return None
+
+    async def _read_json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        raw = await request.body()
+        try:
+            payload = loads_bounded(
+                raw,
+                max_bytes=256 * 1024,
+                max_depth=16,
+                reject_duplicate_keys=True,
+            )
+        except (BoundedJSONError, ValueError, UnicodeError):
+            return None, JSONResponse(
+                status_code=400,
+                content={"error": "invalid_json", "message": "The request body must be valid JSON."},
+            )
+        if not isinstance(payload, dict):
+            return None, JSONResponse(
+                status_code=422,
+                content={
+                    "error": "validation_error",
+                    "message": "Request validation failed.",
+                    "details": [{"type": "model_attributes_type", "loc": ["body"], "msg": "Input should be a valid object."}],
+                },
+            )
+        return payload, None
+
+    async def _verify_attestation_request(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        receipts: ReceiptService = app.state.receipts
+        expected_url = payload.get("expected_url")
+        expected_content = payload.get("expected_content_sha256")
+        expected_subject = payload.get("expected_subject_npub")
+        if expected_url is not None:
+            if not isinstance(expected_url, str) or not expected_url.strip() or len(expected_url) > 2048:
+                return 422, {
+                    "valid": False,
+                    "error": "validation_error",
+                    "message": "expected_url must be a string of at most 2048 characters.",
+                }
+            expected_url = expected_url.strip()
+        if expected_content is not None:
+            if not isinstance(expected_content, str) or not _HEX64_RE.fullmatch(expected_content):
+                return 422, {
+                    "valid": False,
+                    "error": "validation_error",
+                    "message": "expected_content_sha256 must be 64 lowercase hex characters.",
+                }
+        if expected_subject is not None:
+            if not isinstance(expected_subject, str) or not expected_subject.strip() or len(expected_subject) > 256:
+                return 422, {
+                    "valid": False,
+                    "error": "validation_error",
+                    "message": "expected_subject_npub must be a non-empty string.",
+                }
+            expected_subject = expected_subject.strip()
+        nested = payload.get("attestation")
+        attestation_obj: Any = None
+        attestation_id: str | None = None
+        if isinstance(nested, dict):
+            attestation_obj = nested
+        elif isinstance(nested, dict) is False and nested is not None:
+            return 422, {"valid": False, "error": "validation_error", "message": "attestation must be an object."}
+        elif any(
+            key in payload
+            for key in ("scheme", "hmac_sha256", "schnorr_signature", "url_commitment")
+        ):
+            attestation_obj = {
+                key: payload.get(key)
+                for key in OBSERVATION_ATTESTATION_KEYS
+                if key in payload
+            }
+        elif isinstance(payload.get("attestation_id"), str):
+            attestation_id = payload["attestation_id"]
+        else:
+            return 422, {
+                "valid": False,
+                "error": "validation_error",
+                "message": "Provide an attestation object or an attestation_id.",
+            }
+        if attestation_obj is not None:
+            if not isinstance(attestation_obj, dict) or not valid_observation_attestation_shape(attestation_obj):
+                return 400, {
+                    "valid": False,
+                    "error": "invalid_observation_attestation",
+                    "message": "The observation attestation is malformed.",
+                }
+            attestation_id = str(attestation_obj.get("attestation_id") or "")
+            if not receipts.verify_observation_attestation(attestation_obj, check_expiry=False):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "invalid_observation_attestation",
+                    "message": "The observation attestation signature is invalid.",
+                }
+            if observation_attestation_expired(attestation_obj):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_expired",
+                    "message": "The observation attestation has expired.",
+                }
+            if expected_content is not None and not hmac.compare_digest(
+                str(attestation_obj["content_sha256"]), expected_content
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_content_mismatch",
+                    "message": "expected_content_sha256 does not match the attestation content_sha256.",
+                }
+            if expected_url is not None and not receipts.verify_observation_attestation(
+                attestation_obj, expected_url=expected_url, check_expiry=False
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_url_mismatch",
+                    "message": "expected_url does not match the attestation url_commitment.",
+                }
+            if expected_subject is not None and not receipts.verify_observation_attestation(
+                attestation_obj, expected_subject_npub=expected_subject, check_expiry=False
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_subject_mismatch",
+                    "message": "expected_subject_npub does not match the attestation subject_commitment.",
+                }
+            try:
+                row = await asyncio.to_thread(store.get_observation_attestation, attestation_id)
+                if row is None:
+                    return 400, {
+                        "valid": False,
+                        "attestation_id": attestation_id,
+                        "error": "attestation_not_anchored",
+                        "message": "The observation attestation is not present in the ledger.",
+                    }
+                stored = observation_attestation_from_row(row)
+                if stored != attestation_obj:
+                    return 400, {
+                        "valid": False,
+                        "attestation_id": attestation_id,
+                        "error": "attestation_ledger_mismatch",
+                        "message": "The supplied attestation does not match the ledger row.",
+                    }
+                if not await asyncio.to_thread(store.verify_observation_chain):
+                    return 400, {
+                        "valid": False,
+                        "attestation_id": attestation_id,
+                        "error": "attestation_chain_invalid",
+                        "message": "The observation attestation hash chain is invalid.",
+                    }
+            except StateStoreError as exc:
+                logger.error("Observation attestation lookup failed: %s", exc)
+                return 503, {
+                    "valid": False,
+                    "error": "state_unavailable",
+                    "message": "Observation attestation verification is temporarily unavailable.",
+                }
+            return 200, {
+                "valid": True,
+                "attestation_id": attestation_id,
+                "ledger_anchored": True,
+                "chain_valid": True,
+                "attestation": stored,
+                "observation_attestation": stored,
+                "endpoint": stored["endpoint"],
+                "content_sha256": stored["content_sha256"],
+                "canonical_sha256": stored["canonical_sha256"],
+                "domain_commitment": stored["domain_commitment"],
+                "fetched_at_utc": stored["fetched_at_utc"],
+                "expires_at_utc": stored["expires_at_utc"],
+                "chain_parent_id": stored["chain_parent_id"],
+                "subject_commitment": stored["subject_commitment"],
+                "prev_hash": row["prev_hash"],
+                "row_hash": row["row_hash"],
+            }
+        assert attestation_id is not None
+        if not _HEX16_RE.fullmatch(attestation_id):
+            return 422, {
+                "valid": False,
+                "error": "validation_error",
+                "message": "attestation_id must be 16 lowercase hex characters.",
+            }
+        try:
+            row = await asyncio.to_thread(store.get_observation_attestation, attestation_id)
+            if row is None:
+                return 404, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_not_found",
+                    "message": "No observation attestation exists with that id.",
+                }
+            stored = observation_attestation_from_row(row)
+            if not receipts.verify_observation_attestation(stored, check_expiry=False):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "invalid_observation_attestation",
+                    "message": "The stored observation attestation signature is invalid.",
+                }
+            if observation_attestation_expired(stored):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_expired",
+                    "message": "The observation attestation has expired.",
+                }
+            if expected_content is not None and not hmac.compare_digest(
+                str(stored["content_sha256"]), expected_content
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_content_mismatch",
+                    "message": "expected_content_sha256 does not match the attestation content_sha256.",
+                }
+            if expected_url is not None and not receipts.verify_observation_attestation(
+                stored, expected_url=expected_url, check_expiry=False
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_url_mismatch",
+                    "message": "expected_url does not match the attestation url_commitment.",
+                }
+            if expected_subject is not None and not receipts.verify_observation_attestation(
+                stored, expected_subject_npub=expected_subject, check_expiry=False
+            ):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_subject_mismatch",
+                    "message": "expected_subject_npub does not match the attestation subject_commitment.",
+                }
+            if not await asyncio.to_thread(store.verify_observation_chain):
+                return 400, {
+                    "valid": False,
+                    "attestation_id": attestation_id,
+                    "error": "attestation_chain_invalid",
+                    "message": "The observation attestation hash chain is invalid.",
+                }
+        except StateStoreError as exc:
+            logger.error("Observation attestation lookup failed: %s", exc)
+            return 503, {
+                "valid": False,
+                "error": "state_unavailable",
+                "message": "Observation attestation verification is temporarily unavailable.",
+            }
+        return 200, {
+            "valid": True,
+            "attestation_id": attestation_id,
+            "ledger_anchored": True,
+            "chain_valid": True,
+            "attestation": stored,
+            "observation_attestation": stored,
+            "endpoint": stored["endpoint"],
+            "content_sha256": stored["content_sha256"],
+            "canonical_sha256": stored["canonical_sha256"],
+            "domain_commitment": stored["domain_commitment"],
+            "fetched_at_utc": stored["fetched_at_utc"],
+            "expires_at_utc": stored["expires_at_utc"],
+            "chain_parent_id": stored["chain_parent_id"],
+            "subject_commitment": stored["subject_commitment"],
+            "prev_hash": row["prev_hash"],
+            "row_hash": row["row_hash"],
+        }
+
+    @app.post(
+        ATTESTATION_VERIFY_PATH,
+        tags=["discovery"],
+        summary="Verify an observation attestation or attestation_id against the append-only ledger (free L402 receipt proof)",
+        description=(
+            "Free proof verification for autonomous agent tools and L402 receipts. "
+            "Checks HMAC-SHA256 and BIP-340 Schnorr signatures, expiry, optional expected_url, "
+            "expected_content_sha256 and expected_subject_npub, and the append-only hash-chained "
+            "observation_attestations ledger. Rate-limited to 30 requests per minute per network."
+        ),
+    )
+    async def attestation_verify_endpoint(request: Request) -> Any:
+        limited = await _proof_rate_limit(request, "attestation_verify", 30)
+        if limited is not None:
+            return limited
+        payload, error_response = await _read_json_object(request)
+        if error_response is not None or payload is None:
+            return error_response
+        status_code, body = await _verify_attestation_request(payload)
+        return JSONResponse(
+            status_code=status_code, content=body, headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post(
+        ATTESTATION_VERIFY_BATCH_PATH,
+        tags=["discovery"],
+        summary="Batch-verify up to 20 observation attestations in one free call for autonomous agent tools",
+        description=(
+            "Free L402 proof batch verification for autonomous agent tools. Verifies up to 20 full "
+            "attestations or attestation_id lookups against the append-only ledger. "
+            "Rate-limited to 15 requests per minute per network."
+        ),
+    )
+    async def attestation_verify_batch_endpoint(request: Request) -> Any:
+        limited = await _proof_rate_limit(request, "attestation_verify_batch", 15)
+        if limited is not None:
+            return limited
+        payload, error_response = await _read_json_object(request)
+        if error_response is not None or payload is None:
+            return error_response
+        items = payload.get("attestations") if isinstance(payload.get("attestations"), list) else payload.get("items")
+        if not isinstance(items, list):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "validation_error",
+                    "message": "Provide an attestations or items array.",
+                },
+            )
+        if len(items) < 1 or len(items) > 20:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "validation_error",
+                    "message": "Batch size must be between 1 and 20 items.",
+                },
+            )
+        results: list[dict[str, Any]] = []
+        valid_count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                results.append(
+                    {
+                        "valid": False,
+                        "attestation_id": None,
+                        "error": "validation_error",
+                        "message": "Each item must be an object.",
+                    }
+                )
+                continue
+            _status, item_body = await _verify_attestation_request(item)
+            if item_body.get("valid") is True:
+                valid_count += 1
+            results.append(item_body)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "total": len(results),
+                "count": len(results),
+                "valid_count": valid_count,
+                "invalid_count": len(results) - valid_count,
+                "all_valid": valid_count == len(results),
+                "results": results,
+                "items": results,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get(
+        ATTESTATIONS_FEED_PATH,
+        tags=["discovery"],
+        summary="Public append-only feed of observation attestation commitments and hashes (free L402 proof ledger)",
+        description=(
+            "Free append-only feed for autonomous agent tools. Returns a newest-first paginated "
+            "feed of attestation commitments and hash-chain fields. No plaintext URLs, page "
+            "content or IP addresses are stored or returned."
+        ),
+    )
+    async def attestations_feed_endpoint(
+        request: Request,
+        limit: int = 50,
+        before: str | None = None,
+        endpoint: str | None = None,
+        domain_commitment: str | None = None,
+    ) -> Any:
+        if limit < 1 or limit > 200:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "validation_error", "message": "limit must be between 1 and 200."},
+            )
+        if domain_commitment is not None and not _HEX64_RE.fullmatch(domain_commitment):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "validation_error",
+                    "message": "domain_commitment must be 64 lowercase hex characters.",
+                },
+            )
+        try:
+            result = await asyncio.to_thread(
+                store.list_observation_attestations,
+                limit=limit,
+                before=before,
+                endpoint=endpoint,
+                domain_commitment=domain_commitment,
+            )
+        except StateStoreError as exc:
+            logger.error("Observation attestation feed failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_unavailable",
+                    "message": "The attestation feed is temporarily unavailable.",
+                },
+            )
+        result.update({"feed": "observation_attestations", "append_only": True})
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+    @app.post(
+        PREPAID_DELEGATE_PATH,
+        tags=["discovery"],
+        summary="Mint a bounded child prepaid L402 sub-token for autonomous agent tools and multi-agent budgets (5 sats)",
+        description=(
+            "Charges 5 sats from the parent prepaid L402 macaroon and atomically transfers max_sats "
+            "(10-5000) to a bounded child token with optional endpoint and domain allowlists. "
+            "Nested sub-delegation is forbidden. L402 autonomous agent tools budget delegation."
+        ),
+    )
+    async def prepaid_delegate_endpoint(payload: PrepaidDelegateRequest, request: Request) -> Any:
+        service: L402Service = request.app.state.l402
+        token = service.parse_authorization(request.headers.get("authorization"))
+        unauthorized_headers = {"WWW-Authenticate": "L402", "Cache-Control": "no-store"}
+        if not token.valid or token.kind != "prepaid":
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized", "message": "A valid active parent prepaid L402 token is required."},
+                headers=unauthorized_headers,
+            )
+        if getattr(token, "delegated", False):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "delegated_endpoint_forbidden",
+                    "reason": "nested_delegation_forbidden",
+                    "message": "Delegated tokens cannot create another delegation.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        parent_payment_id = token.payment_id or ""
+        if not parent_payment_id:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized", "message": "Invalid parent prepaid token."},
+                headers=unauthorized_headers,
+            )
+        minted = service.create_delegated_prepaid_token(
+            parent_payment_id=parent_payment_id,
+            max_sats=payload.max_sats,
+            ttl_seconds=payload.ttl_seconds,
+        )
+        try:
+            result = await asyncio.to_thread(
+                store.delegate_prepaid,
+                parent_payment_id=parent_payment_id,
+                child_payment_id=str(minted["payment_id"]),
+                child_payment_hash=str(minted["payment_hash"]),
+                max_sats=payload.max_sats,
+                ttl_seconds=payload.ttl_seconds,
+                allowed_endpoints=payload.allowed_endpoints,
+                allowed_domains=payload.allowed_domains,
+                fee_sats=PREPAID_DELEGATE_FEE_SATS,
+            )
+        except StateStoreError as exc:
+            logger.error("Prepaid delegation state error: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_store_unavailable",
+                    "message": "The delegation could not be recorded. Try again shortly.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        if not result.get("ok"):
+            code = str(result.get("error") or "delegation_failed")
+            if code == "insufficient_balance":
+                return JSONResponse(
+                    status_code=402,
+                    content={
+                        "error": "insufficient_prepaid_balance",
+                        "message": "The parent prepaid balance cannot cover max_sats plus the 5-sat delegation fee.",
+                        "balance_sats": int(result.get("balance_sats") or 0),
+                        "required_sats": int(result.get("required_sats") or 0),
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            if code == "nested_delegation_forbidden":
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "delegated_endpoint_forbidden",
+                        "reason": "nested_delegation_forbidden",
+                        "message": "Delegated tokens cannot create another delegation.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            if code in ("prepaid_not_found", "prepaid_expired"):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "unauthorized", "reason": code, "message": "The parent prepaid token is not active."},
+                    headers=unauthorized_headers,
+                )
+            return JSONResponse(
+                status_code=400,
+                content={"error": code, "message": "The delegation request could not be completed."},
+                headers={"Cache-Control": "no-store"},
+            )
+        expires_epoch = int(result["expires_at"])
+        expires_iso = (
+            datetime.fromtimestamp(expires_epoch, tz=timezone.utc)
+            .isoformat(timespec="seconds")
+            .replace("+00:00", "Z")
+        )
+        child_token = str(minted["token"])
+        authorization = f"L402 {child_token}"
+        body = {
+            "status": "active",
+            "parent_payment_id": parent_payment_id,
+            "payment_id": str(minted["payment_id"]),
+            "max_sats": int(result["max_sats"]),
+            "fee_sats": int(result["fee_sats"]),
+            "balance_sats": int(result["balance_sats"]),
+            "parent_balance_sats": int(result["parent_balance_sats"]),
+            "ttl_seconds": int(payload.ttl_seconds),
+            "expires_at": expires_iso,
+            "expires_at_utc": expires_iso,
+            "expires_at_epoch": expires_epoch,
+            "allowed_endpoints": result["allowed_endpoints"],
+            "allowed_domains": result["allowed_domains"],
+            "authorization": authorization,
+            "header": authorization,
+            "token": authorization,
+            "l402_token": child_token,
+            "l402_prepaid_token": child_token,
+            "macaroon": str(minted["macaroon"]),
+            "message": (
+                "Bounded child prepaid token minted. Send Authorization: L402 <macaroon>:<preimage> "
+                "to allowed paid endpoints."
+            ),
+        }
+        return JSONResponse(
+            status_code=200,
+            content=body,
+            headers={
+                "Cache-Control": "no-store",
+                "X-L402-Balance-Remaining": str(result["parent_balance_sats"]),
+                "X-L402-Prepaid-Token": child_token,
+                "X-L402-Token-Kind": "delegated",
+            },
+        )
+
+    @app.post("/v1/prepaid/revoke", include_in_schema=False)
+    @app.post("/v1/prepaid/delegation/revoke", include_in_schema=False)
+    @app.post(
+        PREPAID_DELEGATE_REVOKE_PATH,
+        tags=["discovery"],
+        summary="Revoke a delegated child prepaid L402 sub-token and return unused sats to the parent",
+        description=(
+            "Revokes an active child L402 delegation and returns its unused balance to the parent "
+            "prepaid macaroon while preserving the double-entry accounting invariant. "
+            "Supports autonomous agent tools multi-agent budgets."
+        ),
+    )
+    async def prepaid_delegate_revoke_endpoint(
+        request: Request, payload: PrepaidDelegateRevokeRequest | None = None
+    ) -> Any:
+        service: L402Service = request.app.state.l402
+        authorization = (
+            payload.authorization
+            if payload is not None and payload.authorization
+            else request.headers.get("authorization")
+        )
+        token = service.parse_authorization(authorization)
+        if not token.valid or token.kind != "prepaid":
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized", "message": "A valid prepaid L402 token is required."},
+                headers={"WWW-Authenticate": "L402", "Cache-Control": "no-store"},
+            )
+        caller_payment_id = token.payment_id or ""
+        child_payment_id = (
+            payload.child_payment_id
+            if payload is not None and payload.child_payment_id
+            else caller_payment_id
+        )
+        try:
+            result = await asyncio.to_thread(
+                store.revoke_prepaid_delegation,
+                child_payment_id=child_payment_id,
+                caller_payment_id=caller_payment_id,
+            )
+        except StateStoreError as exc:
+            logger.error("Prepaid delegation revoke state error: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_store_unavailable",
+                    "message": "The delegation revoke could not be recorded. Try again shortly.",
+                },
+            )
+        if not result.get("ok"):
+            code = str(result.get("error") or "revoke_failed")
+            status_code = 404 if code == "delegation_not_found" else (403 if code == "delegation_forbidden" else 400)
+            return JSONResponse(
+                status_code=status_code,
+                content={"error": code, "message": "The delegation could not be revoked."},
+                headers={"Cache-Control": "no-store"},
+            )
+        body = {
+            "status": "revoked",
+            "already_revoked": bool(result.get("already_revoked")),
+            "child_payment_id": str(result["child_payment_id"]),
+            "parent_payment_id": str(result["parent_payment_id"]),
+            "returned_sats": int(result.get("returned_sats") or 0),
+            "parent_balance_sats": result.get("parent_balance_sats"),
+            "message": "The delegation is revoked and unused sats are returned to the parent.",
+        }
+        return JSONResponse(status_code=200, content=body, headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------------
     # Paid endpoints (protected by L402Middleware)
@@ -2680,6 +3358,29 @@ def create_app(
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
         parse_and_validate_url(payload.url)
+        baseline_markdown = payload.baseline_markdown
+        baseline_sha256 = payload.baseline_sha256
+        if baseline_markdown is not None and baseline_sha256 is not None:
+            valid_hashes = {
+                sha256_text(baseline_markdown),
+                sha256_text(
+                    canonicalize_diff_markdown(
+                        baseline_markdown, ignore_noise=bool(payload.ignore_noise)
+                    )
+                ),
+                sha256_text(canonicalize_diff_markdown(baseline_markdown, ignore_noise=False)),
+                sha256_text(canonicalize_diff_markdown(baseline_markdown, ignore_noise=True)),
+            }
+            if not any(hmac.compare_digest(baseline_sha256, digest) for digest in valid_hashes):
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "error": "baseline_hash_mismatch",
+                        "message": "baseline_sha256 does not match the supplied baseline_markdown.",
+                    },
+                )
+        if baseline_sha256 is None and baseline_markdown is not None:
+            baseline_sha256 = sha256_text(baseline_markdown)
         if payload.render_js:
             rendered = await request.app.state.renderer.render(payload.url, None)
             html = rendered.html
@@ -2695,10 +3396,10 @@ def create_app(
         markdown = str(extracted.get("markdown") or "")
         word_count = int(extracted.get("word_count") or 0)
         current_sha256 = sha256_text(markdown)
-        baseline_markdown = payload.baseline_markdown
-        baseline_sha256 = payload.baseline_sha256
-        if baseline_sha256 is None and baseline_markdown is not None:
-            baseline_sha256 = sha256_text(baseline_markdown)
+        canonical_markdown = canonicalize_diff_markdown(
+            markdown, ignore_noise=bool(payload.ignore_noise)
+        )
+        canonical_sha256 = sha256_text(canonical_markdown)
         semantic = await run_semantic_diff(
             markdown,
             baseline_markdown,
@@ -2706,9 +3407,7 @@ def create_app(
             baseline_sha256=baseline_sha256 if baseline_markdown is None else None,
         )
         diff = semantic.get("line_diff") if isinstance(semantic.get("line_diff"), dict) else {}
-        hash_matched = bool(
-            baseline_sha256 is not None and hmac.compare_digest(baseline_sha256, current_sha256)
-        )
+        hash_matched = bool(semantic.get("hash_matched")) if baseline_sha256 is not None else False
         title_value = extracted.get("title")
         title = title_value if isinstance(title_value, str) else None
         return DiffMonitorResponse(
@@ -2720,6 +3419,12 @@ def create_app(
             previous_sha256=baseline_sha256,
             baseline_sha256=baseline_sha256,
             current_sha256=current_sha256,
+            canonical_sha256=canonical_sha256,
+            baseline_canonical_sha256=(
+                semantic.get("baseline_canonical_sha256")
+                if isinstance(semantic.get("baseline_canonical_sha256"), str)
+                else None
+            ),
             content_sha256=sha256_text(html),
             fetched_at_utc=utc_now_iso(),
             added_lines=[str(line) for line in (diff.get("added_lines") or [])][:200],
@@ -2785,6 +3490,288 @@ def create_app(
         payload: DiffRequest, request: Request, response: Response
     ) -> DiffMonitorResponse:
         return await _execute_diff(payload, request, response)
+
+    @app.post(
+        ATTESTATION_DIFF_PATH,
+        tags=["paid"],
+        summary="Diff a page against a ledger-verified baseline observation attestation (paid L402 autonomous agent tools)",
+        description=(
+            "Always paid L402 proof-layer diff for autonomous agent tools (20 sats static, 45 sats render_js). Verifies the "
+            "baseline attestation against the append-only ledger, checks the requested URL and "
+            "optional baseline_markdown, computes the canonical semantic diff and returns a new "
+            "signed observation_attestation chained via chain_parent_id."
+        ),
+    )
+    async def attestation_diff_endpoint(
+        payload: AttestationDiffRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        receipts: ReceiptService = request.app.state.receipts
+        try:
+            baseline_row = await asyncio.to_thread(
+                store.get_observation_attestation, payload.baseline_attestation_id
+            )
+            if baseline_row is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": "attestation_not_found",
+                        "message": "No baseline observation attestation exists with that id.",
+                    },
+                )
+            chain_valid = await asyncio.to_thread(store.verify_observation_chain)
+        except StateStoreError as exc:
+            logger.error("Attestation diff ledger lookup failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_unavailable",
+                    "message": "Attestation diff verification is temporarily unavailable.",
+                },
+            )
+        if not chain_valid:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "attestation_chain_invalid",
+                    "message": "The observation attestation hash chain is invalid.",
+                },
+            )
+        baseline_attestation = observation_attestation_from_row(baseline_row)
+        if not receipts.verify_observation_attestation(baseline_attestation, check_expiry=False):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_observation_attestation",
+                    "message": "The baseline observation attestation signature is invalid.",
+                },
+            )
+        if observation_attestation_expired(baseline_attestation):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "attestation_expired",
+                    "message": "The baseline observation attestation has expired.",
+                },
+            )
+        if not receipts.verify_observation_attestation(
+            baseline_attestation, expected_url=payload.url, check_expiry=False
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "attestation_url_mismatch",
+                    "message": "The requested URL does not match the baseline attestation url_commitment.",
+                },
+            )
+        baseline_markdown = payload.baseline_markdown
+        if baseline_markdown is not None:
+            baseline_content_sha = str(baseline_attestation.get("content_sha256") or "")
+            baseline_canonical_sha = str(baseline_attestation.get("canonical_sha256") or "")
+            raw_digest = sha256_text(baseline_markdown)
+            canonical_digests = {
+                sha256_text(
+                    canonicalize_diff_markdown(
+                        baseline_markdown, ignore_noise=bool(payload.ignore_noise)
+                    )
+                ),
+                sha256_text(canonicalize_diff_markdown(baseline_markdown, ignore_noise=False)),
+                sha256_text(canonicalize_diff_markdown(baseline_markdown, ignore_noise=True)),
+            }
+            content_matches = any(
+                hmac.compare_digest(digest, baseline_content_sha)
+                for digest in (raw_digest, *canonical_digests)
+            )
+            canonical_matches = any(
+                hmac.compare_digest(digest, baseline_canonical_sha)
+                for digest in canonical_digests
+            )
+            if not (content_matches or canonical_matches):
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "error": "attestation_content_mismatch",
+                        "message": "baseline_markdown does not match the baseline attestation content_sha256.",
+                    },
+                )
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_clean_markdown(html, final_url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        current_sha256 = sha256_text(markdown)
+        canonical_markdown = canonicalize_diff_markdown(
+            markdown, ignore_noise=bool(payload.ignore_noise)
+        )
+        canonical_sha256 = sha256_text(canonical_markdown)
+        semantic = await run_semantic_diff(
+            markdown,
+            baseline_markdown,
+            ignore_noise=bool(payload.ignore_noise),
+        )
+        diff = semantic.get("line_diff") if isinstance(semantic.get("line_diff"), dict) else {}
+        fetched_at_utc = utc_now_iso()
+        new_attestation_id = uuid.uuid4().hex[:16]
+        npub_header = (request.headers.get("x-agent-npub") or "").strip()
+        subject_text = (
+            npub_header
+            if npub_header and decode_nostr_npub(npub_header) is not None
+            else ""
+        )
+        child_attestation = receipts.sign_observation_attestation(
+            endpoint=ATTESTATION_DIFF_PATH,
+            target_text=payload.url,
+            content_sha256=current_sha256,
+            canonical_sha256=canonical_sha256,
+            fetched_at_utc=fetched_at_utc,
+            attestation_id=new_attestation_id,
+            chain_parent_id=payload.baseline_attestation_id,
+            subject_text=subject_text,
+        )
+        try:
+            recorded = await asyncio.to_thread(
+                store.record_chained_observation_attestation,
+                child_attestation,
+                parent_attestation_id=payload.baseline_attestation_id,
+                scope="attestation_diff",
+            )
+        except StateStoreError as exc:
+            logger.error("Attestation diff ledger write failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "state_unavailable",
+                    "message": "The chained observation attestation could not be recorded.",
+                },
+            )
+        if not recorded.get("ok"):
+            error_code = str(recorded.get("error") or "attestation_diff_failed")
+            if error_code == "attestation_not_found":
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": "attestation_not_found",
+                        "message": "No baseline observation attestation exists with that id.",
+                    },
+                )
+            if error_code == "attestation_already_bound":
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "attestation_already_bound",
+                        "message": "The baseline attestation was already consumed in another scope or request.",
+                    },
+                )
+            return JSONResponse(
+                status_code=400,
+                content={"error": error_code, "message": "The chained attestation could not be recorded."},
+            )
+        baseline_sha256 = (
+            sha256_text(baseline_markdown)
+            if baseline_markdown is not None
+            else str(baseline_attestation.get("content_sha256") or "")
+        )
+        title_value = extracted.get("title")
+        return {
+            "requested_url": requested_url,
+            "url": final_url,
+            "title": title_value if isinstance(title_value, str) else None,
+            "changed": bool(semantic.get("changed")),
+            "baseline_state": str(semantic.get("baseline_state") or "missing"),
+            "baseline_attestation_id": payload.baseline_attestation_id,
+            "chain_parent_id": payload.baseline_attestation_id,
+            "hash_matched": bool(semantic.get("hash_matched")) if baseline_markdown is not None else None,
+            "previous_sha256": baseline_sha256,
+            "baseline_sha256": baseline_sha256,
+            "current_sha256": current_sha256,
+            "canonical_sha256": canonical_sha256,
+            "baseline_canonical_sha256": (
+                semantic.get("baseline_canonical_sha256")
+                if isinstance(semantic.get("baseline_canonical_sha256"), str)
+                else None
+            ),
+            "content_sha256": sha256_text(html),
+            "fetched_at_utc": fetched_at_utc,
+            "ignore_noise": bool(payload.ignore_noise),
+            "render_js": bool(payload.render_js),
+            "word_count": word_count,
+            "added_lines": [str(line) for line in (diff.get("added_lines") or [])][:200],
+            "removed_lines": [str(line) for line in (diff.get("removed_lines") or [])][:200],
+            "added_count": int(diff.get("added_count") or 0),
+            "removed_count": int(diff.get("removed_count") or 0),
+            "change_ratio": max(0.0, min(1.0, float(diff.get("change_ratio") or 0.0))),
+            "diff_truncated": bool(diff.get("diff_truncated")),
+            "added_sections": [str(item) for item in (semantic.get("added_sections") or [])],
+            "removed_sections": [str(item) for item in (semantic.get("removed_sections") or [])],
+            "changed_sections": [str(item) for item in (semantic.get("changed_sections") or [])],
+            "numeric_changes": [
+                item for item in (semantic.get("numeric_changes") or []) if isinstance(item, dict)
+            ],
+            "observation_attestation": child_attestation,
+            "ledger_row_hash": str((recorded.get("row") or {}).get("row_hash") or ""),
+        }
+
+    @app.post(
+        FACT_VERIFY_PATH,
+        tags=["paid"],
+        summary="Deterministically verify factual claims against a page with verbatim quotes (paid L402 autonomous agent tools)",
+        description=(
+            "Always paid L402 deterministic citation oracle for autonomous agent tools (25 sats static, 50 sats render_js). "
+            "Scores 1-10 claims with exact numeric/currency/date tokens, normalized substring "
+            "matching and BM25 passages in a strict 250ms worker budget with zero LLM calls."
+        ),
+    )
+    async def fact_verify_endpoint(
+        payload: FactVerifyRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_clean_markdown(html, final_url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        title_value = extracted.get("title")
+        results = await run_fact_verify(
+            markdown, list(payload.claims), timeout_seconds=0.25
+        )
+        fetched_at_utc = utc_now_iso()
+        content_sha256 = sha256_text(markdown)
+        canonical_sha256 = sha256_text(
+            canonicalize_diff_markdown(markdown, ignore_noise=False)
+        )
+        return {
+            "requested_url": requested_url,
+            "url": final_url,
+            "title": title_value if isinstance(title_value, str) else None,
+            "render_js": bool(payload.render_js),
+            "claims": results,
+            "results": results,
+            "content_sha256": content_sha256,
+            "canonical_sha256": canonical_sha256,
+            "fetched_at_utc": fetched_at_utc,
+            "word_count": int(extracted.get("word_count") or count_words(markdown)),
+        }
 
     llms_spec = ENDPOINTS_BY_PATH[LLMS_AUDIT_PATH]
 
@@ -2982,6 +3969,31 @@ def create_app(
                 content=UNAUTHORIZED_BODY,
                 headers={"WWW-Authenticate": 'L402 realm="satsforge"'},
             )
+        if getattr(token, "delegated", False):
+            try:
+                delegation_info = await asyncio.to_thread(
+                    store.prepaid_delegation_for, token.payment_id
+                )
+            except StateStoreError as exc:
+                logger.error("Delegation state error on %s: %s", request.url.path, exc)
+                return None, JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "state_store_unavailable",
+                        "message": "The delegation state could not be read. Try again shortly.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            violation = delegation_policy_violation(
+                delegation_info, endpoint=request.url.path, target_domain=None
+            )
+            if violation is not None:
+                error_code, message = violation
+                return None, JSONResponse(
+                    status_code=403,
+                    content={"error": error_code, "message": message},
+                    headers={"Cache-Control": "no-store"},
+                )
         return token.payment_id, None
 
     @app.post(

@@ -525,6 +525,58 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_escrow_attestations_escrow ON escrow_attestations(escrow_id)",
     """
+    CREATE TABLE IF NOT EXISTS observation_attestations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        attestation_id TEXT NOT NULL UNIQUE,
+        endpoint TEXT NOT NULL,
+        url_commitment TEXT NOT NULL,
+        domain_commitment TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        canonical_sha256 TEXT NOT NULL,
+        fetched_at_utc TEXT NOT NULL,
+        expires_at_utc TEXT NOT NULL,
+        chain_parent_id TEXT,
+        aud TEXT NOT NULL,
+        usage TEXT NOT NULL,
+        kid TEXT NOT NULL,
+        hmac_sha256 TEXT NOT NULL,
+        schnorr_signature TEXT NOT NULL,
+        schnorr_pubkey TEXT NOT NULL,
+        subject_commitment TEXT,
+        prev_hash TEXT NOT NULL,
+        row_hash TEXT NOT NULL UNIQUE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_observation_attestations_endpoint ON observation_attestations(endpoint, id)",
+    "CREATE INDEX IF NOT EXISTS idx_observation_attestations_domain ON observation_attestations(domain_commitment, id)",
+    "CREATE INDEX IF NOT EXISTS idx_observation_attestations_parent ON observation_attestations(chain_parent_id)",
+    """
+    CREATE TABLE IF NOT EXISTS attestation_consumptions (
+        attestation_id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        consumer_ref TEXT NOT NULL,
+        bound_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_attestation_consumptions_scope ON attestation_consumptions(scope, consumer_ref)",
+    """
+    CREATE TABLE IF NOT EXISTS prepaid_delegations (
+        child_payment_id TEXT PRIMARY KEY,
+        parent_payment_id TEXT NOT NULL,
+        max_sats INTEGER NOT NULL CHECK (max_sats BETWEEN 10 AND 5000),
+        fee_sats INTEGER NOT NULL CHECK (fee_sats > 0),
+        allowed_endpoints TEXT NOT NULL DEFAULT '[]',
+        allowed_domains TEXT NOT NULL DEFAULT '[]',
+        created_at REAL NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'expired')),
+        revoked_at REAL,
+        returned_sats INTEGER NOT NULL DEFAULT 0 CHECK (returned_sats >= 0)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_prepaid_delegations_parent ON prepaid_delegations(parent_payment_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_prepaid_delegations_status ON prepaid_delegations(status, expires_at)",
+    """
     CREATE TABLE IF NOT EXISTS vault_notes (
         pubkey TEXT NOT NULL,
         note_id TEXT NOT NULL,

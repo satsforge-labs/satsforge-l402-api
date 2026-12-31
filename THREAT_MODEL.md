@@ -57,6 +57,24 @@ semaphore in addition to per-call limits. Remote MCP internal calls keep the ori
 peer and trusted proxy headers, so internal rate limits and logs use the real visitor IP
 rather than loopback.
 
+### Verifiable memory proof layer and delegated budgets
+Observation attestations are append-only rows in the HMAC hash-chained `observation_attestations`
+table written under `BEGIN IMMEDIATE`; `verify` and `verify-batch` recompute the chain/signature
+links, expiry and optional URL/content/subject commitments without echoing raw URLs or content,
+and `GET /v1/attestations` exposes commitments and hashes only. Consumption is scoped in
+`attestation_consumptions(attestation_id, scope, consumer_ref, bound_at)` under `BEGIN IMMEDIATE`,
+so an attestation bound to escrow cannot be replayed in another scope. `POST /v1/attestation/diff`
+rejects baseline URL/content mismatches with HTTP 422 before work and chains the child attestation
+via `chain_parent_id`. `POST /v1/fact-verify` runs deterministic numeric/currency/date token,
+normalized substring and BM25 matching inside a 250 ms worker budget with zero LLM calls and
+verbatim quotes only from the fetched page. Diff baselines are canonicalized with the same
+NFKC/CRLF/zero-width/whitespace/noise pipeline on both live and baseline Markdown; mismatched
+`baseline_markdown`/`baseline_sha256` fails `422 baseline_hash_mismatch`. Prepaid delegation
+atomically transfers `max_sats` from the parent under `BEGIN IMMEDIATE`, enforces TTL,
+endpoint/domain allowlists (`403 delegated_endpoint_forbidden`/`delegated_domain_forbidden`),
+forbids nested delegation, refunds unused child balance on revoke, and preserves the double-entry
+cash/deferred/realized invariant.
+
 ### Cryptography and payment replay
 Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
 Incoming NIP-90 DVM job events must carry an integer `created_at`, string-list `tags` and a

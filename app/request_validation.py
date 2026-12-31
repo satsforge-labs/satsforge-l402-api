@@ -18,9 +18,15 @@ from .bounded_json import MAX_JSON_BYTES, MAX_JSON_DEPTH, BoundedJSONError, load
 from dataclasses import replace
 
 from .catalog import (
+    ATTESTATION_DIFF_PATH,
+    ATTESTATION_DIFF_PRICE_SATS,
+    ATTESTATION_DIFF_RENDER_JS_PRICE_SATS,
     CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
     DIFF_MONITOR_PATH,
     DIFF_PATH,
+    FACT_VERIFY_PATH,
+    FACT_VERIFY_PRICE_SATS,
+    FACT_VERIFY_RENDER_JS_PRICE_SATS,
     PDF_TO_MARKDOWN_PATH,
     PIPELINE_PATH,
     PIPELINE_PRICES,
@@ -36,6 +42,7 @@ from .marketplace import MARKETPLACE_MAX_REQUEST_BYTES
 from .security import ensure_not_self_host, parse_and_validate_url, validate_target
 from .models import (
     AgentReputationRequest,
+    AttestationDiffRequest,
     BatchMarkdownRequest,
     CleanMarkdownRequest,
     DiffRequest,
@@ -47,6 +54,7 @@ from .models import (
     MarketplaceCallRequest,
     MarketplaceRegisterRequest,
     DiffMonitorRequest,
+    FactVerifyRequest,
     LlmsAuditRequest,
     RenderExtractRequest,
     ScreenshotPdfRequest,
@@ -199,6 +207,14 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         parsed_llms = LlmsAuditRequest.model_validate_json(body)
         parse_and_validate_url(parsed_llms.url)
         return
+    if spec.path == ATTESTATION_DIFF_PATH or spec.input_field == "attestation_diff":
+        parsed_attestation_diff = AttestationDiffRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_attestation_diff.url)
+        return
+    if spec.path == FACT_VERIFY_PATH or spec.input_field == "fact_verify":
+        parsed_fact = FactVerifyRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_fact.url)
+        return
     if spec.input_field == "search":
         _check_semantics(spec, WebSearchRequest.model_validate_json(body))
         return
@@ -298,4 +314,30 @@ def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
         if parsed_monitor.render_js:
             return replace(spec, price_sats=SEMANTIC_DIFF_RENDER_JS_PRICE_SATS, name=f"{spec.name} (render_js)")
         return spec
+    if spec.path == ATTESTATION_DIFF_PATH:
+        parsed_attestation = AttestationDiffRequest.model_validate_json(body)
+        price = (
+            ATTESTATION_DIFF_RENDER_JS_PRICE_SATS
+            if parsed_attestation.render_js
+            else ATTESTATION_DIFF_PRICE_SATS
+        )
+        return replace(
+            spec,
+            price_sats=price,
+            name=f"{spec.name} ({'render_js' if parsed_attestation.render_js else 'static'})",
+            paid_only=True,
+        )
+    if spec.path == FACT_VERIFY_PATH:
+        parsed_fact = FactVerifyRequest.model_validate_json(body)
+        price = (
+            FACT_VERIFY_RENDER_JS_PRICE_SATS
+            if parsed_fact.render_js
+            else FACT_VERIFY_PRICE_SATS
+        )
+        return replace(
+            spec,
+            price_sats=price,
+            name=f"{spec.name} ({'render_js' if parsed_fact.render_js else 'static'})",
+            paid_only=True,
+        )
     return spec

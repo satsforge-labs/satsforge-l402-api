@@ -578,6 +578,8 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "semantic_diff": 275,
             "diff_monitor": 275,
             "llms_audit": 183,
+            "attestation_diff": 275,
+            "fact_verify": 220,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -653,6 +655,8 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "semantic_diff": 4,
             "diff_monitor": 4,
             "llms_audit": 3,
+            "attestation_diff": 4,
+            "fact_verify": 3,
         }
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -793,11 +797,13 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
     assert manifest["free_tools"][0]["price_sats"] == 0
     assert sorted(item["name"] for item in manifest["tools"]) == [
         "agent_reputation",
+        "attestation_diff",
         "batch_markdown",
         "clean_markdown",
         "diff_monitor",
         "dns_ssl_audit",
         "extract_metadata",
+        "fact_verify",
         "fix_lookup",
         "llms_audit",
         "pdf_to_markdown",
@@ -835,6 +841,8 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "semantic_diff": 20,
         "diff_monitor": 20,
         "llms_audit": 30,
+        "attestation_diff": 20,
+        "fact_verify": 25,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -1100,6 +1108,8 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/diff": round(sats_to_usd(20, usd_rate), 8),
         "/v1/diff-monitor": round(sats_to_usd(20, usd_rate), 8),
         "/v1/llms-audit": round(sats_to_usd(30, usd_rate), 8),
+        "/v1/attestation/diff": round(sats_to_usd(20, usd_rate), 8),
+        "/v1/fact-verify": round(sats_to_usd(25, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})

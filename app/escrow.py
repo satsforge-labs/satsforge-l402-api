@@ -37,7 +37,8 @@ def verify_escrow_observation_attestation(
     if not isinstance(attestation, dict):
         return False, "invalid_observation_attestation", "The observation attestation is missing or malformed."
     # First verify the cryptographic envelope without external expectations.
-    if not receipt_service.verify_observation_attestation(attestation):
+    # Expiry is reported below as attestation_stale for compatibility with escrow callers.
+    if not receipt_service.verify_observation_attestation(attestation, check_expiry=False):
         return False, "invalid_observation_attestation", "The observation attestation signature or shape is invalid."
     content_sha256 = str(attestation.get("content_sha256") or "")
     # Enforce every supplied content commitment: neither the escrow's
@@ -58,7 +59,9 @@ def verify_escrow_observation_attestation(
         if not hmac.compare_digest(content_sha256, str(required_content)):
             return False, "attestation_content_mismatch", "The attestation content_sha256 does not match the escrow content commitment."
     if expected_url is not None:
-        if not receipt_service.verify_observation_attestation(attestation, expected_url=expected_url):
+        if not receipt_service.verify_observation_attestation(
+            attestation, expected_url=expected_url, check_expiry=False
+        ):
             return False, "attestation_url_mismatch", "expected_url does not match the attestation url_commitment."
     created_at = escrow_info.get("created_at")
     fetched_at = str(attestation.get("fetched_at_utc") or "")
@@ -67,6 +70,10 @@ def verify_escrow_observation_attestation(
         return False, "invalid_observation_attestation", "The attestation fetched_at_utc timestamp is invalid."
     if isinstance(created_at, (int, float)) and fetched_epoch < math.floor(float(created_at)):
         return False, "attestation_stale", "The observation attestation predates the escrow creation time."
+    from .receipts import observation_attestation_expired
+
+    if observation_attestation_expired(attestation):
+        return False, "attestation_stale", "The observation attestation has expired."
     return True, None, None
 
 

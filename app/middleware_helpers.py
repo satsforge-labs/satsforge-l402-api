@@ -318,7 +318,15 @@ def _target_domain(spec: EndpointSpec, body: bytes) -> str:
         return ""
     if not isinstance(payload, dict):
         return ""
-    if spec.input_field in ("url", "render") and isinstance(payload.get("url"), str):
+    if spec.input_field in (
+        "url",
+        "render",
+        "structured_extract",
+        "diff_monitor",
+        "llms_audit",
+        "attestation_diff",
+        "fact_verify",
+    ) and isinstance(payload.get("url"), str):
         try:
             host = urlsplit(payload["url"]).hostname or ""
         except ValueError:

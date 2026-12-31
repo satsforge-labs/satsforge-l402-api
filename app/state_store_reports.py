@@ -6,6 +6,9 @@ reviewed on its own without changing the database contract.
 
 from __future__ import annotations
 
+import hmac
+import json
+import re
 import time
 from datetime import datetime, timezone
 from .accounting import (
@@ -13,7 +16,14 @@ from .accounting import (
     compute_accounting,
     goal_progress,
 )
+from .errors import StateStoreError
 from .eur import SATS_PER_BTC, sats_to_eur
+from .ledger import GENESIS_HASH
+from .receipts import (
+    _OBSERVATION_ROW_FIELDS,
+    observation_row_hash,
+    valid_observation_attestation_shape,
+)
 from .state_store_base import (
     GOAL_PURPOSE,
     _FUNNEL_ENDPOINTS,
@@ -388,3 +398,238 @@ class ReportsMixin:
             return report
 
         return self._run("build the revenue report", op)
+
+    # ------------------------------------------------------------------
+    # Append-only observation attestation ledger and consumption bindings
+    # ------------------------------------------------------------------
+
+    def _append_observation_attestation_in_tx(
+        self, conn: sqlite3.Connection, attestation: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not valid_observation_attestation_shape(attestation):
+            raise StateStoreError("Invalid observation attestation shape.")
+        fields = {name: attestation.get(name) for name in _OBSERVATION_ROW_FIELDS}
+        last = conn.execute(
+            "SELECT row_hash FROM observation_attestations ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = str(last["row_hash"]) if last is not None else GENESIS_HASH
+        row_hash = observation_row_hash(prev_hash, fields, self._ledger_key)
+        columns = (
+            *fields.keys(),
+            "prev_hash",
+            "row_hash",
+        )
+        placeholders = ", ".join("?" for _ in columns)
+        values = [fields[name] for name in fields] + [prev_hash, row_hash]
+        conn.execute(
+            f"INSERT INTO observation_attestations({', '.join(columns)}) VALUES({placeholders})",
+            values,
+        )
+        return {**fields, "prev_hash": prev_hash, "row_hash": row_hash}
+
+    def record_observation_attestation(
+        self, attestation: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Append one signed observation attestation under BEGIN IMMEDIATE."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                row = self._append_observation_attestation_in_tx(conn, attestation)
+                self._bump_mutation()
+                return row
+
+        return self._run("record observation attestation", op)
+
+    def get_observation_attestation(self, attestation_id: str) -> dict[str, Any] | None:
+        """Return one stored observation attestation row, or None."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM observation_attestations WHERE attestation_id = ?",
+                (str(attestation_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._run("read observation attestation", op)
+
+    def verify_observation_chain(self) -> bool:
+        """Recompute every HMAC and link of the append-only attestation chain."""
+        def op(conn: sqlite3.Connection) -> bool:
+            rows = conn.execute(
+                "SELECT * FROM observation_attestations ORDER BY id ASC"
+            ).fetchall()
+            prev_hash = GENESIS_HASH
+            for row in rows:
+                values = dict(row)
+                if str(values.get("prev_hash") or "") != prev_hash:
+                    return False
+                expected = observation_row_hash(prev_hash, values, self._ledger_key)
+                if not hmac.compare_digest(expected, str(values.get("row_hash") or "")):
+                    return False
+                prev_hash = str(values["row_hash"])
+            return True
+
+        return self._run("verify observation attestation chain", op)
+
+    def list_observation_attestations(
+        self,
+        *,
+        limit: int = 50,
+        before: str | None = None,
+        endpoint: str | None = None,
+        domain_commitment: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a public newest-first page of attestation commitments and hashes."""
+        bounded_limit = max(1, min(200, int(limit)))
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if endpoint:
+                clauses.append("endpoint = ?")
+                params.append(str(endpoint))
+            if domain_commitment:
+                clauses.append("domain_commitment = ?")
+                params.append(str(domain_commitment))
+            if before:
+                cursor_text = str(before).strip()
+                if re.fullmatch(r"[0-9a-f]{16}", cursor_text):
+                    cursor_row = conn.execute(
+                        "SELECT id FROM observation_attestations WHERE attestation_id = ?",
+                        (cursor_text,),
+                    ).fetchone()
+                    if cursor_row is None:
+                        return {
+                            "attestations": [],
+                            "items": [],
+                            "count": 0,
+                            "limit": bounded_limit,
+                            "next_before": None,
+                            "has_more": False,
+                        }
+                    clauses.append("id < ?")
+                    params.append(int(cursor_row["id"]))
+                elif cursor_text.isdigit():
+                    clauses.append("id < ?")
+                    params.append(int(cursor_text))
+                else:
+                    clauses.append("fetched_at_utc < ?")
+                    params.append(cursor_text)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = conn.execute(
+                f"SELECT * FROM observation_attestations{where} ORDER BY id DESC LIMIT ?",
+                (*params, bounded_limit + 1),
+            ).fetchall()
+            has_more = len(rows) > bounded_limit
+            page: list[dict[str, Any]] = []
+            for row in rows[:bounded_limit]:
+                item = dict(row)
+                item.pop("id", None)
+                page.append(item)
+            next_before = (
+                str(page[-1]["attestation_id"]) if has_more and page else None
+            )
+            return {
+                "attestations": page,
+                "items": page,
+                "count": len(page),
+                "limit": bounded_limit,
+                "next_before": next_before,
+                "has_more": has_more,
+            }
+
+        return self._run("list observation attestations", op)
+
+    def consume_attestation(
+        self, *, attestation_id: str, scope: str, consumer_ref: str
+    ) -> dict[str, Any]:
+        """Bind one attestation id to exactly one scope and consumer under BEGIN IMMEDIATE."""
+        normalized_scope = str(scope or "").strip()
+        normalized_ref = str(consumer_ref or "").strip()
+        if not attestation_id or not normalized_scope or not normalized_ref:
+            return {"ok": False, "error": "invalid_consumption"}
+        now = self._now()
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                existing = conn.execute(
+                    "SELECT scope, consumer_ref FROM attestation_consumptions WHERE attestation_id = ?",
+                    (str(attestation_id),),
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        str(existing["scope"]) == normalized_scope
+                        and str(existing["consumer_ref"]) == normalized_ref
+                    ):
+                        return {"ok": True, "already_bound": True}
+                    return {"ok": False, "error": "attestation_already_bound"}
+                try:
+                    conn.execute(
+                        "INSERT INTO attestation_consumptions(attestation_id, scope, consumer_ref, bound_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (str(attestation_id), normalized_scope, normalized_ref, now),
+                    )
+                except sqlite3.IntegrityError:
+                    return {"ok": False, "error": "attestation_already_bound"}
+                return {"ok": True, "already_bound": False}
+
+        result = self._run("consume observation attestation", op)
+        if result.get("ok") and not result.get("already_bound"):
+            self._bump_mutation()
+        return result
+
+    def release_attestation_consumption(
+        self, *, attestation_id: str, scope: str, consumer_ref: str
+    ) -> dict[str, Any]:
+        """Release a consumption binding created by a failed resolution."""
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                cursor = conn.execute(
+                    "DELETE FROM attestation_consumptions WHERE attestation_id = ? "
+                    "AND scope = ? AND consumer_ref = ?",
+                    (str(attestation_id), str(scope), str(consumer_ref)),
+                )
+                return {"ok": True, "removed": int(cursor.rowcount or 0)}
+
+        result = self._run("release observation attestation consumption", op)
+        if int(result.get("removed") or 0) > 0:
+            self._bump_mutation()
+        return result
+
+    def record_chained_observation_attestation(
+        self,
+        attestation: dict[str, Any],
+        *,
+        parent_attestation_id: str,
+        scope: str = "attestation_diff",
+    ) -> dict[str, Any]:
+        """Atomically consume a parent attestation and append its chained child."""
+        now = self._now()
+        parent_id = str(parent_attestation_id)
+        child_id = str(attestation.get("attestation_id") or "")
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            with self._write_transaction(conn):
+                parent_row = conn.execute(
+                    "SELECT 1 FROM observation_attestations WHERE attestation_id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if parent_row is None:
+                    return {"ok": False, "error": "attestation_not_found"}
+                consumed = conn.execute(
+                    "SELECT scope, consumer_ref FROM attestation_consumptions WHERE attestation_id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if consumed is not None:
+                    return {"ok": False, "error": "attestation_already_bound"}
+                try:
+                    conn.execute(
+                        "INSERT INTO attestation_consumptions(attestation_id, scope, consumer_ref, bound_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (parent_id, str(scope), child_id, now),
+                    )
+                except sqlite3.IntegrityError:
+                    return {"ok": False, "error": "attestation_already_bound"}
+                row = self._append_observation_attestation_in_tx(conn, attestation)
+                self._bump_mutation()
+                return {"ok": True, "row": row}
+
+        return self._run("record chained observation attestation", op)

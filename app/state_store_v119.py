@@ -1159,6 +1159,14 @@ class V119Mixin:
                     return {"ok": False, "error": "escrow_expired"}
                 if str(row["status"]) != "submitted":
                     return {"ok": False, "error": "escrow_not_submitted", "status": str(row["status"])}
+                consumed = conn.execute(
+                    "SELECT scope, consumer_ref FROM attestation_consumptions WHERE attestation_id = ?",
+                    (attestation_id,),
+                ).fetchone()
+                if consumed is not None:
+                    if str(consumed["scope"]) == "escrow" and str(consumed["consumer_ref"]) == str(escrow_id):
+                        return {"ok": True, "already_bound": True, "escrow_id": str(escrow_id)}
+                    return {"ok": False, "error": "attestation_already_bound"}
                 existing = conn.execute(
                     "SELECT escrow_id FROM escrow_attestations WHERE attestation_id = ?",
                     (attestation_id,),
@@ -1168,6 +1176,11 @@ class V119Mixin:
                         return {"ok": True, "already_bound": True, "escrow_id": str(escrow_id)}
                     return {"ok": False, "error": "attestation_already_bound"}
                 try:
+                    conn.execute(
+                        "INSERT INTO attestation_consumptions(attestation_id, scope, consumer_ref, bound_at) "
+                        "VALUES (?, 'escrow', ?, ?)",
+                        (attestation_id, str(escrow_id), now),
+                    )
                     conn.execute(
                         "INSERT INTO escrow_attestations(attestation_id, escrow_id, bound_at) VALUES (?, ?, ?)",
                         (attestation_id, escrow_id, now),
@@ -1190,7 +1203,12 @@ class V119Mixin:
                     "DELETE FROM escrow_attestations WHERE attestation_id = ? AND escrow_id = ?",
                     (attestation_id, escrow_id),
                 )
-                return {"ok": True, "removed": int(cursor.rowcount or 0)}
+                consumed = conn.execute(
+                    "DELETE FROM attestation_consumptions WHERE attestation_id = ? "
+                    "AND scope = 'escrow' AND consumer_ref = ?",
+                    (attestation_id, str(escrow_id)),
+                )
+                return {"ok": True, "removed": max(int(cursor.rowcount or 0), int(consumed.rowcount or 0))}
 
         result = self._run("unbind observation attestation from escrow", op)
         if result.get("ok") and int(result.get("removed") or 0) > 0:

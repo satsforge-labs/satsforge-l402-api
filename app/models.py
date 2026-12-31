@@ -770,7 +770,13 @@ class DiffMonitorResponse(BaseModel):
     hash_matched: bool = Field(description="True when the baseline hash equals current_sha256.")
     previous_sha256: str | None = Field(default=None)
     baseline_sha256: str | None = Field(default=None)
-    current_sha256: str = Field(description="SHA-256 of the current clean markdown.")
+    current_sha256: str = Field(description="SHA-256 of the current raw clean markdown.")
+    canonical_sha256: str | None = Field(
+        default=None, description="SHA-256 of the canonicalized clean markdown used for deterministic hashing and diffing."
+    )
+    baseline_canonical_sha256: str | None = Field(
+        default=None, description="SHA-256 of the canonicalized baseline markdown when baseline_markdown is supplied."
+    )
     content_sha256: str = Field(description="SHA-256 of the fetched source HTML.")
     fetched_at_utc: str
     added_lines: list[str] = Field(description="Added lines from the unified diff, capped at 200 total diff lines.")
@@ -1291,6 +1297,175 @@ class BountyClaimRequest(BaseModel):
             _reject_control_chars(value, "The payment proof")
             return value.strip()
         return value
+
+
+class AttestationDiffRequest(BaseModel):
+    """Request for the paid proof-layer diff against a ledger attestation."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "baseline_attestation_id": "0" * 16,
+                    "ignore_noise": True,
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    baseline_attestation_id: str = Field(..., pattern=r"^[0-9a-f]{16}$")
+    baseline_markdown: str | None = Field(default=None, max_length=100_000)
+    ignore_noise: bool = Field(default=True)
+    render_js: bool = Field(default=False)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("baseline_markdown", mode="after")
+    @classmethod
+    def _validate_baseline_markdown(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("baseline_markdown must not contain NUL characters.")
+        return value
+
+    @field_validator("ignore_noise", "render_js", mode="before")
+    @classmethod
+    def _strict_bools(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("ignore_noise and render_js must be JSON booleans.")
+        return value
+
+
+class FactVerifyRequest(BaseModel):
+    """Request for deterministic fact-claim verification."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "claims": ["The Pro plan costs $19 per month."],
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    claims: list[str] = Field(..., min_length=1, max_length=10)
+    render_js: bool = Field(default=False)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("claims", mode="before")
+    @classmethod
+    def _clean_claims(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        cleaned: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                _reject_control_chars(item, "Each claim")
+                cleaned.append(item.strip())
+            else:
+                cleaned.append(item)
+        return cleaned
+
+    @field_validator("claims")
+    @classmethod
+    def _validate_claims(cls, value: list[str]) -> list[str]:
+        if len(value) > 10:
+            raise ValueError("claims may contain at most 10 items.")
+        for claim in value:
+            if not isinstance(claim, str) or not claim.strip():
+                raise ValueError("Each claim must be a non-empty string.")
+            if len(claim) > 300:
+                raise ValueError("Each claim must be at most 300 characters.")
+        return value
+
+    @field_validator("render_js", mode="before")
+    @classmethod
+    def _strict_render_js(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("render_js must be a JSON boolean.")
+        return value
+
+
+class PrepaidDelegateRequest(BaseModel):
+    """Request for minting a bounded child prepaid sub-token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_sats: int = Field(..., strict=True, ge=10, le=5000)
+    ttl_seconds: int = Field(default=3600, strict=True, ge=60, le=86400)
+    allowed_endpoints: list[str] | None = Field(default=None, max_length=50)
+    allowed_domains: list[str] | None = Field(default=None, max_length=50)
+
+    @field_validator("allowed_endpoints", mode="before")
+    @classmethod
+    def _clean_endpoints(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, list):
+            return value
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                return value
+            endpoint = item.strip()
+            if not endpoint.startswith("/v1/") or len(endpoint) > 128:
+                raise ValueError("allowed_endpoints entries must be /v1/... paths.")
+            if any(ch.isspace() or ord(ch) < 32 for ch in endpoint) or ".." in endpoint or "?" in endpoint or "#" in endpoint:
+                raise ValueError("allowed_endpoints entries must be clean /v1/... paths.")
+            if endpoint not in cleaned:
+                cleaned.append(endpoint)
+        if len(cleaned) > 50:
+            raise ValueError("allowed_endpoints may contain at most 50 entries.")
+        return cleaned
+
+    @field_validator("allowed_domains", mode="before")
+    @classmethod
+    def _clean_domains(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, list):
+            return value
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                return value
+            _reject_control_chars(item, "Each allowed domain")
+            domain = item.strip().lower().rstrip(".")
+            if not domain or len(domain) > 253:
+                raise ValueError("allowed_domains entries must be 1-253 characters.")
+            if "/" in domain or "://" in domain or any(ch.isspace() for ch in domain):
+                raise ValueError("allowed_domains entries must be bare domain names.")
+            if domain not in cleaned:
+                cleaned.append(domain)
+        if len(cleaned) > 50:
+            raise ValueError("allowed_domains may contain at most 50 entries.")
+        return cleaned
+
+
+class PrepaidDelegateRevokeRequest(BaseModel):
+    """Request for revoking a delegated child token and returning unused sats."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    child_payment_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    authorization: str | None = Field(default=None, max_length=4096)
 
 
 class EmptyRequest(BaseModel):

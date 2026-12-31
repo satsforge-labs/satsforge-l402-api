@@ -430,8 +430,25 @@ STRUCTURED_EXTRACT_PATH = "/v1/structured-extract"
 DIFF_PATH = "/v1/diff"
 DIFF_MONITOR_PATH = "/v1/diff-monitor"
 LLMS_AUDIT_PATH = "/v1/llms-audit"
+ATTESTATION_VERIFY_PATH = "/v1/attestation/verify"
+ATTESTATION_VERIFY_BATCH_PATH = "/v1/attestation/verify-batch"
+ATTESTATION_DIFF_PATH = "/v1/attestation/diff"
+ATTESTATIONS_FEED_PATH = "/v1/attestations"
+FACT_VERIFY_PATH = "/v1/fact-verify"
+PREPAID_DELEGATE_PATH = "/v1/prepaid/delegate"
+PREPAID_DELEGATE_REVOKE_PATH = "/v1/prepaid/delegate/revoke"
 SEMANTIC_DIFF_PRICE_SATS = 20
 SEMANTIC_DIFF_RENDER_JS_PRICE_SATS = 45
+ATTESTATION_DIFF_PRICE_SATS = 20
+ATTESTATION_DIFF_RENDER_JS_PRICE_SATS = 45
+FACT_VERIFY_PRICE_SATS = 25
+FACT_VERIFY_RENDER_JS_PRICE_SATS = 50
+PREPAID_DELEGATE_FEE_SATS = 5
+PREPAID_DELEGATE_MIN_SATS = 10
+PREPAID_DELEGATE_MAX_SATS = 5000
+PREPAID_DELEGATE_MIN_TTL_SECONDS = 60
+PREPAID_DELEGATE_MAX_TTL_SECONDS = 86400
+PREPAID_DELEGATE_DEFAULT_TTL_SECONDS = 3600
 CLEAN_MARKDOWN_SCHEMA_PRICE_SATS = 25
 HOOK_PATH_PREFIX = "/hook/"
 
@@ -1084,6 +1101,144 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         output_fields=("note_id", "pubkey", "size_bytes", "alg", "expires_at", "content_sha256"),
         mcp_tool="vault_put",
     ),
+    EndpointSpec(
+        id="attestation-diff",
+        path=ATTESTATION_DIFF_PATH,
+        method="POST",
+        name="Attestation Diff",
+        price_sats=ATTESTATION_DIFF_PRICE_SATS,
+        summary=(
+            "Diff a live page against a ledger-verified baseline observation attestation "
+            "and return a chained observation attestation."
+        ),
+        description=(
+            "Always paid proof-layer diff: verifies the baseline observation attestation against "
+            "the append-only ledger, checks the requested URL against its url_commitment and an "
+            "optional baseline_markdown against its content_sha256, computes the deterministic "
+            "noise-aware semantic diff, and returns a new signed observation_attestation chained "
+            "through chain_parent_id. 20 sats static, 45 sats render_js."
+        ),
+        input_field="attestation_diff",
+        input_example={
+            "url": "https://example.com/pricing",
+            "baseline_attestation_id": "0" * 16,
+            "ignore_noise": True,
+            "render_js": False,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "baseline_attestation_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{16}$",
+                    "description": "16-character lowercase hex observation attestation id from the ledger.",
+                },
+                "baseline_markdown": {
+                    "type": "string",
+                    "maxLength": 100000,
+                    "description": "Optional baseline clean markdown to authenticate against the baseline attestation content_sha256.",
+                },
+                "ignore_noise": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Deterministically filter dynamic noise before canonicalization and diffing.",
+                },
+                "render_js": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Render in isolated Chromium first (45 sats instead of 20 sats).",
+                },
+            },
+            "required": ["url", "baseline_attestation_id"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "changed",
+            "baseline_attestation_id",
+            "chain_parent_id",
+            "current_sha256",
+            "canonical_sha256",
+            "baseline_sha256",
+            "content_sha256",
+            "fetched_at_utc",
+            "observation_attestation",
+            "added_sections",
+            "removed_sections",
+            "changed_sections",
+            "numeric_changes",
+        ),
+        mcp_tool="attestation_diff",
+    ),
+    EndpointSpec(
+        id="fact-verify",
+        path=FACT_VERIFY_PATH,
+        method="POST",
+        name="Fact Verify",
+        price_sats=FACT_VERIFY_PRICE_SATS,
+        summary=(
+            "Deterministically verify 1-10 factual claims against a public page with verbatim quotes "
+            "and zero LLM calls."
+        ),
+        description=(
+            "Always paid citation oracle: extracts clean Markdown and structured sections from a "
+            "public URL and verifies each claim with exact numeric, currency and date token matching, "
+            "normalized substring matching and BM25 passage scoring inside a strict 250ms worker "
+            "budget. Returns supported, contradicted or not_found with confidence, verbatim quote "
+            "(at most 300 characters), section_heading, content_sha256 and fetched_at_utc. "
+            "25 sats static, 50 sats render_js."
+        ),
+        input_field="fact_verify",
+        input_example={
+            "url": "https://example.com/pricing",
+            "claims": ["The Pro plan costs $19 per month."],
+            "render_js": False,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "claims": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 10,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "description": "1-10 factual claims to verify against the page, each at most 300 characters.",
+                },
+                "render_js": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Render in isolated Chromium first (50 sats instead of 25 sats).",
+                },
+            },
+            "required": ["url", "claims"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "render_js",
+            "claims",
+            "content_sha256",
+            "canonical_sha256",
+            "fetched_at_utc",
+            "word_count",
+        ),
+        mcp_tool="fact_verify",
+    ),
 )
 
 # Unique weapons and new agent tools first, then the original five endpoints.
@@ -1108,6 +1263,8 @@ _WEAPON_ORDER = (
     DIFF_PATH,
     DIFF_MONITOR_PATH,
     LLMS_AUDIT_PATH,
+    ATTESTATION_DIFF_PATH,
+    FACT_VERIFY_PATH,
 )
 _ALL_ENDPOINTS: tuple[EndpointSpec, ...] = (*_BASE_ENDPOINTS, *_NEW_ENDPOINTS)
 _BY_PATH_FOR_ORDER = {spec.path: spec for spec in _ALL_ENDPOINTS}
@@ -1227,6 +1384,36 @@ FREE_ROUTE_SPECS: tuple[EndpointSpec, ...] = (
     _free_route_spec(
         "escrow-verify", ESCROW_VERIFY_PATH, "Escrow Verify", "Approve or reject escrow work and release or refund sats.", "escrow_verify", {"escrow_id": "0" * 16, "approve": True}, "", _ESCROW_VERIFY_SCHEMA
     ),
+    _free_route_spec(
+        "attestation-verify",
+        ATTESTATION_VERIFY_PATH,
+        "Attestation Verify",
+        "Verify an observation attestation object or attestation_id against the append-only hash-chained ledger (free, 30/min per network).",
+        "attestation_verify",
+        {"attestation_id": "0" * 16},
+        "",
+        None,
+    ),
+    _free_route_spec(
+        "attestation-verify-batch",
+        ATTESTATION_VERIFY_BATCH_PATH,
+        "Attestation Verify Batch",
+        "Batch-verify up to 20 observation attestations in one free call (15/min per network).",
+        "attestation_verify_batch",
+        {"items": [{"attestation_id": "0" * 16}]},
+        "",
+        None,
+    ),
+    _free_route_spec(
+        "prepaid-delegate",
+        PREPAID_DELEGATE_PATH,
+        "Prepaid Delegate",
+        "Mint a bounded child prepaid L402 sub-token with endpoint and domain allowlists (5 sats from the parent prepaid balance; nested delegation forbidden).",
+        "prepaid_delegate",
+        {"max_sats": 100, "ttl_seconds": 3600, "allowed_endpoints": ["/v1/clean-markdown"], "allowed_domains": ["example.com"]},
+        "",
+        None,
+    ),
 )
 FREE_ROUTE_SPECS_BY_PATH: dict[str, EndpointSpec] = {spec.path: spec for spec in FREE_ROUTE_SPECS}
 
@@ -1250,6 +1437,8 @@ BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "semantic_diff",
     "diff_monitor",
     "llms_audit",
+    "attestation_diff",
+    "fact_verify",
 )
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
@@ -1374,6 +1563,8 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "semantic_diff": "noise-aware semantic diffs (20 sats static / 45 sats render_js)",
         "diff_monitor": "stateless diff monitor calls (20 sats static / 45 sats render_js)",
         "llms_audit": "AI-readiness GEO audits (30 sats)",
+        "attestation_diff": "attestation-chained semantic diffs (20 sats static / 45 sats render_js)",
+        "fact_verify": "deterministic fact-claim verifications (25 sats static / 50 sats render_js)",
     }
     calls = topup_value_breakdown(amount_sats)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
@@ -1458,6 +1649,66 @@ PREPAID_BALANCE_SPEC = EndpointSpec(
     kind="free",
 )
 
+PREPAID_DELEGATE_SPEC = EndpointSpec(
+    id="prepaid-delegate",
+    path=PREPAID_DELEGATE_PATH,
+    method="POST",
+    name="Prepaid Delegate",
+    price_sats=PREPAID_DELEGATE_FEE_SATS,
+    summary=(
+        "Mint a bounded child prepaid L402 sub-token with endpoint and domain allowlists "
+        "for multi-agent budgets (5 sats from the parent balance)."
+    ),
+    description=(
+        "Parent prepaid macaroons can delegate a bounded child token. The child max_sats "
+        "(10-5000) plus a 5-sat fee is deducted atomically from the parent balance. Optional "
+        "allowed_endpoints and allowed_domains are enforced on every child call. Nested "
+        "sub-delegation is forbidden. Unused child balance returns to the parent on revoke."
+    ),
+    input_field="",
+    input_example={
+        "max_sats": 100,
+        "ttl_seconds": 3600,
+        "allowed_endpoints": ["/v1/clean-markdown"],
+        "allowed_domains": ["example.com"],
+    },
+    input_schema={
+        "type": "object",
+        "properties": {
+            "max_sats": {"type": "integer", "minimum": 10, "maximum": 5000},
+            "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 3600},
+            "allowed_endpoints": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {"type": "string", "pattern": "^/v1/"},
+            },
+            "allowed_domains": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {"type": "string", "minLength": 1, "maxLength": 253},
+            },
+        },
+        "required": ["max_sats"],
+        "additionalProperties": False,
+    },
+    output_fields=(
+        "status",
+        "parent_payment_id",
+        "payment_id",
+        "max_sats",
+        "fee_sats",
+        "balance_sats",
+        "parent_balance_sats",
+        "expires_at",
+        "allowed_endpoints",
+        "allowed_domains",
+        "authorization",
+        "l402_token",
+    ),
+    mcp_tool="",
+    kind="free",
+)
+
 SERVICE_TAGLINE = (
     "Dual-Rail Pay-Per-Call API: USDC on Base (x402) & Bitcoin Lightning (L402) for AI agents "
     "and developers. Site Audit (50 sats / $0.0400 / ~€0.0375), Screenshot/PDF (50 sats), "
@@ -1486,6 +1737,11 @@ _SCHEMA_FIELD_HINTS: dict[str, str] = {
     "ignore_noise": "Deterministically filter ISO timestamps, relative times, UUIDs, hex nonces and footer/cookie noise before semantic diffing.",
     "baseline_sha256": "Optional 64-lowercase-hex SHA-256 of the baseline clean markdown snapshot.",
     "baseline_markdown": "Optional baseline clean markdown snapshot, capped at 100,000 characters.",
+    "baseline_attestation_id": "16-character lowercase hex observation attestation id from the append-only ledger.",
+    "claims": "Array of 1-10 factual claims to verify, each 1-300 characters; quotes come verbatim from the page or null.",
+    "allowed_endpoints": "Optional list of exact /v1/... paid endpoint paths the delegated child token may call.",
+    "allowed_domains": "Optional list of target domains the delegated child token may access.",
+    "max_sats": "Maximum sats allocated to a delegated child prepaid token (10-5000).",
     "previous_sha256": "Legacy alias for baseline_sha256 on diff endpoints.",
     "previous_markdown": "Legacy alias for baseline_markdown on diff endpoints.",
     "render_js": "Set true to render the page in the isolated l402-renderer before structured extraction; default false.",
@@ -1548,5 +1804,5 @@ def _enrich_spec_schema(spec: EndpointSpec) -> None:
                 )
 
 
-for _spec in (*ENDPOINTS, *FREE_ROUTE_SPECS, PREPAID_BALANCE_SPEC):
+for _spec in (*ENDPOINTS, *FREE_ROUTE_SPECS, PREPAID_BALANCE_SPEC, PREPAID_DELEGATE_SPEC):
     _enrich_spec_schema(_spec)

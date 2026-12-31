@@ -454,6 +454,8 @@ _SKILL_NATURAL_EXAMPLES: dict[str, str] = {
     "fix_lookup": "Look up a verified fix for SSLCertVerificationError in python",
     "agent_reputation": "Check the trust score and reputation attestation for a Nostr pubkey",
     "vault_put": "Store an encrypted blob with the Zero-Knowledge Vault Put tool",
+    "attestation_diff": "Compare a live page against a ledger baseline observation attestation",
+    "fact_verify": "Fact verify claims against a public page with verbatim quotes",
 }
 
 
@@ -700,6 +702,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "## Start here: strongest tools (weapons first): `POST /v1/site-report` (50 sats) for an all-in-1 Site Audit and `POST /v1/screenshot-pdf` (50 sats) for a sandboxed PNG/PDF.",
         "",
         "0. New commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats) extracts typed JSON fields from a strict 1-25 field schema with optional CSS selectors and render_js; `POST /v1/diff` (20 sats static, 45 sats render_js) and `POST /v1/diff-monitor` share a stateless semantic diff engine with ignore_noise filtering, added_sections/removed_sections, numeric_changes, baseline_markdown/baseline_sha256 (previous_* aliases) and bounded 200-line output; `POST /v1/llms-audit` (30 sats) scores AI-readiness 0-100 (llms_txt, robots_ai_crawlers, schema_json_ld, clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers) with recommendations and optional public /report/{id}. Token-budgeted compaction uses max_tokens (250-16000) and focus_query with deterministic BM25 selection, full_content_sha256, returned_tokens and truncated on clean-markdown, render-extract, pdf-to-markdown and batch-markdown. Zero-hallucination schema extraction on clean-markdown (25 sats, always paid) and render-extract returns {'value': ..., 'found': true|false} per field and never guesses. Every paid 2xx receipt carries a signed observation_attestation (HMAC-SHA256 + BIP-340 Schnorr) with url_commitment, content_sha256 and fetched_at_utc; verify free at POST /v1/verify-receipt (optional expected_url) and bind atomically to an escrow at POST /v1/escrow/verify.",
+        "0a. Proof Layer, Fact-Claim Verifier & Multi-Agent Delegation (Batch 5): every observation_attestation is persisted in the append-only HMAC hash-chained `observation_attestations` ledger with aud satfetch:observation:v1, usage escrow_or_receipt_verify, expires_at_utc (+7 days), canonical_sha256, domain_commitment, optional chain_parent_id and optional subject_commitment. Verify free at `POST /v1/attestation/verify` (30/min per network) and `POST /v1/attestation/verify-batch` (15/min, max 20); read the public commitment-only feed at `GET /v1/attestations?limit=50&before=...&endpoint=...&domain_commitment=...`; diff a live page against a ledger baseline with `POST /v1/attestation/diff` (always paid 20 sats static / 45 sats render_js) to receive a chained child attestation. `POST /v1/fact-verify` (always paid 25 sats static / 50 sats render_js) deterministically verifies 1-10 claims per call with exact numeric/currency/date tokens, normalized substring and BM25 passages in a 250ms worker budget with zero LLM calls and verbatim quotes <=300 chars. `POST /v1/prepaid/delegate` mints a bounded child prepaid L402 sub-token (5-sat fee from the parent plus max_sats 10-5000, ttl_seconds 60-86400, optional allowed_endpoints and allowed_domains; nested sub-delegation forbidden); revoke and return unused sats at `POST /v1/prepaid/delegate/revoke`.",
         "1. `POST /v1/site-report` (50 sats): all-in-1 Site Audit - DNS/TLS, metadata, clean Markdown, security headers and links.",
         "2. `POST /v1/screenshot-pdf` (50 sats): sandboxed full-page PNG screenshot or PDF with SHA-256 and preview.",
         "3. `POST /v1/dns-ssl-audit` (15 sats): Security Report with a 0-100 score, findings, SPF, DMARC and TLS facts.",
@@ -733,6 +736,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "## Free agent routes (0 sats)",
         "",
         *[f"- POST {spec.path}: 0 sats - {spec.summary}" for spec in FREE_ROUTE_SPECS],
+        "- GET /v1/attestations: 0 sats - Public append-only feed of observation attestation commitments and hash-chain fields (zero plaintext URLs or content).",
+        "- POST /v1/prepaid/delegate/revoke: 0 sats - Revoke a delegated child prepaid token and return unused sats to the parent prepaid balance.",
         "",
         "## Agent Fix Registry voucher tiers",
         "",
