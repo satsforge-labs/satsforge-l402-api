@@ -815,9 +815,13 @@ class SafeFetcher:
         except OSError as exc:
             raise FetchError("The upstream request failed.") from exc
 
-    async def fetch(self, url: str, *, require_html: bool = True) -> FetchedPage:
+    async def fetch(
+        self, url: str, *, require_html: bool = True, max_bytes: int | None = None
+    ) -> FetchedPage:
         """Fetch a page with one hard deadline covering DNS, connect, redirects and body."""
-        return await self._fetch_with_deadline(url, require_html=require_html)
+        return await self._fetch_with_deadline(
+            url, require_html=require_html, max_bytes=max_bytes
+        )
 
     async def fetch_same_origin(
         self,
@@ -895,6 +899,7 @@ class SafeFetcher:
         method: str = "GET",
         body: bytes | None = None,
         extra_headers: dict[str, str] | None = None,
+        max_bytes: int | None = None,
         allowed_origin: tuple[str, str, int] | None = None,
     ) -> FetchedPage:
         try:
@@ -905,6 +910,7 @@ class SafeFetcher:
                     method=method,
                     body=body,
                     extra_headers=extra_headers,
+                    max_bytes=max_bytes,
                     allowed_origin=allowed_origin,
                 )
         except TimeoutError as exc:

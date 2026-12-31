@@ -11,6 +11,7 @@ import difflib
 import json
 import math
 import re
+import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -21,6 +22,8 @@ from .html_utils import extract_title, make_soup, normalize_whitespace
 STRUCTURED_FIELD_TYPES = ("string", "number", "boolean", "array", "url")
 MAX_STRUCTURED_FIELDS = 25
 MAX_SELECTOR_LENGTH_STRUCTURED = 256
+MAX_STRUCTURED_DOM_NODES = 15_000
+SELECTOR_EVALUATION_BUDGET_SECONDS = 0.25
 MAX_PREVIOUS_MARKDOWN_CHARS = 100_000
 MAX_DIFF_LINES = 200
 MAX_DIFF_INPUT_LINES = 500
@@ -179,13 +182,45 @@ def _extract_meta_values(soup: Any) -> dict[str, list[str]]:
     return values
 
 
-def _extract_selector_values(soup: Any, selector: str, field_type: str = "string") -> list[str]:
-    try:
-        matches = soup.select(selector, limit=5)
-    except Exception:
+def _cap_soup_nodes(soup: Any, limit: int = MAX_STRUCTURED_DOM_NODES) -> Any:
+    """Keep at most ``limit`` parsed DOM element nodes by dropping trailing nodes."""
+    nodes = soup.find_all(True)
+    if len(nodes) <= limit:
+        return soup
+    for node in reversed(nodes[limit:]):
+        if getattr(node, "parent", None) is None:
+            continue
+        try:
+            node.decompose()
+        except Exception:
+            try:
+                node.extract()
+            except Exception:
+                pass
+    return soup
+
+
+def _extract_selector_values(
+    soup: Any,
+    selector: str,
+    field_type: str = "string",
+    *,
+    cache: dict[str, list[Any]] | None = None,
+    deadline: float | None = None,
+) -> list[str]:
+    if deadline is not None and time.monotonic() >= deadline:
         return []
+    if cache is not None and selector in cache:
+        matches = cache[selector]
+    else:
+        try:
+            matches = soup.select(selector, limit=5)
+        except Exception:
+            matches = []
+        if cache is not None:
+            cache[selector] = matches
     results: list[str] = []
-    for match in matches:
+    for match in matches[:5]:
         raw: Any = None
         name = getattr(match, "name", None)
         if field_type == "url":
@@ -514,7 +549,7 @@ def extract_schema_fields(
     markdown: str,
 ) -> dict[str, Any]:
     """Extract schema fields deterministically from HTML without regex backtracking."""
-    soup = make_soup(html)
+    soup = _cap_soup_nodes(make_soup(html))
     title = _safe_text(extract_title(soup), limit=300)
     remove_hidden_dom_nodes(soup)
 
@@ -530,6 +565,8 @@ def extract_schema_fields(
     markdown_values = _extract_markdown_values(markdown)
 
     # Selector candidates are evaluated per requested field only (bounded work).
+    selector_cache: dict[str, list[Any]] = {}
+    selector_deadline = time.monotonic() + SELECTOR_EVALUATION_BUDGET_SECONDS
     fields: dict[str, Any] = {}
     sources: dict[str, str] = {}
     missing: list[str] = []
@@ -537,7 +574,9 @@ def extract_schema_fields(
         candidates: list[tuple[Any, str]] = []
         selector = selectors.get(field_name)
         if selector:
-            selector_values = _extract_selector_values(soup, selector, field_type)
+            selector_values = _extract_selector_values(
+                soup, selector, field_type, cache=selector_cache, deadline=selector_deadline
+            )
             if field_type == "array" and len(selector_values) > 1:
                 candidates.append((selector_values, "selector"))
             else:

@@ -80,7 +80,10 @@ RENDER_SELECTORS_SCHEMA: dict[str, Any] = {
         "Optional map of output keys to CSS selectors. At most 5 keys and 3 selectors per "
         "key (15 selectors total). A string selector returns the text of the first matching "
         "element (or null). A list of selectors returns a list with the text of every matching "
-        "element, in order."
+        "element, in order. Selectors allow at most 4 combinator segments and 2 attribute "
+        "brackets; :has(), :not(), :is(), :where() and *=, ~=, |= are rejected. Identical "
+        "selectors are evaluated once per call, parsed DOM nodes are capped at 15,000 and "
+        "cumulative selector evaluation at 250ms."
     ),
 }
 
@@ -108,7 +111,11 @@ _STRUCTURED_SELECTORS_PROPERTY: dict[str, Any] = {
     "type": "object",
     "maxProperties": 25,
     "additionalProperties": {"type": "string", "maxLength": 256},
-    "description": "Optional safe CSS selector (max 256 chars) per schema field name.",
+    "description": (
+        "Optional safe CSS selector (max 256 chars, max 4 combinator segments and max 2 "
+        "attribute brackets; :has(), :not(), :is(), :where() and *=, ~=, |= are rejected) "
+        "per schema field name."
+    ),
 }
 VERIFY_RECEIPT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -261,8 +268,11 @@ _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "so client-side rendered React, Next.js and SPA pages return their real content. Returns clean "
             "Markdown, rendered metadata and an optional legacy 'selectors' map that extracts structured "
             "values from the rendered DOM. Also supports zero-hallucination schema extraction (1-25 typed "
-            "fields with safe selectors, returning {'value': ..., 'found': bool} per field) and "
-            "token-budgeted context compaction with max_tokens (250-16000) and focus_query. Every "
+            "fields with safe selectors, returning {'value': ..., 'found': bool} per field; selectors "
+            "cap at 4 combinator segments and 2 attribute brackets, reject :has(), :not(), :is(), "
+            ":where() and *=, ~=, |=. Identical selectors are evaluated once per call and cumulative "
+            "evaluation is capped at 250ms) and token-budgeted context compaction with max_tokens "
+            "(250-16000) and focus_query. Every "
             "browser request is checked against the SSRF blocklist."
         ),
         input_field="render",
@@ -395,7 +405,14 @@ WATCH_MAX_CHECKS = {"7d": 28, "30d": 120}
 WATCH_CHECK_INTERVAL_SECONDS = 6 * 3600
 WATCH_TLS_EXPIRY_WARN_DAYS = 14
 WATCH_WEBHOOK_COOLDOWN_SECONDS = 900
-WATCH_WEBHOOK_MAX_DELIVERIES = 50
+WATCH_WEBHOOK_MAX_DELIVERIES = {"7d": 15, "30d": 30}
+WATCH_TOTAL_BYTES_BUDGETS = {"7d": 5_242_880, "30d": 20_971_520}
+WATCH_CHECK_BYTES_CAP = 262_144
+WATCH_CHURN_BACKOFF_AFTER = 3
+WATCH_CHURN_BACKOFF_SECONDS = (6 * 3600, 12 * 3600, 24 * 3600, 48 * 3600)
+WATCH_LOOP_DUE_LIMIT = 15
+WATCH_CHECK_DEADLINE_SECONDS = 8.0
+TRY_NEGATIVE_BACKOFF_SECONDS = (60.0, 120.0, 300.0)
 PDF_TO_MARKDOWN_PATH = "/v1/pdf-to-markdown"
 SITE_REPORT_PATH = "/v1/site-report"
 SCREENSHOT_PDF_PATH = "/v1/screenshot-pdf"
@@ -442,7 +459,10 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
             "Fetches a public page through the SSRF-protected SafeFetcher (or the isolated l402-renderer "
             "when render_js is true), validates a strict 1-25 field schema (string, number, boolean, "
             "array, url), and deterministically extracts matching values from JSON-LD, OpenGraph/meta tags, "
-            "optional CSS selectors (up to 256 chars each), semantic tables/lists and clean text. Returns "
+            "optional CSS selectors (up to 256 chars, max 4 combinator segments, max 2 attribute "
+            "brackets; :has(), :not(), :is(), :where() and *=, ~=, |= rejected), semantic tables/lists "
+            "and clean text. Parsed DOM nodes are capped at 15,000 and cumulative selector evaluation "
+            "at 250ms. Returns "
             "typed fields, missing_fields, sources, content_sha256 and fetched_at_utc with "
             "X-Content-Trust: untrusted. Always paid (25 sats)."
         ),
@@ -473,7 +493,7 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
                     "type": "object",
                     "maxProperties": 25,
                     "additionalProperties": {"type": "string", "maxLength": 256},
-                    "description": "Optional CSS selector per schema field name; maximum 256 characters each.",
+                    "description": "Optional CSS selector per schema field name; maximum 256 characters each, at most 4 combinator segments and 2 attribute brackets, without :has(), :not(), :is(), :where() or *=, ~=, |=.",
                 },
                 "render_js": {
                     "type": "boolean",
@@ -636,7 +656,8 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         summary="Audit how discoverable and usable a site is for AI agents and LLM search engines, with a 0-100 score.",
         description=(
             "Validates the target URL and uses only the SSRF-protected SafeFetcher (max 4 same-origin "
-            "subrequests under asyncio.Semaphore(4)) to inspect /, /llms.txt, /robots.txt, "
+            "subrequests under asyncio.Semaphore(4), wrapped in one 4.0-second timeout with partial "
+            "results) to inspect /, /llms.txt, /robots.txt, "
             "/.well-known/agent.json and /.well-known/mcp.json. Computes a deterministic 0-100 "
             "ai_readiness_score with weighted checks (llms_txt, robots_ai_crawlers, schema_json_ld, "
             "clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers), concrete "
@@ -941,8 +962,14 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         description=(
             "Registers a scheduled monitor for a public https:// URL (50 sats for 7 days or 150 sats "
             "for 30 days). Every 6 hours a background worker checks HTTP status, a SHA-256 content "
-            "hash and TLS certificate expiry (< 14 days). Optional webhook or Nostr DM notification "
-            "is sent when something changes. Read status with GET /v1/watch/{watch_id} and read_token."
+            "hash and TLS certificate expiry (< 14 days). Watches enforce a 5 MB (7d) or 20 MB (30d) "
+            "cumulative byte budget with a 256 KB per-check cap (status budget_exhausted at the limit), "
+            "and 3 or more consecutive content changes trigger 6h -> 12h -> 24h -> 48h churn backoff "
+            "(churn_throttled). The worker handles at most 15 due watches per cycle with an 8.0-second "
+            "per-check deadline. Optional webhook or Nostr DM notification is sent when something "
+            "changes, at one delivery per 900 s and at most 15 (7d) or 30 (30d) deliveries per watch. "
+            "Read status with GET /v1/watch/{watch_id} and read_token; it includes bytes_used, "
+            "max_total_bytes and churn_throttled."
         ),
         input_field="watch",
         input_example={"url": "https://example.com", "duration": "7d", "notify": "none"},

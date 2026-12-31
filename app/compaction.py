@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+import unicodedata
 from typing import Any
 
 MIN_MAX_TOKENS = 250
@@ -19,6 +20,7 @@ MAX_MAX_TOKENS = 16_000
 MAX_FOCUS_QUERY_CHARS = 256
 MAX_FOCUS_TERMS = 32
 CHARS_PER_TOKEN = 4
+MAX_COMBINING_MARKS_PER_BASE = 2
 MAX_COMPACTION_INPUT_BYTES = 1_500_000
 COMPACTION_DEADLINE_SECONDS = 0.25
 _DEADLINE_MARGIN_SECONDS = 0.015
@@ -32,6 +34,47 @@ _ASCII_PUNCT_TO_SPACE = str.maketrans(
 def estimate_tokens(text: str) -> int:
     """Estimate tokens with the documented deterministic len(text) // 4 rule."""
     return len(text) // 4
+
+
+def sanitize_combining_marks(
+    text: str, *, max_marks: int = MAX_COMBINING_MARKS_PER_BASE
+) -> str:
+    """Cap consecutive Unicode combining marks to max_marks per base character."""
+    if not isinstance(text, str) or not text or text.isascii():
+        return text if isinstance(text, str) else ""
+    kept: list[str] = []
+    marks = 0
+    changed = False
+    for char in text:
+        category = unicodedata.category(char)
+        is_mark = unicodedata.combining(char) != 0 or category in ("Mn", "Mc", "Me")
+        if is_mark:
+            if marks >= max_marks:
+                changed = True
+                continue
+            marks += 1
+        else:
+            marks = 0
+        kept.append(char)
+    return "".join(kept) if changed else text
+
+
+def truncate_head_word_boundary(text: str, max_chars: int) -> str:
+    """Deterministically truncate non-empty text at a word boundary within max_chars."""
+    if max_chars <= 0 or not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if text.strip() and not text[:max_chars].strip():
+        text = text.lstrip()
+    head = text[:max_chars]
+    cut = max(head.rfind("\n"), head.rfind(" "), head.rfind("\t"), head.rfind("\r"))
+    if cut > 0:
+        candidate = head[:cut].rstrip()
+        if candidate:
+            return candidate
+    stripped = head.rstrip()
+    return stripped if stripped else head
 
 
 def tokenize_query(focus_query: str | None) -> list[str]:
@@ -179,14 +222,15 @@ def compact_markdown(
     ``returned_tokens`` and ``truncated``.  The full-content hash always covers
     the complete, uncompacted input document.
     """
-    full_text = markdown if isinstance(markdown, str) else str(markdown or "")
-    digest = hashlib.sha256(full_text.encode("utf-8", errors="ignore")).hexdigest()
+    raw_text = markdown if isinstance(markdown, str) else str(markdown or "")
+    digest = hashlib.sha256(raw_text.encode("utf-8", errors="ignore")).hexdigest()
+    full_text = sanitize_combining_marks(raw_text)
     if max_tokens is None:
         return {
             "markdown": full_text,
             "full_content_sha256": digest,
             "returned_tokens": estimate_tokens(full_text),
-            "truncated": False,
+            "truncated": len(full_text) < len(raw_text),
         }
     budget_tokens = max(MIN_MAX_TOKENS, min(MAX_MAX_TOKENS, int(max_tokens)))
     budget_chars = budget_tokens * CHARS_PER_TOKEN
@@ -195,19 +239,23 @@ def compact_markdown(
             "markdown": full_text,
             "full_content_sha256": digest,
             "returned_tokens": estimate_tokens(full_text),
-            "truncated": False,
+            "truncated": len(full_text) < len(raw_text),
         }
 
     started = time.monotonic()
     deadline = started + COMPACTION_DEADLINE_SECONDS - _DEADLINE_MARGIN_SECONDS
-    terms = tokenize_query(focus_query)
+    terms = list(dict.fromkeys(tokenize_query(focus_query)))
     blocks = parse_markdown_blocks(full_text, deadline=deadline)
+    deadline_hit = time.monotonic() >= deadline
     if not blocks:
+        fallback = truncate_head_word_boundary(full_text, max(1, budget_chars))
+        if not fallback and full_text:
+            fallback = full_text[:budget_chars]
         return {
-            "markdown": "",
+            "markdown": fallback,
             "full_content_sha256": digest,
-            "returned_tokens": 0,
-            "truncated": True,
+            "returned_tokens": max(0, min(budget_tokens, len(fallback) // CHARS_PER_TOKEN)),
+            "truncated": len(fallback) < len(raw_text),
         }
 
     total = len(blocks)
@@ -215,6 +263,7 @@ def compact_markdown(
     tokenized: list[list[str]] = []
     for index, block in enumerate(blocks):
         if time.monotonic() >= deadline and index > 0:
+            deadline_hit = True
             # Deterministically finish with lightweight structural scoring.
             tokenized.extend([] for _ in range(index, total))
             break
@@ -239,6 +288,7 @@ def compact_markdown(
     for index, block in enumerate(blocks):
         structural = _structural_weight(index, total, block["heading"], terms)
         if time.monotonic() >= deadline and index > 0:
+            deadline_hit = True
             scores.append(structural)
             continue
         tokens = tokenized[index]
@@ -296,13 +346,19 @@ def compact_markdown(
             emitted_headings.add(heading)
         parts.append(body)
     result = "\n\n".join(part for part in parts if part).strip()
+    if time.monotonic() >= deadline:
+        deadline_hit = True
     if len(result) > budget_chars:
-        result = result[:budget_chars].rstrip()
-    if not result:
-        result = full_text[:budget_chars].rstrip()
+        result = truncate_head_word_boundary(result, budget_chars)
+    if deadline_hit or not result:
+        result = truncate_head_word_boundary(full_text, budget_chars)
+    if not result and full_text:
+        result = full_text[:budget_chars]
+    if len(result) > budget_chars:
+        result = result[:budget_chars]
     return {
         "markdown": result,
         "full_content_sha256": digest,
         "returned_tokens": max(0, min(budget_tokens, len(result) // CHARS_PER_TOKEN)),
-        "truncated": len(result) < len(full_text),
+        "truncated": len(result) < len(raw_text),
     }

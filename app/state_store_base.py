@@ -283,7 +283,7 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         notify TEXT NOT NULL DEFAULT 'none',
         webhook_url TEXT NOT NULL DEFAULT '',
         nostr_npub TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'paused', 'suspended_failing')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'paused', 'suspended_failing', 'budget_exhausted')),
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         next_check_at REAL NOT NULL,
@@ -301,7 +301,10 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         webhook_claim_expires_at REAL NOT NULL DEFAULT 0,
         max_checks INTEGER NOT NULL DEFAULT 0 CHECK (max_checks >= 0),
         checks_completed INTEGER NOT NULL DEFAULT 0 CHECK (checks_completed >= 0),
-        consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0)
+        consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+        bytes_used INTEGER NOT NULL DEFAULT 0 CHECK (bytes_used >= 0),
+        max_total_bytes INTEGER NOT NULL DEFAULT 20971520 CHECK (max_total_bytes > 0),
+        consecutive_changes INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_changes >= 0)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_watches_due ON watches(status, next_check_at)",
@@ -349,7 +352,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL,
         negative_until REAL NOT NULL DEFAULT 0,
         negative_error TEXT NOT NULL DEFAULT '',
-        refresh_after REAL NOT NULL DEFAULT 0
+        refresh_after REAL NOT NULL DEFAULT 0,
+        negative_count INTEGER NOT NULL DEFAULT 0 CHECK (negative_count >= 0)
     )
     """,
     """

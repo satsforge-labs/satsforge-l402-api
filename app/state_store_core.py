@@ -764,9 +764,15 @@ class CoreMixin:
         watches_sql = table_sql("watches")
         if watches_sql and (
             "suspended_failing" not in watches_sql
+            or "budget_exhausted" not in watches_sql
             or "max_checks" not in watches_sql
             or "checks_completed" not in watches_sql
             or "consecutive_failures" not in watches_sql
+            or "bytes_used" not in watches_sql
+            or "max_total_bytes" not in watches_sql
+            or "consecutive_changes" not in watches_sql
+            or "check (bytes_used >= 0)" not in watches_sql
+            or "check (max_total_bytes > 0)" not in watches_sql
         ):
             rebuilds.append(
                 (
@@ -800,6 +806,9 @@ class CoreMixin:
                         "max_checks",
                         "checks_completed",
                         "consecutive_failures",
+                        "bytes_used",
+                        "max_total_bytes",
+                        "consecutive_changes",
                     ),
                 )
             )
@@ -998,6 +1007,9 @@ class CoreMixin:
                             ("max_checks", "INTEGER NOT NULL DEFAULT 0"),
                             ("checks_completed", "INTEGER NOT NULL DEFAULT 0"),
                             ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+                            ("bytes_used", "INTEGER NOT NULL DEFAULT 0 CHECK (bytes_used >= 0)"),
+                            ("max_total_bytes", "INTEGER NOT NULL DEFAULT 20971520 CHECK (max_total_bytes > 0)"),
+                            ("consecutive_changes", "INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_changes >= 0)"),
                         ):
                             if column_name not in watch_columns:
                                 conn.execute(
@@ -1006,6 +1018,11 @@ class CoreMixin:
                         conn.execute(
                             "UPDATE watches SET max_checks = CASE WHEN max_checks <= 0 THEN "
                             "CASE WHEN duration_days <= 7 THEN 28 ELSE 120 END ELSE max_checks END"
+                        )
+                        conn.execute(
+                            "UPDATE watches SET max_total_bytes = CASE WHEN duration_days <= 7 "
+                            "THEN 5242880 ELSE 20971520 END "
+                            "WHERE max_total_bytes <= 0 OR (duration_days <= 7 AND max_total_bytes = 20971520)"
                         )
                         conn.execute(
                             "UPDATE watches SET checks_completed = check_count "
@@ -1023,6 +1040,7 @@ class CoreMixin:
                             ("negative_until", "REAL NOT NULL DEFAULT 0"),
                             ("negative_error", "TEXT NOT NULL DEFAULT ''"),
                             ("refresh_after", "REAL NOT NULL DEFAULT 0"),
+                            ("negative_count", "INTEGER NOT NULL DEFAULT 0 CHECK (negative_count >= 0)"),
                         ):
                             if column_name not in try_cache_columns:
                                 conn.execute(

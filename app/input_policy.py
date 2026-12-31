@@ -44,8 +44,8 @@ BLOCKED_SUFFIXES = (
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 SELECTOR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MAX_SELECTOR_LENGTH = 200
-MAX_SELECTOR_SEGMENTS = 6
-MAX_ATTRIBUTE_BRACKETS = 3
+MAX_SELECTOR_SEGMENTS = 4
+MAX_ATTRIBUTE_BRACKETS = 2
 
 
 def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -392,6 +392,40 @@ def _balanced_delimiters(selector: str) -> bool:
     return quote_char is None and not stack
 
 
+def _selector_uses_forbidden_operator(selector: str) -> bool:
+    """Detect *=, ~= and |= attribute operators outside quoted strings."""
+    quote_char: str | None = None
+    escaped = False
+    length = len(selector)
+    index = 0
+    while index < length:
+        char = selector[index]
+        if quote_char is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote_char:
+                quote_char = None
+            index += 1
+            continue
+        if char in ('"', "'"):
+            quote_char = char
+            index += 1
+            continue
+        if char == "\\":
+            index += 2
+            continue
+        if char in "*~|":
+            probe = index + 1
+            while probe < length and selector[probe].isspace():
+                probe += 1
+            if probe < length and selector[probe] == "=":
+                return True
+        index += 1
+    return False
+
+
 def validate_css_selector_rules(
     selector: str, key: str, *, max_length: int = MAX_SELECTOR_LENGTH
 ) -> str:
@@ -414,9 +448,16 @@ def validate_css_selector_rules(
         raise ValueError(
             f"Selector for '{key}' has too many attribute selectors (maximum {MAX_ATTRIBUTE_BRACKETS})."
         )
-    lowered = cleaned.lower().replace(" ", "")
-    if lowered.count(":has(") > 1 or lowered.count(":not(") > 1:
-        raise ValueError(f"Selector for '{key}' must not use nested :has() or :not() pseudo-selectors.")
+    if _selector_uses_forbidden_operator(cleaned):
+        raise ValueError(
+            f"Selector for '{key}' must not use *=, ~= or |= attribute operators."
+        )
+    compact = "".join(char for char in cleaned.lower() if not char.isspace())
+    for pseudo in (":has", ":not", ":is", ":where"):
+        if pseudo in compact:
+            raise ValueError(
+                f"Selector for '{key}' must not use :has(), :not(), :is() or :where() pseudo-selectors."
+            )
     if not _balanced_delimiters(cleaned):
         raise ValueError(f"Selector for '{key}' is not a valid CSS selector.")
     return cleaned

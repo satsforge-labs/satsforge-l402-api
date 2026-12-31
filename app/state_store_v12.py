@@ -20,8 +20,13 @@ from .catalog import (
     MAX_ACTIVE_WATCHES_PER_DOMAIN,
     REPORT_MAX_STORED,
     REPORT_TTL_SECONDS,
+    TRY_NEGATIVE_BACKOFF_SECONDS,
+    WATCH_CHECK_BYTES_CAP,
+    WATCH_CHURN_BACKOFF_AFTER,
+    WATCH_CHURN_BACKOFF_SECONDS,
     WATCH_MAX_ACTIVE,
     WATCH_MAX_CHECKS,
+    WATCH_TOTAL_BYTES_BUDGETS,
     WATCH_WEBHOOK_COOLDOWN_SECONDS,
     WATCH_WEBHOOK_MAX_DELIVERIES,
     topup_credited_sats,
@@ -585,6 +590,7 @@ class V12Mixin:
         """Expire old watches and enforce global and per-domain caps atomically."""
         duration_key = "30d" if int(watch["duration_days"]) >= 30 else "7d"
         max_checks = int(WATCH_MAX_CHECKS[duration_key])
+        max_total_bytes = int(WATCH_TOTAL_BYTES_BUDGETS[duration_key])
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             now = self._now()
@@ -612,7 +618,8 @@ class V12Mixin:
                     "INSERT INTO watches(watch_id, read_token_hash, url, domain, duration_days, price_sats, "
                     "notify, webhook_url, nostr_npub, status, created_at, expires_at, next_check_at, "
                     "last_change_at, check_count, payment_rail, max_checks, checks_completed, "
-                    "consecutive_failures) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, ?, ?, 0, 0)",
+                    "consecutive_failures, bytes_used, max_total_bytes, consecutive_changes) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, 0, ?, ?, 0, 0, 0, ?, 0)",
                     (
                         watch["watch_id"],
                         watch["read_token_hash"],
@@ -629,6 +636,7 @@ class V12Mixin:
                         now,
                         str(watch.get("payment_rail") or LIGHTNING_RAIL),
                         max_checks,
+                        max_total_bytes,
                     ),
                 )
             return {
@@ -636,6 +644,8 @@ class V12Mixin:
                 "expires_at": float(watch["expires_at"]),
                 "next_check_at": now,
                 "max_checks": max_checks,
+                "bytes_used": 0,
+                "max_total_bytes": max_total_bytes,
             }
 
         return self._run("create the watch", op)
@@ -669,12 +679,15 @@ class V12Mixin:
                 and float(data["expires_at"]) > current
                 and (int(data.get("max_checks") or 0) <= 0 or int(data.get("checks_completed") or 0) < int(data["max_checks"] or 0))
             )
+            data["churn_throttled"] = (
+                int(data.get("consecutive_changes") or 0) >= WATCH_CHURN_BACKOFF_AFTER
+            )
             data["recent_checks"] = [dict(item) for item in checks]
             return data
 
         return self._run("read the watch", op)
 
-    def due_watches(self, *, now: float | None = None, limit: int = 25) -> list[dict[str, Any]]:
+    def due_watches(self, *, now: float | None = None, limit: int = 15) -> list[dict[str, Any]]:
         current = self._now() if now is None else now
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -710,13 +723,14 @@ class V12Mixin:
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
                 row = conn.execute(
-                    "SELECT status, expires_at, webhook_last_sent_at, webhook_delivery_count, "
-                    "webhook_claim_expires_at FROM watches WHERE watch_id = ?",
+                    "SELECT status, expires_at, duration_days, webhook_last_sent_at, "
+                    "webhook_delivery_count, webhook_claim_expires_at FROM watches WHERE watch_id = ?",
                     (str(watch_id),),
                 ).fetchone()
                 if row is None or row["status"] != "active" or float(row["expires_at"]) <= current:
                     return {"allowed": False, "reason": "inactive"}
-                if int(row["webhook_delivery_count"] or 0) >= WATCH_WEBHOOK_MAX_DELIVERIES:
+                duration_key = "30d" if int(row["duration_days"] or 0) >= 30 else "7d"
+                if int(row["webhook_delivery_count"] or 0) >= int(WATCH_WEBHOOK_MAX_DELIVERIES[duration_key]):
                     return {"allowed": False, "reason": "delivery_limit_reached"}
                 last_sent = row["webhook_last_sent_at"]
                 if last_sent is not None and current - float(last_sent) < WATCH_WEBHOOK_COOLDOWN_SECONDS:
@@ -787,6 +801,7 @@ class V12Mixin:
         expected_content_sha256: str | None,
         expected_http_status: int | None,
         expected_tls_days: int | None,
+        bytes_used: int = 0,
     ) -> dict[str, Any]:
         """Store one check result with optimistic compare-and-set on the baseline.
 
@@ -822,11 +837,29 @@ class V12Mixin:
                 previous_failures = int(row["consecutive_failures"] or 0)
                 new_failures = previous_failures + 1 if failed else 0
                 new_completed = int(row["checks_completed"] or 0) + 1
+                duration_key = "30d" if int(row["duration_days"] or 0) >= 30 else "7d"
                 max_checks = int(row["max_checks"] or 0)
                 if max_checks <= 0:
-                    max_checks = int(WATCH_MAX_CHECKS["30d" if int(row["duration_days"] or 0) >= 30 else "7d"])
+                    max_checks = int(WATCH_MAX_CHECKS[duration_key])
+                previous_bytes = int(row["bytes_used"] or 0)
+                check_bytes = max(0, min(int(bytes_used or 0), int(WATCH_CHECK_BYTES_CAP)))
+                new_bytes = previous_bytes + check_bytes
+                max_total_bytes = int(row["max_total_bytes"] or 0)
+                if max_total_bytes <= 0:
+                    max_total_bytes = int(WATCH_TOTAL_BYTES_BUDGETS[duration_key])
+                previous_changes = int(row["consecutive_changes"] or 0)
+                new_changes = previous_changes + 1 if changed else 0
+                effective_next = float(next_check_at)
+                if new_changes >= WATCH_CHURN_BACKOFF_AFTER:
+                    backoff_index = min(
+                        new_changes - WATCH_CHURN_BACKOFF_AFTER,
+                        len(WATCH_CHURN_BACKOFF_SECONDS) - 1,
+                    )
+                    effective_next = float(checked_at) + float(WATCH_CHURN_BACKOFF_SECONDS[backoff_index])
                 completed_at = max(float(checked_at), self._now())
-                if completed_at >= float(row["expires_at"]) or new_completed >= max_checks:
+                if new_bytes >= max_total_bytes:
+                    final_status = "budget_exhausted"
+                elif completed_at >= float(row["expires_at"]) or new_completed >= max_checks:
                     final_status = "expired"
                 elif new_failures >= 5:
                     final_status = "suspended_failing"
@@ -836,11 +869,12 @@ class V12Mixin:
                     "UPDATE watches SET last_checked_at = ?, next_check_at = ?, last_status = ?, "
                     "last_content_sha256 = ?, last_tls_days = ?, last_change_at = CASE WHEN ? THEN ? ELSE last_change_at END, "
                     "last_error = ?, check_count = check_count + 1, checks_completed = ?, "
-                    "max_checks = ?, consecutive_failures = ?, status = ? "
+                    "max_checks = ?, consecutive_failures = ?, bytes_used = ?, max_total_bytes = ?, "
+                    "consecutive_changes = ?, status = ? "
                     "WHERE watch_id = ? AND status = 'active'",
                     (
                         checked_at,
-                        next_check_at,
+                        effective_next,
                         new_status,
                         new_hash,
                         new_tls,
@@ -850,6 +884,9 @@ class V12Mixin:
                         new_completed,
                         max_checks,
                         new_failures,
+                        new_bytes,
+                        max_total_bytes,
+                        new_changes,
                         final_status,
                         watch_id,
                     ),
@@ -869,6 +906,11 @@ class V12Mixin:
                     "checks_completed": new_completed,
                     "max_checks": max_checks,
                     "consecutive_failures": new_failures,
+                    "bytes_used": new_bytes,
+                    "max_total_bytes": max_total_bytes,
+                    "consecutive_changes": new_changes,
+                    "churn_throttled": new_changes >= WATCH_CHURN_BACKOFF_AFTER,
+                    "next_check_at": effective_next,
                 }
 
         return self._run("record the watch check", op)
@@ -1002,8 +1044,8 @@ class V12Mixin:
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             row = conn.execute(
-                "SELECT payload_json, created_at, negative_until, negative_error, refresh_after "
-                "FROM try_cache WHERE tool = ?",
+                "SELECT payload_json, created_at, negative_until, negative_error, refresh_after, "
+                "negative_count FROM try_cache WHERE tool = ?",
                 (str(tool),),
             ).fetchone()
             if row is None:
@@ -1014,6 +1056,7 @@ class V12Mixin:
                     "negative_until": 0.0,
                     "negative_error": "",
                     "refresh_after": 0.0,
+                    "negative_count": 0,
                     "now": current,
                 }
             payload = None
@@ -1031,6 +1074,7 @@ class V12Mixin:
                 "negative_until": float(row["negative_until"] or 0),
                 "negative_error": str(row["negative_error"] or ""),
                 "refresh_after": float(row["refresh_after"] or 0),
+                "negative_count": int(row["negative_count"] or 0),
                 "now": current,
             }
 
@@ -1045,50 +1089,89 @@ class V12Mixin:
             now = self._now()
             with self._write_transaction(conn):
                 conn.execute(
-                    "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, negative_error, refresh_after) "
-                    "VALUES(?, ?, ?, 0, '', 0) ON CONFLICT(tool) DO UPDATE SET "
+                    "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, negative_error, refresh_after, negative_count) "
+                    "VALUES(?, ?, ?, 0, '', 0, 0) ON CONFLICT(tool) DO UPDATE SET "
                     "payload_json = excluded.payload_json, created_at = excluded.created_at, "
-                    "negative_until = 0, negative_error = '', refresh_after = 0",
+                    "negative_until = 0, negative_error = '', refresh_after = 0, negative_count = 0",
                     (str(tool), json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now),
                 )
 
         self._run("write the try cache", op)
 
-    def set_try_negative(self, tool: str, error: str = "", *, ttl_seconds: float = 60.0) -> None:
-        def op(conn: sqlite3.Connection) -> None:
-            now = self._now()
-            until = now + max(1.0, float(ttl_seconds))
+    @staticmethod
+    def _try_backoff_seconds(failure_count: int, ttl_seconds: float | None) -> float:
+        if ttl_seconds is not None:
+            return max(1.0, float(ttl_seconds))
+        schedule = TRY_NEGATIVE_BACKOFF_SECONDS
+        index = min(max(1, int(failure_count)), len(schedule)) - 1
+        return float(schedule[index])
+
+    def _next_try_failure(
+        self, conn: sqlite3.Connection, tool: str, ttl_seconds: float | None
+    ) -> tuple[bool, int, float, float]:
+        row = conn.execute(
+            "SELECT negative_count FROM try_cache WHERE tool = ?", (tool,)
+        ).fetchone()
+        previous_count = int(row["negative_count"] or 0) if row is not None else 0
+        failure_count = previous_count + 1
+        delay = self._try_backoff_seconds(failure_count, ttl_seconds)
+        return row is not None, failure_count, delay, self._now() + delay
+
+    def set_try_negative(
+        self, tool: str, error: str = "", *, ttl_seconds: float | None = None
+    ) -> dict[str, Any]:
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
-                cursor = conn.execute(
-                    "UPDATE try_cache SET negative_until = ?, negative_error = ?, refresh_after = ? WHERE tool = ?",
-                    (until, str(error)[:200], until, str(tool)),
+                exists, failure_count, delay, until = self._next_try_failure(
+                    conn, str(tool), ttl_seconds
                 )
-                if int(cursor.rowcount or 0) == 0:
+                if exists:
                     conn.execute(
-                        "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, negative_error, refresh_after) "
-                        "VALUES(?, '', 0, ?, ?, ?)",
-                        (str(tool), until, str(error)[:200], until),
+                        "UPDATE try_cache SET negative_until = ?, negative_error = ?, "
+                        "refresh_after = ?, negative_count = ? WHERE tool = ?",
+                        (until, str(error)[:200], until, failure_count, str(tool)),
                     )
+                else:
+                    conn.execute(
+                        "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, "
+                        "negative_error, refresh_after, negative_count) VALUES(?, '', 0, ?, ?, ?, ?)",
+                        (str(tool), until, str(error)[:200], until, failure_count),
+                    )
+                return {
+                    "negative_until": until,
+                    "retry_after_seconds": delay,
+                    "negative_count": failure_count,
+                }
 
-        self._run("write the try negative cache", op)
+        return self._run("write the try negative cache", op)
 
-    def set_try_refresh_cooldown(self, tool: str, *, ttl_seconds: float = 60.0) -> None:
-        def op(conn: sqlite3.Connection) -> None:
-            now = self._now()
-            until = now + max(1.0, float(ttl_seconds))
+    def set_try_refresh_cooldown(
+        self, tool: str, *, ttl_seconds: float | None = None
+    ) -> dict[str, Any]:
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
-                cursor = conn.execute(
-                    "UPDATE try_cache SET refresh_after = ?, negative_until = 0, negative_error = '' WHERE tool = ?",
-                    (until, str(tool)),
+                exists, failure_count, delay, until = self._next_try_failure(
+                    conn, str(tool), ttl_seconds
                 )
-                if int(cursor.rowcount or 0) == 0:
+                if exists:
                     conn.execute(
-                        "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, negative_error, refresh_after) "
-                        "VALUES(?, '', 0, 0, '', ?)",
-                        (str(tool), until),
+                        "UPDATE try_cache SET refresh_after = ?, negative_until = 0, "
+                        "negative_error = '', negative_count = ? WHERE tool = ?",
+                        (until, failure_count, str(tool)),
                     )
+                else:
+                    conn.execute(
+                        "INSERT INTO try_cache(tool, payload_json, created_at, negative_until, "
+                        "negative_error, refresh_after, negative_count) VALUES(?, '', 0, 0, '', ?, ?)",
+                        (str(tool), until, failure_count),
+                    )
+                return {
+                    "refresh_after": until,
+                    "retry_after_seconds": delay,
+                    "negative_count": failure_count,
+                }
 
-        self._run("write the try refresh cooldown", op)
+        return self._run("write the try refresh cooldown", op)
 
     def get_mcp_idempotency(self, key: str, *, now: float | None = None) -> dict[str, Any] | None:
         current = self._now() if now is None else float(now)

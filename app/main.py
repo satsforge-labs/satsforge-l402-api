@@ -59,13 +59,18 @@ from .catalog import (
     REPORT_SHARE_PATH,
     REPORT_SHARE_PRICE_SATS,
     REPORT_TTL_SECONDS,
+    TRY_NEGATIVE_BACKOFF_SECONDS,
     TRY_PREFIX,
     URL_SAFETY_PATH,
+    WATCH_CHECK_DEADLINE_SECONDS,
+    WATCH_CHURN_BACKOFF_AFTER,
     WATCH_DURATIONS,
+    WATCH_LOOP_DUE_LIMIT,
     WATCH_MAX_CHECKS,
     WATCH_PATH,
     WATCH_PRICES,
     WATCH_TLS_EXPIRY_WARN_DAYS,
+    WATCH_TOTAL_BYTES_BUDGETS,
     ESCROW_CREATE_PATH,
     ESCROW_SUBMIT_PATH,
     ESCROW_VERIFY_PATH,
@@ -381,6 +386,14 @@ from .topup_status import (
 
 logger = logging.getLogger("app.main")
 _logging_configured = False
+
+LLMS_AUDIT_PROBE_TIMEOUT_SECONDS = 4.0
+TRY_STALE_REFRESH_TIMEOUT_SECONDS = 3.5
+URL_SAFETY_POW_HEX_ZEROS = 5
+URL_SAFETY_POW_BITS = URL_SAFETY_POW_HEX_ZEROS * 4
+URL_SAFETY_CHALLENGE_TTL_SECONDS = 120
+URL_SAFETY_RATE_LIMIT_PER_MINUTE = 6
+URL_SAFETY_RATE_LIMIT_PER_HOUR = 30
 
 
 def _configure_logging() -> None:
@@ -818,8 +831,21 @@ def create_app(
 
             async def _check_watch(watch: dict[str, Any]) -> None:
                 async with semaphore:
-                    with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
-                        result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
+                    try:
+                        async with asyncio.timeout(float(WATCH_CHECK_DEADLINE_SECONDS)):
+                            with self_host_scope(settings.public_base_url, settings.extra_self_hosts):
+                                result = await perform_watch_check(watch, fetcher=fetcher, auditor=auditor)
+                    except TimeoutError:
+                        result = {
+                            "checked_at": time.time(),
+                            "http_status": None,
+                            "content_sha256": None,
+                            "tls_days_remaining": None,
+                            "changed": False,
+                            "reasons": [],
+                            "error": "watch_check_timeout",
+                            "bytes_used": 0,
+                        }
                 updated = await asyncio.to_thread(
                     store.record_watch_check,
                     watch_id=str(watch["watch_id"]),
@@ -833,6 +859,7 @@ def create_app(
                     expected_content_sha256=watch.get("last_content_sha256"),
                     expected_http_status=watch.get("last_status"),
                     expected_tls_days=watch.get("last_tls_days"),
+                    bytes_used=int(result.get("bytes_used") or 0),
                 )
                 if result.get("changed") and updated.get("updated"):
                     await _notify_watch_change(watch, result)
@@ -851,7 +878,7 @@ def create_app(
                     continue
                 try:
                     await asyncio.to_thread(store.expire_watches)
-                    due = await asyncio.to_thread(store.due_watches, limit=25)
+                    due = await asyncio.to_thread(store.due_watches, limit=int(WATCH_LOOP_DUE_LIMIT))
                     await asyncio.gather(*(_check_watch_safely(watch) for watch in due))
                 except StateStoreError as exc:
                     logger.warning("Watchdog cycle failed: %s", exc)
@@ -2839,8 +2866,30 @@ def create_app(
                 except AppError:
                     return path, {"ok": False}
 
-        probed = await asyncio.gather(*[_probe(path) for path in resource_paths])
-        resources = {path: data for path, data in probed}
+        probe_results: dict[str, dict[str, Any]] = {}
+
+        async def _record_probe(path: str) -> None:
+            try:
+                _path, data = await _probe(path)
+            except Exception:
+                data = {"ok": False}
+            probe_results[path] = data
+
+        probe_tasks = [
+            asyncio.create_task(_record_probe(path)) for path in resource_paths
+        ]
+        try:
+            async with asyncio.timeout(float(LLMS_AUDIT_PROBE_TIMEOUT_SECONDS)):
+                await asyncio.gather(*probe_tasks)
+        except TimeoutError:
+            for task in probe_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*probe_tasks, return_exceptions=True)
+        resources = {
+            path: probe_results.get(path, {"ok": False, "reason": "timeout"})
+            for path in resource_paths
+        }
         audit = await run_llms_audit(
             root_page.text,
             int(root_page.status_code),
@@ -3851,6 +3900,12 @@ def create_app(
             "checks_completed": int(row.get("checks_completed") or 0),
             "max_checks": int(row.get("max_checks") or 0),
             "consecutive_failures": int(row.get("consecutive_failures") or 0),
+            "bytes_used": int(row.get("bytes_used") or 0),
+            "max_total_bytes": int(row.get("max_total_bytes") or 0),
+            "churn_throttled": bool(
+                row.get("churn_throttled")
+                or int(row.get("consecutive_changes") or 0) >= WATCH_CHURN_BACKOFF_AFTER
+            ),
             "check_interval_hours": round(settings.watch_interval_seconds / 3600.0, 2),
             "tls_expiry_warning_days": WATCH_TLS_EXPIRY_WARN_DAYS,
             "recent_checks": checks,
@@ -3934,6 +3989,8 @@ def create_app(
             "max_checks": watch["max_checks"],
             "checks_completed": 0,
             "consecutive_failures": 0,
+            "bytes_used": 0,
+            "max_total_bytes": int(WATCH_TOTAL_BYTES_BUDGETS["30d" if payload.duration == "30d" else "7d"]),
             "notify": payload.notify,
             "created_at": _watch_iso(now_epoch),
             "expires_at": _watch_iso(expires_at),
@@ -4149,8 +4206,6 @@ def create_app(
 
     _try_locks = _KeyedAsyncLocks()
     _TRY_CACHE_TTL_SECONDS = 86_400.0
-    _TRY_NEGATIVE_TTL_SECONDS = 60.0
-    _TRY_REFRESH_COOLDOWN_SECONDS = 60.0
     _TRY_RATE_LIMIT = 15
     _TRY_RATE_WINDOW_SECONDS = 60.0
 
@@ -4235,17 +4290,19 @@ def create_app(
                 response.headers["X-Try-Cache"] = "stale"
             return payload
 
-        def negative_response() -> JSONResponse:
+        def negative_response(retry_after: Any = None) -> JSONResponse:
+            delay = float(retry_after if retry_after is not None else TRY_NEGATIVE_BACKOFF_SECONDS[0])
+            seconds = max(1, int(math.ceil(delay)))
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "try_tool_unavailable",
                     "message": "The live sample is temporarily unavailable. Retry shortly.",
                     "tool": tool,
-                    "retry_after_seconds": int(_TRY_NEGATIVE_TTL_SECONDS),
+                    "retry_after_seconds": seconds,
                 },
                 headers={
-                    "Retry-After": str(int(_TRY_NEGATIVE_TTL_SECONDS)),
+                    "Retry-After": str(seconds),
                     "X-Try-Cache": "negative",
                     "X-Content-Trust": "untrusted",
                     "Cache-Control": "no-store",
@@ -4271,20 +4328,21 @@ def create_app(
             if previous is not None and float(state.get("refresh_after") or 0) > current:
                 return ("ok", previous, True, "stale")
             if float(state.get("negative_until") or 0) > current:
-                return ("negative", {}, False, None)
+                remaining = max(1, int(math.ceil(float(state.get("negative_until") or 0) - current)))
+                return ("negative", {"retry_after_seconds": remaining}, False, None)
             return None
 
         state = await read_state()
         resolved = resolve_cached(state)
         if resolved is not None:
             kind, result, cached, cache_header = resolved
-            return negative_response() if kind == "negative" else make_payload(result, cached, cache_header)
+            return negative_response(result.get("retry_after_seconds")) if kind == "negative" else make_payload(result, cached, cache_header)
         async with _try_locks.hold((tool, "sample")):
             state = await read_state()
             resolved = resolve_cached(state)
             if resolved is not None:
                 kind, result, cached, cache_header = resolved
-                return negative_response() if kind == "negative" else make_payload(result, cached, cache_header)
+                return negative_response(result.get("retry_after_seconds")) if kind == "negative" else make_payload(result, cached, cache_header)
             previous_payload = state.get("payload") if isinstance(state, dict) else None
             previous_result = (
                 dict(previous_payload["result"])
@@ -4292,25 +4350,27 @@ def create_app(
                 else None
             )
             try:
-                result = await _execute_try_tool(tool, request)
+                if previous_result is not None:
+                    async with asyncio.timeout(float(TRY_STALE_REFRESH_TIMEOUT_SECONDS)):
+                        result = await _execute_try_tool(tool, request)
+                else:
+                    result = await _execute_try_tool(tool, request)
             except Exception as exc:
                 if previous_result is not None:
                     try:
-                        await asyncio.to_thread(
-                            store.set_try_refresh_cooldown,
-                            tool,
-                            ttl_seconds=_TRY_REFRESH_COOLDOWN_SECONDS,
-                        )
+                        await asyncio.to_thread(store.set_try_refresh_cooldown, tool)
                     except StateStoreError:
                         pass
                     return make_payload(previous_result, True, "stale")
+                negative: Any = None
                 try:
-                    await asyncio.to_thread(
-                        store.set_try_negative, tool, type(exc).__name__, ttl_seconds=_TRY_NEGATIVE_TTL_SECONDS
+                    negative = await asyncio.to_thread(
+                        store.set_try_negative, tool, type(exc).__name__
                     )
                 except StateStoreError:
                     pass
-                return negative_response()
+                delay = negative.get("retry_after_seconds") if isinstance(negative, dict) else None
+                return negative_response(delay)
             try:
                 await asyncio.to_thread(store.set_try_cache, tool, {"result": result})
             except StateStoreError:
@@ -4321,23 +4381,60 @@ def create_app(
         key = hashlib.sha256(b"satfetch-url-safety-pow-v1:" + settings.l402_secret_key.get_secret_value().encode("utf-8")).digest()
         return hmac.new(key, challenge_seed.encode("ascii"), hashlib.sha256).hexdigest()[:32]
 
+    async def _url_safety_rate_limited(network: str) -> JSONResponse | None:
+        try:
+            minute_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"url_safety:{network}",
+                limit=int(URL_SAFETY_RATE_LIMIT_PER_MINUTE),
+                window_seconds=60,
+            )
+            if not minute_result.allowed:
+                retry_after = max(1, math.ceil(minute_result.retry_after_seconds))
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "rate_limit_exceeded", "message": "Too many URL safety requests. Retry later.", "retry_after_seconds": retry_after},
+                    headers={"Retry-After": str(retry_after), "X-Content-Trust": "untrusted", "Cache-Control": "no-store"},
+                )
+            hour_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"url_safety_hour:{network}",
+                limit=int(URL_SAFETY_RATE_LIMIT_PER_HOUR),
+                window_seconds=3600,
+            )
+            if not hour_result.allowed:
+                retry_after = max(1, math.ceil(hour_result.retry_after_seconds))
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "rate_limit_exceeded", "message": "Hourly URL safety limit reached. Retry later.", "retry_after_seconds": retry_after},
+                    headers={"Retry-After": str(retry_after), "X-Content-Trust": "untrusted", "Cache-Control": "no-store"},
+                )
+        except StateStoreError as exc:
+            raise AppError("URL safety is temporarily unavailable.", details={"error": "state_unavailable"}) from exc
+        return None
+
     @app.get(
         URL_SAFETY_PATH,
         tags=["discovery"],
         summary="Free URL safety pre-check: PoW challenge",
         description="Free URL safety pre-check for autonomous agent tools; paid endpoints use L402 Lightning micropayments.",
     )
-    async def url_safety_challenge_endpoint() -> dict[str, Any]:
+    async def url_safety_challenge_endpoint(request: Request) -> Any:
+        network = _client_network(request)
+        limited = await _url_safety_rate_limited(network)
+        if limited is not None:
+            return limited
         issued_at = int(time.time())
         seed = f"{issued_at}.{secrets.token_hex(8)}"
-        challenge = f"v1.{seed}.{_pow_sign(seed)}"
-        difficulty_hex = 4
+        challenge = f"v1.{seed}.{_pow_sign(f'{seed}:{network}')}"
+        difficulty_hex = int(URL_SAFETY_POW_HEX_ZEROS)
         return {
             "pow_challenge": challenge,
             "pow_algorithm": "sha256",
+            "pow_difficulty_bits": int(URL_SAFETY_POW_BITS),
             "pow_difficulty_hex_zeros": difficulty_hex,
             "pow_input_format": "pow_challenge + ':' + pow_nonce",
-            "expires_in_seconds": 300,
+            "expires_in_seconds": int(URL_SAFETY_CHALLENGE_TTL_SECONDS),
             "how_to_solve": (
                 "Find any string pow_nonce such that sha256('<pow_challenge>:<pow_nonce>') in hex "
                 f"starts with {'0' * difficulty_hex}. Then POST /v1/url-safety with url, "
@@ -4349,7 +4446,7 @@ def create_app(
                 "pow_nonce": "<solved nonce>",
             },
             "price_sats": 0,
-            "rate_limit": "30 requests per minute per network; each challenge is single-use",
+            "rate_limit": "6 requests per minute and 30 requests per hour per network; each challenge is single-use and bound to the requesting network",
         }
 
     @app.post(
@@ -4361,6 +4458,10 @@ def create_app(
     async def url_safety_check_endpoint(payload: UrlSafetyRequest, request: Request, response: Response) -> Any:
         response.headers["X-Content-Trust"] = "untrusted"
         response.headers["Cache-Control"] = "no-store"
+        network = _client_network(request)
+        limited = await _url_safety_rate_limited(network)
+        if limited is not None:
+            return limited
         challenge = payload.pow_challenge
         parts = challenge.split(".")
         if len(parts) != 4 or parts[0] != "v1":
@@ -4370,37 +4471,23 @@ def create_app(
         except ValueError as exc:
             raise AppError("Invalid proof-of-work challenge timestamp.", details={"error": "invalid_pow_challenge"}) from exc
         seed = f"{parts[1]}.{parts[2]}"
-        if not hmac.compare_digest(parts[3], _pow_sign(seed)):
-            raise AppError("Invalid proof-of-work challenge signature.", details={"error": "invalid_pow_challenge"})
+        if not hmac.compare_digest(parts[3], _pow_sign(f"{seed}:{network}")):
+            raise AppError("Invalid proof-of-work challenge signature for this network.", details={"error": "invalid_pow_challenge"})
         now_epoch = time.time()
-        if abs(now_epoch - issued_at) > 300:
+        if abs(now_epoch - issued_at) > int(URL_SAFETY_CHALLENGE_TTL_SECONDS):
             raise AppError("The proof-of-work challenge expired. Request a fresh one from GET /v1/url-safety.", details={"error": "pow_challenge_expired"})
         computed = hashlib.sha256(f"{challenge}:{payload.pow_nonce}".encode("utf-8")).hexdigest()
-        if not computed.startswith("0000"):
-            raise AppError("Proof-of-work nonce is invalid. sha256(challenge + ':' + nonce) must start with 0000.", details={"error": "invalid_pow_nonce"})
-        client_ip = get_client_ip(
-            request.scope, settings.trust_proxy_headers,
-            trusted_proxy_header=settings.trusted_proxy_header,
-            trusted_proxy_hops=settings.trusted_proxy_hops,
-            trusted_proxy_ips=settings.trusted_proxy_ips,
-            trust_tailscale_proxy_hops=settings.trust_tailscale_proxy_hops,
-        )
-        network = normalize_network_ip(client_ip) or client_ip or "unknown"
+        zero_prefix = "0" * int(URL_SAFETY_POW_HEX_ZEROS)
+        if not computed.startswith(zero_prefix):
+            raise AppError(f"Proof-of-work nonce is invalid. sha256(challenge + ':' + nonce) must start with {zero_prefix}.", details={"error": "invalid_pow_nonce"})
         try:
             replay_result = await asyncio.to_thread(
                 store.check_rate_limit,
                 "url_safety_pow:" + hashlib.sha256(challenge.encode("utf-8")).hexdigest(),
-                limit=1, window_seconds=300,
+                limit=1, window_seconds=int(URL_SAFETY_CHALLENGE_TTL_SECONDS),
             )
             if not replay_result.allowed:
                 return JSONResponse(status_code=429, content={"error": "pow_challenge_already_used", "message": "This proof-of-work challenge was already used. Request a fresh one."}, headers={"Retry-After": "1"})
-            rate_result = await asyncio.to_thread(
-                store.check_rate_limit,
-                f"url_safety:{network}", limit=30, window_seconds=60,
-            )
-            if not rate_result.allowed:
-                retry_after = max(1, math.ceil(rate_result.retry_after_seconds))
-                return JSONResponse(status_code=429, content={"error": "rate_limit_exceeded", "message": "Too many URL safety checks. Retry later.", "retry_after_seconds": retry_after}, headers={"Retry-After": str(retry_after)})
         except StateStoreError as exc:
             raise AppError("URL safety is temporarily unavailable.", details={"error": "state_unavailable"}) from exc
         result = await run_url_safety(request.app.state.fetcher, payload.url)

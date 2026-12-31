@@ -316,7 +316,8 @@ class RenderExtractRequest(_CompactionFieldsMixin):
             "Optional map of output keys to CSS selectors. A string selector returns the text of the first "
             "matching element (or null). A list of selectors returns a list with the text of every matching "
             "element, in order. At most 5 keys and 3 selectors per key (15 selectors total), 200 characters "
-            "per selector. Nested pseudo-selectors such as :has(:has(...)) or :not(:not(...)) are rejected."
+            "per selector, 4 combinator segments and 2 attribute brackets. :has(), :not(), :is(), "
+            ":where() and *=/~=/|= attribute operators are rejected."
         ),
     )
 

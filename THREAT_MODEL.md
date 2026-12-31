@@ -1,4 +1,4 @@
-# SatFetch Threat Model (v1.2.2)
+# SatFetch Threat Model (v1.2.3)
 
 This document names the assets, trust boundaries and controls that protect SatFetch.
 It covers every paid endpoint, the discovery routes, the public HTML pages, the
@@ -120,8 +120,20 @@ and instruction-like system fields. Upstream and marketplace content carries
 ### Resource exhaustion and free-tier bypass
 Per-network rate limits, PoW for free pre-checks, free-call caps, archive limits and storage
 ceilings bound database growth. Storage caps exist for fix-contribute (500 pending, 5,000
-approved), vault (10,000), escrow (1,000), watch (250), watch webhook deliveries (50 per
-watch, one per 900 s) and webhook boxes (500). Pipelines and batch Markdown share a global
+approved), vault (10,000), escrow (1,000), watch (250), watch webhook deliveries (15 per
+7-day watch and 30 per 30-day watch, one per 900 s) and webhook boxes (500). Watches enforce
+5,242,880-byte (7d) / 20,971,520-byte (30d) cumulative budgets with a 262,144-byte per-check
+cap and `budget_exhausted` status; 3 or more consecutive content changes trigger churn backoff
+(6h -> 12h -> 24h -> 48h); each worker cycle handles at most 15 due watches with an 8.0-second
+per-check deadline. `/v1/url-safety` requires network-bound 20-bit proof-of-work (5 leading hex
+zeros) with a 120-second TTL and 6/minute plus 30/hour rate limits per network. `/v1/try/{tool}`
+caches successful responses only, backs off failures 60s -> 120s -> 300s and uses a 3.5-second
+stale refresh timeout; LLMs Audit wraps its four probes in one 4.0-second timeout. Compaction
+caps combining marks at 2 per base character, deduplicates focus terms and falls back to
+non-empty word-boundary head truncation; structured-extract and render selectors cap at 4
+combinator segments and 2 attribute brackets, reject `*=`, `~=`, `|=`, `:has()`, `:not()`,
+`:is()` and `:where()`, deduplicate per call, cap parsed DOM nodes at 15,000 and cumulative
+selector evaluation at 250ms. Pipelines and batch Markdown share a global
 8-slot sub-fetch/Chromium limiter. Slowloris timeouts and streamed byte caps bound slow
 upstreams. Path normalization rejects `%2e%2e` and encoded `.env` probes before routing.
 Free-tier access is a strict allowlist limited to `/v1/clean-markdown`, `/v1/extract-metadata`,

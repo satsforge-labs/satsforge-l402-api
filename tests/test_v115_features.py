@@ -353,23 +353,23 @@ def test_item6_search_output_delimiters_and_hidden_dom_sanitized() -> None:
 
 def test_item7_selector_bounds_dns_filter_and_resolver_close() -> None:
     assert _validate_css_selector("div > p + span ~ a", "x") == "div > p + span ~ a"
-    assert _validate_css_selector("a b c d e f", "x") == "a b c d e f"
+    assert _validate_css_selector("a b c d", "x") == "a b c d"
     with pytest.raises(ValueError):
-        _validate_css_selector("a b c d e f g", "x")
+        _validate_css_selector("a b c d e", "x")
     with pytest.raises(ValueError):
         _validate_css_selector("div div div > div + div ~ div span", "x")
-    assert _validate_css_selector("a[x][y][z]", "x") == "a[x][y][z]"
+    assert _validate_css_selector("a[x][y]", "x") == "a[x][y]"
     with pytest.raises(ValueError):
-        _validate_css_selector("a[x][y][z][w]", "x")
-    # Combinators inside pseudo arguments and comma lists count toward the bound too.
+        _validate_css_selector("a[x][y][z]", "x")
+    # Pseudo-selectors are rejected outright, and comma lists count toward the segment bound.
     with pytest.raises(ValueError):
         _validate_css_selector("div:not(a b c d e f g)", "x")
     with pytest.raises(ValueError):
         _validate_css_selector("div:not(.a .b .c .d .e .f .g)", "x")
     with pytest.raises(ValueError):
-        _validate_css_selector("a,b,c,d,e,f,g", "x")
+        _validate_css_selector("a,b,c,d,e", "x")
     assert _validate_css_selector("a,b,c", "x") == "a,b,c"
-    payload = {"url": "https://example.com", "selectors": {"bad": "a b c d e f g"}}
+    payload = {"url": "https://example.com", "selectors": {"bad": "a b c d e"}}
     with pytest.raises(ValidationError):
         RenderExtractRequest.model_validate(payload)
 

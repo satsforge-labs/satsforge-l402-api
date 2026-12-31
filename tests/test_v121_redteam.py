@@ -754,7 +754,7 @@ def test_watch_webhook_cooldown_and_lifetime_cap(tmp_path: Path) -> None:
 
     async def cap_scenario() -> dict[str, Any]:
         cap_base = time.time() + 1000.0
-        for index in range(50):
+        for index in range(30):
             result = await deliver_watch_webhook(
                 capped_watch,
                 {"checked_at": cap_base + index * 901.0, "reasons": ["content_changed"]},
@@ -764,20 +764,20 @@ def test_watch_webhook_cooldown_and_lifetime_cap(tmp_path: Path) -> None:
             assert result["delivered"] is True, (index, result)
         return await deliver_watch_webhook(
             capped_watch,
-            {"checked_at": cap_base + 50 * 901.0, "reasons": ["content_changed"]},
+            {"checked_at": cap_base + 30 * 901.0, "reasons": ["content_changed"]},
             fetcher=capped_fetcher,
             store=store,
         )
 
     capped = asyncio.run(cap_scenario())
     assert capped["delivered"] is False and capped["reason"] == "delivery_limit_reached"
-    assert len(capped_fetcher.calls) == 50
+    assert len(capped_fetcher.calls) == 30
     rows = db_rows(
         tmp_path,
         "SELECT webhook_delivery_count FROM watches WHERE watch_id = ?",
         (capped_watch["watch_id"],),
     )
-    assert rows == [{"webhook_delivery_count": 50}]
+    assert rows == [{"webhook_delivery_count": 30}]
 
 
 def test_watch_check_blocks_self_host_target_without_fetching(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -12,10 +13,11 @@ from weakref import WeakKeyDictionary
 
 from .catalog import (
     BATCH_MARKDOWN_MAX_URLS,
+    WATCH_CHECK_BYTES_CAP,
     WATCH_TLS_EXPIRY_WARN_DAYS,
 )
 from .compaction import compact_markdown
-from .errors import AppError, FetchError
+from .errors import AppError, FetchError, UpstreamTooLargeError
 from .extraction import run_clean_markdown
 from .markdown_service import count_words
 from .prompt_guard import analyze_untrusted_content, has_prompt_injection_signal
@@ -485,12 +487,34 @@ async def perform_watch_check(
     http_status: int | None = None
     content_sha256: str | None = None
     tls_days_remaining: int | None = None
+    bytes_used = 0
     error = ""
     try:
         target = parse_and_validate_url(url)
-        page = await fetcher.fetch(target.normalized, require_html=False)
+        fetch_kwargs: dict[str, Any] = {"require_html": False}
+        try:
+            parameters = inspect.signature(fetcher.fetch).parameters
+            if "max_bytes" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            ):
+                fetch_kwargs["max_bytes"] = int(WATCH_CHECK_BYTES_CAP)
+        except (TypeError, ValueError):
+            pass
+        page = await fetcher.fetch(target.normalized, **fetch_kwargs)
         http_status = int(getattr(page, "status_code", 200) or 200)
-        content_sha256 = sha256_text(str(getattr(page, "text", "") or ""))
+        text = str(getattr(page, "text", "") or "")
+        size_value = getattr(page, "size_bytes", None)
+        raw_bytes = int(size_value) if isinstance(size_value, (int, float)) else len(text.encode("utf-8", errors="ignore"))
+        if raw_bytes > int(WATCH_CHECK_BYTES_CAP):
+            bytes_used = int(WATCH_CHECK_BYTES_CAP)
+            error = "response_too_large"
+        else:
+            bytes_used = max(0, raw_bytes)
+            content_sha256 = sha256_text(text)
+    except UpstreamTooLargeError as exc:
+        bytes_used = int(WATCH_CHECK_BYTES_CAP)
+        error = exc.error_code
     except AppError as exc:
         details = exc.details if isinstance(exc.details, dict) else {}
         upstream_status = details.get("upstream_status")
@@ -537,6 +561,7 @@ async def perform_watch_check(
         "changed": changed,
         "reasons": reasons,
         "error": error,
+        "bytes_used": bytes_used,
     }
 
 
