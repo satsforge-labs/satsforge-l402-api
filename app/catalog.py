@@ -164,6 +164,28 @@ _DIFF_FIELDS_PROPERTIES: dict[str, Any] = {
         "description": "Render in isolated Chromium first (45 sats instead of 20 sats).",
     },
 }
+_PRICE_WATCH_FIELDS_PROPERTIES: dict[str, Any] = {
+    "baseline_sha256": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$",
+        "description": "Optional SHA-256 (64 lowercase hex) of the baseline clean markdown or page snapshot.",
+    },
+    "baseline_attestation_id": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{16}$",
+        "description": "Optional ledger observation attestation id from an earlier price-watch or proof-layer call.",
+    },
+    "baseline_markdown": {
+        "type": "string",
+        "maxLength": 100000,
+        "description": "Optional baseline clean markdown snapshot (maximum 100,000 characters).",
+    },
+    "render_js": {
+        "type": "boolean",
+        "default": False,
+        "description": "Render in isolated Chromium first (55 sats instead of 30 sats).",
+    },
+}
 
 _BASE_ENDPOINTS: tuple[EndpointSpec, ...] = (
     EndpointSpec(
@@ -435,6 +457,11 @@ ATTESTATION_VERIFY_BATCH_PATH = "/v1/attestation/verify-batch"
 ATTESTATION_DIFF_PATH = "/v1/attestation/diff"
 ATTESTATIONS_FEED_PATH = "/v1/attestations"
 FACT_VERIFY_PATH = "/v1/fact-verify"
+LLMS_GENERATE_PATH = "/v1/llms-generate"
+SITE_MAP_EXTRACT_PATH = "/v1/site-map-extract"
+PRICE_WATCH_PATH = "/v1/price-watch"
+SDK_PYTHON_PATH = "/sdk/satfetch.py"
+SDK_TYPESCRIPT_PATH = "/sdk/satfetch.ts"
 PREPAID_DELEGATE_PATH = "/v1/prepaid/delegate"
 PREPAID_DELEGATE_REVOKE_PATH = "/v1/prepaid/delegate/revoke"
 SEMANTIC_DIFF_PRICE_SATS = 20
@@ -443,6 +470,10 @@ ATTESTATION_DIFF_PRICE_SATS = 20
 ATTESTATION_DIFF_RENDER_JS_PRICE_SATS = 45
 FACT_VERIFY_PRICE_SATS = 25
 FACT_VERIFY_RENDER_JS_PRICE_SATS = 50
+LLMS_GENERATE_PRICE_SATS = 40
+SITE_MAP_EXTRACT_PRICE_SATS = 60
+PRICE_WATCH_PRICE_SATS = 30
+PRICE_WATCH_RENDER_JS_PRICE_SATS = 55
 PREPAID_DELEGATE_FEE_SATS = 5
 PREPAID_DELEGATE_MIN_SATS = 10
 PREPAID_DELEGATE_MAX_SATS = 5000
@@ -1239,6 +1270,186 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         ),
         mcp_tool="fact_verify",
     ),
+    EndpointSpec(
+        id="llms-generate",
+        path=LLMS_GENERATE_PATH,
+        method="POST",
+        name="llms.txt & Agent Card Generator",
+        price_sats=LLMS_GENERATE_PRICE_SATS,
+        summary="Generate a deterministic llms.txt index and A2A agent.json skeleton from a public site.",
+        description=(
+            "Validates the target URL, fetches the root page and up to five deduplicated same-origin "
+            "key pages discovered from navigation links via SafeFetcher.fetch_same_origin under "
+            "asyncio.Semaphore(3) with a hard 10.0-second total fetch budget (max 6 pages). Returns "
+            "a deterministic spec-compliant Markdown llms_txt, a valid A2A agent_card (agent.json) "
+            "skeleton, discovered_pages, ai_readiness_score from the llms-audit scorer, content_sha256 "
+            "and fetched_at_utc with X-Content-Trust: untrusted. Always paid (40 sats)."
+        ),
+        input_field="llms_generate",
+        input_example={"url": "https://example.com"},
+        input_schema=_url_schema(),
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "llms_txt",
+            "agent_card",
+            "discovered_pages",
+            "discovered_urls",
+            "page_count",
+            "ai_readiness_score",
+            "content_sha256",
+            "llms_txt_sha256",
+            "agent_card_sha256",
+            "fetched_at_utc",
+        ),
+        mcp_tool="llms_generate",
+    ),
+    EndpointSpec(
+        id="site-map-extract",
+        path=SITE_MAP_EXTRACT_PATH,
+        method="POST",
+        name="Site-Map Docs Extractor",
+        price_sats=SITE_MAP_EXTRACT_PRICE_SATS,
+        summary="Crawl same-origin documentation pages into clean Markdown with deterministic fair billing.",
+        description=(
+            "Zero-config documentation mapper. Discovers same-origin pages from /sitemap.xml with "
+            "bounded XXE-safe XML parsing (max 256 KB, no DTDs or external entities) or internal "
+            "anchors on the root page, then fetches up to max_pages (1-10, default 6) pages via "
+            "SafeFetcher.fetch_same_origin under asyncio.Semaphore(3) with a 12.0-second total deadline. "
+            "Extracts clean Markdown per page with content_sha256, word_count, returned_tokens and "
+            "truncated, applies deterministic compact_markdown when max_tokens_per_page or focus_query "
+            "is provided, and returns pages, succeeded, failed, bundle_sha256 and pro-rata fair-billing "
+            "metadata (partial, charged_sats, refunded_sats). All pages failing returns HTTP 502 at "
+            "0 sats. Always paid (60 sats)."
+        ),
+        input_field="site_map_extract",
+        input_example={
+            "url": "https://example.com/docs",
+            "max_pages": 8,
+            "max_tokens_per_page": 1500,
+            "focus_query": "pricing api",
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// documentation root URL on the standard port (80 or 443).",
+                },
+                "max_pages": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 6,
+                    "description": "Maximum number of same-origin pages to fetch (1-10, default 6).",
+                },
+                "max_tokens_per_page": {
+                    "type": "integer",
+                    "minimum": 250,
+                    "maximum": 16000,
+                    "description": "Optional per-page compact_markdown token budget (250-16000).",
+                },
+                "focus_query": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "Optional BM25 focus query for deterministic per-page compaction (max 256 printable characters).",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "discovery_method",
+            "sitemap_url",
+            "pages",
+            "total",
+            "succeeded",
+            "failed",
+            "failures",
+            "bundle_sha256",
+            "max_pages",
+            "max_tokens_per_page",
+            "focus_query",
+            "fetched_at_utc",
+            "partial",
+            "charged_sats",
+            "refunded_sats",
+            "fair_billing_reason",
+        ),
+        mcp_tool="site_map_extract",
+    ),
+    EndpointSpec(
+        id="price-watch",
+        path=PRICE_WATCH_PATH,
+        method="POST",
+        name="Price & Stock Radar",
+        price_sats=PRICE_WATCH_PRICE_SATS,
+        summary="Extract structured offers, prices and stock, then semantically diff price changes with attestation chaining.",
+        description=(
+            "Combines deterministic structured extraction (price, currency, plan, title, in_stock, sku "
+            "and offers) with the canonicalized noise-aware semantic diff engine. Accepts optional "
+            "baseline_sha256, baseline_markdown or a ledger baseline_attestation_id, verifies and "
+            "chains baseline attestations, and returns offers, prices, availability, numeric_changes, "
+            "price_changes, changed, current_sha256, canonical_sha256, content_sha256 and a signed "
+            "observation attestation in X-L402-Receipt. Always paid: 30 sats static, 55 sats render_js."
+        ),
+        input_field="price_watch",
+        input_example={
+            "url": "https://example.com/pricing",
+            "baseline_markdown": "# Pricing\nPro plan costs $19 per month.",
+            "render_js": False,
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// product or pricing URL on the standard port (80 or 443).",
+                },
+                **_PRICE_WATCH_FIELDS_PROPERTIES,
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "title",
+            "render_js",
+            "price",
+            "currency",
+            "plan",
+            "in_stock",
+            "sku",
+            "availability",
+            "offers",
+            "prices",
+            "structured",
+            "numeric_changes",
+            "price_changes",
+            "changed",
+            "baseline_state",
+            "hash_matched",
+            "baseline_sha256",
+            "baseline_attestation_id",
+            "chain_parent_id",
+            "current_sha256",
+            "canonical_sha256",
+            "content_sha256",
+            "fetched_at_utc",
+            "word_count",
+            "observation_attestation",
+            "ledger_row_hash",
+        ),
+        mcp_tool="price_watch",
+    ),
 )
 
 # Unique weapons and new agent tools first, then the original five endpoints.
@@ -1265,6 +1476,9 @@ _WEAPON_ORDER = (
     LLMS_AUDIT_PATH,
     ATTESTATION_DIFF_PATH,
     FACT_VERIFY_PATH,
+    LLMS_GENERATE_PATH,
+    SITE_MAP_EXTRACT_PATH,
+    PRICE_WATCH_PATH,
 )
 _ALL_ENDPOINTS: tuple[EndpointSpec, ...] = (*_BASE_ENDPOINTS, *_NEW_ENDPOINTS)
 _BY_PATH_FOR_ORDER = {spec.path: spec for spec in _ALL_ENDPOINTS}
@@ -1439,6 +1653,9 @@ BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "llms_audit",
     "attestation_diff",
     "fact_verify",
+    "llms_generate",
+    "site_map_extract",
+    "price_watch",
 )
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
@@ -1565,6 +1782,9 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "llms_audit": "AI-readiness GEO audits (30 sats)",
         "attestation_diff": "attestation-chained semantic diffs (20 sats static / 45 sats render_js)",
         "fact_verify": "deterministic fact-claim verifications (25 sats static / 50 sats render_js)",
+        "llms_generate": "llms.txt and agent.json site generations (40 sats)",
+        "site_map_extract": "documentation site-map extractions (60 sats)",
+        "price_watch": "price and stock radar watches (30 sats static / 55 sats render_js)",
     }
     calls = topup_value_breakdown(amount_sats)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))

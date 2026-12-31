@@ -115,6 +115,8 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/tools/diff",
         f"{PUBLIC_BASE}/tools/diff-monitor",
         f"{PUBLIC_BASE}/tools/llms-audit",
+        f"{PUBLIC_BASE}/sdk/satfetch.py",
+        f"{PUBLIC_BASE}/sdk/satfetch.ts",
         f"{PUBLIC_BASE}/submit",
         f"{PUBLIC_BASE}/submit-tool",
     }

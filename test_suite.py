@@ -168,6 +168,8 @@ def _expected_discovery_links() -> dict[str, str]:
         "sitemap": f"{PUBLIC_BASE}/sitemap.xml",
         "app": f"{PUBLIC_BASE}/app",
         "health": f"{PUBLIC_BASE}/healthz",
+        "sdk_python": f"{PUBLIC_BASE}/sdk/satfetch.py",
+        "sdk_typescript": f"{PUBLIC_BASE}/sdk/satfetch.ts",
     }
 
 
@@ -1754,6 +1756,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/llms-audit": 30,
             "/v1/attestation/diff": 20,
             "/v1/fact-verify": 25,
+            "/v1/llms-generate": 40,
+            "/v1/site-map-extract": 60,
+            "/v1/price-watch": 30,
         }
         assert index_data["free_tier"]["calls_per_window"] == 0
         assert index_data["prepaid_topup"]["amounts_sats"] == [5000, 500, 100]
@@ -1829,6 +1834,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "/v1/llms-audit": 30,
             "/v1/attestation/diff": 20,
             "/v1/fact-verify": 25,
+            "/v1/llms-generate": 40,
+            "/v1/site-map-extract": 60,
+            "/v1/price-watch": 30,
         }
         assert plugin_data["x-l402"]["demo_mode"] is True
         assert plugin_data["x-l402"]["prepaid"]["amounts_sats"] == [5000, 500, 100]
@@ -1863,6 +1871,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "llms_audit",
             "attestation_diff",
             "fact_verify",
+            "llms_generate",
+            "site_map_extract",
+            "price_watch",
         ])
         tools_by_name = {tool["name"]: tool for tool in manifest_data["tools"]}
         assert {tool["name"]: tool["price_sats"] for tool in manifest_data["tools"]} == {
@@ -1888,6 +1899,9 @@ def test_discovery_documents_describe_endpoints_prices_and_l402(tmp_path: Path) 
             "llms_audit": 30,
             "attestation_diff": 20,
             "fact_verify": 25,
+            "llms_generate": 40,
+            "site_map_extract": 60,
+            "price_watch": 30,
         }
         assert manifest_data["tools"][0]["endpoint"] == f"{PUBLIC_BASE}/v1/render-extract"
         assert tools_by_name["dns_ssl_audit"]["input_schema"]["required"] == ["domain"]
@@ -6022,6 +6036,9 @@ def test_agent_card_and_alias_expose_complete_a2a_metadata(tmp_path: Path) -> No
         "llms_audit": ("/v1/llms-audit", 30),
         "attestation_diff": ("/v1/attestation/diff", 20),
         "fact_verify": ("/v1/fact-verify", 25),
+        "llms_generate": ("/v1/llms-generate", 40),
+        "site_map_extract": ("/v1/site-map-extract", 60),
+        "price_watch": ("/v1/price-watch", 30),
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
     assert set(skills) == set(expected_skills)
@@ -6084,6 +6101,9 @@ def test_pricing_endpoints_share_rate_sheet_and_compute_eur(tmp_path: Path) -> N
         "/v1/llms-audit": 30,
         "/v1/attestation/diff": 20,
         "/v1/fact-verify": 25,
+        "/v1/llms-generate": 40,
+        "/v1/site-map-extract": 60,
+        "/v1/price-watch": 30,
     }
     assert set(endpoints) == set(expected)
     for path, price in expected.items():
@@ -6278,7 +6298,7 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
     data = models_data
     assert data["object"] == "list"
     entries = data["data"]
-    assert len(entries) == 22
+    assert len(entries) == 25
     by_id = {entry["id"]: entry for entry in entries}
     expected = {
         "render_extract": ("/v1/render-extract", 35),
@@ -6303,6 +6323,9 @@ def test_models_endpoints_expose_all_five_tools_for_openai_routers(tmp_path: Pat
         "llms_audit": ("/v1/llms-audit", 30),
         "attestation_diff": ("/v1/attestation/diff", 20),
         "fact_verify": ("/v1/fact-verify", 25),
+        "llms_generate": ("/v1/llms-generate", 40),
+        "site_map_extract": ("/v1/site-map-extract", 60),
+        "price_watch": ("/v1/price-watch", 30),
     }
     assert set(by_id) == set(expected)
     for tool_id, (path, price) in expected.items():
@@ -9256,6 +9279,9 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
         "/v1/llms-audit": 30,
         "/v1/attestation/diff": 20,
         "/v1/fact-verify": 25,
+        "/v1/llms-generate": 40,
+        "/v1/site-map-extract": 60,
+        "/v1/price-watch": 30,
     }
     hero = topup_hero_bundle()
     assert hero["amount_sats"] == 5000
@@ -9349,6 +9375,9 @@ def test_v113_funnel_economics_legal_and_discovery_consistency(tmp_path: Path) -
             "llms_audit": 30,
             "attestation_diff": 20,
             "fact_verify": 25,
+            "llms_generate": 40,
+            "site_map_extract": 60,
+            "price_watch": 30,
         }
         assert manifest["payment"]["prepaid"]["hero_bundle"] == hero
         assert "BIP-0173 Bech32 checksum" in manifest["payment"]["automatic_payment"]

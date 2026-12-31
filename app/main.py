@@ -80,6 +80,11 @@ from .catalog import (
     HERO_TOPUP_SATS,
     PDF_TO_MARKDOWN_PATH,
     ATTESTATION_DIFF_PATH,
+    LLMS_GENERATE_PATH,
+    SITE_MAP_EXTRACT_PATH,
+    PRICE_WATCH_PATH,
+    SDK_PYTHON_PATH,
+    SDK_TYPESCRIPT_PATH,
     ATTESTATIONS_FEED_PATH,
     ATTESTATION_VERIFY_BATCH_PATH,
     ATTESTATION_VERIFY_PATH,
@@ -203,6 +208,16 @@ from .fix_registry import fingerprint_fix, scan_contribution
 from .pdf_service import convert_pdf_to_markdown
 from .prompt_guard import injection_summary
 from .new_weapons import audit_findings
+from .llms_generator import generate_llms_bundle
+from .sitemap_extractor import extract_site_map
+from .price_radar import build_price_changes, extract_price_offers
+from .sdk_assets import (
+    PYTHON_SDK_CONTENT_TYPE,
+    SDK_CACHE_CONTROL,
+    TYPESCRIPT_SDK_CONTENT_TYPE,
+    get_python_sdk,
+    get_typescript_sdk,
+)
 from .semantic_diff import canonicalize_diff_markdown
 from .compaction import compact_markdown
 from .markdown_service import count_words
@@ -376,6 +391,9 @@ from .models import (
     DiffMonitorResponse,
     LlmsAuditRequest,
     LlmsAuditResponse,
+    LlmsGenerateRequest,
+    SiteMapExtractRequest,
+    PriceWatchRequest,
     AttestationDiffRequest,
     FactVerifyRequest,
     PrepaidDelegateRequest,
@@ -408,6 +426,11 @@ logger = logging.getLogger("app.main")
 _logging_configured = False
 
 LLMS_AUDIT_PROBE_TIMEOUT_SECONDS = 4.0
+LLMS_GENERATE_MAX_PAGES = 6
+LLMS_GENERATE_TIMEOUT_SECONDS = 10.0
+LLMS_GENERATE_CONCURRENCY = 3
+SITE_MAP_EXTRACT_TIMEOUT_SECONDS = 12.0
+SITE_MAP_EXTRACT_CONCURRENCY = 3
 TRY_STALE_REFRESH_TIMEOUT_SECONDS = 3.5
 URL_SAFETY_POW_HEX_ZEROS = 5
 URL_SAFETY_POW_BITS = URL_SAFETY_POW_HEX_ZEROS * 4
@@ -1715,6 +1738,51 @@ def create_app(
     async def sitemap_xml_head() -> Response:
         return _sitemap_response(include_body=False)
 
+    def _sdk_response(source: str, content_type: str, *, include_body: bool = True) -> Response:
+        body = source.encode("utf-8")
+        headers = {"Cache-Control": SDK_CACHE_CONTROL}
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type=content_type,
+            headers=headers,
+        )
+
+    @app.get(
+        SDK_PYTHON_PATH,
+        tags=["discovery"],
+        summary="Zero-dependency single-file Python client SDK for SatFetch L402 and x402 APIs",
+        description=(
+            "Self-contained Python SDK with L402 invoice payer callback, prepaid token storage, "
+            "x402 USDC on Base payment and signed quote preservation, automatic Idempotency-Key, "
+            "bounded 429/503 retries honoring Retry-After, receipt format check, verify-receipt helper "
+            "and an explicit [UNTRUSTED EXTERNAL CONTENT] sandbox wrapper."
+        ),
+    )
+    async def sdk_python() -> Response:
+        return _sdk_response(get_python_sdk(), PYTHON_SDK_CONTENT_TYPE)
+
+    @app.api_route(SDK_PYTHON_PATH, methods=["HEAD"], include_in_schema=False)
+    async def sdk_python_head() -> Response:
+        return _sdk_response(get_python_sdk(), PYTHON_SDK_CONTENT_TYPE, include_body=False)
+
+    @app.get(
+        SDK_TYPESCRIPT_PATH,
+        tags=["discovery"],
+        summary="Zero-dependency single-file TypeScript client SDK for SatFetch L402 and x402 APIs",
+        description=(
+            "Self-contained TypeScript SDK with the same L402/x402 payment handling, prepaid "
+            "token capture, retries and receipt/sandbox helpers as the Python SDK."
+        ),
+    )
+    async def sdk_typescript() -> Response:
+        return _sdk_response(get_typescript_sdk(), TYPESCRIPT_SDK_CONTENT_TYPE)
+
+    @app.api_route(SDK_TYPESCRIPT_PATH, methods=["HEAD"], include_in_schema=False)
+    async def sdk_typescript_head() -> Response:
+        return _sdk_response(get_typescript_sdk(), TYPESCRIPT_SDK_CONTENT_TYPE, include_body=False)
+
     @app.get(
         A2A_PATH,
         tags=["discovery"],
@@ -2338,7 +2406,11 @@ def create_app(
             # not the JSON response envelope; signature and endpoint binding still apply.
             expected_content = (
                 None
-                if str(verified["endpoint"]) in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH)
+                if str(verified["endpoint"]) in (
+                    ATTESTATION_DIFF_PATH,
+                    FACT_VERIFY_PATH,
+                    PRICE_WATCH_PATH,
+                )
                 else str(verified["response_sha256"])
             )
             if not receipts.verify_observation_attestation(
@@ -3771,6 +3843,399 @@ def create_app(
             "canonical_sha256": canonical_sha256,
             "fetched_at_utc": fetched_at_utc,
             "word_count": int(extracted.get("word_count") or count_words(markdown)),
+        }
+
+    llms_generate_spec = ENDPOINTS_BY_PATH[LLMS_GENERATE_PATH]
+
+    @app.post(
+        LLMS_GENERATE_PATH,
+        tags=["paid"],
+        summary=(
+            f"{llms_generate_spec.name} ({llms_generate_spec.price_sats} sats): "
+            "deterministic llms.txt and agent.json bundle for AI agents"
+        ),
+        description=(
+            f"{llms_generate_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+    )
+    async def llms_generate_endpoint(
+        payload: LlmsGenerateRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        result = await generate_llms_bundle(
+            request.app.state.fetcher,
+            payload.url,
+            timeout_seconds=LLMS_GENERATE_TIMEOUT_SECONDS,
+            concurrency=LLMS_GENERATE_CONCURRENCY,
+            max_pages=LLMS_GENERATE_MAX_PAGES,
+        )
+        response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        result["fetched_at_utc"] = utc_now_iso()
+        return result
+
+    site_map_spec = ENDPOINTS_BY_PATH[SITE_MAP_EXTRACT_PATH]
+
+    @app.post(
+        SITE_MAP_EXTRACT_PATH,
+        tags=["paid"],
+        summary=(
+            f"{site_map_spec.name} ({site_map_spec.price_sats} sats): zero-config same-origin "
+            "docs mapper with pro-rata fair billing"
+        ),
+        description=(
+            f"{site_map_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+    )
+    async def site_map_extract_endpoint(
+        payload: SiteMapExtractRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        result = await extract_site_map(
+            request.app.state.fetcher,
+            payload.url,
+            max_pages=payload.max_pages,
+            max_tokens_per_page=payload.max_tokens_per_page,
+            focus_query=payload.focus_query,
+            timeout_seconds=SITE_MAP_EXTRACT_TIMEOUT_SECONDS,
+            concurrency=SITE_MAP_EXTRACT_CONCURRENCY,
+            price_sats=int(site_map_spec.price_sats),
+        )
+        total_pages = max(1, int(result.get("total") or 0))
+        succeeded_pages = int(result.get("succeeded") or 0)
+        if succeeded_pages == 0:
+            fields = pro_rata_billing_fields(
+                price_sats=int(site_map_spec.price_sats),
+                succeeded=0,
+                total=total_pages,
+                all_failed_reason="all_pages_failed",
+            )
+            return JSONResponse(
+                status_code=502,
+                content={
+                    **result,
+                    **fields,
+                    "error": "all_pages_failed",
+                    "charged_sats": 0,
+                },
+                headers={
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Fair-Billing": "all_pages_failed",
+                },
+            )
+        fields = pro_rata_billing_fields(
+            price_sats=int(site_map_spec.price_sats),
+            succeeded=succeeded_pages,
+            total=total_pages,
+        )
+        result.update(fields)
+        response.headers["X-L402-Charged-Sats"] = str(fields["charged_sats"])
+        if fields["partial"]:
+            response.headers["X-L402-Fair-Billing"] = "partial_pro_rata"
+            response.headers["X-L402-Refunded-Sats"] = str(fields["refunded_sats"])
+        response.headers.update(injection_summary(result.get("prompt_injection_findings")))
+        return result
+
+    price_watch_spec = ENDPOINTS_BY_PATH[PRICE_WATCH_PATH]
+
+    @app.post(
+        PRICE_WATCH_PATH,
+        tags=["paid"],
+        summary=(
+            f"{price_watch_spec.name} ({price_watch_spec.price_sats} sats static / 55 sats render_js): "
+            "deterministic price, offer and stock change radar for AI agents"
+        ),
+        description=(
+            f"{price_watch_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid for autonomous agent tools."
+        ),
+    )
+    async def price_watch_endpoint(
+        payload: PriceWatchRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        receipts: ReceiptService = request.app.state.receipts
+        baseline_markdown = payload.baseline_markdown
+        baseline_sha256 = payload.baseline_sha256
+        baseline_attestation: dict[str, Any] | None = None
+        if baseline_markdown is not None and baseline_sha256 is not None:
+            valid_hashes = {
+                sha256_text(baseline_markdown),
+                sha256_text(
+                    canonicalize_diff_markdown(baseline_markdown, ignore_noise=True)
+                ),
+                sha256_text(
+                    canonicalize_diff_markdown(baseline_markdown, ignore_noise=False)
+                ),
+            }
+            if not any(hmac.compare_digest(baseline_sha256, digest) for digest in valid_hashes):
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "error": "baseline_hash_mismatch",
+                        "message": "baseline_sha256 does not match the supplied baseline_markdown.",
+                    },
+                )
+        if baseline_markdown is not None and baseline_sha256 is None:
+            baseline_sha256 = sha256_text(baseline_markdown)
+        if payload.baseline_attestation_id is not None:
+            try:
+                baseline_row = await asyncio.to_thread(
+                    store.get_observation_attestation, payload.baseline_attestation_id
+                )
+                if baseline_row is None:
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": "attestation_not_found",
+                            "message": "No baseline observation attestation exists with that id.",
+                        },
+                    )
+                chain_valid = await asyncio.to_thread(store.verify_observation_chain)
+            except StateStoreError as exc:
+                logger.error("Price watch attestation lookup failed: %s", exc)
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "state_unavailable",
+                        "message": "Price watch attestation verification is temporarily unavailable.",
+                    },
+                )
+            if not chain_valid:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "attestation_chain_invalid",
+                        "message": "The observation attestation hash chain is invalid.",
+                    },
+                )
+            baseline_attestation = observation_attestation_from_row(baseline_row)
+            if not receipts.verify_observation_attestation(
+                baseline_attestation, check_expiry=False
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_observation_attestation",
+                        "message": "The baseline observation attestation signature is invalid.",
+                    },
+                )
+            if observation_attestation_expired(baseline_attestation):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "attestation_expired",
+                        "message": "The baseline observation attestation has expired.",
+                    },
+                )
+            if not receipts.verify_observation_attestation(
+                baseline_attestation, expected_url=payload.url, check_expiry=False
+            ):
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "error": "attestation_url_mismatch",
+                        "message": "The requested URL does not match the baseline attestation url_commitment.",
+                    },
+                )
+            if baseline_markdown is not None:
+                baseline_content_sha = str(baseline_attestation.get("content_sha256") or "")
+                baseline_canonical_sha = str(baseline_attestation.get("canonical_sha256") or "")
+                raw_digest = sha256_text(baseline_markdown)
+                canonical_digests = {
+                    sha256_text(
+                        canonicalize_diff_markdown(baseline_markdown, ignore_noise=True)
+                    ),
+                    sha256_text(
+                        canonicalize_diff_markdown(baseline_markdown, ignore_noise=False)
+                    ),
+                }
+                content_matches = any(
+                    hmac.compare_digest(digest, baseline_content_sha)
+                    for digest in (raw_digest, *canonical_digests)
+                )
+                canonical_matches = any(
+                    hmac.compare_digest(digest, baseline_canonical_sha)
+                    for digest in canonical_digests
+                )
+                if not (content_matches or canonical_matches):
+                    return JSONResponse(
+                        status_code=422,
+                        content={
+                            "error": "attestation_content_mismatch",
+                            "message": "baseline_markdown does not match the baseline attestation content_sha256.",
+                        },
+                    )
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_clean_markdown(html, final_url)
+        response.headers.update(injection_summary(extracted.get("prompt_injection_findings")))
+        markdown = str(extracted.get("markdown") or "")
+        word_count = int(extracted.get("word_count") or 0)
+        current_sha256 = sha256_text(markdown)
+        canonical_markdown = canonicalize_diff_markdown(markdown, ignore_noise=True)
+        canonical_sha256 = sha256_text(canonical_markdown)
+        baseline_canonical_sha: str | None = None
+        if baseline_attestation is not None and baseline_markdown is None:
+            att_content = str(baseline_attestation.get("content_sha256") or "")
+            att_canonical = str(baseline_attestation.get("canonical_sha256") or "")
+            hash_matched = (
+                bool(att_content) and hmac.compare_digest(current_sha256, att_content)
+            ) or (
+                bool(att_canonical) and hmac.compare_digest(canonical_sha256, att_canonical)
+            )
+            semantic = await run_semantic_diff(
+                markdown,
+                None,
+                ignore_noise=True,
+                baseline_sha256=att_content or baseline_sha256,
+            )
+            changed = not hash_matched
+            baseline_state = "hash_only"
+            baseline_canonical_sha = att_canonical or None
+            numeric_changes: list[dict[str, Any]] = []
+        else:
+            semantic = await run_semantic_diff(
+                markdown,
+                baseline_markdown,
+                ignore_noise=True,
+                baseline_sha256=baseline_sha256 if baseline_markdown is None else None,
+            )
+            changed = bool(semantic.get("changed"))
+            baseline_state = str(semantic.get("baseline_state") or "missing")
+            hash_matched = (
+                bool(semantic.get("hash_matched"))
+                if (baseline_markdown is not None or baseline_sha256 is not None)
+                else False
+            )
+            baseline_canonical_sha = (
+                semantic.get("baseline_canonical_sha256")
+                if isinstance(semantic.get("baseline_canonical_sha256"), str)
+                else None
+            )
+            numeric_changes = [
+                item
+                for item in (semantic.get("numeric_changes") or [])
+                if isinstance(item, dict)
+            ]
+        extraction = extract_price_offers(html, final_url, markdown)
+        price_changes = build_price_changes(
+            numeric_changes, extraction, baseline_markdown
+        )
+        fetched_at_utc = utc_now_iso()
+        child_attestation: dict[str, Any] | None = None
+        ledger_row_hash = ""
+        if payload.baseline_attestation_id is not None:
+            npub_header = (request.headers.get("x-agent-npub") or "").strip()
+            subject_text = (
+                npub_header
+                if npub_header and decode_nostr_npub(npub_header) is not None
+                else ""
+            )
+            child_attestation = receipts.sign_observation_attestation(
+                endpoint=PRICE_WATCH_PATH,
+                target_text=payload.url,
+                content_sha256=current_sha256,
+                canonical_sha256=canonical_sha256,
+                fetched_at_utc=fetched_at_utc,
+                attestation_id=uuid.uuid4().hex[:16],
+                chain_parent_id=payload.baseline_attestation_id,
+                subject_text=subject_text,
+            )
+            try:
+                recorded = await asyncio.to_thread(
+                    store.record_chained_observation_attestation,
+                    child_attestation,
+                    parent_attestation_id=payload.baseline_attestation_id,
+                    scope="price_watch",
+                )
+            except StateStoreError as exc:
+                logger.error("Price watch ledger write failed: %s", exc)
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "state_unavailable",
+                        "message": "The chained observation attestation could not be recorded.",
+                    },
+                )
+            if not recorded.get("ok"):
+                error_code = str(recorded.get("error") or "price_watch_failed")
+                if error_code == "attestation_not_found":
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": "attestation_not_found",
+                            "message": "No baseline observation attestation exists with that id.",
+                        },
+                    )
+                if error_code == "attestation_already_bound":
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "attestation_already_bound",
+                            "message": "The baseline attestation was already consumed in another scope or request.",
+                        },
+                    )
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": error_code,
+                        "message": "The chained attestation could not be recorded.",
+                    },
+                )
+            ledger_row_hash = str((recorded.get("row") or {}).get("row_hash") or "")
+        baseline_display_sha = baseline_sha256
+        if baseline_attestation is not None and baseline_markdown is None:
+            baseline_display_sha = str(baseline_attestation.get("content_sha256") or "") or baseline_sha256
+        return {
+            "requested_url": requested_url,
+            "url": final_url,
+            "title": extraction.get("title"),
+            "render_js": bool(payload.render_js),
+            "price": extraction.get("price"),
+            "currency": extraction.get("currency"),
+            "plan": extraction.get("plan"),
+            "in_stock": extraction.get("in_stock"),
+            "sku": extraction.get("sku"),
+            "availability": extraction.get("availability"),
+            "offers": extraction.get("offers") or [],
+            "prices": extraction.get("prices") or [],
+            "structured": extraction.get("structured") or {},
+            "fields": extraction.get("fields") or {},
+            "numeric_changes": numeric_changes,
+            "price_changes": price_changes,
+            "changed": changed,
+            "baseline_state": baseline_state,
+            "hash_matched": hash_matched,
+            "baseline_attestation_id": payload.baseline_attestation_id,
+            "chain_parent_id": payload.baseline_attestation_id,
+            "baseline_sha256": baseline_display_sha,
+            "current_sha256": current_sha256,
+            "canonical_sha256": canonical_sha256,
+            "baseline_canonical_sha256": baseline_canonical_sha,
+            "content_sha256": sha256_text(html),
+            "fetched_at_utc": fetched_at_utc,
+            "word_count": word_count,
+            "observation_attestation": child_attestation,
+            "ledger_row_hash": ledger_row_hash,
         }
 
     llms_spec = ENDPOINTS_BY_PATH[LLMS_AUDIT_PATH]

@@ -15,7 +15,7 @@ is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/
 v1.2.2 adds four AI-native capabilities: token-budget compaction (`max_tokens` + `focus_query`),
 noise-aware semantic diff (`/v1/diff`, 20 sats static / 45 sats `render_js`), signed Web Proof Oracle
 attestations with escrow binding, and zero-hallucination `schema` extraction (25 sats on clean-markdown);
-plus `structured-extract`, `diff-monitor`, `llms-audit`, EVM ownership proofs, replay guards and SSRF hardening.
+plus `structured-extract`, `diff-monitor`, `llms-audit`, EVM ownership proofs, replay guards and SSRF hardening. v1.2.3 Batch 6 adds `POST /v1/llms-generate` (40 sats, deterministic `llms.txt` + `agent.json`), `POST /v1/site-map-extract` (60 sats, XXE-safe sitemap/anchors docs mapper with pro-rata fair billing), `POST /v1/price-watch` (30 sats static / 55 sats `render_js`, numeric diff + attestation chaining), and zero-dependency client SDKs at `GET /sdk/satfetch.py` and `GET /sdk/satfetch.ts`.
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
 Streamable HTTP endpoint at `POST <PUBLIC_BASE_URL>/mcp` (L402 via `Authorization: L402 ...`).

@@ -759,7 +759,7 @@ def test_terms_economics_and_discovery_state_12_month_expiry() -> None:
     assert "12 months after the last activity" in llms
     assert "uvx satsforge-mcp" in llms
     card = build_agent_card(settings)
-    assert card["action_triggers"] and len(card["action_triggers"]) == 25
+    assert card["action_triggers"] and len(card["action_triggers"]) == 28
     for skill in card["skills"]:
         assert skill["action_trigger"]
     assert card["badge"].endswith("/badge/sustainability.svg")

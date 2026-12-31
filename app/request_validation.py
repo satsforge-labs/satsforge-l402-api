@@ -27,6 +27,11 @@ from .catalog import (
     FACT_VERIFY_PATH,
     FACT_VERIFY_PRICE_SATS,
     FACT_VERIFY_RENDER_JS_PRICE_SATS,
+    LLMS_GENERATE_PATH,
+    PRICE_WATCH_PATH,
+    PRICE_WATCH_PRICE_SATS,
+    PRICE_WATCH_RENDER_JS_PRICE_SATS,
+    SITE_MAP_EXTRACT_PATH,
     PDF_TO_MARKDOWN_PATH,
     PIPELINE_PATH,
     PIPELINE_PRICES,
@@ -56,6 +61,9 @@ from .models import (
     DiffMonitorRequest,
     FactVerifyRequest,
     LlmsAuditRequest,
+    LlmsGenerateRequest,
+    PriceWatchRequest,
+    SiteMapExtractRequest,
     RenderExtractRequest,
     ScreenshotPdfRequest,
     StructuredExtractRequest,
@@ -215,6 +223,18 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         parsed_fact = FactVerifyRequest.model_validate_json(body)
         parse_and_validate_url(parsed_fact.url)
         return
+    if spec.path == LLMS_GENERATE_PATH or spec.input_field == "llms_generate":
+        parsed_llms_generate = LlmsGenerateRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_llms_generate.url)
+        return
+    if spec.path == SITE_MAP_EXTRACT_PATH or spec.input_field == "site_map_extract":
+        parsed_site_map = SiteMapExtractRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_site_map.url)
+        return
+    if spec.path == PRICE_WATCH_PATH or spec.input_field == "price_watch":
+        parsed_price_watch = PriceWatchRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_price_watch.url)
+        return
     if spec.input_field == "search":
         _check_semantics(spec, WebSearchRequest.model_validate_json(body))
         return
@@ -338,6 +358,19 @@ def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
             spec,
             price_sats=price,
             name=f"{spec.name} ({'render_js' if parsed_fact.render_js else 'static'})",
+            paid_only=True,
+        )
+    if spec.path == PRICE_WATCH_PATH:
+        parsed_price = PriceWatchRequest.model_validate_json(body)
+        price = (
+            PRICE_WATCH_RENDER_JS_PRICE_SATS
+            if parsed_price.render_js
+            else PRICE_WATCH_PRICE_SATS
+        )
+        return replace(
+            spec,
+            price_sats=price,
+            name=f"{spec.name} ({'render_js' if parsed_price.render_js else 'static'})",
             paid_only=True,
         )
     return spec

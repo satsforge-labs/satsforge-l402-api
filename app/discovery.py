@@ -22,6 +22,11 @@ from .catalog import (
     MCP_UVX_COMMAND,
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
+    PRICE_WATCH_PATH,
+    SDK_PYTHON_PATH,
+    SDK_TYPESCRIPT_PATH,
+    SITE_MAP_EXTRACT_PATH,
+    LLMS_GENERATE_PATH,
     REPOSITORY_URL,
     PUBLIC_BETA_BADGE,
     SERVICE_TAGLINE,
@@ -101,6 +106,8 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/tools/diff",
     "/tools/diff-monitor",
     "/tools/llms-audit",
+    "/sdk/satfetch.py",
+    "/sdk/satfetch.ts",
     "/docs",
     "/submit",
     "/submit-tool",
@@ -112,7 +119,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     SECURITY_TXT_PATH,
 )
 CRAWLER_DISALLOW_PATHS: tuple[str, ...] = ("/hook/", "/v1/", "/topup/status", "/report/")
-SITEMAP_LASTMOD = "2026-12-29T00:00:00Z"
+SITEMAP_LASTMOD = "2026-12-31T00:00:00Z"
 FREE_LIGHT_PATHS: tuple[str, ...] = (
     "/v1/clean-markdown",
     "/v1/extract-metadata",
@@ -158,6 +165,8 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/tools/diff",
     "/tools/diff-monitor",
     "/tools/llms-audit",
+    "/sdk/satfetch.py",
+    "/sdk/satfetch.ts",
     "/docs",
     "/submit",
     "/submit-tool",
@@ -206,6 +215,8 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "legal": f"{base}{LEGAL_PATH}",
         "contact": f"{base}{CONTACT_PATH}",
         "sitemap": f"{base}{SITEMAP_PATH}",
+        "sdk_python": f"{base}{SDK_PYTHON_PATH}",
+        "sdk_typescript": f"{base}{SDK_TYPESCRIPT_PATH}",
         "health": f"{base}/healthz",
     }
 
@@ -412,6 +423,9 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "semantic_diff": "Use when an agent needs a deterministic, noise-aware semantic diff against a baseline: changed, added_sections, removed_sections, numeric_changes, current_sha256 and bounded lines. 20 sats static or 45 sats render_js; always paid and stateless.",
     "diff_monitor": "Use when an agent must check whether a public page changed since the previous snapshot. Stateless Markdown diff with previous_sha256 or baseline_sha256, current_sha256, added_sections, removed_sections, numeric_changes, ignore_noise, render_js and bounded added/removed lines; 20 sats static or 45 sats render_js and always paid, no server-side storage.",
     "llms_audit": "Use when auditing how discoverable and usable a site is for AI agents and LLM search engines. Checks /llms.txt, robots.txt AI crawlers, JSON-LD, clean markdown, agent/MCP discovery and HTTPS security headers with a deterministic 0-100 ai_readiness_score, recommendations and optional public share report; 30 sats and always paid.",
+    "llms_generate": "Use when a site needs a deterministic spec-compliant llms.txt Markdown index and a valid A2A agent.json skeleton. Crawls the root plus up to five same-origin key pages under a hard 10-second budget and returns discovered_pages, ai_readiness_score and content_sha256; 40 sats and always paid.",
+    "site_map_extract": "Use when a documentation site must be mapped into clean Markdown pages without configuration. Discovers same-origin URLs from an XXE-safe bounded /sitemap.xml or root anchors, extracts up to max_pages (1-10) pages with content_sha256, bundle_sha256 and pro-rata fair billing; 60 sats and always paid (0 sats when all fail).",
+    "price_watch": "Use when an agent monitors offers, prices or stock. Deterministically extracts price, currency, plan, title, in_stock, sku and offers, then performs a canonicalized semantic diff with numeric_changes, price_changes and optional ledger baseline_attestation_id verification and chaining; 30 sats static or 55 sats render_js, always paid.",
     "dns_ssl_audit": "Use when you need a security report for a public domain: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 heuristic score (15 sats).",
     "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 content proof from a public PDF up to 5 MB and 30 pages (10 sats).",
     "site_report": "Use when you want one all-in-one site audit: DNS/TLS, metadata, clean Markdown, security headers and link overview for a public URL (50 sats).",
@@ -456,6 +470,9 @@ _SKILL_NATURAL_EXAMPLES: dict[str, str] = {
     "vault_put": "Store an encrypted blob with the Zero-Knowledge Vault Put tool",
     "attestation_diff": "Compare a live page against a ledger baseline observation attestation",
     "fact_verify": "Fact verify claims against a public page with verbatim quotes",
+    "llms_generate": "Run llms generate to create agent.json and llms.txt for https://example.com",
+    "site_map_extract": "Run a docs map for https://docs.example.com with documentation map output",
+    "price_watch": "Run a price watch and stock radar for https://example.com/pricing",
 }
 
 
@@ -479,8 +496,13 @@ def openapi_description(settings: Settings) -> str:
         "and Agent Escrow routes. Always-paid commercial AI-agent tools: `POST /v1/structured-extract` "
         "(25 sats) for schema-driven JSON extraction, `POST /v1/diff` and `POST /v1/diff-monitor` "
         "(20 sats static, 45 sats render_js) for the shared stateless noise-aware semantic diff engine "
-        "with changed sections and numeric/price changes, and `POST /v1/llms-audit` (30 sats) for "
-        "AI-readiness and GEO audits. Token-budgeted LLM-free compaction (`max_tokens` + `focus_query`) "
+        "with changed sections and numeric/price changes, `POST /v1/llms-audit` (30 sats) for "
+        "AI-readiness and GEO audits, `POST /v1/llms-generate` (40 sats) for deterministic llms.txt and "
+        "agent.json site bundles, `POST /v1/site-map-extract` (60 sats) for zero-config same-origin docs "
+        "mapping with pro-rata fair billing, and `POST /v1/price-watch` (30 sats static, 55 sats render_js) "
+        "for structured price and stock monitoring with numeric diff and attestation chaining. "
+        "Zero-dependency single-file client SDKs are served at `/sdk/satfetch.py` and `/sdk/satfetch.ts`. "
+        "Token-budgeted LLM-free compaction (`max_tokens` + `focus_query`) "
         "is available on `/v1/clean-markdown`, `/v1/render-extract`, `/v1/pdf-to-markdown` and "
         "`/v1/batch-markdown`; zero-hallucination `schema` extraction is available on `/v1/clean-markdown` "
         "(25 sats, always paid) and `/v1/render-extract`. Every paid 2xx receipt carries a signed Web Proof "
@@ -507,10 +529,11 @@ def openapi_description(settings: Settings) -> str:
         "`message/send`, `tasks/send`, `tools/call` or a direct tool name. DataPart payloads use "
         "`{\"tool\":\"clean_markdown\",\"url\":\"...\"}`; TextPart text is the same JSON object as a string. "
         "Requests call the same services, free tier, fair billing, validation and L402 middleware as "
-        "`/v1/*`; fixed prices are 5, 10, 15, 20, 25, 30, 35, 40, 50 and 75 sats. New commercial "
+        "`/v1/*`; fixed prices are 5, 10, 15, 20, 25, 30, 35, 40, 50, 55, 60, 75, 110 and 150 sats. New commercial "
         "AI-agent endpoints: `POST /v1/structured-extract` (25 sats), `POST /v1/diff` and "
         "`POST /v1/diff-monitor` (20 sats static, 45 sats render_js), `POST /v1/llms-audit` (30 sats, "
-        "optional public share report), compaction on clean/render/PDF/batch Markdown, schema extraction "
+        "optional public share report), `POST /v1/llms-generate` (40 sats), `POST /v1/site-map-extract` "
+        "(60 sats) and `POST /v1/price-watch` (30 sats static, 55 sats render_js), compaction on clean/render/PDF/batch Markdown, schema extraction "
         "on clean-markdown (25 sats, always paid) and render-extract, and signed observation attestations "
         "verifiable free at `POST /v1/verify-receipt`. Free routes (fix-contribute, vault get/delete, "
         "escrow) are also exposed as A2A tools. HTTP 402 carries a JSON-RPC `-32002` error with `macaroon`, "
@@ -624,6 +647,7 @@ def openapi_description(settings: Settings) -> str:
         "HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid credit and live euro prices.\n"
         f"- {base}/pricing: live satoshi and euro price sheet.\n"
         f"- {base}/v1/models: OpenAI-compatible capability catalog.\n"
+        f"- {base}{SDK_PYTHON_PATH} and {base}{SDK_TYPESCRIPT_PATH}: zero-dependency single-file client SDKs (GET, Cache-Control public max-age 300).\n"
         f"- {base}{VERIFY_RECEIPT_PATH}: free receipt verification (POST).\n\n"
         "## Limits and security\n"
         "- Maximum request body: 1 MiB. Burst rate limits use per-client buckets (IPv4 /32; IPv6 /48). "
@@ -703,6 +727,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         "",
         "0. New commercial AI-agent tools (always paid): `POST /v1/structured-extract` (25 sats) extracts typed JSON fields from a strict 1-25 field schema with optional CSS selectors and render_js; `POST /v1/diff` (20 sats static, 45 sats render_js) and `POST /v1/diff-monitor` share a stateless semantic diff engine with ignore_noise filtering, added_sections/removed_sections, numeric_changes, baseline_markdown/baseline_sha256 (previous_* aliases) and bounded 200-line output; `POST /v1/llms-audit` (30 sats) scores AI-readiness 0-100 (llms_txt, robots_ai_crawlers, schema_json_ld, clean_markdown_extractable, agent_or_mcp_discovery, https_and_security_headers) with recommendations and optional public /report/{id}. Token-budgeted compaction uses max_tokens (250-16000) and focus_query with deterministic BM25 selection, full_content_sha256, returned_tokens and truncated on clean-markdown, render-extract, pdf-to-markdown and batch-markdown. Zero-hallucination schema extraction on clean-markdown (25 sats, always paid) and render-extract returns {'value': ..., 'found': true|false} per field and never guesses. Every paid 2xx receipt carries a signed observation_attestation (HMAC-SHA256 + BIP-340 Schnorr) with url_commitment, content_sha256 and fetched_at_utc; verify free at POST /v1/verify-receipt (optional expected_url) and bind atomically to an escrow at POST /v1/escrow/verify.",
         "0a. Proof Layer, Fact-Claim Verifier & Multi-Agent Delegation (Batch 5): every observation_attestation is persisted in the append-only HMAC hash-chained `observation_attestations` ledger with aud satfetch:observation:v1, usage escrow_or_receipt_verify, expires_at_utc (+7 days), canonical_sha256, domain_commitment, optional chain_parent_id and optional subject_commitment. Verify free at `POST /v1/attestation/verify` (30/min per network) and `POST /v1/attestation/verify-batch` (15/min, max 20); read the public commitment-only feed at `GET /v1/attestations?limit=50&before=...&endpoint=...&domain_commitment=...`; diff a live page against a ledger baseline with `POST /v1/attestation/diff` (always paid 20 sats static / 45 sats render_js) to receive a chained child attestation. `POST /v1/fact-verify` (always paid 25 sats static / 50 sats render_js) deterministically verifies 1-10 claims per call with exact numeric/currency/date tokens, normalized substring and BM25 passages in a 250ms worker budget with zero LLM calls and verbatim quotes <=300 chars. `POST /v1/prepaid/delegate` mints a bounded child prepaid L402 sub-token (5-sat fee from the parent plus max_sats 10-5000, ttl_seconds 60-86400, optional allowed_endpoints and allowed_domains; nested sub-delegation forbidden); revoke and return unused sats at `POST /v1/prepaid/delegate/revoke`.",
+        "0b. AI-Native Weapons Part 2 (Batch 6): `POST /v1/llms-generate` (40 sats, always paid) crawls the root plus up to five deduplicated same-origin key pages under a hard 10.0-second budget via SafeFetcher.fetch_same_origin and Semaphore(3), generating a deterministic spec-compliant `llms_txt`, valid A2A `agent_card` (agent.json) skeleton, `discovered_pages`, `ai_readiness_score` from the llms-audit scorer, `content_sha256` and `fetched_at_utc`. `POST /v1/site-map-extract` (60 sats, always paid) maps documentation sites from an XXE-safe bounded /sitemap.xml (max 256 KB, no DTDs or external entities) or root anchors, fetches up to max_pages (1-10, default 6) same-origin pages under Semaphore(3) with a 12.0-second deadline, extracts clean Markdown with deterministic compaction, and returns `pages`, `succeeded`, `failed`, `bundle_sha256` plus pro-rata fair billing (`partial`, `charged_sats`, `refunded_sats`); all pages failing returns HTTP 502 at 0 sats. `POST /v1/price-watch` (30 sats static, 55 sats render_js, always paid) combines deterministic structured extraction (`price`, `currency`, `plan`, `title`, `in_stock`, `sku`, `offers`) with canonicalized semantic diffing (`numeric_changes`, `price_changes`) and optional `baseline_attestation_id` verification and chaining. Zero-dependency single-file client SDKs are served at `GET /sdk/satfetch.py` and `GET /sdk/satfetch.ts` with automatic L402 invoice payment callbacks, reusable prepaid token storage, x402 USDC `X-PAYMENT` + signed `X-X402-Quote` preservation, automatic `Idempotency-Key`, bounded 429/503 retries honoring `Retry-After`, local receipt format checks, `/v1/verify-receipt` helpers and `[UNTRUSTED EXTERNAL CONTENT]` sandbox wrappers.",
         "1. `POST /v1/site-report` (50 sats): all-in-1 Site Audit - DNS/TLS, metadata, clean Markdown, security headers and links.",
         "2. `POST /v1/screenshot-pdf` (50 sats): sandboxed full-page PNG screenshot or PDF with SHA-256 and preview.",
         "3. `POST /v1/dns-ssl-audit` (15 sats): Security Report with a 0-100 score, findings, SPF, DMARC and TLS facts.",
@@ -771,6 +796,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
         f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
+        f"- [{base}{SDK_PYTHON_PATH}]({base}{SDK_PYTHON_PATH}): zero-dependency single-file Python client SDK (L402, x402, prepaid token capture, retries, receipt check and untrusted sandbox wrapper).",
+        f"- [{base}{SDK_TYPESCRIPT_PATH}]({base}{SDK_TYPESCRIPT_PATH}): zero-dependency single-file TypeScript client SDK with the same payment, retry, receipt and sandbox helpers.",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
         f"- [{base}/v1/models]({base}/v1/models): OpenAI-compatible capability catalog (also at {base}/api/models).",
         f"- [{base}/v1/topup]({base}/v1/topup): prepaid top-up tiers, EUR and USD estimates and instructions (GET is free; POST creates an L402 invoice challenge).\n"
@@ -1339,6 +1366,8 @@ def _sitemap_meta(path: str) -> tuple[str, str, str]:
         "/.well-known/x402": ("monthly", "0.5"),
         "/.well-known/x402.json": ("monthly", "0.5"),
         "/.well-known/l402.json": ("monthly", "0.6"),
+        "/sdk/satfetch.py": ("weekly", "0.5"),
+        "/sdk/satfetch.ts": ("weekly", "0.5"),
     }
     changefreq, priority = special.get(path, ("monthly", "0.4"))
     return SITEMAP_LASTMOD, changefreq, priority

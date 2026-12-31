@@ -75,6 +75,24 @@ endpoint/domain allowlists (`403 delegated_endpoint_forbidden`/`delegated_domain
 forbids nested delegation, refunds unused child balance on revoke, and preserves the double-entry
 cash/deferred/realized invariant.
 
+### AI-native site generation, docs mapping, price radar and SDK assets
+`POST /v1/llms-generate`, `POST /v1/site-map-extract` and `POST /v1/price-watch` are always
+paid, reject self-targets and non-public URLs through `parse_and_validate_url` before payment,
+and fetch only via `SafeFetcher.fetch_same_origin` under per-call `asyncio.Semaphore(3)` limits
+with hard total deadlines (10.0 s and 12.0 s) and `X-Content-Trust: untrusted` responses.
+`site-map-extract` parses `/sitemap.xml` with a 256 KB size cap, 500-URL limit, 64-level depth
+cap and 20,000-node cap, rejects DTDs, entity declarations and external entity references via
+Expat handlers, filters cross-origin and asset URLs and falls back to root anchors; partial
+page success uses pro-rata fair billing, all-fail returns HTTP 502 at 0 sats, and single-use
+refunds mint reusable prepaid macaroons. `llms-generate` and `site-map-extract` return only
+sanitized deterministic Markdown/JSON generated from same-origin pages and never copy raw
+upstream scripts. `price-watch` verifies optional baseline attestations against the ledger
+(single-use parent consumption, 404/400/422/409 paths) and records a chained child attestation
+bound to the canonical content hash. The public `GET /sdk/satfetch.py` and
+`GET /sdk/satfetch.ts` assets are static zero-dependency source with a bounded retry policy,
+header-only credential capture, HTTPS defaults, loopback-only plain HTTP and an explicit
+`[UNTRUSTED EXTERNAL CONTENT]` sandbox wrapper.
+
 ### Cryptography and payment replay
 Nostr Schnorr signatures are bound to endpoint, action and a 60-second timestamp window.
 Incoming NIP-90 DVM job events must carry an integer `created_at`, string-list `tags` and a

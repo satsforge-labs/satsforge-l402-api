@@ -135,6 +135,9 @@ def test_a2a_agent_card_and_openapi_advertise_bridge_endpoints(tmp_path: Path) -
         "llms_audit": 30,
         "attestation_diff": 20,
         "fact_verify": 25,
+        "llms_generate": 40,
+        "site_map_extract": 60,
+        "price_watch": 30,
     }
     skills = {skill["id"]: skill for skill in data["skills"]}
     assert set(skills) == set(expected)

@@ -14,6 +14,7 @@ from .catalog import (
     ATTESTATION_DIFF_PATH,
     ENDPOINTS_BY_PATH,
     FACT_VERIFY_PATH,
+    PRICE_WATCH_PATH,
     TOPUP_PATH,
     TOPUP_SPEC,
 )
@@ -412,7 +413,7 @@ class CoreMixin:
                 response_payload = parsed_body
         except (UnicodeError, ValueError, TypeError):
             response_payload = None
-        if chain_parent_id is None and endpoint == ATTESTATION_DIFF_PATH and isinstance(response_payload, dict):
+        if chain_parent_id is None and endpoint in (ATTESTATION_DIFF_PATH, PRICE_WATCH_PATH) and isinstance(response_payload, dict):
             att = response_payload.get("observation_attestation")
             if isinstance(att, dict):
                 candidate = att.get("chain_parent_id")
@@ -433,10 +434,10 @@ class CoreMixin:
                     ).encode("utf-8")
                 ).hexdigest()
         observation_attestation = None
-        if endpoint in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH) and isinstance(response_payload, dict):
+        if endpoint in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH, PRICE_WATCH_PATH) and isinstance(response_payload, dict):
             candidate_content = (
                 response_payload.get("current_sha256")
-                if endpoint == ATTESTATION_DIFF_PATH
+                if endpoint in (ATTESTATION_DIFF_PATH, PRICE_WATCH_PATH)
                 else response_payload.get("content_sha256")
             )
             candidate_fetched = response_payload.get("fetched_at_utc")

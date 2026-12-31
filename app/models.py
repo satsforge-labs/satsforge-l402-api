@@ -1468,5 +1468,119 @@ class PrepaidDelegateRevokeRequest(BaseModel):
     authorization: str | None = Field(default=None, max_length=4096)
 
 
+class LlmsGenerateRequest(BaseModel):
+    """Request for the paid site-wide llms.txt and agent.json generator."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"examples": [{"url": "https://example.com"}]},
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+
+class SiteMapExtractRequest(BaseModel):
+    """Request for the zero-config same-origin documentation mapper."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://docs.example.com",
+                    "max_pages": 8,
+                    "max_tokens_per_page": 1500,
+                    "focus_query": "authentication api",
+                }
+            ]
+        },
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    max_pages: int = Field(default=6, strict=True, ge=1, le=10)
+    max_tokens_per_page: int | None = Field(default=None, strict=True, ge=250, le=16_000)
+    focus_query: str | None = Field(default=None, max_length=256)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("focus_query", mode="before")
+    @classmethod
+    def _strip_focus_query(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, "The focus_query")
+            return value.strip()
+        return value
+
+
+class PriceWatchRequest(BaseModel):
+    """Request for deterministic price, offer and stock change monitoring."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "url": "https://example.com/pricing",
+                    "baseline_sha256": "0" * 64,
+                    "baseline_attestation_id": "0" * 16,
+                    "baseline_markdown": "# Pricing\nPro plan costs $19 per month.",
+                    "render_js": False,
+                }
+            ]
+        },
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    baseline_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    baseline_attestation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{16}$")
+    baseline_markdown: str | None = Field(default=None, max_length=100_000)
+    render_js: bool = Field(default=False)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("baseline_sha256", "baseline_attestation_id", mode="before")
+    @classmethod
+    def _strip_optional_hex(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("baseline_markdown", mode="after")
+    @classmethod
+    def _validate_baseline_markdown(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("baseline_markdown must not contain NUL characters.")
+        return value
+
+    @field_validator("render_js", mode="before")
+    @classmethod
+    def _strict_render_js(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("render_js must be a JSON boolean.")
+        return value
+
+
 class EmptyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

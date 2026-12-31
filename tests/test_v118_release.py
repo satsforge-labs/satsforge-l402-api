@@ -580,6 +580,9 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "llms_audit": 183,
             "attestation_diff": 275,
             "fact_verify": 220,
+            "llms_generate": 137,
+            "site_map_extract": 91,
+            "price_watch": 183,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -657,6 +660,9 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "llms_audit": 3,
             "attestation_diff": 4,
             "fact_verify": 3,
+            "llms_generate": 2,
+            "site_map_extract": 1,
+            "price_watch": 3,
         }
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -806,12 +812,15 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "fact_verify",
         "fix_lookup",
         "llms_audit",
+        "llms_generate",
         "pdf_to_markdown",
         "pipeline",
+        "price_watch",
         "render_extract",
         "report_share",
         "screenshot_pdf",
         "semantic_diff",
+        "site_map_extract",
         "site_report",
         "structured_extract",
         "vault_put",
@@ -843,6 +852,9 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "llms_audit": 30,
         "attestation_diff": 20,
         "fact_verify": 25,
+        "llms_generate": 40,
+        "site_map_extract": 60,
+        "price_watch": 30,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -1110,6 +1122,9 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/llms-audit": round(sats_to_usd(30, usd_rate), 8),
         "/v1/attestation/diff": round(sats_to_usd(20, usd_rate), 8),
         "/v1/fact-verify": round(sats_to_usd(25, usd_rate), 8),
+        "/v1/llms-generate": round(sats_to_usd(40, usd_rate), 8),
+        "/v1/site-map-extract": round(sats_to_usd(60, usd_rate), 8),
+        "/v1/price-watch": round(sats_to_usd(30, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})

@@ -30,6 +30,9 @@ from .catalog import (
     LLMS_AUDIT_PATH,
     ATTESTATION_DIFF_PATH,
     FACT_VERIFY_PATH,
+    LLMS_GENERATE_PATH,
+    SITE_MAP_EXTRACT_PATH,
+    PRICE_WATCH_PATH,
     CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
     topup_credited_sats,
 )
@@ -102,6 +105,9 @@ _ALWAYS_PAID_PATHS = frozenset(
         LLMS_AUDIT_PATH,
         ATTESTATION_DIFF_PATH,
         FACT_VERIFY_PATH,
+        LLMS_GENERATE_PATH,
+        SITE_MAP_EXTRACT_PATH,
+        PRICE_WATCH_PATH,
         MARKETPLACE_REGISTER_PATH,
         f"{_MARKETPLACE_CALL_PREFIX}{{slug}}",
     }
@@ -214,10 +220,10 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
 def _fair_billing(spec: EndpointSpec, response_body: bytes) -> tuple[int, str | None, int]:
     """Return (charged_sats, fair_billing_reason, refund_sats) for partial success."""
     price = max(1, int(spec.price_sats))
-    if spec.path not in (BATCH_MARKDOWN_PATH, PIPELINE_PATH):
+    if spec.path not in (BATCH_MARKDOWN_PATH, PIPELINE_PATH, SITE_MAP_EXTRACT_PATH):
         return price, None, 0
     for candidate in _response_json_candidates(response_body):
-        if spec.path == BATCH_MARKDOWN_PATH:
+        if spec.path in (BATCH_MARKDOWN_PATH, SITE_MAP_EXTRACT_PATH):
             if "succeeded" not in candidate or "total" not in candidate:
                 continue
             total = int(candidate.get("total") or 0)
@@ -289,9 +295,11 @@ class PaidMixin:
         settings = self._service.settings
         btc_eur_rate = await self._converter.get_rate()
         btc_usd_rate = await self._usd_rate()
+        dry_run_body = (scope.get("l402_dry_run_body") or b"").replace(b" ", b"")
         requires_chromium = spec.path in _DRY_RUN_CHROMIUM_PATHS or (
-            spec.path == PIPELINE_PATH
-            and b"domain_deep_dive" in (scope.get("l402_dry_run_body") or b"")
+            spec.path == PIPELINE_PATH and b"domain_deep_dive" in dry_run_body
+        ) or (
+            spec.path == PRICE_WATCH_PATH and b'"render_js":true' in dry_run_body
         )
         payload = {
             "dry_run": True,
@@ -776,6 +784,7 @@ class PaidMixin:
             DIFF_MONITOR_PATH,
             ATTESTATION_DIFF_PATH,
             FACT_VERIFY_PATH,
+            PRICE_WATCH_PATH,
         )
         fix_voucher_bypass = spec.path == FIX_LOOKUP_PATH and not authorization and not has_x402_header and not dry_run
         body: bytes | None = None
