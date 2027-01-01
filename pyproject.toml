@@ -28,7 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 server = [
   "beautifulsoup4==4.15.0",
-  "fastapi==0.168.4",
+  "fastapi==0.168.5",
   "lxml==6.2.1",
   "markdownify==1.2.4",
   "playwright==1.66.1",
