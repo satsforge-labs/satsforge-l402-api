@@ -162,6 +162,7 @@ Fix vouchers are one-time and tiered by estimated_tokens: standard <= 600 opens 
 - [https://satsforge.tail55ceab.ts.net/app](https://satsforge.tail55ceab.ts.net/app): 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local key storage.
 - [https://satsforge.tail55ceab.ts.net/topup](https://satsforge.tail55ceab.ts.net/topup): prepaid top-up page with a Lightning QR code, WebLN and 100/500 sats quick-start buttons (5,000 sats hero bundle), plus a ready-to-copy L402 header.
 - [https://satsforge.tail55ceab.ts.net/playground](https://satsforge.tail55ceab.ts.net/playground): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.
+- [https://satsforge.tail55ceab.ts.net/proofs](https://satsforge.tail55ceab.ts.net/proofs): public Live Proof & Receipt Explorer (free) to verify `X-L402-Receipt` tokens and `attestation_id` values with optional expected URL and response hash checks, and browse the live `GET /v1/attestations` feed.
 - [https://satsforge.tail55ceab.ts.net/about](https://satsforge.tail55ceab.ts.net/about): about, prices and public revenue/call counters.
 - [https://satsforge.tail55ceab.ts.net/economics](https://satsforge.tail55ceab.ts.net/economics): transparent cost model and cash rule.
 - [https://satsforge.tail55ceab.ts.net/terms](https://satsforge.tail55ceab.ts.net/terms): terms of service.
@@ -619,6 +620,20 @@ curl -sS -X POST https://satsforge.tail55ceab.ts.net/v1/verify-receipt \
 ```
 
 Example verify response: `{"valid":true,"receipt_id":"0123456789abcdef","endpoint":"/v1/extract-metadata","sats_charged":5,"ts":1767225600,"ledger_anchored":true,"observation_attestation":{...},"attestation_verified":true}`. Verification is free and also accepts `expected_url` to compare the private URL commitment without echoing the URL.
+
+### Live Proof & Receipt Explorer and append-only attestation feed
+
+Public interactive explorer: `GET https://satsforge.tail55ceab.ts.net/proofs` (strict CSP, no external assets). It verifies any `X-L402-Receipt` token via free `POST https://satsforge.tail55ceab.ts.net/v1/verify-receipt` and any `attestation_id` via free `POST https://satsforge.tail55ceab.ts.net/v1/attestation/verify` with optional `expected_url` and `response_sha256` (`expected_content_sha256` for attestations), and browses the live append-only feed from `GET https://satsforge.tail55ceab.ts.net/v1/attestations?limit=50`.
+
+```bash
+curl -sS -X POST https://satsforge.tail55ceab.ts.net/v1/attestation/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"attestation_id":"<16 lowercase hex>","expected_url":"https://example.com","expected_content_sha256":"<optional 64-hex>"}'
+
+curl -sS 'https://satsforge.tail55ceab.ts.net/v1/attestations?limit=50'
+
+```
+The feed returns `attestations`, `items`, `count`, `limit`, `next_before`, `has_more`, `feed: observation_attestations` and `append_only: true` with commitments and hashes only; raw URLs, page bodies and IP addresses are never published.
 
 ### Clean Markdown example
 

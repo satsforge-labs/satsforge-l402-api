@@ -62,6 +62,7 @@ __all__ = [
     "build_document_page",
     "build_landing_page",
     "build_pricing_page",
+    "build_proofs_page",
     "build_status_page",
     "build_tool_page",
     "build_topup_page",
@@ -1019,7 +1020,7 @@ def build_landing_page(
         <a class="btn btn-secondary" href="#quickstart-tabs">Connect AI Agent (60s Quickstart)</a>
         <a class="btn btn-secondary" href="{base}/pricing">Open Bundle Calculator</a>
       </div>
-      <p class="small">MCP: <code>{mcp_command}</code> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{base}/changelog">Changelog</a></p>
+      <p class="small">MCP: <code>{mcp_command}</code> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{base}/proofs">Proof Explorer</a> &middot; <a href="{base}/changelog">Changelog</a></p>
     </div>
     <div class="pillar-grid" id="pillars" aria-label="Four core pillars">
       <article class="pillar"><span class="pillar-num">01</span><h3>Verifiable Web Memory &amp; Proof Layer</h3><p>Signed <code>X-L402-Receipt</code> and observation attestations with HMAC-SHA256 + BIP-340 Schnorr, hash-chained ledger and free verification.</p></article>
@@ -1203,6 +1204,7 @@ def build_landing_page(
       <ul class="links">
         <li><a href="{base}/llms.txt">llms.txt</a></li>
         <li><a href="{base}/.well-known/satfetch-contract.json">satfetch-contract.json</a></li>
+        <li><a href="{base}/proofs">proof explorer</a></li>
         <li><a href="{base}/changelog">changelog</a></li>
         <li><a href="{base}/openapi.json">openapi.json</a></li>
         <li><a href="{base}/.well-known/agent-card.json">agent-card.json</a></li>
@@ -1482,12 +1484,15 @@ def build_changelog_document(settings: Settings) -> dict:
         {
             "version": "1.3.0",
             "date": "2027-01-01",
-            "title": "Multi-Step Workflow Composer, Verified Webhook Box & Deterministic Table Extractor",
+            "title": "2027 Powerhouse Expansion: Workflow Composer, Verified Webhook Box, Table Extractor & Live Proof Explorer",
             "summary": (
                 "2027 Powerhouse Expansion Part 1 adds variable-chained workflows with dynamic "
-                "pricing, HMAC-verified webhook boxes with bounded long-poll and typed table extraction."
+                "pricing, HMAC-verified webhook boxes with bounded long-poll and typed table extraction; "
+                "Part 2 adds the public Live Proof & Receipt Explorer and synchronizes discovery and MCP tools."
             ),
             "highlights": [
+                "Batch 9 adds the public Live Proof & Receipt Explorer at GET /proofs: verify any X-L402-Receipt token or attestation_id free against POST /v1/verify-receipt and POST /v1/attestation/verify with optional expected_url and response_sha256, and browse the live append-only feed from GET /v1/attestations using createElement and textContent only under a strict hashed CSP.",
+                "Workflow and table-extract are synchronized across the catalog, discovery documents, canonical contract, /.well-known/l402.json, /.well-known/x402, MCP server tools and changelog; the contract exposes dynamic workflow pricing and table-extract render_js pricing.",
                 "POST /v1/workflow composes 2-4 allowlisted deterministic steps with exact dynamic price equal to the capped sum of step prices (max 250 sats), bounded $step_id.path substitution, HTTP 422 unresolved references, SSRF checks on substituted URLs and pro-rata fair billing with single-use refund tokens.",
                 "POST /v1/webhook-box accepts optional hmac_secret and hmac_header, stores only an encrypted secret, verifies sha256=<hex> or raw <hex> signatures with constant-time comparison and records signature_verified per captured request.",
                 "GET /v1/webhook-box/{box_id}/wait long-polls with X-Read-Token, since_sequence and a timeout clamped to 1-15 seconds, rate-limited to 20 per minute per network, polls SQLite every 0.4 seconds and wakes immediately when a webhook arrives.",
@@ -1556,6 +1561,7 @@ def build_changelog_document(settings: Settings) -> dict:
         "entries": entries,
         "links": {
             "changelog": f"{base}/changelog",
+            "proofs": f"{base}/proofs",
             "llms_txt": f"{base}/llms.txt",
             "llms_full_txt": f"{base}/llms-full.txt",
             "contract": f"{base}/.well-known/satfetch-contract.json",
@@ -1595,6 +1601,7 @@ def build_changelog_page(settings: Settings, document: dict | None = None) -> st
     <p class="lead">Release history for the dual-rail pay-per-call API: USDC on Base (x402) and Bitcoin Lightning (L402). JSON is available from this same URL with <code>Accept: application/json</code>.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="{base}/app">Open Web App</a>
+      <a class="btn btn-secondary" href="{base}/proofs">Proof Explorer</a>
       <a class="btn btn-secondary" href="{base}/docs">Documentation</a>
       <a class="btn btn-secondary" href="{base}/.well-known/satfetch-contract.json">Machine contract</a>
     </div>
@@ -1612,6 +1619,366 @@ def build_changelog_page(settings: Settings, document: dict | None = None) -> st
         body=body,
         path="/changelog",
         active="",
+    )
+
+
+_PROOFS_SCRIPT = r"""
+(function () {
+  "use strict";
+  var receiptForm = document.getElementById("receipt-form");
+  var attestationForm = document.getElementById("attestation-form");
+  var receiptButton = document.getElementById("verify-receipt-button");
+  var attestationButton = document.getElementById("verify-attestation-button");
+  var refreshButton = document.getElementById("refresh-feed");
+  var olderButton = document.getElementById("feed-older");
+  var feedEndpoint = document.getElementById("feed-endpoint");
+  var statusEl = document.getElementById("proofs-status");
+  var resultEl = document.getElementById("proofs-result");
+  var feedStatusEl = document.getElementById("feed-status");
+  var feedBody = document.querySelector("#feed-table tbody");
+  var feedCursor = null;
+
+  function makeElement(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    return node;
+  }
+
+  function clearNode(node) {
+    if (!node) { return; }
+    while (node.firstChild) { node.removeChild(node.firstChild); }
+  }
+
+  function setStatus(node, message, tone) {
+    if (!node) { return; }
+    node.textContent = message || "";
+    node.className = "status" + (tone ? " " + tone : "");
+  }
+
+  function setBusy(button, busy) {
+    if (button) { button.disabled = Boolean(busy); }
+  }
+
+  function displayValue(value) {
+    if (value === undefined || value === null || value === "") { return "-"; }
+    if (typeof value === "object") { return JSON.stringify(value); }
+    return String(value);
+  }
+
+  async function readResponse(response) {
+    var raw = "";
+    try { raw = await response.text(); } catch (error) { raw = ""; }
+    var data = null;
+    try { data = raw ? JSON.parse(raw) : null; } catch (error) { data = null; }
+    return { response: response, raw: raw, data: data };
+  }
+
+  function formatResult(data, raw) {
+    if (data !== null && data !== undefined) { return JSON.stringify(data, null, 2); }
+    return raw || "";
+  }
+
+  function addOptionalFields(payload, prefix, attestationMode) {
+    var urlField = document.getElementById(prefix + "-expected-url");
+    var hashField = document.getElementById(prefix + "-response-sha256");
+    var urlValue = urlField ? urlField.value.trim() : "";
+    var hashValue = hashField ? hashField.value.trim() : "";
+    if (urlValue) { payload.expected_url = urlValue; }
+    if (hashValue) {
+      if (attestationMode) { payload.expected_content_sha256 = hashValue; }
+      else { payload.response_sha256 = hashValue; }
+    }
+    return payload;
+  }
+
+  async function verifyReceipt() {
+    var field = document.getElementById("receipt-token");
+    var token = field ? field.value.trim() : "";
+    if (!token) {
+      setStatus(statusEl, "Enter an X-L402-Receipt token first.", "err");
+      return;
+    }
+    var payload = addOptionalFields({ receipt: token }, "receipt", false);
+    setBusy(receiptButton, true);
+    setStatus(statusEl, "Checking the receipt signature, ledger anchor and observation attestation...", "info");
+    try {
+      var response = await fetch("/v1/verify-receipt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(payload),
+        cache: "no-store",
+        credentials: "omit",
+        referrerPolicy: "no-referrer"
+      });
+      var parsed = await readResponse(response);
+      resultEl.textContent = formatResult(parsed.data, parsed.raw);
+      if (parsed.response.ok && parsed.data && parsed.data.valid === true) {
+        setStatus(statusEl, "Verified: receipt signature, ledger anchor and observation attestation are valid.", "ok");
+      } else {
+        var detail = parsed.data && typeof parsed.data.message === "string" ? parsed.data.message : "HTTP " + parsed.response.status + ".";
+        setStatus(statusEl, "Not verified: " + detail, "err");
+      }
+    } catch (error) {
+      setStatus(statusEl, "Receipt verification request failed. Check your connection and try again.", "err");
+    } finally {
+      setBusy(receiptButton, false);
+    }
+  }
+
+  async function verifyAttestation() {
+    var field = document.getElementById("attestation-id");
+    var attestationId = field ? field.value.trim() : "";
+    if (!attestationId) {
+      setStatus(statusEl, "Enter an attestation ID first.", "err");
+      return;
+    }
+    var payload = addOptionalFields({ attestation_id: attestationId }, "attestation", true);
+    setBusy(attestationButton, true);
+    setStatus(statusEl, "Checking the attestation signatures, expiry and ledger chain...", "info");
+    try {
+      var response = await fetch("/v1/attestation/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(payload),
+        cache: "no-store",
+        credentials: "omit",
+        referrerPolicy: "no-referrer"
+      });
+      var parsed = await readResponse(response);
+      resultEl.textContent = formatResult(parsed.data, parsed.raw);
+      if (parsed.response.ok && parsed.data && parsed.data.valid === true) {
+        setStatus(statusEl, "Verified: attestation signatures, expiry and ledger chain are valid.", "ok");
+      } else {
+        var detail = parsed.data && typeof parsed.data.message === "string" ? parsed.data.message : "HTTP " + parsed.response.status + ".";
+        setStatus(statusEl, "Not verified: " + detail, "err");
+      }
+    } catch (error) {
+      setStatus(statusEl, "Attestation verification request failed. Check your connection and try again.", "err");
+    } finally {
+      setBusy(attestationButton, false);
+    }
+  }
+
+  function appendAttestationRow(item) {
+    var entry = item && typeof item === "object" ? item : {};
+    var row = document.createElement("tr");
+
+    var idCell = document.createElement("td");
+    idCell.appendChild(makeElement("code", "", displayValue(entry.attestation_id)));
+    row.appendChild(idCell);
+
+    var endpointCell = document.createElement("td");
+    endpointCell.textContent = displayValue(entry.endpoint);
+    row.appendChild(endpointCell);
+
+    var hashCell = document.createElement("td");
+    hashCell.appendChild(makeElement("code", "", displayValue(entry.content_sha256)));
+    row.appendChild(hashCell);
+
+    var fetchedCell = document.createElement("td");
+    fetchedCell.textContent = displayValue(entry.fetched_at_utc);
+    row.appendChild(fetchedCell);
+
+    var parentCell = document.createElement("td");
+    parentCell.textContent = displayValue(entry.chain_parent_id);
+    row.appendChild(parentCell);
+
+    var actionCell = document.createElement("td");
+    if (typeof entry.attestation_id === "string" && entry.attestation_id) {
+      var button = makeElement("button", "btn btn-secondary btn-small", "Verify ID");
+      button.setAttribute("type", "button");
+      button.addEventListener("click", function () {
+        var target = document.getElementById("attestation-id");
+        if (target) {
+          target.value = entry.attestation_id;
+          target.focus();
+        }
+        verifyAttestation();
+      });
+      actionCell.appendChild(button);
+    } else {
+      actionCell.textContent = "-";
+    }
+    row.appendChild(actionCell);
+    if (feedBody) { feedBody.appendChild(row); }
+  }
+
+  async function loadFeed(reset) {
+    if (!feedBody) { return; }
+    setBusy(refreshButton, true);
+    if (reset) {
+      feedCursor = null;
+      setStatus(feedStatusEl, "Loading the newest attestations from the public ledger...", "info");
+    }
+    var baseUrl = "/v1/attestations?limit=50";
+    var query = "";
+    var endpointValue = feedEndpoint ? feedEndpoint.value.trim() : "";
+    if (endpointValue) { query += "&endpoint=" + encodeURIComponent(endpointValue); }
+    if (!reset && feedCursor) { query += "&before=" + encodeURIComponent(feedCursor); }
+    try {
+      var response = await fetch(baseUrl + query, {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        cache: "no-store",
+        credentials: "omit",
+        referrerPolicy: "no-referrer"
+      });
+      var parsed = await readResponse(response);
+      if (!parsed.response.ok || !parsed.data || typeof parsed.data !== "object") {
+        setStatus(feedStatusEl, "The live feed request returned HTTP " + parsed.response.status + ".", "err");
+        return;
+      }
+      var items = Array.isArray(parsed.data.attestations) ? parsed.data.attestations : (Array.isArray(parsed.data.items) ? parsed.data.items : []);
+      if (reset) { clearNode(feedBody); }
+      if (reset && items.length === 0) {
+        var emptyRow = document.createElement("tr");
+        var emptyCell = makeElement("td", "muted", "No attestations have been recorded yet.");
+        emptyCell.setAttribute("colspan", "6");
+        emptyRow.appendChild(emptyCell);
+        feedBody.appendChild(emptyRow);
+      }
+      for (var index = 0; index < items.length; index += 1) {
+        appendAttestationRow(items[index]);
+      }
+      feedCursor = parsed.data.next_before ? String(parsed.data.next_before) : null;
+      if (olderButton) {
+        olderButton.hidden = !(parsed.data.has_more && feedCursor);
+      }
+      var countValue = typeof parsed.data.count === "number" ? parsed.data.count : items.length;
+      if (reset) {
+        setStatus(feedStatusEl, "Live feed loaded: " + countValue + " newest attestations from the append-only ledger.", "ok");
+      } else {
+        setStatus(feedStatusEl, "Loaded " + countValue + " older attestations from the append-only ledger.", "ok");
+      }
+    } catch (error) {
+      setStatus(feedStatusEl, "Live feed unavailable in this preview. Open /proofs on the API origin or select Refresh live feed.", "err");
+    } finally {
+      setBusy(refreshButton, false);
+    }
+  }
+
+  if (receiptForm) {
+    receiptForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      verifyReceipt();
+    });
+  }
+  if (attestationForm) {
+    attestationForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      verifyAttestation();
+    });
+  }
+  if (refreshButton) {
+    refreshButton.addEventListener("click", function () { loadFeed(true); });
+  }
+  if (olderButton) {
+    olderButton.addEventListener("click", function () { loadFeed(false); });
+  }
+  loadFeed(true);
+})();
+"""
+
+
+def proofs_script_sha256(settings: Settings) -> str:
+    """Return the CSP SHA-256 hash source for the inline script on /proofs."""
+    return script_sha256(build_proofs_page(settings))
+
+
+def build_proofs_page(settings: Settings) -> str:
+    """Render the public Live Proof & Receipt Explorer under a strict hashed CSP."""
+    base = _esc(str(settings.public_base_url).rstrip("/"))
+    raw_base = str(settings.public_base_url).rstrip("/")
+    receipt_example = (
+        f"curl -sS -X POST {raw_base}/v1/verify-receipt \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"receipt\":\"<X-L402-Receipt token>\",\"expected_url\":\"https://example.com/page\",\"response_sha256\":\"<optional 64-hex>\"}'"
+    )
+    attestation_example = (
+        f"curl -sS -X POST {raw_base}/v1/attestation/verify \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"attestation_id\":\"<16 lowercase hex>\",\"expected_url\":\"https://example.com/page\",\"expected_content_sha256\":\"<optional 64-hex>\"}'"
+    )
+    feed_example = f"curl -sS '{raw_base}/v1/attestations?limit=50'"
+    faq_block = faq_html(settings, "/proofs") if "/proofs" in FAQ_BY_PATH else ""
+    body = f"""
+  <header class="surface-dark hero" id="proofs-hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE PROOF LAYER &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; FREE VERIFICATION</span>
+    <h1>Verify receipts and attestations <span class="accent">in public.</span></h1>
+    <p class="lead">Paste any <code>X-L402-Receipt</code> token from a paid response or a 16-character <code>attestation_id</code>. This free explorer calls <code>POST /v1/verify-receipt</code> and <code>POST /v1/attestation/verify</code> directly, and can browse the live append-only feed from <code>GET /v1/attestations</code>.</p>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). Verification costs 0 sats, needs no account and never publishes raw URLs or page bodies.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/app">Open 1-Click Web App</a>
+      <a class="btn btn-secondary" href="{base}/docs">Documentation</a>
+      <a class="btn btn-secondary" href="{base}/.well-known/satfetch-contract.json">Machine contract</a>
+      <a class="btn btn-secondary" href="{base}/changelog">Changelog</a>
+    </div>
+  </header>
+  <section class="card" id="verify-receipt">
+    <div class="section-head"><div><p class="eyebrow">Step 1 &middot; Receipt token</p><h2>Verify an L402 receipt</h2></div><span class="value-chip">Free &middot; 0 sats</span></div>
+    <p class="muted">Send the exact <code>X-L402-Receipt</code> response header value to <code>POST /v1/verify-receipt</code>. The server checks the HMAC-SHA256 receipt signature, key rotation, ledger anchor and signed observation attestation.</p>
+    <form id="receipt-form" action="{base}/proofs" method="get">
+      <label for="receipt-token">X-L402-Receipt token</label>
+      <input id="receipt-token" name="receipt" type="text" maxlength="4096" placeholder="Paste the X-L402-Receipt header value" autocomplete="off" spellcheck="false">
+      <label for="receipt-expected-url">Expected URL (optional)</label>
+      <input id="receipt-expected-url" name="expected_url" type="text" maxlength="2048" placeholder="https://example.com/page" autocomplete="off" spellcheck="false">
+      <label for="receipt-response-sha256">Response SHA-256 (optional)</label>
+      <input id="receipt-response-sha256" name="response_sha256" type="text" maxlength="64" placeholder="64 lowercase hex characters" autocomplete="off" spellcheck="false">
+      <div class="cta-row"><button id="verify-receipt-button" class="btn-primary" type="submit">Verify receipt</button><button id="clear-receipt-button" class="btn-secondary" type="reset">Clear receipt form</button></div>
+    </form>
+  </section>
+  <section class="card" id="verify-attestation">
+    <div class="section-head"><div><p class="eyebrow">Step 2 &middot; Observation attestation</p><h2>Verify an observation attestation</h2></div><span class="value-chip">Free &middot; 0 sats</span></div>
+    <p class="muted">Paste a 16-character lowercase hex <code>attestation_id</code> to call <code>POST /v1/attestation/verify</code>. The optional response SHA-256 field is sent as <code>expected_content_sha256</code> for attestations, and <code>expected_url</code> is checked against the private URL commitment without echoing the URL.</p>
+    <form id="attestation-form" action="{base}/proofs" method="get">
+      <label for="attestation-id">Attestation ID</label>
+      <input id="attestation-id" name="attestation_id" type="text" maxlength="64" placeholder="16-character lowercase hex attestation id" autocomplete="off" spellcheck="false">
+      <label for="attestation-expected-url">Expected URL (optional)</label>
+      <input id="attestation-expected-url" name="expected_url" type="text" maxlength="2048" placeholder="https://example.com/page" autocomplete="off" spellcheck="false">
+      <label for="attestation-response-sha256">Response SHA-256 (optional)</label>
+      <input id="attestation-response-sha256" name="response_sha256" type="text" maxlength="64" placeholder="64 lowercase hex characters" autocomplete="off" spellcheck="false">
+      <div class="cta-row"><button id="verify-attestation-button" class="btn-primary" type="submit">Verify attestation</button><button id="clear-attestation-button" class="btn-secondary" type="reset">Clear attestation form</button></div>
+    </form>
+  </section>
+  <section class="card" id="verification-result">
+    <div class="section-head"><div><p class="eyebrow">Result</p><h2>Verification result</h2></div><span class="value-chip">JSON</span></div>
+    <p id="proofs-status" class="status info" role="status" aria-live="polite">Ready. Verify a receipt token or an attestation ID, or browse the live feed below.</p>
+    <pre id="proofs-result" class="invoice" aria-live="polite">No verification yet. Enter a receipt token or an attestation ID above.</pre>
+  </section>
+  <section class="card" id="live-feed">
+    <div class="section-head"><div><p class="eyebrow">Public ledger feed</p><h2>Live append-only attestation feed</h2></div><span class="value-chip">GET /v1/attestations</span></div>
+    <p class="muted">Browse newest-first commitments and hashes from the append-only proof ledger. Raw URLs, response bodies and IP addresses are never published. Up to 50 attestations load per page.</p>
+    <div class="row">
+      <div><label for="feed-endpoint">Endpoint filter (optional)</label><input id="feed-endpoint" name="endpoint" type="text" maxlength="128" placeholder="/v1/table-extract" autocomplete="off" spellcheck="false"></div>
+      <button id="refresh-feed" class="btn-primary" type="button">Refresh live feed</button>
+      <button id="feed-older" class="btn-secondary" type="button" hidden>Load older attestations</button>
+    </div>
+    <p id="feed-status" class="status info" role="status" aria-live="polite">Live feed ready. Select Refresh live feed to load the newest attestations.</p>
+    <div class="table-wrap">
+      <table id="feed-table" class="calc-table">
+        <caption>Newest observation attestations from the public append-only ledger</caption>
+        <thead><tr><th scope="col">Attestation ID</th><th scope="col">Endpoint</th><th scope="col">Content SHA-256</th><th scope="col">Fetched at (UTC)</th><th scope="col">Chain parent</th><th scope="col">Action</th></tr></thead>
+        <tbody><tr><td colspan="6" class="muted">Select Refresh live feed to load attestations.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="card" id="proofs-api">
+    <p class="eyebrow">API examples</p><h2>How the proof layer works</h2>
+    <p class="muted">Receipts use HMAC-SHA256. Observation attestations combine HMAC-SHA256 and BIP-340 Schnorr signatures with URL commitments, content hashes and expiry in an append-only hash-chained ledger. Use the free endpoints directly from any script or agent:</p>
+    <pre><code>{_esc(receipt_example)}</code></pre>
+    <pre><code>{_esc(attestation_example)}</code></pre>
+    <pre><code>{_esc(feed_example)}</code></pre>
+    <p class="muted small">Verification is read-only and free. Paid API calls settle in USDC on Base (x402) or Bitcoin Lightning (L402), and every successful HTTP 2xx response carries a signed <code>X-L402-Receipt</code> header.</p>
+  </section>
+  {faq_block}"""
+    return _page_shell(
+        settings,
+        title=SEO_ROUTES["/proofs"].title,
+        body=body,
+        path="/proofs",
+        active="proofs",
+        scripts=_PROOFS_SCRIPT,
     )
 
 

@@ -358,6 +358,7 @@ ACTIVE_NAV = {
     "/app": "app",
     "/topup": "topup",
     "/playground": "playground",
+    "/proofs": "proofs",
     "/pricing": "pricing",
     "/about": "about",
     "/economics": "economics",
@@ -370,6 +371,7 @@ _NAV_ITEMS = (
     ("app", "/app", "Web App"),
     ("topup", "/topup", "Top up"),
     ("playground", "/playground", "Playground"),
+    ("proofs", "/proofs", "Proofs"),
     ("pricing", "/pricing", "Pricing"),
     ("about", "/about", "About"),
     ("contact", "/contact", "Contact"),
@@ -406,6 +408,7 @@ def site_footer(settings: Settings) -> str:
         f'<a href="{esc(base)}/legal">Fair billing</a> &middot; '
         f'<a href="{esc(base)}/terms">Terms</a> &middot; '
         f'<a href="{esc(base)}/privacy">Privacy</a> &middot; '
+        f'<a href="{esc(base)}/proofs">Proof Explorer</a> &middot; '
         f'<a href="{esc(base)}/status">Status</a> &middot; '
         f'<a href="{esc(base)}/changelog">Changelog</a> &middot; '
         f'<a href="{esc(base)}/submit">Submit a tool</a> &middot; '

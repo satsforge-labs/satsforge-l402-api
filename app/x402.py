@@ -24,7 +24,15 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bounded_json import BoundedJSONError, loads_bounded
-from .catalog import FIX_VOUCHER_TIER_NOTE, FIX_VOUCHER_TIERS
+from .catalog import (
+    FIX_VOUCHER_TIER_NOTE,
+    FIX_VOUCHER_TIERS,
+    TABLE_EXTRACT_PATH,
+    TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+    WORKFLOW_MAX_PRICE_SATS,
+    WORKFLOW_MIN_PRICE_SATS,
+    WORKFLOW_PATH,
+)
 from .config import Settings
 from .errors import AppError
 from .input_policy import BLOCKED_HOSTNAMES, BLOCKED_SUFFIXES, is_blocked_ip
@@ -589,16 +597,31 @@ def x402_discovery_document(settings: Settings, btc_usd_rate: float, endpoints: 
         path = str(entry.get("path") or "")
         price_sats = int(entry.get("price_sats") or 0)
         micro = 0 if price_sats <= 0 else usdc_micro_for_sats(price_sats, btc_usd_rate)
-        prices.append(
-            {
-                "method": "POST",
-                "path": path,
-                "endpoint": f"{base}{path}" if path.startswith("/") else path,
-                "price_sats": price_sats,
-                "price_usdc_base": usdc_base_amount(price_sats, btc_usd_rate),
-                "amount_micro_usdc": micro,
-            }
-        )
+        price_entry: dict[str, Any] = {
+            "method": "POST",
+            "path": path,
+            "endpoint": f"{base}{path}" if path.startswith("/") else path,
+            "price_sats": price_sats,
+            "price_usdc_base": usdc_base_amount(price_sats, btc_usd_rate),
+            "amount_micro_usdc": micro,
+        }
+        if path == WORKFLOW_PATH:
+            price_entry.update(
+                {
+                    "dynamic_pricing": True,
+                    "min_price_sats": WORKFLOW_MIN_PRICE_SATS,
+                    "max_price_sats": WORKFLOW_MAX_PRICE_SATS,
+                    "price_rule": "sum of selected allowlisted step prices capped at max_price_sats",
+                }
+            )
+        if path == TABLE_EXTRACT_PATH:
+            price_entry.update(
+                {
+                    "render_js_price_sats": TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+                    "render_js_price_usdc_base": usdc_base_amount(TABLE_EXTRACT_RENDER_JS_PRICE_SATS, btc_usd_rate),
+                }
+            )
+        prices.append(price_entry)
     remote_mcp = {
         "url": f"{base}/mcp",
         "endpoint": "POST /mcp",

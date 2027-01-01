@@ -62,7 +62,7 @@ def _directive(csp: str, name: str) -> str:
 def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         pages = {path: client.get(path, headers={"Accept": "text/html"}) for path in PUBLIC_HTML_ROUTES}
-    assert len(pages) == 24
+    assert len(pages) == 25
     for path, response in pages.items():
         assert response.status_code == 200, path
         html = response.text
@@ -237,7 +237,7 @@ def test_every_executable_page_script_passes_node_syntax_check(tmp_path: Path) -
     with _client(tmp_path) as client:
         pages = {
             path: client.get(path, headers={"Accept": "text/html"}).text
-            for path in ("/", "/app", "/playground", "/topup")
+            for path in ("/", "/app", "/playground", "/proofs", "/topup")
         }
     for path, html in pages.items():
         match = re.search(r"<script>(.*?)</script>", html, re.DOTALL)

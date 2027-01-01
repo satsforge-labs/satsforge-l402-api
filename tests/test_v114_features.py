@@ -83,6 +83,7 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/redoc",
         f"{PUBLIC_BASE}/topup",
         f"{PUBLIC_BASE}/playground",
+        f"{PUBLIC_BASE}/proofs",
         f"{PUBLIC_BASE}/app",
         f"{PUBLIC_BASE}/pricing",
         f"{PUBLIC_BASE}/economics",

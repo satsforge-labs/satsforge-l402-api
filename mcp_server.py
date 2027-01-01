@@ -7,7 +7,9 @@ Tools exposed to MCP clients:
 - diff_monitor(url, previous_sha256=None, previous_markdown=None, ignore_noise=False, render_js=False)
 - semantic_diff(url, baseline_sha256=None, baseline_markdown=None, ignore_noise=True, render_js=False)
 - batch_markdown(urls, max_tokens=None, focus_query=None)
-- verify_receipt(receipt, expected_url=None)  (free observation attestation verification)
+- verify_receipt(receipt, expected_url=None, response_sha256=None)  (free observation attestation verification)
+- workflow(steps)  (2-4 allowlisted steps with dynamic capped pricing)
+- table_extract(url, render_js=False, max_tables=None)
 - llms_audit(url, share=False)
 - dns_ssl_audit(domain)
 - pdf_to_markdown(url, max_tokens=None, focus_query=None)
@@ -338,6 +340,8 @@ def _needs_untrusted_fallback(path: str) -> bool:
         canonical == "/v1/escrow/submit"
         or canonical == "/v1/webhook-box"
         or canonical.startswith("/v1/webhook-box/")
+        or canonical == "/v1/table-extract"
+        or canonical == "/v1/workflow"
     )
 
 
@@ -1139,6 +1143,11 @@ mcp = MCPServer(
         "(20 sats static, 45 sats render_js) reporting changed sections and numeric/price changes, and llms_audit "
         "scores AI-readiness and GEO discoverability from llms.txt, robots.txt, JSON-LD, markdown, agent/MCP "
         "discovery and security headers with optional public share report (30 sats). "
+        "workflow composes 2-4 allowlisted deterministic tools with safe $step_id.path chaining and dynamic "
+        "capped pricing (sum of step prices, max 250 sats), and table_extract returns deterministic typed "
+        "JSON tables (20 sats static, 45 sats render_js). The public Live Proof & Receipt Explorer at /proofs "
+        "verifies X-L402-Receipt tokens and attestation_id values free against /v1/verify-receipt and "
+        "/v1/attestation/verify and browses the live append-only feed at /v1/attestations. "
         "clean_markdown, render_extract, pdf_to_markdown and batch_markdown support deterministic LLM-free "
         "token-budget compaction with max_tokens and focus_query; clean_markdown and render_extract also "
         "support zero-hallucination schema extraction (25 sats on clean_markdown, always paid). "
@@ -1238,7 +1247,31 @@ StructuredSelectorsArg = Annotated[
 ]
 RenderJsArg = Annotated[
     bool,
-    Field(description="Set true to render the page in the isolated Chromium l402-renderer before structured extraction or semantic diffing (default false; use for JS-heavy pages)."),
+    Field(description="Set true to render the page in the isolated Chromium l402-renderer before extraction or diffing (default false; use for JS-heavy pages)."),
+]
+WorkflowStepsArg = Annotated[
+    list[dict[str, Any]],
+    Field(
+        description="Ordered list of 2 to 4 workflow steps. Each step has id (letter followed by letters, digits, underscore or hyphen; max 32 characters), tool (one of web_search, clean_markdown, extract_metadata, structured_extract, table_extract, fact_verify) and input (object for that tool). Later steps can reference earlier outputs with $step_id.path.",
+        json_schema_extra={
+            "minItems": 2,
+            "maxItems": 4,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
+                    "tool": {"type": "string", "enum": ["web_search", "clean_markdown", "extract_metadata", "structured_extract", "table_extract", "fact_verify"]},
+                    "input": {"type": "object"},
+                },
+                "required": ["id", "tool", "input"],
+                "additionalProperties": False,
+            },
+        },
+    ),
+]
+TableMaxTablesArg = Annotated[
+    int | None,
+    Field(description="Optional maximum number of tables to return, from 1 to 20 (default 10).", json_schema_extra={"minimum": 1, "maximum": 20}),
 ]
 MaxTokensArg = Annotated[
     int | None,
@@ -1563,19 +1596,66 @@ async def batch_markdown(
 
 
 @mcp.tool()
-async def verify_receipt(receipt: str, expected_url: str | None = None) -> dict[str, Any]:
-    """Use this when an AI agent or verifier needs free public verification of a signed L402 execution receipt and its Web Proof Oracle observation attestation: checks the receipt HMAC-SHA256 signature, key id rotation/revocation, ledger anchor, observation attestation HMAC and BIP-340 Schnorr signatures, content hash and an optional expected_url commitment without revealing the raw URL (free, no payment).
+async def verify_receipt(
+    receipt: str,
+    expected_url: str | None = None,
+    response_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Use this when an AI agent or verifier needs free public verification of a signed L402 execution receipt and its Web Proof Oracle observation attestation: checks the receipt HMAC-SHA256 signature, key id rotation/revocation, ledger anchor, observation attestation HMAC and BIP-340 Schnorr signatures, response hash and an optional expected_url commitment without revealing the raw URL (free, no payment).
 
-    Send the receipt token from the X-L402-Receipt response header and an optional expected_url. The server recomputes HMAC-SHA256 of the canonical expected_url with its secret and compares it to observation_attestation.url_commitment in constant time. Returns valid, receipt_id, endpoint, sats_charged, ts, ledger_anchored, observation_attestation and attestation_verified. Invalid expected_url or tampered attestation returns HTTP 400. Failed calls cost 0 sats.
+    Send the receipt token from the X-L402-Receipt response header with an optional expected_url and optional response_sha256. The server recomputes HMAC-SHA256 of the canonical expected_url with its secret and compares it to observation_attestation.url_commitment in constant time, and compares response_sha256 with the signed response hash. Returns valid, receipt_id, endpoint, sats_charged, ts, ledger_anchored, observation_attestation and attestation_verified. Invalid expected_url, wrong response_sha256 or a tampered attestation returns HTTP 400. Failed calls cost 0 sats. The public /proofs explorer offers the same checks in a browser.
 
     Args:
         receipt: Receipt token from the X-L402-Receipt response header.
         expected_url: Optional URL to verify against observation_attestation.url_commitment.
+        response_sha256: Optional expected 64-character lowercase hex SHA-256 of the paid response body.
     """
     payload: dict[str, Any] = {"receipt": receipt}
     if expected_url is not None:
         payload["expected_url"] = expected_url
+    if response_sha256 is not None:
+        payload["response_sha256"] = response_sha256
     return await _call_public("/v1/verify-receipt", payload)
+
+
+@mcp.tool()
+async def workflow(steps: WorkflowStepsArg) -> dict[str, Any]:
+    """Use this when an AI agent needs to chain 2 to 4 allowlisted deterministic tools in one paid call with safe variable references: exact dynamic price equals the sum of selected step prices capped at 250 sats (always paid via L402 or x402 USDC on Base).
+
+    Steps run sequentially with bounded $step_id.path template substitution. Unresolved references return HTTP 422, substituted URLs pass the same SSRF validation as direct calls, and nested workflow or marketplace calls are rejected. If an earlier step succeeds and a later step fails upstream, pro-rata fair billing returns HTTP 200 with partial, charged_sats and refunded_sats plus a single-use X-L402-Prepaid-Token refund. Failed calls cost 0 sats.
+
+    Args:
+        steps: Ordered list of 2 to 4 step objects, each with id, tool and input; later steps can reference earlier outputs with $step_id.path.
+    """
+    if not isinstance(steps, list) or not 2 <= len(steps) <= 4:
+        raise InvalidInputError("steps must contain 2 to 4 workflow step objects.")
+    return await _call_paid("/v1/workflow", {"steps": steps})
+
+
+@mcp.tool()
+async def table_extract(
+    url: UrlArg,
+    render_js: RenderJsArg = False,
+    max_tables: TableMaxTablesArg = None,
+) -> dict[str, Any]:
+    """Use this when an AI agent needs deterministic typed JSON tables from a public web page: extracts all HTML tables with normalized headers, rows, inferred numbers and booleans, captions and bounded colspan/rowspan handling (20 sats via L402 or x402 USDC on Base, 45 sats with render_js=true; always paid).
+
+    Fetches through the SSRF-protected SafeFetcher, or renders in the isolated l402-renderer when render_js is true, then returns tables, table_count, tables_truncated, content_sha256, fetched_at_utc and a signed observation_attestation inside X-L402-Receipt. External content is untrusted. Failed calls cost 0 sats.
+
+    Args:
+        url: Public http:// or https:// URL on the standard port (80 or 443).
+        render_js: Set true to render JavaScript in the isolated l402-renderer before extraction (45 sats; default false).
+        max_tables: Optional maximum number of tables from 1 to 20 (default 10).
+    """
+    if not isinstance(render_js, bool):
+        raise InvalidInputError("render_js must be a JSON boolean.")
+    if max_tables is not None:
+        if isinstance(max_tables, bool) or not isinstance(max_tables, int) or not 1 <= max_tables <= 20:
+            raise InvalidInputError("max_tables must be an integer from 1 to 20.")
+    payload: dict[str, Any] = {"url": url, "render_js": render_js}
+    if max_tables is not None:
+        payload["max_tables"] = max_tables
+    return await _call_paid("/v1/table-extract", payload)
 
 
 @mcp.tool()

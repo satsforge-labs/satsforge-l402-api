@@ -195,12 +195,23 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         title="SatFetch Dual-Rail Changelog — v1.2.0, v1.2.3 and v1.3.0 Releases",
         description=(
             "Public SatFetch changelog: v1.3.0 workflow composer, verified webhook box with bounded "
-            "long-poll, deterministic table extractor, proof layer, first-party marketplace tools, "
+            "long-poll, deterministic table extractor, live proof explorer, first-party marketplace tools, "
             "canonical machine contract and dual-rail USDC on Base (x402) + Bitcoin Lightning (L402) payments."
         ),
         label="Changelog",
         changefreq="weekly",
         priority="0.6",
+    ),
+    "/proofs": SeoMeta(
+        title="Live Proof & Receipt Explorer — USDC on Base (x402) & Lightning L402",
+        description=(
+            "Verify signed X-L402-Receipt tokens and observation attestations against the append-only "
+            "SatFetch proof ledger. Browse the live feed, check expected URLs and response hashes with "
+            "dual-rail USDC on Base (x402) and Bitcoin Lightning (L402) access."
+        ),
+        label="Proof Explorer",
+        changefreq="weekly",
+        priority="0.8",
     ),
 }
 
@@ -1114,6 +1125,37 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
             "How does Community Marketplace pricing work?",
             "Makers set a price between 10 and 2,000 sats per call. SatFetch keeps 10% (minimum "
             "5 sats) and credits the remaining 90% to the maker's withdrawable balance.",
+        ),
+    ),
+    "/proofs": (
+        (
+            "What can I verify on the Live Proof & Receipt Explorer?",
+            "Paste any X-L402-Receipt token from a paid response to check its HMAC-SHA256 signature, "
+            "ledger anchor, endpoint, charge and signed observation attestation, or paste a 16-character "
+            "attestation_id to verify the attestation against the append-only ledger. Verification is free.",
+        ),
+        (
+            "Are expected_url and response_sha256 checks supported?",
+            "Yes. Both fields are optional on the receipt verify call: expected_url is compared with the "
+            "private URL commitment without echoing the URL, and response_sha256 must match the signed "
+            "receipt hash. For attestations, response_sha256 compares against content_sha256 through expected_content_sha256.",
+        ),
+        (
+            "How does the live attestation feed work?",
+            "GET /v1/attestations returns a newest-first page of public commitments and hashes from the "
+            "append-only proof ledger. It never publishes raw URLs, page bodies or IP addresses.",
+        ),
+        (
+            "Do I need an account or payment to verify a receipt?",
+            "No. Verification and the live feed are free, accountless and read-only. Paid API calls settle "
+            "in USDC on Base (x402) or Bitcoin Lightning (L402), and every successful HTTP 2xx receipt "
+            "carries a signed X-L402-Receipt header.",
+        ),
+        (
+            "What happens when a receipt or attestation is invalid?",
+            "The explorer shows the exact JSON error from POST /v1/verify-receipt or POST /v1/attestation/verify. "
+            "A tampered signature, mismatched expected_url, wrong response_sha256 or unknown attestation_id "
+            "returns a clear non-valid result at zero cost.",
         ),
     ),
     "/topup": (

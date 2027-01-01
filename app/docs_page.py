@@ -88,6 +88,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <a href="{esc(base)}/app">Web App</a>
       <a href="{esc(base)}/topup">Top up</a>
       <a href="{esc(base)}/playground">Playground</a>
+      <a href="{esc(base)}/proofs">Proofs</a>
       <a href="{esc(base)}/pricing">Pricing</a>
       <a href="{esc(base)}/changelog">Changelog</a>
       <a href="{esc(base)}/status">Status</a>
@@ -121,7 +122,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   <section class="card" id="docs-60-second">
     <p class="eyebrow">Copy-paste quickstart</p>
     <h2>60-Second Agent Quickstart</h2>
-    <p class="muted">Base URL: <code>{esc(base)}</code>. Discovery: <a href="{esc(base)}/llms.txt" data-api-path="/llms.txt">llms.txt</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">machine contract</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">changelog</a>.</p>
+    <p class="muted">Base URL: <code>{esc(base)}</code>. Discovery: <a href="{esc(base)}/llms.txt" data-api-path="/llms.txt">llms.txt</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">machine contract</a> &middot; <a href="{esc(base)}/proofs" data-api-path="/proofs">live proof explorer</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">changelog</a>.</p>
     <h3>MCP config</h3>
     <pre><code>{esc(json.dumps({"mcpServers": {"satfetch": {"command": "uvx", "args": ["satsforge-mcp"], "env": {"L402_API_BASE_URL": base}}}}, indent=2))}</code></pre>
     <h3>Free / dry-run example (no payment, no quota)</h3>
@@ -171,7 +172,8 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <div class="value-card"><strong>Workflow composer</strong><span class="muted small"><code>POST /v1/workflow</code> composes 2&ndash;4 allowlisted deterministic steps with dynamic price equal to the capped sum of step prices (max 250 sats), safe bounded <code>$step_id.path</code> chaining, HTTP 422 unresolved references, SSRF checks on substituted URLs and pro-rata fair billing with single-use refund tokens.</span></div>
       <div class="value-card"><strong>Verified webhook box &amp; wait</strong><span class="muted small"><code>POST /v1/webhook-box</code> accepts optional <code>hmac_secret</code> and <code>hmac_header</code>, stores only an encrypted secret and records <code>signature_verified</code> from constant-time HMAC-SHA256 checks. Free <code>GET /v1/webhook-box/{{box_id}}/wait</code> long-polls with <code>X-Read-Token</code>, <code>since_sequence</code> and a 1&ndash;15 second timeout, rate-limited to 20/min per network.</span></div>
       <div class="value-card"><strong>Table extractor</strong><span class="muted small"><code>POST /v1/table-extract</code> (20 sats static / 45 sats <code>render_js</code>) returns deterministic typed JSON tables with headers, rows, row_count and caption, bounded colspan/rowspan safety, numeric and boolean inference, <code>content_sha256</code>, <code>fetched_at_utc</code> and a signed observation attestation.</span></div>
-      <div class="value-card"><strong>Official tools &amp; contract</strong><span class="muted small"><code>GET /v1/marketplace/tools</code> lists 8 flagship first-party tools and <code>GET /.well-known/satfetch-contract.json</code> publishes timeouts, limits, fair billing, proof layer and error codes. Public changelog: v1.2.0 through v1.3.0.</span></div>
+      <div class="value-card"><strong>Live Proof &amp; Receipt Explorer</strong><span class="muted small"><code>GET /proofs</code> verifies any <code>X-L402-Receipt</code> token or <code>attestation_id</code> free via <code>POST /v1/verify-receipt</code> and <code>POST /v1/attestation/verify</code> with optional <code>expected_url</code> and <code>response_sha256</code> checks, and browses the live append-only feed from <code>GET /v1/attestations</code> under a strict CSP.</span></div>
+      <div class="value-card"><strong>Official tools &amp; contract</strong><span class="muted small"><code>GET /v1/marketplace/tools</code> lists 8 flagship first-party tools and <code>GET /.well-known/satfetch-contract.json</code> publishes timeouts, limits, fair billing, proof layer, synchronized workflow and table-extract pricing and error codes. Public changelog: v1.2.0 through v1.3.0.</span></div>
     </div>
     <h2>AI-native tools: compaction, semantic diff, schema extraction and Observation Attestations</h2>
     <div class="docs-grid">
@@ -222,7 +224,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   </section>
   <footer>
     <p>SatFetch Labs &middot; L402 Web Tools API &middot; v{esc(version)} &middot; <a href="{esc(CONTACT_MAILTO)}">{esc(CONTACT_EMAIL)}</a></p>
-    <p><a href="{esc(base)}/app" data-api-path="/app">Web App</a> &middot; <a href="{esc(base)}/pricing" data-api-path="/pricing">Pricing</a> &middot; <a href="{esc(base)}/status" data-api-path="/status">Status</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">Changelog</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{esc(REPOSITORY_URL)}">GitHub</a>. No external scripts, fonts or trackers.</p>
+    <p><a href="{esc(base)}/app" data-api-path="/app">Web App</a> &middot; <a href="{esc(base)}/pricing" data-api-path="/pricing">Pricing</a> &middot; <a href="{esc(base)}/proofs" data-api-path="/proofs">Proof Explorer</a> &middot; <a href="{esc(base)}/status" data-api-path="/status">Status</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">Changelog</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{esc(REPOSITORY_URL)}">GitHub</a>. No external scripts, fonts or trackers.</p>
   </footer>
 </div>
 """

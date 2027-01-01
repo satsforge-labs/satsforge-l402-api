@@ -25,6 +25,10 @@ from .catalog import (
     PREPAID_BALANCE_PATH,
     PREPAID_BALANCE_SPEC,
     PRICE_WATCH_PATH,
+    PROOFS_PATH,
+    TABLE_EXTRACT_PATH,
+    TABLE_EXTRACT_PRICE_SATS,
+    TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
     SDK_PYTHON_PATH,
     SDK_TYPESCRIPT_PATH,
     SITE_MAP_EXTRACT_PATH,
@@ -33,6 +37,12 @@ from .catalog import (
     PUBLIC_BETA_BADGE,
     SERVICE_TAGLINE,
     VERIFY_RECEIPT_SCHEMA,
+    WORKFLOW_MAX_PRICE_SATS,
+    WORKFLOW_MAX_STEPS,
+    WORKFLOW_MIN_PRICE_SATS,
+    WORKFLOW_MIN_STEPS,
+    WORKFLOW_PATH,
+    WORKFLOW_TOOL_ALLOWLIST,
     TOPUP_AMOUNTS,
     TOPUP_BONUS_PERCENT,
     TOPUP_PAGE_PATH,
@@ -90,6 +100,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/",
     "/app",
     "/playground",
+    "/proofs",
     "/topup",
     "/pricing",
     "/about",
@@ -152,6 +163,7 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/",
     "/app",
     "/playground",
+    "/proofs",
     "/topup",
     "/pricing",
     "/about",
@@ -216,6 +228,8 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "app": f"{base}/app",
         "topup_page": f"{base}{TOPUP_PAGE_PATH}",
         "playground_page": f"{base}{PLAYGROUND_PAGE_PATH}",
+        "proofs": f"{base}{PROOFS_PATH}",
+        "proofs_page": f"{base}{PROOFS_PATH}",
         "about": f"{base}{ABOUT_PATH}",
         "economics": f"{base}{ECONOMICS_PATH}",
         "terms": f"{base}{TERMS_PATH}",
@@ -654,6 +668,7 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}/app: 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local prepaid key storage.\n"
         f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code, WebLN and 100/500 sats quick-start buttons (no external scripts or trackers).\n"
         f"- {base}{PLAYGROUND_PAGE_PATH}: live browser test page for metadata and DNS/TLS calls (free tier, strict CSP, no external assets).\n"
+        f"- {base}{PROOFS_PATH}: public Live Proof & Receipt Explorer (free) to verify X-L402-Receipt tokens and attestation_id values against POST /v1/verify-receipt and POST /v1/attestation/verify, with optional expected_url and response_sha256 checks, plus the live append-only feed from GET /v1/attestations (strict CSP, no external assets).\n"
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
         f"- {base}{ECONOMICS_PATH}: transparent cost model and cash rule.\n"
         f"- {base}{TERMS_PATH}, {base}{PRIVACY_PATH} and {base}{LEGAL_PATH}: terms, privacy statement and fair-billing/refund policy.\n"
@@ -861,6 +876,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}/app]({base}/app): 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local key storage.",
         f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code, WebLN and 100/500 sats quick-start buttons (5,000 sats hero bundle), plus a ready-to-copy L402 header.",
         f"- [{base}{PLAYGROUND_PAGE_PATH}]({base}{PLAYGROUND_PAGE_PATH}): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.",
+        f"- [{base}{PROOFS_PATH}]({base}{PROOFS_PATH}): public Live Proof & Receipt Explorer (free) to verify `X-L402-Receipt` tokens and `attestation_id` values with optional expected URL and response hash checks, and browse the live `GET /v1/attestations` feed.",
         f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
         f"- [{base}{ECONOMICS_PATH}]({base}{ECONOMICS_PATH}): transparent cost model and cash rule.",
         f"- [{base}{TERMS_PATH}]({base}{TERMS_PATH}): terms of service.",
@@ -1133,6 +1149,16 @@ def build_llms_full_txt(
         "```",
         "",
         "Example verify response: `{\"valid\":true,\"receipt_id\":\"0123456789abcdef\",\"endpoint\":\"/v1/extract-metadata\",\"sats_charged\":5,\"ts\":1767225600,\"ledger_anchored\":true,\"observation_attestation\":{...},\"attestation_verified\":true}`. Verification is free and also accepts `expected_url` to compare the private URL commitment without echoing the URL.",
+        "",
+        "### Live Proof & Receipt Explorer and append-only attestation feed",
+        "",
+        f"Public interactive explorer: `GET {base}{PROOFS_PATH}` (strict CSP, no external assets). It verifies any `X-L402-Receipt` token via free `POST {base}{VERIFY_RECEIPT_PATH}` and any `attestation_id` via free `POST {base}/v1/attestation/verify` with optional `expected_url` and `response_sha256` (`expected_content_sha256` for attestations), and browses the live append-only feed from `GET {base}/v1/attestations?limit=50`.",
+        "",
+        "```bash",
+        f"curl -sS -X POST {base}/v1/attestation/verify \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"attestation_id\":\"<16 lowercase hex>\",\"expected_url\":\"https://example.com\",\"expected_content_sha256\":\"<optional 64-hex>\"}}'\n",
+        f"curl -sS '{base}/v1/attestations?limit=50'\n",
+        "```",
+        "The feed returns `attestations`, `items`, `count`, `limit`, `next_before`, `has_more`, `feed: observation_attestations` and `append_only: true` with commitments and hashes only; raw URLs, page bodies and IP addresses are never published.",
         "",
         "### Clean Markdown example",
         "",
@@ -1889,6 +1915,29 @@ def build_payment_discovery(
         "strongest_tools": strongest,
         "free_routes": free_routes,
         "app_page": f"{settings.public_base_url}/app",
+        "proofs_page": f"{settings.public_base_url}{PROOFS_PATH}",
+        "proof_explorer": {
+            "path": PROOFS_PATH,
+            "verify_receipt": f"{settings.public_base_url}{VERIFY_RECEIPT_PATH}",
+            "verify_attestation": f"{settings.public_base_url}/v1/attestation/verify",
+            "attestations_feed": f"{settings.public_base_url}/v1/attestations",
+            "cost_sats": 0,
+        },
+        "workflow": {
+            "path": WORKFLOW_PATH,
+            "method": "POST",
+            "min_steps": WORKFLOW_MIN_STEPS,
+            "max_steps": WORKFLOW_MAX_STEPS,
+            "min_price_sats": WORKFLOW_MIN_PRICE_SATS,
+            "max_price_sats": WORKFLOW_MAX_PRICE_SATS,
+            "pricing": "Dynamic: sum of selected allowlisted step prices capped at max_price_sats.",
+        },
+        "table_extract": {
+            "path": TABLE_EXTRACT_PATH,
+            "method": "POST",
+            "price_sats": TABLE_EXTRACT_PRICE_SATS,
+            "render_js_price_sats": TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+        },
         "currency": pricing["currency"],
         "btc_eur_rate": pricing["btc_eur_rate"],
         "btc_eur_rate_source": pricing["btc_eur_rate_source"],
@@ -2810,6 +2859,46 @@ def contract_error_codes() -> list[dict[str, Any]]:
     ]
 
 
+def _contract_endpoint_entries(settings: Settings) -> list[dict[str, Any]]:
+    usdc_prices = _usdc_prices(settings)
+    entries: list[dict[str, Any]] = []
+    for spec in ENDPOINTS:
+        entry: dict[str, Any] = {
+            "method": spec.method,
+            "path": spec.path,
+            "id": spec.id,
+            "name": spec.name,
+            "price_sats": spec.price_sats,
+            "price_usdc_base": usdc_prices[spec.path],
+            "summary": spec.summary,
+            "paid": spec.path not in FREE_LIGHT_PATHS,
+            "mcp_tool": spec.mcp_tool,
+        }
+        if spec.path == WORKFLOW_PATH:
+            entry.update(
+                {
+                    "dynamic_pricing": True,
+                    "price_rule": "sum of selected step prices capped at max_price_sats",
+                    "min_steps": WORKFLOW_MIN_STEPS,
+                    "max_steps": WORKFLOW_MAX_STEPS,
+                    "min_price_sats": WORKFLOW_MIN_PRICE_SATS,
+                    "max_price_sats": WORKFLOW_MAX_PRICE_SATS,
+                    "allowed_tools": list(WORKFLOW_TOOL_ALLOWLIST),
+                    "partial_pro_rata": True,
+                }
+            )
+        if spec.path == TABLE_EXTRACT_PATH:
+            entry.update(
+                {
+                    "static_price_sats": TABLE_EXTRACT_PRICE_SATS,
+                    "render_js_price_sats": TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+                    "attested": True,
+                }
+            )
+        entries.append(entry)
+    return entries
+
+
 def build_satfetch_contract(settings: Settings) -> dict[str, Any]:
     """Build the canonical machine-readable SatFetch contract document."""
     base = settings.public_base_url
@@ -2820,6 +2909,29 @@ def build_satfetch_contract(settings: Settings) -> dict[str, Any]:
         "base_url": base,
         "description": SERVICE_TAGLINE,
         "links": _discovery_links(settings),
+        "endpoints": _contract_endpoint_entries(settings),
+        "workflow": {
+            "path": WORKFLOW_PATH,
+            "method": "POST",
+            "min_steps": WORKFLOW_MIN_STEPS,
+            "max_steps": WORKFLOW_MAX_STEPS,
+            "min_price_sats": WORKFLOW_MIN_PRICE_SATS,
+            "max_price_sats": WORKFLOW_MAX_PRICE_SATS,
+            "allowed_tools": list(WORKFLOW_TOOL_ALLOWLIST),
+            "pricing": "Sum of selected allowlisted step prices, capped at max_price_sats; failed calls cost 0 sats with pro-rata billing for partial source failures.",
+            "reference_syntax": "$step_id.path",
+            "unresolved_reference_status": 422,
+        },
+        "table_extract": {
+            "path": TABLE_EXTRACT_PATH,
+            "method": "POST",
+            "price_sats": TABLE_EXTRACT_PRICE_SATS,
+            "render_js_price_sats": TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+            "default_max_tables": 10,
+            "max_tables": 20,
+            "attested": True,
+            "deterministic": True,
+        },
         "timeouts": {
             "fetch_total_seconds": settings.fetch_timeout_seconds,
             "fetch_connect_seconds": settings.fetch_connect_timeout_seconds,
@@ -2921,8 +3033,8 @@ def build_satfetch_contract(settings: Settings) -> dict[str, Any]:
             "settlement": "Only HTTP 2xx settles a single-use token or deducts prepaid balance; failed calls cost 0 sats.",
             "partial_pro_rata": {
                 "enabled": True,
-                "endpoints": ["/v1/site-map-extract", "/v1/batch-markdown", "/v1/pipeline"],
-                "rule": "Multi-source endpoints charge only for successful sources; partial failures return charged_sats and refunded_sats pro rata, and all-failed returns HTTP 502 at 0 sats.",
+                "endpoints": ["/v1/site-map-extract", "/v1/batch-markdown", "/v1/pipeline", "/v1/workflow"],
+                "rule": "Multi-source endpoints charge only for successful sources; partial failures return charged_sats and refunded_sats pro rata, and all-failed returns HTTP 502 at 0 sats. Workflow steps bill pro rata when a later step fails after earlier steps succeeded.",
             },
             "billing_waiver": {
                 "rules": [
@@ -2948,9 +3060,13 @@ def build_satfetch_contract(settings: Settings) -> dict[str, Any]:
             "verify_endpoint": f"{base}{VERIFY_RECEIPT_PATH}",
             "verify_method": "POST",
             "verify_cost_sats": 0,
+            "verify_optional_fields": ["expected_url", "response_sha256"],
+            "explorer": f"{base}{PROOFS_PATH}",
+            "explorer_path": PROOFS_PATH,
             "verify_batch_endpoint": f"{base}/v1/attestation/verify-batch",
             "attestations_feed": f"{base}/v1/attestations",
             "attestation_verify": f"{base}/v1/attestation/verify",
+            "attestation_verify_optional_fields": ["expected_url", "expected_content_sha256", "expected_subject_npub"],
             "attestation_diff": f"{base}/v1/attestation/diff",
             "attestation_values": [
                 "observation_attestation",

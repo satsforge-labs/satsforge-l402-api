@@ -79,6 +79,7 @@ from .catalog import (
     FIX_LOOKUP_PATH,
     HERO_TOPUP_SATS,
     PDF_TO_MARKDOWN_PATH,
+    PROOFS_PATH,
     ATTESTATION_DIFF_PATH,
     LLMS_GENERATE_PATH,
     SITE_MAP_EXTRACT_PATH,
@@ -324,6 +325,7 @@ from .pages import (
     build_document_page,
     build_landing_page,
     build_pricing_page,
+    build_proofs_page,
     build_status_page,
     build_tool_page,
     build_topup_page,
@@ -1589,6 +1591,35 @@ def create_app(
     @app.api_route(PLAYGROUND_PAGE_PATH, methods=["HEAD"], include_in_schema=False)
     async def playground_page_head() -> Response:
         return _playground_response(include_body=False)
+
+    def _proofs_response(*, include_body: bool = True) -> Response:
+        page = build_proofs_page(settings)
+        csp = strict_page_csp(page, form_action="self")
+        body = page.encode("utf-8")
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": csp,
+            "Referrer-Policy": "no-referrer",
+        }
+        if not include_body:
+            headers["Content-Length"] = str(len(body))
+        return Response(
+            content=body if include_body else b"",
+            media_type="text/html; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.get(
+        PROOFS_PATH,
+        tags=["discovery"],
+        summary="Public Live Proof & Receipt Explorer for X-L402-Receipt tokens, observation attestations and the append-only feed",
+    )
+    async def proofs_page() -> Response:
+        return _proofs_response()
+
+    @app.api_route(PROOFS_PATH, methods=["HEAD"], include_in_schema=False)
+    async def proofs_page_head() -> Response:
+        return _proofs_response(include_body=False)
 
     @app.get(TOPUP_QR_PATH, tags=["discovery"], summary="QR code for a BOLT-11 invoice", include_in_schema=False)
     async def topup_qr(invoice: str, request: Request) -> Response:

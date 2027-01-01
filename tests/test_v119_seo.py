@@ -27,7 +27,7 @@ from test_suite import (
 )
 
 PUBLIC_HTML_ROUTES = sorted(SEO_ROUTES.keys())
-FAQ_ROUTES = ("/", "/app", "/pricing", "/topup")
+FAQ_ROUTES = ("/", "/app", "/pricing", "/proofs", "/topup")
 TOOL_ROUTES = [f"/tools/{slug}" for slug in TOOL_SLUGS]
 
 
@@ -268,6 +268,7 @@ def test_every_public_page_url_has_a_route(tmp_path: Path) -> None:
         "/status",
         "/docs",
         "/changelog",
+        "/proofs",
         *TOOL_ROUTES,
     }
     assert len(TOOL_ROUTES) == 10
@@ -325,6 +326,7 @@ def test_robots_txt_allows_search_and_ai_crawlers_and_blocks_private_paths(tmp_p
             "/legal",
             "/contact",
             "/changelog",
+            "/proofs",
             "/tools/",
             *TOOL_ROUTES,
         ):

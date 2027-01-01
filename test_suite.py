@@ -173,6 +173,8 @@ def _expected_discovery_links() -> dict[str, str]:
         "health": f"{PUBLIC_BASE}/healthz",
         "sdk_python": f"{PUBLIC_BASE}/sdk/satfetch.py",
         "sdk_typescript": f"{PUBLIC_BASE}/sdk/satfetch.ts",
+        "proofs": f"{PUBLIC_BASE}/proofs",
+        "proofs_page": f"{PUBLIC_BASE}/proofs",
     }
 
 
@@ -259,6 +261,10 @@ def _assert_payment_discovery_document(
         "bounty",
         "x402",
         "payment_rails",
+        "proofs_page",
+        "proof_explorer",
+        "workflow",
+        "table_extract",
     }
     assert data["schema_version"] == "1.0"
     hint = data["topup_hint"]
@@ -3055,6 +3061,8 @@ async def test_mcp_server_exposes_five_tools_with_prices() -> None:
         "web_search",
         "webhook_box",
         "webhook_inspect",
+        "workflow",
+        "table_extract",
     }
     assert by_name["check_balance"].input_schema["properties"] == {}
     assert by_name["check_balance"].input_schema.get("required", []) == []

@@ -1193,6 +1193,8 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
         "diff_monitor",
         "llms_audit",
         "verify_receipt",
+        "workflow",
+        "table_extract",
     }
 
 

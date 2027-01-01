@@ -599,6 +599,7 @@ STATIC_READ_PATHS = frozenset(
         "/",
         TOPUP_PAGE_PATH,
         "/playground",
+        "/proofs",
         "/app",
         "/about",
         "/economics",

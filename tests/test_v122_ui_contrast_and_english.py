@@ -38,6 +38,7 @@ PUBLIC_ROUTES: tuple[str, ...] = (
     "/terms",
     "/docs",
     "/changelog",
+    "/proofs",
     *[f"/tools/{slug}" for slug in TOOL_SLUGS],
 )
 REPORT_ID = "rpt_0123456789abcdef"

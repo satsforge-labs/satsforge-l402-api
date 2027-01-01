@@ -795,6 +795,8 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "diff_monitor",
         "llms_audit",
         "verify_receipt",
+        "workflow",
+        "table_extract",
         "vault_delete",
         "vault_get",
         "vault_put",

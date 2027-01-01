@@ -79,7 +79,9 @@
         "structured_extract": "Use when you need typed JSON fields from a public webpage according to a strict 1-25 field schema with optional safe CSS selectors or isolated JS rendering (25 sats; always paid).",
         "semantic_diff": "Use when you need a deterministic, noise-aware semantic diff against a baseline: filters timestamps, relative times, UUIDs, hex nonces and cookie/footer noise before reporting changed, added/removed sections and numeric/price changes (20 sats static / 45 sats render_js; always paid).",
         "diff_monitor": "Use when you need to know whether a public page changed since a previous snapshot, statelessly, with a 200-line bounded diff, noise filtering and SHA-256 proof (20 sats static / 45 sats render_js; always paid).",
-        "llms_audit": "Use when you need a 0-100 AI-readiness and GEO audit covering llms.txt, AI crawler robots rules, JSON-LD, clean markdown, agent/MCP discovery and HTTPS security headers, with optional public share report (30 sats; always paid)."
+        "llms_audit": "Use when you need a 0-100 AI-readiness and GEO audit covering llms.txt, AI crawler robots rules, JSON-LD, clean markdown, agent/MCP discovery and HTTPS security headers, with optional public share report (30 sats; always paid).",
+        "workflow": "Use when you need to compose 2-4 allowlisted deterministic tools sequentially with safe $step_id.path variable chaining and exact dynamic pricing (sum of selected step prices capped at 250 sats; always paid).",
+        "table_extract": "Use when you need deterministic typed JSON tables from a public web page with normalized headers, bounded colspan/rowspan handling and a signed observation attestation (20 sats static / 45 sats render_js; always paid)."
       },
       "environmentVariables": [
         {

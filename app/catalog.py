@@ -480,6 +480,7 @@ TABLE_EXTRACT_PRICE_SATS = 20
 TABLE_EXTRACT_RENDER_JS_PRICE_SATS = 45
 WORKFLOW_MIN_STEPS = 2
 WORKFLOW_MAX_STEPS = 4
+WORKFLOW_MIN_PRICE_SATS = 10  # two extract_metadata steps at 5 sats each
 WORKFLOW_MAX_PRICE_SATS = 250
 WORKFLOW_TOOL_ALLOWLIST: tuple[str, ...] = (
     "web_search",
@@ -1808,6 +1809,7 @@ BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "workflow",
 )
 TOPUP_PAGE_PATH = "/topup"
+PROOFS_PATH = "/proofs"
 TOPUP_QR_PATH = "/topup/qr.svg"
 TOPUP_STATUS_PATH = "/topup/status"
 HERO_TOPUP_SATS = 5000
