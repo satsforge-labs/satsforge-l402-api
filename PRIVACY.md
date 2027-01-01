@@ -1,6 +1,6 @@
 # Privacy Statement
 
-This statement matches the fields and retention times used by the SatFetch L402 Web Tools API (version 1.2.2). The live machine-readable version is served at `/privacy`. Raw client IP addresses are not stored permanently.
+This statement matches the fields and retention times used by the SatFetch L402 Web Tools API (version 1.2.3). The live machine-readable version is served at `/privacy`. Raw client IP addresses are not stored permanently.
 
 ## No accounts or cookies
 
@@ -32,7 +32,7 @@ There is no sign-up, no login, no tracking cookie and no advertising or analytic
 | Open lightning invoice | `INVOICE_EXPIRY_SECONDS`, default 300 seconds; exact `challenges.client_ip` is cleared at expiry |
 | Single-use token grace | `SINGLE_USE_TOKEN_GRACE_SECONDS`, default 86,400 seconds (24 hours) after the invoice expires |
 | Open or consumed single-use challenge row | `invoice expiry + grace`, default 86,700 seconds (24 hours 5 minutes) from creation, then deleted by cleanup |
-| Prepaid token validity | `PREPAID_MACAROON_EXPIRY_SECONDS`, default 31,536,000 seconds (12 months), sliding from activation and every successful prepaid charge |
+| Prepaid token validity | `PREPAID_MACAROON_EXPIRY_SECONDS`, default 31,536,000 seconds (365 days sliding expiry after last successful activity), sliding from activation and every successful prepaid charge |
 | Prepaid challenge and macaroon rows | Deleted at `expires_at` by cleanup; expired prepaid holds are deleted with their macaroon, except payment IDs locked in an open or submitted escrow (kept until settlement/expiry) and expired rows referenced by the accounting ledger (`prepaid_charges`), which are kept as non-authenticating accounting history |
 | Paid-network rows (`paid_networks`) | `PAID_NETWORK_RETENTION_DAYS`, default 30 days (2,592,000 seconds) from `last_paid_at`, then deleted by cleanup |
 | Watch rows and check history (`watches`, `watch_checks`) | Active 7 or 30 days by plan; expired rows deleted by cleanup 30 days (2,592,000 seconds) after `expires_at`; latest 200 checks per watch |

@@ -13,7 +13,18 @@ import html
 import json
 from typing import Any
 
-from .catalog import CONTACT_EMAIL, CONTACT_MAILTO, REPOSITORY_URL
+from .catalog import (
+    CONTACT_EMAIL,
+    CONTACT_MAILTO,
+    ENDPOINTS,
+    EXPIRY_POLICY,
+    FIAT_DISCLAIMER,
+    HERO_TOPUP_SATS,
+    REPOSITORY_URL,
+    TOPUP_AMOUNTS,
+    topup_credited_sats,
+    topup_value_breakdown,
+)
 from .config import Settings
 from .seo import (
     SEO_ROUTES,
@@ -174,7 +185,132 @@ def quickstart_script() -> str:
 """
 
 
-def public_beta_banner(version: str = "1.2.2") -> str:
+def _fmt_usd(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"${amount:,.2f}"
+    return f"${amount:.4f}"
+
+
+def _fmt_eur(value: float) -> str:
+    amount = float(value)
+    if abs(amount) >= 0.01:
+        return f"~€{amount:,.2f}"
+    return f"~€{amount:.4f}"
+
+
+def bundle_calculator_html(
+    usd_rate: float,
+    eur_rate: float,
+    *,
+    heading: str = "Interactive prepaid bundle calculator",
+) -> str:
+    """Render a CSP-safe interactive prepaid bundle calculator with all three bundles."""
+    from .eur import sats_to_eur, sats_to_usd
+
+    amounts = sorted(TOPUP_AMOUNTS)
+    breakdowns = {amount: topup_value_breakdown(amount) for amount in amounts}
+    default_amount = HERO_TOPUP_SATS if HERO_TOPUP_SATS in breakdowns else amounts[-1]
+    default_credited = topup_credited_sats(default_amount)
+    buttons = []
+    for amount in amounts:
+        credited = topup_credited_sats(amount)
+        bonus = max(0, credited - amount)
+        percent = 0 if amount <= 0 else round((bonus / amount) * 100)
+        label = f"{amount:,} sats"
+        if credited > amount:
+            label += f" &rarr; {credited:,} sats (+{percent}%)"
+        border = " btn-primary" if amount == default_amount else ""
+        usd_label = esc(_fmt_usd(sats_to_usd(amount, usd_rate)))
+        eur_label = esc(_fmt_eur(sats_to_eur(amount, eur_rate)))
+        buttons.append(
+            f'<button type="button" class="bundle-option{border}" data-bundle-amount="{amount}" '
+            f'data-credited="{credited}" data-bonus-percent="{percent}" '
+            f'data-usd="{usd_label}" data-eur="{eur_label}" '
+            f'data-metadata-calls="{breakdowns[amount].get("extract_metadata", 0)}" '
+            f'data-render-calls="{breakdowns[amount].get("render_extract", 0)}" '
+            f'aria-pressed="{"true" if amount == default_amount else "false"}">{label}</button>'
+        )
+    rows = []
+    for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id)):
+        cells = "".join(
+            f'<td class="num">{breakdowns[amount][spec.mcp_tool]:,}</td>' for amount in amounts
+        )
+        rows.append(
+            "<tr>"
+            f"<td><strong>{esc(spec.name)}</strong></td>"
+            f'<td class="num price">{spec.price_sats} sats</td>'
+            f"{cells}"
+            "</tr>"
+        )
+    headers = "".join(
+        f'<th class="num">{amount:,} sats&rarr;{topup_credited_sats(amount):,}</th>' for amount in amounts
+    )
+    default_usd = esc(_fmt_usd(sats_to_usd(default_amount, usd_rate)))
+    default_eur = esc(_fmt_eur(sats_to_eur(default_amount, eur_rate)))
+    default_metadata = breakdowns[default_amount].get("extract_metadata", 0)
+    default_render = breakdowns[default_amount].get("render_extract", 0)
+    return (
+        '<section class="card calc-card" id="bundle-calculator" aria-labelledby="bundle-calculator-title">'
+        '<p class="eyebrow">Bundle calculator</p>'
+        f'<h2 id="bundle-calculator-title">{esc(heading)}</h2>'
+        f'<p class="muted">{esc(FIAT_DISCLAIMER)}</p>'
+        f'<p class="muted small">Expiry: {esc(EXPIRY_POLICY)}.</p>'
+        f'<div class="calc-controls" role="group" aria-label="Choose a prepaid bundle">{"".join(buttons)}</div>'
+        '<div class="status info" id="bundle-calc-summary" aria-live="polite">'
+        f'<strong id="calc-credited">{default_credited:,} credited sats</strong> &middot; '
+        f'<span id="calc-calls">{default_metadata:,} metadata calls or {default_render:,} JS renders</span> &middot; '
+        f'Indicative estimate: <span id="calc-usd">{default_usd}</span> / <span id="calc-eur">{default_eur}</span>'
+        "</div>"
+        '<div class="table-wrap calc-table"><table>'
+        f'<thead><tr><th>Tool</th><th class="num">Price</th>{headers}</tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody>'
+        "</table></div>"
+        '<p class="muted small">All USD and EUR values are indicative spot-rate estimates; settlement is exact in sats or locked USDC micro-units. '
+        f'Credit expiry: {esc(EXPIRY_POLICY)}.</p>'
+        "</section>"
+    )
+
+
+def bundle_calculator_script() -> str:
+    """Return the CSP-safe bundle calculator script (textContent only, no HTML-string DOM injection)."""
+    return """
+(function () {
+  "use strict";
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-bundle-amount]"));
+  var creditedEl = document.getElementById("calc-credited");
+  var callsEl = document.getElementById("calc-calls");
+  var usdEl = document.getElementById("calc-usd");
+  var eurEl = document.getElementById("calc-eur");
+  function selectBundle(button) {
+    buttons.forEach(function (item) {
+      var active = item === button;
+      item.classList.toggle("btn-primary", active);
+      item.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    if (creditedEl) {
+      var amount = String(button.getAttribute("data-bundle-amount") || "");
+      var credited = String(button.getAttribute("data-credited") || "");
+      var percent = String(button.getAttribute("data-bonus-percent") || "0");
+      creditedEl.textContent = Number(credited).toLocaleString("en-US") + " credited sats" +
+        (Number(percent) > 0 ? " (from " + Number(amount).toLocaleString("en-US") + " sats, +" + percent + "%)" : " (" + Number(amount).toLocaleString("en-US") + " sats)");
+    }
+    if (callsEl) {
+      var metadata = Number(button.getAttribute("data-metadata-calls") || "0").toLocaleString("en-US");
+      var renders = Number(button.getAttribute("data-render-calls") || "0").toLocaleString("en-US");
+      callsEl.textContent = metadata + " metadata calls or " + renders + " JS renders";
+    }
+    if (usdEl) { usdEl.textContent = String(button.getAttribute("data-usd") || ""); }
+    if (eurEl) { eurEl.textContent = String(button.getAttribute("data-eur") || ""); }
+  }
+  buttons.forEach(function (button) {
+    button.addEventListener("click", function () { selectBundle(button); });
+  });
+})();
+"""
+
+
+def public_beta_banner(version: str = "1.2.3") -> str:
     """Return the honest Public Beta banner with feedback channels."""
     v = esc(version)
     return (
@@ -261,7 +397,7 @@ def site_topbar(settings: Settings, *, active: str = "") -> str:
 def site_footer(settings: Settings) -> str:
     """Return the shared bank-vault footer."""
     base = str(settings.public_base_url).rstrip("/")
-    version = esc(getattr(settings, "api_version", "1.2.2"))
+    version = esc(getattr(settings, "api_version", "1.2.3"))
     return (
         "<footer>"
         f'<p>SatFetch Labs &middot; Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402) &middot; v{version} &middot; '
@@ -271,6 +407,7 @@ def site_footer(settings: Settings) -> str:
         f'<a href="{esc(base)}/terms">Terms</a> &middot; '
         f'<a href="{esc(base)}/privacy">Privacy</a> &middot; '
         f'<a href="{esc(base)}/status">Status</a> &middot; '
+        f'<a href="{esc(base)}/changelog">Changelog</a> &middot; '
         f'<a href="{esc(base)}/submit">Submit a tool</a> &middot; '
         "No external scripts, fonts or trackers.</p>"
         "</footer>"
@@ -313,7 +450,7 @@ def page_shell(
         if items:
             head = head + "\n" + json_ld_scripts(items)
     crumb = breadcrumb_html(settings, path) if path in SEO_ROUTES else ""
-    beta = public_beta_banner(getattr(settings, "api_version", "1.2.2")) if include_beta else ""
+    beta = public_beta_banner(getattr(settings, "api_version", "1.2.3")) if include_beta else ""
     script_block = f"\n<script>{scripts}</script>" if scripts else ""
     return (
         "<!DOCTYPE html>\n"

@@ -29,7 +29,7 @@ BRAND_TAGLINE = (
     "Dual-rail pay-per-call web tools & agent infrastructure: USDC on Base (x402) and Bitcoin Lightning (L402)."
 )
 PUBLIC_BETA_BADGE = (
-    "Public Beta (v1.2.2) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
+    "Public Beta (v1.2.3) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
     "satsforge-labs@proton.me"
 )
 CONTACT_EMAIL = "satsforge-labs@proton.me"
@@ -37,7 +37,7 @@ CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
-MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 FIX_SOLUTION_MAX_CHARS = 12_000
 FIX_VOUCHER_TIERS: dict[str, dict[str, Any]] = {
@@ -1663,6 +1663,11 @@ TOPUP_STATUS_PATH = "/topup/status"
 HERO_TOPUP_SATS = 5000
 TOPUP_AMOUNTS: tuple[int, ...] = (5000, 500, 100)
 TOPUP_BONUS_PERCENT: dict[int, int] = {5000: 10, 500: 5, 100: 0}
+EXPIRY_POLICY = "365 days sliding expiry after last successful activity"
+FIAT_DISCLAIMER = (
+    "USD and EUR amounts are indicative spot-rate estimates; settlement is exact in integer sats "
+    "(L402) or locked USDC micro-units (x402)."
+)
 
 
 def topup_bonus_sats(amount_sats: int) -> int:
@@ -1718,20 +1723,50 @@ def format_topup_amounts() -> str:
 
 
 def topup_value_breakdown(amount_sats: int = HERO_TOPUP_SATS) -> dict[str, int]:
-    """Return how many calls of each tool a prepaid bundle pays for, cheapest first."""
+    """Return how many calls of each tool the credited bundle sats pay for, cheapest first."""
+    credited = topup_credited_sats(amount_sats)
     return {
-        spec.mcp_tool: int(amount_sats) // spec.price_sats
+        spec.mcp_tool: credited // spec.price_sats
         for spec in sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
     }
 
 
+def topup_bundle_details(amount_sats: int) -> dict[str, Any]:
+    """Return the complete credited value breakdown for one prepaid bundle."""
+    amount = int(amount_sats)
+    credited = topup_credited_sats(amount)
+    return {
+        "amount_sats": amount,
+        "bonus_percent": TOPUP_BONUS_PERCENT.get(amount, 0),
+        "bonus_sats": topup_bonus_sats(amount),
+        "credited_sats": credited,
+        "label": topup_bonus_label(amount),
+        "calls": topup_value_breakdown(amount),
+        "summary": format_topup_value(amount),
+        "expiry_policy": EXPIRY_POLICY,
+        "fiat_disclaimer": FIAT_DISCLAIMER,
+    }
+
+
+def topup_bundles() -> list[dict[str, Any]]:
+    """Return exact per-tool call breakdowns for 100, 500 and 5,000 sat bundles."""
+    return [topup_bundle_details(amount) for amount in sorted(TOPUP_AMOUNTS)]
+
+
 def topup_hero_bundle() -> dict[str, Any]:
     """Canonical description of the recommended 5,000-sat prepaid bundle."""
+    details = topup_bundle_details(HERO_TOPUP_SATS)
     return {
         "amount_sats": HERO_TOPUP_SATS,
         "recommended": True,
-        "calls": topup_value_breakdown(HERO_TOPUP_SATS),
-        "summary": format_topup_value(HERO_TOPUP_SATS),
+        "bonus_percent": details["bonus_percent"],
+        "bonus_sats": details["bonus_sats"],
+        "credited_sats": details["credited_sats"],
+        "label": details["label"],
+        "calls": details["calls"],
+        "summary": details["summary"],
+        "expiry_policy": EXPIRY_POLICY,
+        "fiat_disclaimer": FIAT_DISCLAIMER,
     }
 
 
@@ -1786,10 +1821,16 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "site_map_extract": "documentation site-map extractions (60 sats)",
         "price_watch": "price and stock radar watches (30 sats static / 55 sats render_js)",
     }
-    calls = topup_value_breakdown(amount_sats)
+    amount = int(amount_sats)
+    credited = topup_credited_sats(amount)
+    calls = topup_value_breakdown(amount)
     ordered = sorted(ENDPOINTS, key=lambda item: (item.price_sats, item.id))
     parts = [f"{calls[spec.mcp_tool]:,} {labels[spec.mcp_tool]}" for spec in ordered]
-    return f"{int(amount_sats):,} sats pays for " + ", ".join(parts[:-1]) + " or " + parts[-1] + "."
+    prefix = f"{amount:,} sats pays for "
+    if credited > amount:
+        bonus_percent = TOPUP_BONUS_PERCENT.get(amount, 0)
+        prefix = f"{amount:,} sats becomes {credited:,} sats credited (+{bonus_percent}% bonus) and pays for "
+    return prefix + ", ".join(parts[:-1]) + " or " + parts[-1] + "."
 
 
 TOPUP_SPEC = EndpointSpec(
@@ -1962,11 +2003,9 @@ _SCHEMA_FIELD_HINTS: dict[str, str] = {
     "allowed_endpoints": "Optional list of exact /v1/... paid endpoint paths the delegated child token may call.",
     "allowed_domains": "Optional list of target domains the delegated child token may access.",
     "max_sats": "Maximum sats allocated to a delegated child prepaid token (10-5000).",
-    "previous_sha256": "Legacy alias for baseline_sha256 on diff endpoints.",
-    "previous_markdown": "Legacy alias for baseline_markdown on diff endpoints.",
+    "previous_sha256": "Optional SHA-256 (64 lowercase hex) of the previous clean markdown snapshot for diff_monitor; legacy alias for baseline_sha256 on diff endpoints.",
+    "previous_markdown": "Optional previous clean markdown snapshot for diff_monitor (at most 100,000 characters); legacy alias for baseline_markdown on diff endpoints.",
     "render_js": "Set true to render the page in the isolated l402-renderer before structured extraction; default false.",
-    "previous_sha256": "Optional SHA-256 (64 lowercase hex) of the previous clean markdown snapshot for diff_monitor.",
-    "previous_markdown": "Optional previous clean markdown snapshot for diff_monitor, at most 100,000 characters.",
     "share": "Set true on llms_audit to also store a public read-only /report/{report_id} report; default false.",
     "full_page": "Set true to capture the full scrollable page instead of the viewport only.",
     "format": "Output format: 'png' for a screenshot image or 'pdf' for a printable PDF document.",

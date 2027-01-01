@@ -105,6 +105,8 @@ def test_v114_sitemap_has_exact_public_urls_and_safe_xml(tmp_path: Path) -> None
         f"{PUBLIC_BASE}/.well-known/x402",
         f"{PUBLIC_BASE}/.well-known/x402.json",
         f"{PUBLIC_BASE}/.well-known/l402.json",
+        f"{PUBLIC_BASE}/.well-known/satfetch-contract.json",
+        f"{PUBLIC_BASE}/changelog",
         f"{PUBLIC_BASE}/tools/js-web-scraper",
         f"{PUBLIC_BASE}/tools/dns-ssl-checker",
         f"{PUBLIC_BASE}/tools/pdf-to-markdown",
@@ -207,7 +209,7 @@ def test_v114_quick_topup_in_every_402_and_openapi_schema(tmp_path: Path) -> Non
         for key, value in expected_quick.items():
             assert quick[key] == value
         assert "5,000 sats" in quick["description"]
-        assert "1,000 calls" in quick["description"]
+        assert "1,100 calls" in quick["description"]
         assert "Lightning invoice" in quick["description"]
         assert "evil.example" not in json.dumps(body)
         assert body["topup"]["recommended_sats"] == 5000
@@ -539,15 +541,15 @@ def test_v114_docs_contain_glama_link_and_release_notes() -> None:
     root = Path(__file__).resolve().parent.parent
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert GLAMA_URL in readme
-    assert "Version 1.2.2" in readme and "version-1.2.2" in readme
+    assert "Version 1.2.3" in readme and "version-1.2.3" in readme
     assert 160 <= len(readme.splitlines()) <= 280
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [1.1.4] - 2026-12-22" in changelog
     assert "quick_topup" in changelog and "--digest" in changelog
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
-    assert "v1.2.2" in security and 45 <= len(security.splitlines()) <= 75
+    assert "v1.2.3" in security and 45 <= len(security.splitlines()) <= 75
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert "Version: 1.2.2" in llms and "/contact" in llms and "/sitemap.xml" in llms
+    assert "Version: 1.2.3" in llms and "/contact" in llms and "/sitemap.xml" in llms
     assert "no public `/metrics` endpoint" in readme
 
 

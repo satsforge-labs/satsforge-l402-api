@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .catalog import EndpointSpec
+from .catalog import ENDPOINTS_BY_PATH, EndpointSpec
 from .errors import AppError, HostResolutionError, InvalidURLError
 from .fix_registry import scan_contribution
 from .security import pinned_host_resolution, self_hosts_for, validate_target
@@ -30,6 +30,18 @@ MARKETPLACE_TIMEOUT_SECONDS = 10.0
 MARKETPLACE_MAX_REQUEST_BYTES = 65536
 MARKETPLACE_PAYOUT_MIN_SATS = 100
 MARKETPLACE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
+
+FIRST_PARTY_TOOL_SLUGS: tuple[tuple[str, str], ...] = (
+    ("site-report", "/v1/site-report"),
+    ("fact-verify", "/v1/fact-verify"),
+    ("attestation-diff", "/v1/attestation/diff"),
+    ("render-extract", "/v1/render-extract"),
+    ("structured-extract", "/v1/structured-extract"),
+    ("llms-audit", "/v1/llms-audit"),
+    ("price-watch", "/v1/price-watch"),
+    ("site-map-extract", "/v1/site-map-extract"),
+)
+RESERVED_FIRST_PARTY_SLUGS = frozenset(slug for slug, _path in FIRST_PARTY_TOOL_SLUGS)
 
 _MISLEADING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("misleading_free_sats", re.compile(r"\b(?:free|gratis)\s+(?:bitcoin|btc|sats?|satoshi)\b", re.I)),
@@ -213,7 +225,7 @@ async def fetch_marketplace_json(
 
 
 def marketplace_public_tool(tool: dict[str, Any], base_url: str) -> dict[str, Any]:
-    """Return the public listing view of one active marketplace tool."""
+    """Return the public listing view of one active third-party marketplace tool."""
     slug = str(tool["slug"])
     fee, maker = marketplace_fee(int(tool["price_sats"]))
     return {
@@ -221,6 +233,9 @@ def marketplace_public_tool(tool: dict[str, Any], base_url: str) -> dict[str, An
         "name": str(tool["name"]),
         "description": str(tool["description"]),
         "price_sats": int(tool["price_sats"]),
+        "provider": "third-party",
+        "verified": False,
+        "official": False,
         "fee_sats": fee,
         "maker_sats": maker,
         "call_path": f"{MARKETPLACE_CALL_PREFIX}/{slug}",
@@ -228,6 +243,36 @@ def marketplace_public_tool(tool: dict[str, Any], base_url: str) -> dict[str, An
         "method": "POST",
         "created_at": float(tool["created_at"]),
     }
+
+
+def is_first_party_tool_slug(slug: str) -> bool:
+    """Return True when a slug belongs to a SatFetch official flagship tool."""
+    return str(slug or "") in RESERVED_FIRST_PARTY_SLUGS
+
+
+def marketplace_first_party_tools(base_url: str) -> list[dict[str, Any]]:
+    """Return the public listing views of the 8 SatFetch official flagship tools."""
+    tools: list[dict[str, Any]] = []
+    for slug, path in FIRST_PARTY_TOOL_SLUGS:
+        spec = ENDPOINTS_BY_PATH[path]
+        price = int(spec.price_sats)
+        tools.append(
+            {
+                "slug": slug,
+                "name": spec.name,
+                "description": spec.summary,
+                "price_sats": price,
+                "provider": "satfetch",
+                "verified": True,
+                "official": True,
+                "fee_sats": 0,
+                "maker_sats": price,
+                "call_path": spec.path,
+                "call_url": f"{base_url}{spec.path}",
+                "method": spec.method,
+            }
+        )
+    return tools
 
 
 def marketplace_overview() -> dict[str, Any]:
@@ -249,6 +294,9 @@ def marketplace_overview() -> dict[str, Any]:
         "platform_fee_percent": MARKETPLACE_FEE_PERCENT,
         "platform_fee_min_sats": MARKETPLACE_FEE_MIN_SATS,
         "maker_share_percent": 100 - MARKETPLACE_FEE_PERCENT,
+        "first_party_tools_count": len(FIRST_PARTY_TOOL_SLUGS),
+        "first_party_provider": "satfetch",
+        "community_provider": "third-party",
         "max_response_bytes": MARKETPLACE_RESPONSE_MAX_BYTES,
         "timeout_seconds": MARKETPLACE_TIMEOUT_SECONDS,
         "app_section": "/app#marketplace",

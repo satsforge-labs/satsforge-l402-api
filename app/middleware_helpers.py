@@ -111,7 +111,7 @@ def build_payment_required_body(
     }
     onboarding = (
         f" No account, credit card or KYC is required. For repeat calls, buy the {HERO_TOPUP_SATS:,}-sat "
-        f"bundle at {base}/topup (up to 1,000 calls) or run the satsforge-mcp MCP server via "
+        f"bundle at {base}/topup (5,500 credited sats, up to 1,100 metadata calls or 157 JS renders) or run the satsforge-mcp MCP server via "
         f"{MCP_UVX_COMMAND}."
     )
     if challenge.kind == "prepaid":
@@ -143,7 +143,7 @@ def build_payment_required_body(
                     "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
                     "that endpoint's price and returns X-L402-Balance-Remaining."
                 ),
-                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup pays for up to 1,000 calls; MCP clients can run {MCP_UVX_COMMAND}.",
+                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup credits 5,500 sats, up to 1,100 metadata calls or 157 JS renders; MCP clients can run {MCP_UVX_COMMAND}.",
             ]
         else:
             body["message"] = (
@@ -161,7 +161,7 @@ def build_payment_required_body(
                     "3. Send the same Authorization header to any paid endpoint. Each successful call deducts "
                     "that endpoint's price and returns X-L402-Balance-Remaining."
                 ),
-                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup pays for up to 1,000 calls; MCP clients can run {MCP_UVX_COMMAND}.",
+                f"4. No account, credit card or KYC is required. The {HERO_TOPUP_SATS:,}-sat bundle at {base}/topup credits 5,500 sats, up to 1,100 metadata calls or 157 JS renders; MCP clients can run {MCP_UVX_COMMAND}.",
             ]
         return body
 

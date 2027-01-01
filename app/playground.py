@@ -441,7 +441,7 @@ def build_playground_page(settings: Settings) -> str:
     contact_email = esc(CONTACT_EMAIL)
     contact_mailto = esc(CONTACT_MAILTO)
     mcp_command = esc(MCP_UVX_COMMAND)
-    api_version = esc(str(getattr(settings, "api_version", "1.2.2")))
+    api_version = esc(str(getattr(settings, "api_version", "1.2.3")))
     metadata_calls = calls[metadata.mcp_tool]
     audit_calls = calls[audit.mcp_tool]
     safe_free_copy = esc(free_copy)
@@ -452,7 +452,7 @@ def build_playground_page(settings: Settings) -> str:
         .replace("__MCP_COMMAND__", _js_literal(MCP_UVX_COMMAND))
         .replace(
             "__PLAYGROUND_UA__",
-            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.2')})"),
+            _js_literal(f"Mozilla/5.0 (compatible; SatFetch-Playground/{getattr(settings, 'api_version', '1.2.3')})"),
         )
         .replace("__HERO_SATS__", str(HERO_TOPUP_SATS))
         .replace("__METADATA_CALLS__", str(metadata_calls))
@@ -470,7 +470,7 @@ def build_playground_page(settings: Settings) -> str:
     <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; BROWSER PLAYGROUND &bull; NO ACCOUNT OR API KEY</span>
     <h1>Test live web tools <span class="accent">in your browser.</span></h1>
     <p class="lead">Run a real request against the live API in 30 seconds. Pick an endpoint, enter a public URL or domain, and see the JSON response. No account, no API key, no credit card, no monthly subscription and no cookie.</p>
-    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
+    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call (indicative estimate) &middot; Lightning: 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
     <p class="hero-sub">{safe_hero_intro}</p>
     <p class="small">{safe_free_copy}</p>
     {cta_row(str(settings.public_base_url).rstrip("/"))}
@@ -527,7 +527,7 @@ def build_playground_page(settings: Settings) -> str:
     <div class="bundle-offer">
       <span class="recommended-tag">Recommended</span>
       <h3>5,000-sat Prepaid Bundle</h3>
-      <p class="muted small">One balance for repeat calls: up to {metadata_calls:,} metadata calls ({metadata.price_sats} sats / {metadata_usd} / {metadata_eur}) or {audit_calls:,} DNS/TLS audits ({audit.price_sats} sats / {audit_usd} / {audit_eur}). 5,000 sats approx. {bundle_usd} / {bundle_eur}. Valid 12 months after the last activity. No account, no subscription.</p>
+      <p class="muted small">One balance for repeat calls: up to {metadata_calls:,} metadata calls ({metadata.price_sats} sats / {metadata_usd} / {metadata_eur}) or {audit_calls:,} DNS/TLS audits ({audit.price_sats} sats / {audit_usd} / {audit_eur}). 5,000 sats credits 5,500 sats (indicative estimate approx. {bundle_usd} / {bundle_eur}). Expiry: 365 days sliding expiry after last successful activity. No account, no subscription.</p>
       <p><a class="btn-link" id="pg-topup-link" href="{base}/topup">Buy the {HERO_TOPUP_SATS:,}-sat prepaid bundle</a></p>
     </div>
     <div class="invoice-box" id="pg-invoice-wrap" hidden>
@@ -594,7 +594,7 @@ def build_playground_page(settings: Settings) -> str:
   </section>
   <section class="card support-card">
     <h2>Support &amp; fair billing</h2>
-    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid 12 months after the last activity.</p>
+    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Expiry: 365 days sliding expiry after last successful activity. USD and EUR amounts are indicative estimates.</p>
     <p class="muted support-links"><span>Support and security reports: <a href="{contact_mailto}">{contact_email}</a></span><span><a href="{base}/contact">Contact page</a></span><span><a href="{base}/legal">Fair billing policy</a></span></p>
   </section>
   {playground_faq}

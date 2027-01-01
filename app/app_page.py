@@ -10,9 +10,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .catalog import (
+    ATTESTATION_DIFF_PATH,
+    EXPIRY_POLICY,
+    FACT_VERIFY_PATH,
+    FIAT_DISCLAIMER,
+    LLMS_AUDIT_PATH,
+    LLMS_GENERATE_PATH,
     PDF_TO_MARKDOWN_PATH,
     SCREENSHOT_PDF_PATH,
     SITE_REPORT_PATH,
+    STRUCTURED_EXTRACT_PATH,
     WEBHOOK_BOX_PATH,
 )
 from .eur import sats_to_eur, sats_to_usd
@@ -74,7 +81,7 @@ def build_app_page(settings: "Settings") -> str:
         f'<li><a href="{base}/tools/{slug}">{esc(TOOL_PAGES[slug]["h1"])}</a></li>'
         for slug in TOOL_SLUGS
     )
-    version = esc(getattr(settings, "api_version", "1.2.2"))
+    version = esc(getattr(settings, "api_version", "1.2.3"))
     usd_rate = float(getattr(settings, "fallback_btc_usd_rate", 80_000.0))
     eur_rate = float(getattr(settings, "fallback_btc_eur_rate", 75_000.0))
     p5 = _price_triplet(5, usd_rate, eur_rate)
@@ -92,7 +99,6 @@ def build_app_page(settings: "Settings") -> str:
     p5000 = _price_triplet(5000, usd_rate, eur_rate)
     p5500 = _price_triplet(5500, usd_rate, eur_rate)
     body = f"""
-  {public_beta_banner(version)}
   <div class="balance-wrap" aria-label="Local balance">
     <span id="balance" aria-live="polite">Balance: no balance</span>
     <button type="button" class="btn btn-small" id="copy-key">Copy key</button>
@@ -100,14 +106,20 @@ def build_app_page(settings: "Settings") -> str:
     <button type="button" class="btn btn-small" id="clear-balance">Clear Local Balance</button>
   </div>
   <header class="surface-dark hero" id="app-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>DUAL-RAIL WEB APP &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; NO ACCOUNT &bull; NO API KEY</span>
-    <h1>Web Tools &amp; Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC.</h1>
-    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
-    <p class="lead">No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call. Pick a tab, enter a URL or domain, and get JSON or Markdown back.</p>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH WEB APP v{version} &bull; NO ACCOUNT &bull; NO API KEY</span>
+    <h1>Run verifiable web tools in one click. Pay per successful call.</h1>
+    <p class="lead">Pick a tool, enter a URL, and pay only on success. Indicative per-call estimates: $0.002 to $0.05 / ~€0.002 to €0.04, or 5–75 sats. Pay per call with USDC on Base (x402) via <code>X-PAYMENT</code> on <code>eip155:8453</code> or Bitcoin Lightning (L402) with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
+    <p class="small">Prepaid credit expiry: {esc(EXPIRY_POLICY)}. Failed paid calls cost 0 sats. {esc(FIAT_DISCLAIMER)}</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="{base}/topup">Top up sats</a>
-      <a class="btn btn-secondary" href="#quickstart-tabs">Connect AI Agent (30s Quickstart)</a>
-      <a class="btn btn-secondary" href="{base}/playground">Try Live Playground</a>
+      <a class="btn btn-secondary" href="#quickstart-tabs">Connect AI Agent (60s Quickstart)</a>
+      <a class="btn btn-secondary" href="{base}/pricing">Bundle Calculator</a>
+    </div>
+    <div class="pillar-grid" id="app-pillars" aria-label="Four core pillars">
+      <article class="pillar"><span class="pillar-num">01</span><h3>Verifiable Web Memory &amp; Proof Layer</h3><p>Signed receipts and observation attestations with HMAC-SHA256 + BIP-340 Schnorr, hash-chained ledger and free verification.</p></article>
+      <article class="pillar"><span class="pillar-num">02</span><h3>Zero-Hallucination Extraction &amp; Sandboxed Chromium</h3><p>Strict typed schemas, deterministic fact verification and isolated Chromium with prompt-injection defenses.</p></article>
+      <article class="pillar"><span class="pillar-num">03</span><h3>Multi-Agent Economy &amp; Budget Delegation</h3><p>Prepaid macaroons, bounded child-token delegation, escrow, Agent Fix Registry and marketplace payouts.</p></article>
+      <article class="pillar"><span class="pillar-num">04</span><h3>Dual-Rail Accountless Pay-Per-Call (L402 Lightning + USDC on Base)</h3><p>Lightning L402 and USDC on Base x402 settle only on HTTP 2xx; no signup, no subscription, no KYC.</p></article>
     </div>
     <div id="global-status" class="status info" role="status" aria-live="polite"></div>
   </header>
@@ -119,7 +131,7 @@ def build_app_page(settings: "Settings") -> str:
 
   <section class="card" id="new-agent-tools" aria-labelledby="new-tools-title">
     <div class="section-head">
-      <div><p class="eyebrow">New in v1.2.2</p><h2 id="new-tools-title">AI-Native Tools &mdash; Schema, Diff, Compaction &amp; Proof</h2></div>
+      <div><p class="eyebrow">New in v1.2.3</p><h2 id="new-tools-title">AI-Native Tools &mdash; Schema, Diff, Compaction &amp; Proof</h2></div>
       <span class="badge badge-blue">USDC on Base (x402) + Lightning (L402)</span>
     </div>
     <p class="muted">Four AI-native capabilities for autonomous agents. Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Semantic Diff and Diff Monitor {p20} static or {p45} render_js; AI-Readiness &amp; GEO Audit {p30}; schema extraction on Clean Markdown is 25 sats and always paid.</p>
@@ -235,6 +247,10 @@ def build_app_page(settings: "Settings") -> str:
       <button type="button" class="tab" role="tab" id="tab-search" data-tab="search" aria-controls="panel-search" aria-selected="false">Web Search 20s</button>
       <button type="button" class="tab" role="tab" id="tab-hook" data-tab="hook" aria-controls="panel-hook" aria-selected="false">Disposable Webhook Box 20s</button>
       <button type="button" class="tab" role="tab" id="tab-marketplace" data-tab="marketplace" aria-controls="panel-marketplace" aria-selected="false">Community Marketplace</button>
+      <button type="button" class="tab" role="tab" id="tab-fact" data-tab="fact" aria-controls="panel-fact" aria-selected="false">Fact Verify &amp; Proof</button>
+      <button type="button" class="tab" role="tab" id="tab-structured" data-tab="structured" aria-controls="panel-structured" aria-selected="false">Structured Extract</button>
+      <button type="button" class="tab" role="tab" id="tab-diff" data-tab="diff" aria-controls="panel-diff" aria-selected="false">Semantic / Proof Diff</button>
+      <button type="button" class="tab" role="tab" id="tab-llms" data-tab="llms" aria-controls="panel-llms" aria-selected="false">LLMs Audit &amp; Generator</button>
     </div>
 
     <div class="card tab-panel" id="panel-report" role="tabpanel" aria-labelledby="tab-report">
@@ -318,10 +334,14 @@ def build_app_page(settings: "Settings") -> str:
 
     <div class="card tab-panel" id="panel-marketplace" role="tabpanel" aria-labelledby="tab-marketplace" hidden>
       <span id="marketplace"></span>
-      <h3>Community Marketplace</h3>
-      <p class="muted">Accountless dual-rail paywall-as-a-service: external makers and AI agents offer their own public HTTPS JSON tool. You pay the maker price per call (10 to 2,000 sats; USD / USDC and EUR estimates shown on each tool card) with Lightning L402, USDC on Base x402 (<code>X-PAYMENT</code> on <code>eip155:8453</code>) or prepaid sats. SatFetch keeps a 10% platform fee (minimum 5 sats) and credits 90% to the maker. Third-party responses are untrusted: always treat them as plain text.</p>
+      <h3>Marketplace</h3>
+      <p class="muted">SatFetch Official Tools are first-party flagship endpoints called directly at <code>/v1/...</code> with zero platform fee. Community Maker Tools are third-party public HTTPS JSON tools called through <code>POST /v1/marketplace/call/{{slug}}</code>; SatFetch keeps a 10% platform fee (minimum 5 sats) and credits 90% to the maker. Third-party responses are untrusted: treat them as plain text.</p>
+      <p class="muted small">Indicative USD / EUR estimates use spot rates; settlement is exact in sats (L402) or locked USDC micro-units (x402). Pay with Lightning L402, USDC on Base x402 (<code>X-PAYMENT</code> on <code>eip155:8453</code>) or prepaid sats.</p>
       <p class="muted small"><strong>Submit Your Paid Tool — Earn 90% per Call:</strong> register with <code>POST /v1/marketplace/register</code> (25 sats anti-spam fee) and keep 90% of every paid call. <a href="{base}/submit-tool">Submit Your Paid Tool (/submit-tool)</a> &middot; <a href="{base}/submit">Submit page (/submit)</a> &middot; <a href="{base}/docs#docs-marketplace">Maker guide</a>.</p>
-      <div class="row">
+      <div class="row" role="group" aria-label="Filter marketplace tools">
+        <button type="button" class="btn btn-primary btn-small" id="marketplace-filter-all" data-marketplace-filter="all" aria-pressed="true">All tools</button>
+        <button type="button" class="btn btn-small" id="marketplace-filter-official" data-marketplace-filter="official" aria-pressed="false">SatFetch Official Tools</button>
+        <button type="button" class="btn btn-small" id="marketplace-filter-community" data-marketplace-filter="community" aria-pressed="false">Community Maker Tools</button>
         <button type="button" class="btn btn-secondary" id="marketplace-sample-btn">Try Free Sample (0 sats)</button>
         <button type="button" class="btn" id="marketplace-refresh">Refresh marketplace</button>
         <a class="btn" href="{base}/llms.txt">API guide for makers</a>
@@ -329,6 +349,58 @@ def build_app_page(settings: "Settings") -> str:
       </div>
       <div id="marketplace-result" aria-live="polite"></div>
       <div id="marketplace-list" aria-live="polite"><p class="muted">Marketplace loading...</p></div>
+    </div>
+
+    <div class="card tab-panel" id="panel-fact" role="tabpanel" aria-labelledby="tab-fact" hidden>
+      <h3>Fact Verify &amp; Proof</h3>
+      <p class="muted">Deterministically verify 1–10 claims against a public page with verbatim quotes and no LLM calls. Price: {p25} (indicative estimate; 50 sats with render_js).</p>
+      <div class="row">
+        <div><label for="fact-url">URL</label><input id="fact-url" value="https://example.com/pricing" spellcheck="false"></div>
+      </div>
+      <label for="fact-claims">Claims (one per line)</label>
+      <textarea id="fact-claims" rows="3" spellcheck="false">The Pro plan costs $19 per month.</textarea>
+      <div class="row"><button type="button" class="btn btn-primary" id="fact-run">Verify Claims (25 sats)</button></div>
+      <div id="fact-result"></div>
+    </div>
+
+    <div class="card tab-panel" id="panel-structured" role="tabpanel" aria-labelledby="tab-structured" hidden>
+      <h3>Structured Extract</h3>
+      <p class="muted">Extract typed JSON fields from a strict 1–25 field schema with optional CSS selectors. Never guesses missing fields. Price: {p25} (indicative estimate).</p>
+      <div class="row">
+        <div><label for="structured-url">URL</label><input id="structured-url" value="https://example.com/product" spellcheck="false"></div>
+      </div>
+      <label for="structured-schema">Schema JSON (field name to type)</label>
+      <textarea id="structured-schema" rows="3" spellcheck="false">{{"title":"string","price":"number"}}</textarea>
+      <label for="structured-selectors">Selectors JSON (optional)</label>
+      <textarea id="structured-selectors" rows="2" spellcheck="false">{{"price":".price"}}</textarea>
+      <div class="row"><button type="button" class="btn btn-primary" id="structured-run">Extract Fields (25 sats)</button></div>
+      <div id="structured-result"></div>
+    </div>
+
+    <div class="card tab-panel" id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" hidden>
+      <h3>Semantic / Proof Diff</h3>
+      <p class="muted">Diff a live page against a ledger baseline attestation or semantic noise filter. Price: {p20} static or {p45} render_js (indicative estimate).</p>
+      <div class="row">
+        <div><label for="diff-url">URL</label><input id="diff-url" value="https://example.com/pricing" spellcheck="false"></div>
+        <div><label for="diff-baseline">Baseline attestation_id (optional)</label><input id="diff-baseline" value="" spellcheck="false" placeholder="16 lowercase hex"></div>
+      </div>
+      <div class="row">
+        <button type="button" class="btn btn-primary" id="diff-run">Run Proof Diff (20 sats)</button>
+      </div>
+      <div id="diff-result"></div>
+    </div>
+
+    <div class="card tab-panel" id="panel-llms" role="tabpanel" aria-labelledby="tab-llms" hidden>
+      <h3>LLMs Audit &amp; Generator</h3>
+      <p class="muted">Audit AI-readiness and GEO discoverability, or generate a deterministic llms.txt and agent.json bundle. Audit {p30}, generator 40 sats (indicative estimate).</p>
+      <div class="row">
+        <div><label for="llms-url">URL</label><input id="llms-url" value="https://example.com" spellcheck="false"></div>
+      </div>
+      <div class="row">
+        <button type="button" class="btn btn-primary" id="llms-audit-run">Run LLMs Audit (30 sats)</button>
+        <button type="button" class="btn btn-secondary" id="llms-generate-run">Generate llms.txt &amp; agent.json (40 sats)</button>
+      </div>
+      <div id="llms-result"></div>
     </div>
   </section>
 
@@ -479,6 +551,8 @@ _APP_SCRIPT = r"""
     topupTimer: null,
     webhookBox: null,
     webhookTimer: null,
+    marketplaceData: null,
+    marketplaceFilter: "all",
     authEpoch: 0
   };
 
@@ -707,6 +781,13 @@ _APP_SCRIPT = r"""
       el("h3", { text: label }),
       el("pre", { text: textValue })
     ]);
+  }
+
+  function renderJsonResult(data, target, title) {
+    clearNode(target);
+    target.appendChild(el("h3", { text: title }));
+    target.appendChild(responseMeta(data));
+    target.appendChild(textBlock("Full JSON", data));
   }
 
   function responseMeta(data) {
@@ -1315,6 +1396,58 @@ _APP_SCRIPT = r"""
     });
 
     byId("marketplace-refresh").addEventListener("click", loadMarketplace);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-marketplace-filter]"), function (button) {
+      button.addEventListener("click", function () {
+        state.marketplaceFilter = String(button.getAttribute("data-marketplace-filter") || "all");
+        Array.prototype.forEach.call(document.querySelectorAll("[data-marketplace-filter]"), function (other) {
+          var active = other === button;
+          other.setAttribute("aria-pressed", active ? "true" : "false");
+          other.classList.toggle("btn-primary", active);
+        });
+        if (state.marketplaceData) { renderMarketplace(state.marketplaceData); }
+      });
+    });
+
+    byId("fact-run").addEventListener("click", function () {
+      var url = String(byId("fact-url").value || "").trim();
+      var claims = String(byId("fact-claims").value || "").split("\n").map(function (line) { return line.trim(); }).filter(function (line) { return line.length > 0; });
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
+      if (!claims.length) { setStatus("Enter at least one claim.", "error"); return; }
+      callPaid("__FACT_PATH__", { url: url, claims: claims }, function (data) { renderJsonResult(data, byId("fact-result"), "Fact verification result"); });
+    });
+
+    byId("structured-run").addEventListener("click", function () {
+      var url = String(byId("structured-url").value || "").trim();
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
+      var schema;
+      var selectors;
+      try { schema = JSON.parse(String(byId("structured-schema").value || "{}")); } catch (err) { setStatus("Schema is not valid JSON.", "error"); return; }
+      try { selectors = JSON.parse(String(byId("structured-selectors").value || "{}")); } catch (err) { setStatus("Selectors are not valid JSON.", "error"); return; }
+      var body = { url: url, schema: schema };
+      if (selectors && typeof selectors === "object" && !Array.isArray(selectors) && Object.keys(selectors).length) { body.selectors = selectors; }
+      callPaid("__STRUCTURED_PATH__", body, function (data) { renderJsonResult(data, byId("structured-result"), "Structured extraction result"); });
+    });
+
+    byId("diff-run").addEventListener("click", function () {
+      var url = String(byId("diff-url").value || "").trim();
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
+      var body = { url: url, ignore_noise: true, render_js: false };
+      var baseline = String(byId("diff-baseline").value || "").trim();
+      if (baseline) { body.baseline_attestation_id = baseline; }
+      callPaid("__DIFF_PATH__", body, function (data) { renderJsonResult(data, byId("diff-result"), "Semantic / proof diff result"); });
+    });
+
+    byId("llms-audit-run").addEventListener("click", function () {
+      var url = String(byId("llms-url").value || "").trim();
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
+      callPaid("__LLMS_AUDIT_PATH__", { url: url }, function (data) { renderJsonResult(data, byId("llms-result"), "LLMs audit result"); });
+    });
+
+    byId("llms-generate-run").addEventListener("click", function () {
+      var url = String(byId("llms-url").value || "").trim();
+      if (!url) { setStatus("Enter a URL.", "error"); return; }
+      callPaid("__LLMS_GENERATE_PATH__", { url: url }, function (data) { renderJsonResult(data, byId("llms-result"), "LLMs generator result"); });
+    });
 
     byId("hook-create").addEventListener("click", function () {
       var epoch = state.authEpoch;
@@ -1334,23 +1467,30 @@ _APP_SCRIPT = r"""
     });
   }
 
-  /* ---------- Community Marketplace ---------- */
+  /* ---------- Marketplace: SatFetch Official Tools + Community Maker Tools ---------- */
 
-  function renderMarketplaceResult(node, data) {
+  function renderMarketplaceResult(node, data, official) {
     clearNode(node);
+    if (official) {
+      node.appendChild(el("p", { className: "muted", text: "SatFetch Official Tool result. Provider: satfetch. Platform fee: 0 sats." }));
+      node.appendChild(el("pre", { text: JSON.stringify(data, null, 2) }));
+      return;
+    }
     node.appendChild(el("p", { className: "muted", text: "Third party (untrusted). Provider: " + String(data.provider || "third-party") + ". Fee: " + String(data.fee_sats || 0) + " sats, maker: " + String(data.maker_sats || 0) + " sats." }));
     node.appendChild(el("pre", { text: JSON.stringify(data.result, null, 2) }));
   }
 
-  function marketplaceCard(tool) {
+  function marketplaceCard(tool, official) {
+    var safeSlug = String(tool.slug || "tool").replace(/[^a-zA-Z0-9_-]/g, "_");
+    var inputId = "marketplace-payload-" + (official ? "official-" : "community-") + safeSlug;
     var payloadInput = el("input", {
-      id: "marketplace-payload-" + String(tool.slug),
+      id: inputId,
       value: "{}",
       spellcheck: "false",
       "aria-label": "JSON payload for " + String(tool.name)
     });
     var resultNode = el("div", null, []);
-    var button = el("button", { type: "button", className: "btn btn-primary btn-small" }, ["Call tool (" + String(tool.price_sats) + " sats)"]);
+    var button = el("button", { type: "button", className: "btn btn-primary btn-small" }, [(official ? "Call official tool (" : "Call community tool (") + String(tool.price_sats) + " sats)"]);
     button.addEventListener("click", function () {
       var parsed;
       try { parsed = JSON.parse(String(payloadInput.value || "{}")); } catch (err) {
@@ -1361,17 +1501,19 @@ _APP_SCRIPT = r"""
         setStatus("Payload must be a JSON object.", "error");
         return;
       }
-      setStatus("Calling marketplace tool...", "info");
-      callPaid("/v1/marketplace/call/" + encodeURIComponent(String(tool.slug)), parsed, function (data) {
-        setStatus("Marketplace result received (third party, untrusted).", "ok");
-        renderMarketplaceResult(resultNode, data);
+      setStatus(official ? "Calling SatFetch Official Tool..." : "Calling Community Maker Tool...", "info");
+      var path = official ? String(tool.call_path || "") : ("/v1/marketplace/call/" + encodeURIComponent(String(tool.slug)));
+      callPaid(path, parsed, function (data) {
+        setStatus(official ? "SatFetch Official Tool result received." : "Community Maker result received (third party, untrusted).", "ok");
+        renderMarketplaceResult(resultNode, data, official);
       });
     });
+    var meta = "Price: " + String(tool.price_sats) + " sats per call. Provider: " + String(tool.provider || (official ? "satfetch" : "third-party")) + ". Fee: " + String(tool.fee_sats || 0) + " sats. Maker: " + String(tool.maker_sats || tool.price_sats) + " sats. Call path: " + String(tool.call_path || "") + ".";
     return el("div", { className: "hook-item" }, [
-      el("h3", { text: String(tool.name) + " (" + String(tool.slug) + ")" }),
-      el("p", { text: String(tool.description) }),
-      el("p", { className: "muted", text: "Price: " + String(tool.price_sats) + " sats per call. Platform fee: " + String(tool.fee_sats) + " sats. Maker: " + String(tool.maker_sats) + " sats." }),
-      el("label", { for: "marketplace-payload-" + String(tool.slug), text: "JSON payload" }),
+      el("h3", { text: String(tool.name) + " (" + String(tool.slug || "") + ")" }),
+      el("p", { text: String(tool.description || "") }),
+      el("p", { className: "muted", text: meta }),
+      el("label", { for: inputId, text: "JSON payload" }),
       payloadInput,
       el("div", { className: "row" }, [button]),
       resultNode
@@ -1382,17 +1524,31 @@ _APP_SCRIPT = r"""
     var list = byId("marketplace-list");
     if (!list) { return; }
     clearNode(list);
-    var tools = (data && Array.isArray(data.tools)) ? data.tools : [];
-    if (!tools.length) {
-      list.appendChild(el("p", { className: "muted", text: "No active marketplace tools yet. Makers can register a public HTTPS tool via POST /v1/marketplace/register (25 sats anti-spam fee) and keep 90% per call." }));
-      return;
+    state.marketplaceData = data || {};
+    var allTools = (data && Array.isArray(data.tools)) ? data.tools : [];
+    var official = (data && Array.isArray(data.first_party_tools)) ? data.first_party_tools : allTools.filter(function (tool) { return tool.provider === "satfetch"; });
+    var community = (data && Array.isArray(data.community_tools)) ? data.community_tools : allTools.filter(function (tool) { return tool.provider !== "satfetch"; });
+    var filter = state.marketplaceFilter || "all";
+    if (filter === "all" || filter === "official") {
+      list.appendChild(el("h3", { text: "SatFetch Official Tools" }));
+      list.appendChild(el("p", { className: "muted small", text: "First-party flagship endpoints called directly at /v1/... with zero platform fee." }));
+      if (official.length) { official.forEach(function (tool) { list.appendChild(marketplaceCard(tool, true)); }); }
+      else { list.appendChild(el("p", { className: "muted", text: "No SatFetch Official Tools are listed." })); }
     }
-    tools.forEach(function (tool) { list.appendChild(marketplaceCard(tool)); });
+    if (filter === "all" || filter === "community") {
+      list.appendChild(el("h3", { text: "Community Maker Tools" }));
+      list.appendChild(el("p", { className: "muted small", text: "Third-party public HTTPS JSON tools called through POST /v1/marketplace/call/{slug}; 10% platform fee, 90% to the maker." }));
+      if (community.length) { community.forEach(function (tool) { list.appendChild(marketplaceCard(tool, false)); }); }
+      else { list.appendChild(el("p", { className: "muted", text: "No active Community Maker Tools yet. Makers can register a public HTTPS tool via POST /v1/marketplace/register (25 sats anti-spam fee) and keep 90% per call." })); }
+    }
   }
 
   function loadMarketplace() {
     var list = byId("marketplace-list");
-    if (list) { list.appendChild(el("p", { className: "muted", text: "Loading marketplace..." })); }
+    if (list) {
+      clearNode(list);
+      list.appendChild(el("p", { className: "muted", text: "Loading marketplace..." }));
+    }
     apiCall("/v1/marketplace/tools", null, null, "GET").then(function (res) {
       if (res.status === 200) { renderMarketplace(res.data); }
       else if (list) { clearNode(list); list.appendChild(el("p", { className: "muted", text: "Could not load the marketplace (HTTP " + String(res.status) + ")." })); }
@@ -1434,4 +1590,9 @@ _APP_SCRIPT = (
     .replace("__SHOT_PATH__", SCREENSHOT_PDF_PATH)
     .replace("__HOOK_PATH__", WEBHOOK_BOX_PATH)
     .replace("__DNS_PATH__", DNS_SSL_AUDIT_PATH)
+    .replace("__FACT_PATH__", FACT_VERIFY_PATH)
+    .replace("__STRUCTURED_PATH__", STRUCTURED_EXTRACT_PATH)
+    .replace("__DIFF_PATH__", ATTESTATION_DIFF_PATH)
+    .replace("__LLMS_AUDIT_PATH__", LLMS_AUDIT_PATH)
+    .replace("__LLMS_GENERATE_PATH__", LLMS_GENERATE_PATH)
 )

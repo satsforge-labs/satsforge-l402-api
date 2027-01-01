@@ -34,6 +34,11 @@ class ConflictError(AppError):
     error_code = "conflict"
 
 
+class ReservedSlugError(ConflictError):
+    status_code = 409
+    error_code = "reserved_first_party_slug"
+
+
 class SignatureInvalidError(AppError):
     status_code = 401
     error_code = "invalid_signature"

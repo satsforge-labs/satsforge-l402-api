@@ -562,7 +562,7 @@ class L402Service:
                     self._burn_timing(preimage)
                     return ParsedToken(valid=False, reason="token_expired")
             elif for_activation and now > invoice_expires_at:
-                # Prepaid tokens expire 12 months after the last activity. The database
+                # Prepaid tokens expire after 365 days sliding expiry after last successful activity. The database
                 # stores and extends that sliding expiry; the caveat is the initial bound
                 # and only gates top-up invoice activation here.
                 self._burn_timing(preimage)

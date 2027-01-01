@@ -542,10 +542,10 @@ def test_batch_c_readme_workflow_manifest_and_verify_live_sync(tmp_path: Path) -
     readme = (root / "README.md").read_text(encoding="utf-8")
     assert len(readme.splitlines()) < 200
     assert readme.splitlines()[1] == "mcp-name: io.github.satsforge-labs/satsforge-l402-api"
-    assert "1.2.2" in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "1.2.3" in (root / "pyproject.toml").read_text(encoding="utf-8")
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
-    assert server["version"] == "1.2.2"
-    assert server["packages"][0]["version"] == "1.2.2"
+    assert server["version"] == "1.2.3"
+    assert server["packages"][0]["version"] == "1.2.3"
     release = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "tags:" in release and "'v*'" in release
     assert "contents: write" in release
@@ -553,7 +553,7 @@ def test_batch_c_readme_workflow_manifest_and_verify_live_sync(tmp_path: Path) -
     assert re.search(r"uses:\s+\S+@[0-9a-f]{40}\b", release)
     verify = (root / "scripts" / "verify_live.py").read_text(encoding="utf-8")
     assert "from app.config import APP_VERSION as EXPECTED_VERSION" in verify
-    assert "1.2.2" not in verify
+    assert "1.2.3" not in verify
 
     manifest = build_mcp_manifest(make_settings(tmp_path))
     tools = {tool["name"]: tool for tool in (*manifest["tools"], *manifest["free_tools"])}

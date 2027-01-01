@@ -15,6 +15,8 @@ from .catalog import (
     CONTACT_MAILTO,
     CONTACT_URL,
     ENDPOINTS,
+    EXPIRY_POLICY,
+    FIAT_DISCLAIMER,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
     REPOSITORY_URL,
@@ -40,6 +42,8 @@ from .seo import (
 from .topup_page import build_topup_page, topup_script_sha256
 from .web_ui import (
     DESIGN_CSS,
+    bundle_calculator_html,
+    bundle_calculator_script,
     cta_row,
     esc,
     page_shell,
@@ -53,6 +57,8 @@ from .web_ui import (
 )
 
 __all__ = [
+    "build_changelog_document",
+    "build_changelog_page",
     "build_document_page",
     "build_landing_page",
     "build_pricing_page",
@@ -193,7 +199,7 @@ _PLAIN_LANGUAGE_GUIDES: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "You pay per successful call with sats, prepaid credit, or USDC on Base (x402).",
             "Use the API only for public websites. Private addresses are blocked.",
-            "Prepaid credit stays valid for 12 months after your last use.",
+            "Prepaid credit stays valid for 365 days after your last successful use (sliding expiry).",
             "Questions or a problem? Email us. The contact details are on the contact page.",
         ),
     ),
@@ -207,7 +213,7 @@ _PLAIN_LANGUAGE_GUIDES: dict[str, tuple[str, tuple[str, ...]]] = {
             "An invoice expires after 300 seconds by default. A paid single-use token stays valid for 24 hours after that.",
             "Target domains and fingerprints are keyed hashes, never plaintext browse history. Paid-network rows expire after 30 days by default.",
             "Watch data lasts 7 or 30 days; vault notes default to 30 days; escrows last up to 24 hours; public reports last 7 days.",
-            "Prepaid credit stays valid for 12 months after your last use. We clean up expired prepaid tokens.",
+            "Prepaid credit stays valid for 365 days after your last successful use (sliding expiry). We clean up expired prepaid tokens.",
             "You pay with Bitcoin Lightning (L402) or USDC on Base (x402). Your wallet and your key stay with you.",
         ),
     ),
@@ -388,7 +394,7 @@ def _support_card_html(settings: Settings) -> str:
     return (
         '<section class="card" id="support"><div class="section-head"><div>'
         '<p class="eyebrow">Support &amp; fair billing</p><h2>Failed calls cost 0 sats.</h2></div></div>'
-        '<p class="muted">Only HTTP 200 settles. Credit is valid 12 months after the last activity. '
+        '<p class="muted">Only HTTP 200 settles. Credit is valid 365 days sliding expiry after last successful activity. '
         "Pay with USDC on Base (x402) or Bitcoin Lightning (L402). No account, API key, credit card or KYC is required.</p>"
         f'<p class="muted">Email <a href="{mailto}">{email}</a> &middot; '
         f'<a href="{issues}">GitHub Issues</a> &middot; <a href="{base}/contact">Contact page</a> '
@@ -443,7 +449,7 @@ def _prices_table_html(prices: object, *, usd: bool = False, eur_rate: float | N
                 value_text = str(raw_value)
             rows.append([_esc(name), f"<code>{_esc(path_text)}</code>", _esc(value_text)])
     if usd:
-        return _table_html([("Tool", False), ("Endpoint", False), ("Price", True), ("USD / USDC", True), ("EUR", True)], rows)
+        return _table_html([("Tool", False), ("Endpoint", False), ("Price", True), ("USD / USDC (indicative estimate)", True), ("EUR (indicative estimate)", True)], rows)
     return _table_html([("Tool", False), ("Endpoint", False), ("Price", True)], rows)
 
 
@@ -564,7 +570,7 @@ def _about_sections_html(document: dict, settings: object | None = None) -> str:
     recommended_eur = _format_eur(sats_to_eur(bundle_sats, eur_rate))
     items = [
         ("Free tier", f"{free_calls} free light calls / {hours}h", str(free_tier.get("scope") or "per client network")),
-        ("Recommended bundle", f"{bundle_sats:,} sats ({recommended_usd} / {recommended_eur})", "Valid 12 months after the last activity"),
+        ("Recommended bundle", f"{bundle_sats:,} sats ({recommended_usd} / {recommended_eur}, indicative estimate)", "Valid 365 days sliding expiry after last successful activity"),
         ("Paid calls", "5-75 sats (USD $0.002–$0.05 / EUR ~€0.002–€0.04)", "Only HTTP 200 settles; failed calls cost 0 sats"),
         ("Payment rails", "USDC on Base (x402) + Bitcoin Lightning (L402)", "X-PAYMENT on eip155:8453 or Authorization: L402"),
         ("Account surface", "No account or API key", "Zero KYC, no credit card, no subscription"),
@@ -816,7 +822,7 @@ def _json_ld_script(data: dict) -> str:
 def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours: int) -> list[dict]:
     """Build the Schema.org WebAPI, SoftwareApplication and FAQPage blocks for GET /."""
     base = settings.public_base_url
-    api_version = getattr(settings, "api_version", "1.2.2")
+    api_version = getattr(settings, "api_version", "1.2.3")
     provider = {"@type": "Organization", "name": "SatFetch Labs", "url": REPOSITORY_URL, "email": CONTACT_EMAIL}
     contact_point = {
         "@type": "ContactPoint",
@@ -942,11 +948,15 @@ def build_landing_page(
         f"<li><span>{_esc(spec.name)}</span>"
         f'<span><strong>{calls[spec.mcp_tool]:,}</strong> calls '
         f'<span class="muted">({spec.price_sats} sats &middot; '
-        f'{_esc(_format_usd(sats_to_usd(spec.price_sats, usd_rate)))} &middot; '
-        f'{_esc(_format_eur(sats_to_eur(spec.price_sats, rate)))} each)</span></span></li>'
+        f'{_esc(_format_usd(sats_to_usd(spec.price_sats, usd_rate)))} / '
+        f'{_esc(_format_eur(sats_to_eur(spec.price_sats, rate)))} indicative estimate each)</span></span></li>'
         for spec in ENDPOINTS
     )
     max_calls = max(calls.values())
+    metadata_calls = calls.get("extract_metadata", 0)
+    render_calls = calls.get("render_extract", 0)
+    calculator_html = bundle_calculator_html(usd_rate, rate)
+    calculator_js = bundle_calculator_script()
     hero_summary = _esc(format_topup_value(HERO_TOPUP_SATS))
     hero_usd = _esc(_format_usd(sats_to_usd(HERO_TOPUP_SATS, usd_rate)))
     hero_eur = _esc(_format_eur(sats_to_eur(HERO_TOPUP_SATS, rate)))
@@ -999,41 +1009,24 @@ def build_landing_page(
 
     body = f'''
   <header class="surface-dark hero" id="hero">
-    <div class="hero-grid">
-      <div class="hero-copy">
-        <span class="pill"><span class="dot" aria-hidden="true"></span>LIVE &bull; L402 LIGHTNING + x402 USDC &bull; NO ACCOUNT OR KYC</span>
-        <h1>Web Tools & Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC.</h1>
-        <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). USDC on Base: $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Lightning: 5–75 sats per call.</p>
-        <p class="lead">No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call.</p>
-        <p class="small">Pay with USDC on Base using the <code>X-PAYMENT</code> header on <code>eip155:8453</code>, or with Bitcoin Lightning using <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Both rails are equal, accountless, and settle only on HTTP 200.</p>
-        <div class="cta-row">
-          <a class="btn btn-primary" href="{base}/app">Open 1-Click Web App (/app)</a>
-          <a class="btn btn-secondary" href="#quickstart-tabs">Connect AI Agent (30s Quickstart)</a>
-        </div>
-        <p class="small">Prefer to test first? <a href="{base}/playground">Try Live Playground</a> &middot; <a href="{base}/topup">Top up 100 or 500 sats</a> &middot; <a href="{base}/pricing">See Pricing</a></p>
-        <p class="small">MCP: <code>{mcp_command}</code> &mdash; one <code>uvx</code> command for Claude Code, Cursor, Cline, OpenClaw or plain HTTP 402.</p>
+    <div class="hero-copy">
+      <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH v{_esc(getattr(settings, "api_version", "1.2.3"))} &bull; PAY-PER-CALL WEB MEMORY FOR AGENTS</span>
+      <h1>Verifiable web tools for autonomous agents. Pay per successful call.</h1>
+      <p class="lead">Dual-rail, accountless pay-per-call: USDC on Base (x402) or Bitcoin Lightning (L402). Indicative per-call estimates are $0.002 to $0.05 / ~€0.002 to €0.04, or 5–75 sats.</p>
+      <p class="small">Send <code>X-PAYMENT</code> on <code>eip155:8453</code> for USDC on Base, or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> for Lightning. No account. No API key. No subscription. Failed paid calls cost 0 sats.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="{base}/app">Open 1-Click Web App (/app)</a>
+        <a class="btn btn-secondary" href="#quickstart-tabs">Connect AI Agent (60s Quickstart)</a>
+        <a class="btn btn-secondary" href="{base}/pricing">Open Bundle Calculator</a>
       </div>
-      <aside class="dark-panel hero-panel" aria-label="SatFetch at a glance">
-        <p class="eyebrow">Agent-native API &mdash; SatFetch</p>
-        <h2>Pay-per-call web tools &amp; agent infrastructure</h2>
-        <p class="muted">Security Report, Site Audit, Screenshot/PDF, Reader with Chromium, PDF to Markdown, Webhook Box, 1-call Pipelines and Watchdogs.</p>
-        <div class="hero-stat-grid">
-          <div class="hero-stat"><strong>30s</strong><span>Setup with uvx or HTTP 402</span></div>
-          <div class="hero-stat"><strong>0 sats</strong><span>Charged when a paid call fails</span></div>
-          <div class="hero-stat"><strong>5–75 sats</strong><span>Per successful call</span></div>
-          <div class="hero-stat"><strong>$0.002–$0.05</strong><span>USDC on Base (x402) per call</span></div>
-          <div class="hero-stat"><strong>~€0.002–€0.04</strong><span>EUR estimate per call</span></div>
-          <div class="hero-stat"><strong>L402 + x402</strong><span>Lightning + USDC on Base</span></div>
-          <div class="hero-stat"><strong>12 mo</strong><span>Prepaid credit validity</span></div>
-        </div>
-        <ul class="checklist">
-          <li>Crypto proof on every paid call with X-L402-Receipt</li>
-          <li>A2A JSON-RPC, remote HTTP MCP, L402 Lightning and x402 USDC on Base</li>
-          <li>Failed calls cost 0 sats &mdash; only HTTP 200 settles</li>
-        </ul>
-      </aside>
+      <p class="small">MCP: <code>{mcp_command}</code> &middot; <a href="{base}/llms.txt">llms.txt</a> &middot; <a href="{base}/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{base}/changelog">Changelog</a></p>
     </div>
-    {terminal_demo_html()}
+    <div class="pillar-grid" id="pillars" aria-label="Four core pillars">
+      <article class="pillar"><span class="pillar-num">01</span><h3>Verifiable Web Memory &amp; Proof Layer</h3><p>Signed <code>X-L402-Receipt</code> and observation attestations with HMAC-SHA256 + BIP-340 Schnorr, hash-chained ledger and free verification.</p></article>
+      <article class="pillar"><span class="pillar-num">02</span><h3>Zero-Hallucination Extraction &amp; Sandboxed Chromium</h3><p>Deterministic typed extraction from strict schemas and isolated headless Chromium with SSRF DNS pinning and prompt-injection defenses.</p></article>
+      <article class="pillar"><span class="pillar-num">03</span><h3>Multi-Agent Economy &amp; Budget Delegation</h3><p>Prepaid macaroons, bounded child-token delegation, escrow with verifier release, marketplace payouts and an open Agent Fix Registry.</p></article>
+      <article class="pillar"><span class="pillar-num">04</span><h3>Dual-Rail Accountless Pay-Per-Call (L402 Lightning + USDC on Base)</h3><p>USDC on Base (x402) and Bitcoin Lightning (L402) settle only on HTTP 2xx. No signup, no subscription, no KYC.</p></article>
+    </div>
   </header>
 
   <section class="card" id="quickstart-tabs">
@@ -1064,7 +1057,7 @@ def build_landing_page(
   <section id="pricing">
     <div class="section-head">
       <div><p class="eyebrow">Transparent pricing</p><h2>Pricing and endpoints</h2></div>
-      <p class="muted">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). Fixed prices are in sats (5–75); USDC on Base is $0.002 to $0.05 per call and EUR is ~€0.002 to €0.04 per call. Live estimates use 1 BTC = ${usd_rate:,.2f} and 1 BTC = EUR {rate:,.2f}.</p>
+      <p class="muted">Fixed prices are in sats (5–75). Indicative spot-rate estimates: USDC on Base (x402) $0.002 to $0.05 per call, EUR ~€0.002 to €0.04 per call, at 1 BTC = ${usd_rate:,.2f} and 1 BTC = EUR {rate:,.2f}. Settlement is exact in sats or locked USDC micro-units.</p>
       <p class="muted small">Pay per call with USDC on Base (<code>X-PAYMENT</code>, <code>eip155:8453</code>) or Bitcoin Lightning (<code>Authorization: L402</code>). Prepaid bundles and top-ups accept both rails.</p>
     </div>
     <div class="grid">
@@ -1076,7 +1069,7 @@ def build_landing_page(
       <article class="card card-highlight">
         <span class="recommended-tag">Recommended</span>
         <p class="eyebrow">Prepaid bundle + bonus</p>
-        <p class="metric">5,000 sats &rarr; 5,500 sats <span class="muted small">approx. {hero_usd} / {hero_eur}</span></p>
+        <p class="metric">5,000 sats &rarr; 5,500 sats <span class="muted small">indicative estimate {hero_usd} / {hero_eur}</span></p>
         <p class="muted small">{hero_summary}</p>
         <p class="muted small">Pay with Bitcoin Lightning (L402) or USDC on Base (x402, <code>X-PAYMENT</code>, <code>eip155:8453</code>).</p>
         <div class="bonus-strip">
@@ -1085,7 +1078,7 @@ def build_landing_page(
           <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
           <span>100 sats &rarr; 100 sats</span>
         </div>
-        <p class="muted small">One payment unlocks up to {max_calls:,} calls. Valid 12 months after the last activity. Quick start on <a href="{base}/topup">/topup</a>: 100 or 500 sats first. Other top-up amounts: {amount_links}.</p>
+        <p class="muted small">One payment unlocks up to {max_calls:,} metadata calls with the 5,500 credited sats. Expiry: {_esc(EXPIRY_POLICY)}. Quick start on <a href="{base}/topup">/topup</a>: 100 or 500 sats first. Other top-up amounts: {amount_links}.</p>
       </article>
       <article class="card">
         <p class="eyebrow">Fair billing</p>
@@ -1095,7 +1088,7 @@ def build_landing_page(
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th class="num">USD / USDC</th><th class="num">EUR</th><th>Returns</th></tr></thead>
+        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th class="num">USD / USDC (indicative estimate)</th><th class="num">EUR (indicative estimate)</th><th>Returns</th></tr></thead>
         <tbody>
 {pricing_html}
         </tbody>
@@ -1107,7 +1100,7 @@ def build_landing_page(
         <ul class="clean">
 {bundle_html}
         </ul>
-        <p class="muted small">5,000 sats ({hero_usd} / {hero_eur}) buys 1,000 metadata calls, 500 clean-markdown calls and 142 JS-renders. One multi-use macaroon. Successful calls deduct the fixed price; failed calls are not charged. Credit expires 12 months after the last activity.</p>
+        <p class="muted small">5,000 sats becomes 5,500 credited sats (+10% bonus; indicative estimate {hero_usd} / {hero_eur}) and buys {metadata_calls:,} metadata calls, 500 clean-markdown calls and {render_calls:,} JS-renders. One multi-use macaroon. Successful calls deduct the fixed price; failed calls are not charged. Expiry: {_esc(EXPIRY_POLICY)}. {_esc(FIAT_DISCLAIMER)}</p>
       </article>
       <article class="card">
         <h3>Agent-native protocols</h3>
@@ -1120,6 +1113,8 @@ def build_landing_page(
       </article>
     </div>
   </section>
+
+  {calculator_html}
 
   <section class="card marketplace-cta" id="submit-tool">
     <p class="eyebrow">Community Marketplace</p>
@@ -1148,7 +1143,7 @@ def build_landing_page(
           <tr><th scope="row">Pricing Model</th><td><span class="ok">Pay per successful call</span> (5–75 sats, USD $0.002–$0.05, EUR ~€0.002–€0.04, €0/month minimum)</td><td>$29–$99+/month recurring subscriptions &amp; wasted unused credits</td></tr>
           <tr><th scope="row">Failed Calls</th><td><span class="ok">0 sats charged</span> (Fair Billing — only HTTP 200 settles)</td><td>Billed even on timeouts/blocks</td></tr>
           <tr><th scope="row">Agent Native</th><td>Built for autonomous agents (L402 Lightning, A2A JSON-RPC, MCP stdio, cryptographic <code>X-L402-Receipt</code> proof)</td><td>Human dashboard &amp; credit card required</td></tr>
-          <tr><th scope="row">Prepaid Scale</th><td><span class="ok">5,000-sat bundle ({hero_usd} / {hero_eur})</span> = up to {max_calls:,} calls, valid 12 months</td><td>Monthly expiry lock-in</td></tr>
+          <tr><th scope="row">Prepaid Scale</th><td><span class="ok">5,000-sat bundle (indicative estimate {hero_usd} / {hero_eur})</span> = up to {max_calls:,} calls, 365-day sliding expiry</td><td>Monthly expiry lock-in</td></tr>
         </tbody>
       </table>
     </div>
@@ -1169,7 +1164,7 @@ def build_landing_page(
         <h3>MCP server</h3>
         <p class="muted small">The stdio server in <code>mcp_server.py</code> exposes all paid tools, free balance checks and the new agent-economy tools. The command above starts it with <code>uvx satsforge-mcp</code>; remote clients can use <code>POST {base}/mcp</code>. Set <code>L402_API_BASE_URL</code> when running from a checkout.</p>
       </article>
-      <article class="card"><h3>Free call</h3><pre><code>{curl_snippet}</code></pre></article>
+      <article class="card"><h3>Free call</h3><pre class="terminal-code"><code>{curl_snippet}</code></pre></article>
       <article class="card"><h3>Paid call with prepaid credit</h3><pre><code>{curl_paid_snippet}</code></pre></article>
     </div>
   </section>
@@ -1207,6 +1202,8 @@ def build_landing_page(
       <h3>Discovery</h3>
       <ul class="links">
         <li><a href="{base}/llms.txt">llms.txt</a></li>
+        <li><a href="{base}/.well-known/satfetch-contract.json">satfetch-contract.json</a></li>
+        <li><a href="{base}/changelog">changelog</a></li>
         <li><a href="{base}/openapi.json">openapi.json</a></li>
         <li><a href="{base}/.well-known/agent-card.json">agent-card.json</a></li>
         <li><a href="{base}/.well-known/security.txt">security.txt</a></li>
@@ -1232,7 +1229,7 @@ def build_landing_page(
         body=body,
         active="home",
         path="/",
-        scripts=quickstart_js,
+        scripts=quickstart_js + "\n" + calculator_js,
         jsonld_items=landing_ld_items,
     )
 
@@ -1269,7 +1266,9 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
                 _esc(_format_eur(float(tier.get("estimated_eur") or 0.0))),
             ]
         )
-    tiers_html = _table_html([("Amount", True), ("USD / USDC estimate", True), ("EUR estimate", True)], tier_rows)
+    tiers_html = _table_html([("Amount", True), ("USD / USDC (indicative estimate)", True), ("EUR (indicative estimate)", True)], tier_rows)
+    calculator_html = bundle_calculator_html(usd_rate, eur_rate, heading="Calculate your prepaid bundle value")
+    calculator_js = bundle_calculator_script()
     body = f'''<header class="surface-dark hero" id="pricing-hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>DUAL-RAIL PRICING &bull; USDC ON BASE + LIGHTNING &bull; NO SUBSCRIPTION</span>
     <h1>Fixed prices in sats. Pay only on <span class="accent">success</span>.</h1>
@@ -1280,6 +1279,7 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
   <section class="card plain-card" id="plain-language-guide">
     <p class="eyebrow">Plain-Language Guide &middot; Clear Steps &middot; No Account Needed</p>
     <h2>Which tool fits your task?</h2>
+    <p class="muted small">All USD and EUR amounts on this page are indicative spot-rate estimates; settlement is exact in sats or locked USDC micro-units.</p>
     <ol class="steps">
       <li><strong>Security Report (15 sats &middot; $0.0120 &middot; ~€0.0113):</strong> get a score out of 10 and badges for DNS, SPF, DMARC, and TLS.</li>
       <li><strong>Site Audit (50 sats &middot; $0.0400 &middot; ~€0.0375):</strong> a complete website report in one call.</li>
@@ -1291,19 +1291,20 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
     </ol>
     <p class="muted small">New clients get 5 free light calls per network every 24 hours. Failed calls cost 0 sats. USDC on Base (x402) and Bitcoin Lightning (L402) are both accepted.</p>
   </section>
+  {calculator_html}
   <section class="card card-highlight">
     <span class="recommended-tag">Recommended</span>
     <p class="eyebrow">Prepaid bundle + bonus</p>
     <h2>5,000 sats &rarr; 5,500 sats credited (+10% bonus)</h2>
     <p class="muted">{bundle_summary}</p>
-    <p class="muted">Approx. {_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))} for 5,000 sats. Pay with Bitcoin Lightning (L402) or USDC on Base (x402, <code>X-PAYMENT</code>, <code>eip155:8453</code>).</p>
+    <p class="muted">Indicative estimate: {_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))} for 5,000 sats ({_format_usd(sats_to_usd(5500, usd_rate))} / {_format_eur(sats_to_eur(5500, eur_rate))} after the +10% bonus). Pay with Bitcoin Lightning (L402) or USDC on Base (x402, <code>X-PAYMENT</code>, <code>eip155:8453</code>).</p>
     <div class="bonus-strip">
       <span><strong>Top-up bonus</strong></span>
-      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span> ({_format_usd(sats_to_usd(500, usd_rate))} / {_format_eur(sats_to_eur(500, eur_rate))})</span>
-      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span> ({_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))})</span>
-      <span>100 sats &rarr; 100 sats ({_format_usd(sats_to_usd(100, usd_rate))} / {_format_eur(sats_to_eur(100, eur_rate))})</span>
+      <span>500 sats <span class="bonus-emerald">&rarr; 525 sats (+5%)</span> (indicative estimate {_format_usd(sats_to_usd(500, usd_rate))} / {_format_eur(sats_to_eur(500, eur_rate))})</span>
+      <span>5,000 sats <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span> (indicative estimate {_format_usd(sats_to_usd(5000, usd_rate))} / {_format_eur(sats_to_eur(5000, eur_rate))})</span>
+      <span>100 sats &rarr; 100 sats (indicative estimate {_format_usd(sats_to_usd(100, usd_rate))} / {_format_eur(sats_to_eur(100, eur_rate))})</span>
     </div>
-    <p class="muted small">Valid 12 months after the last activity. Failed paid calls cost 0 sats. No account, no API key, no credit card, no KYC.</p>
+    <p class="muted small">Expiry: {_esc(EXPIRY_POLICY)}. {_esc(FIAT_DISCLAIMER)} Failed paid calls cost 0 sats. No account, no API key, no credit card, no KYC.</p>
   </section>
   <section>
     <div class="section-head"><div><p class="eyebrow">Per call</p><h2>Paid endpoints</h2></div></div>
@@ -1320,6 +1321,7 @@ def build_pricing_page(settings: Settings, document: dict) -> str:
         title=f"Pricing - {settings.app_name}",
         body=body,
         path="/pricing",
+        scripts=calculator_js,
     )
 
 
@@ -1470,6 +1472,131 @@ def build_status_page(
         title=SEO_ROUTES["/status"].title,
         body=body,
         path="/status",
+    )
+
+
+def build_changelog_document(settings: Settings) -> dict:
+    """Return the machine-readable public changelog for v1.2.0, v1.2.2 and v1.2.3."""
+    base = str(settings.public_base_url).rstrip("/")
+    entries = [
+        {
+            "version": "1.2.3",
+            "date": "2026-12-31",
+            "title": "First-Party Marketplace, Canonical Machine Contract, Bundle Clarity & Redesign",
+            "summary": (
+                "SatFetch Official flagship tools now appear in the marketplace, a canonical machine "
+                "contract is published, prepaid bundle math uses credited sats, and the public "
+                "website and web app are redesigned."
+            ),
+            "highlights": [
+                "GET /v1/marketplace/tools lists 8 SatFetch Official Tools in first_party_tools and merged tools with provider satfetch, verified true, fee_sats 0 and maker_sats equal to price_sats; community third-party tools stay in community_tools with a 10% fee and 90% maker share.",
+                "POST /v1/marketplace/call/{slug} remains strictly for third-party Community Maker Tools; official SatFetch tools are called directly at /v1/... endpoints.",
+                "GET /.well-known/satfetch-contract.json publishes timeouts, rate limits, idempotency, free tier rules, prepaid bundles, fair billing rules, proof layer, x402 rate lock and the complete error_codes table.",
+                "topup_value_breakdown() now uses credited sats: 100 sats gives 100 sats, 500 sats gives 525 sats (+5%) and 5,000 sats gives 5,500 sats (+10%, 1,100 metadata calls or 157 JS renders). Exact breakdowns for all three bundles and a 365-day sliding expiry policy are exposed.",
+                "GET /changelog serves HTML and JSON via Accept negotiation and is linked from the footer, sitemap.xml and robots.txt.",
+                "60-Second Agent Quickstart at the top of /llms.txt, /SKILL.md and /docs; verifiable receipt and POST /v1/verify-receipt example in /llms-full.txt and /docs.",
+                "Redesigned landing page, pricing, topup and web app with four core pillars, interactive CSP-safe prepaid bundle calculator, indicative USD/EUR estimate labels and new Fact Verify, Structured Extract, Semantic / Proof Diff and LLMs Audit tabs.",
+            ],
+        },
+        {
+            "version": "1.2.2",
+            "date": "2026-12-29",
+            "title": "AI-Native Extraction, Proof Layer & Agent Economy",
+            "summary": (
+                "Commercial AI-agent tools, verifiable observation attestations and agent delegation "
+                "landed alongside the dual-rail payment stack."
+            ),
+            "highlights": [
+                "Structured extraction with strict schemas, noise-aware semantic diff and diff monitor, LLMs audit, llms.txt generation, site map extraction and price watch.",
+                "Fact verification with exact numeric, currency and date tokens plus deterministic BM25 passages and zero LLM calls.",
+                "Web Proof Oracle observation attestations signed with HMAC-SHA256 and BIP-340 Schnorr, append-only hash-chained ledger, free verify and verify-batch endpoints, public commitment feed and chained attestation diff.",
+                "Bounded child prepaid token delegation with revocation and refund of unused sats.",
+                "Token-budgeted deterministic compaction with max_tokens and focus_query on clean Markdown, render-extract, PDF and batch endpoints.",
+                "Single-file Python and TypeScript client SDKs with L402, x402, prepaid token capture, retries and receipt verification helpers.",
+                "Strict CSP pages, zero external assets, headless Chromium WCAG contrast audit and 100% English UI.",
+            ],
+        },
+        {
+            "version": "1.2.0",
+            "date": "2026-12-22",
+            "title": "Dual-Rail L402 Lightning + x402 USDC on Base",
+            "summary": (
+                "SatFetch launched accountless pay-per-call web tools for AI agents and developers with "
+                "two settlement rails and no signup."
+            ),
+            "highlights": [
+                "Bitcoin Lightning L402 single-use tokens and prepaid macaroons with 500 sats to 525 sats (+5%) and 5,000 sats to 5,500 sats (+10%) bonuses.",
+                "Opt-in x402 USDC on Base (eip155:8453, 6 decimals) with X-PAYMENT and PAYMENT-SIGNATURE transaction hashes, quote TTL and atomic tx_hash rate lock.",
+                "Free light tier with 5 calls per 24 hours per network on clean-markdown, extract-metadata, web-search and dns-ssl-audit, plus free samples and dry runs.",
+                "Fair billing: only HTTP 2xx settles; 4xx/5xx failures cost 0 sats, with pro-rata billing on multi-source endpoints and waivers for no_fix_match and own_reputation.",
+                "Signed X-L402-Receipt on every paid 2xx call, fair billing policy, pricing discovery, Agent Fix Registry, Agent Reputation, encrypted Vault, Escrow, disposable Webhook Box and Community Marketplace.",
+                "A2A JSON-RPC 2.0 bridge, remote and stdio MCP servers, public /llms.txt, /llms-full.txt, agent cards, MCP manifests and sitemap.xml.",
+            ],
+        },
+    ]
+    return {
+        "title": "SatFetch Changelog",
+        "version": settings.api_version,
+        "base_url": base,
+        "entries": entries,
+        "links": {
+            "changelog": f"{base}/changelog",
+            "llms_txt": f"{base}/llms.txt",
+            "llms_full_txt": f"{base}/llms-full.txt",
+            "contract": f"{base}/.well-known/satfetch-contract.json",
+            "sitemap": f"{base}/sitemap.xml",
+            "docs": f"{base}/docs",
+            "repository": REPOSITORY_URL,
+        },
+    }
+
+
+def build_changelog_page(settings: Settings, document: dict | None = None) -> str:
+    """Render the public HTML changelog page with strict escaping and CSP hashes."""
+    doc = document if isinstance(document, dict) else build_changelog_document(settings)
+    base = _esc(str(settings.public_base_url).rstrip("/"))
+    entries = doc.get("entries") if isinstance(doc.get("entries"), list) else []
+    rendered: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        version = _esc(entry.get("version", ""))
+        date = _esc(entry.get("date", ""))
+        title = _esc(entry.get("title", ""))
+        summary = _esc(entry.get("summary", ""))
+        highlights = entry.get("highlights") if isinstance(entry.get("highlights"), list) else []
+        items = "".join(f"<li>{_esc(item)}</li>" for item in highlights)
+        rendered.append(
+            '<article class="card changelog-entry">'
+            f'<p class="changelog-date">v{version} &middot; {date}</p>'
+            f"<h2>v{version} &mdash; {title}</h2>"
+            f'<p class="muted">{summary}</p>'
+            f'<ul class="clean">{items}</ul>'
+            "</article>"
+        )
+    body = f'''<header class="surface-dark hero" id="changelog-hero">
+    <span class="pill"><span class="dot" aria-hidden="true"></span>PUBLIC CHANGELOG &bull; v1.2.0 &rarr; v1.2.2 &rarr; v1.2.3</span>
+    <h1>SatFetch Changelog</h1>
+    <p class="lead">Release history for the dual-rail pay-per-call API: USDC on Base (x402) and Bitcoin Lightning (L402). JSON is available from this same URL with <code>Accept: application/json</code>.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="{base}/app">Open Web App</a>
+      <a class="btn btn-secondary" href="{base}/docs">Documentation</a>
+      <a class="btn btn-secondary" href="{base}/.well-known/satfetch-contract.json">Machine contract</a>
+    </div>
+  </header>
+  <section id="releases" aria-label="Release history">
+    {"".join(rendered)}
+  </section>
+  <section class="card">
+    <h2>Release feeds and discovery</h2>
+    <p class="muted">Every release keeps fixed sat prices, fair billing and accountless dual-rail payment. Read the <a href="{base}/llms.txt">agent quickstart</a>, the <a href="{base}/docs">docs</a> or the <a href="{base}/pricing">pricing sheet</a>.</p>
+  </section>'''
+    return _page_shell(
+        settings,
+        title=SEO_ROUTES["/changelog"].title,
+        body=body,
+        path="/changelog",
+        active="",
     )
 
 

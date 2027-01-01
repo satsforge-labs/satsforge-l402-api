@@ -120,7 +120,9 @@ from .discovery import (
     ABOUT_PATH,
     AGENT_CARD_ALIAS_PATH,
     AGENT_CARD_PATH,
+    CHANGELOG_PATH,
     CONTACT_PATH,
+    CONTRACT_PATH,
     ECONOMICS_PATH,
     L402_DISCOVERY_PATH,
     LEGAL_PATH,
@@ -157,6 +159,7 @@ from .discovery import (
     build_privacy,
     build_robots_txt,
     build_root_index,
+    build_satfetch_contract,
     build_security_txt,
     build_sitemap,
     build_terms,
@@ -173,6 +176,7 @@ from .errors import (
     FetchError,
     InvalidURLError,
     MarketplaceLimitError,
+    ReservedSlugError,
     MarketplaceNotFoundError,
     MarketplaceRejectedError,
     MarketplaceUnauthorizedError,
@@ -196,7 +200,9 @@ from .marketplace import (
     MARKETPLACE_TIMEOUT_SECONDS,
     MARKETPLACE_TOOLS_PATH,
     fetch_marketplace_json,
+    is_first_party_tool_slug,
     marketplace_fee,
+    marketplace_first_party_tools,
     marketplace_overview,
     marketplace_public_tool,
     same_marketplace_host,
@@ -303,6 +309,8 @@ from .page_security import (
 )
 from .og_card import build_og_card_svg
 from .pages import (
+    build_changelog_document,
+    build_changelog_page,
     build_document_page,
     build_landing_page,
     build_pricing_page,
@@ -1622,6 +1630,37 @@ def create_app(
             ) from exc
         return {"payment_hash": normalized, "paid": paid}
 
+    @app.get(
+        CONTRACT_PATH,
+        tags=["discovery"],
+        summary="Canonical L402 and x402 machine contract for autonomous agents: timeouts, rate limits, bundles, fair billing, proof layer and error codes",
+    )
+    @app.api_route(CONTRACT_PATH, methods=["HEAD"], include_in_schema=False)
+    async def satfetch_contract() -> JSONResponse:
+        return JSONResponse(
+            content=build_satfetch_contract(settings),
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    @app.get(
+        CHANGELOG_PATH,
+        tags=["discovery"],
+        summary="Public SatFetch L402 and x402 changelog for autonomous agents (HTML and JSON via Accept negotiation)",
+    )
+    @app.api_route(CHANGELOG_PATH, methods=["HEAD"], include_in_schema=False)
+    async def changelog(request: Request) -> Response:
+        document = build_changelog_document(settings)
+        headers = {"Vary": "Accept", "Cache-Control": "no-store"}
+        if prefers_html(request.headers.get("accept")):
+            content = build_changelog_page(settings, document)
+            headers["Content-Security-Policy"] = document_page_csp(content)
+            return Response(
+                content=content,
+                media_type="text/html; charset=utf-8",
+                headers=headers,
+            )
+        return JSONResponse(content=document, headers=headers)
+
     @app.get(X402_DISCOVERY_PATH, tags=["discovery"], summary="HTTP 402 L402 Lightning micropayments and pricing discovery")
     @app.get(X402_DISCOVERY_JSON_PATH, tags=["discovery"], summary="HTTP 402 L402 Lightning micropayments discovery (JSON alias)")
     @app.get(L402_DISCOVERY_PATH, tags=["discovery"], summary="L402 Lightning micropayments, pricing and agent tools discovery")
@@ -1857,16 +1896,21 @@ def create_app(
         tools = await asyncio.to_thread(store.marketplace_list_tools)
         totals = await asyncio.to_thread(store.marketplace_stats)
         base_url = str(settings.public_base_url).rstrip("/")
+        first_party = marketplace_first_party_tools(base_url)
+        community = [marketplace_public_tool(tool, base_url) for tool in tools]
         return JSONResponse(
             content={
-                "name": "SatFetch Community Marketplace",
+                "name": "SatFetch Marketplace",
                 "description": (
-                    "Account-less L402 paywall-as-a-service: call third-party JSON tools with L402 or "
-                    "prepaid credit. SatFetch keeps a 10% platform fee (minimum 5 sats) per call."
+                    "SatFetch Official Tools call /v1/... directly with zero platform fee. Community Maker "
+                    "Tools are third-party JSON endpoints called through POST /v1/marketplace/call/{slug} "
+                    "with L402 or prepaid credit; SatFetch keeps a 10% platform fee (minimum 5 sats) per call."
                 ),
                 "overview": marketplace_overview(),
                 "totals": totals,
-                "tools": [marketplace_public_tool(tool, base_url) for tool in tools],
+                "first_party_tools": first_party,
+                "community_tools": community,
+                "tools": [*first_party, *community],
                 "earnings_path": MARKETPLACE_EARNINGS_PATH,
                 "register_path": MARKETPLACE_REGISTER_PATH,
                 "register_fee_sats": MARKETPLACE_REGISTER_FEE_SATS,
@@ -1888,6 +1932,11 @@ def create_app(
     async def marketplace_register(
         payload: MarketplaceRegisterRequest, request: Request
     ) -> JSONResponse:
+        if is_first_party_tool_slug(payload.slug):
+            raise ReservedSlugError(
+                "This marketplace slug is reserved for a SatFetch official tool.",
+                details={"error": "reserved_first_party_slug"},
+            )
         target_url, target_pinned_ips = await validate_marketplace_target_pinned(
             payload.target_url, request.app.state.marketplace_resolver
         )
@@ -2070,7 +2119,7 @@ def create_app(
         ),
     )
     async def marketplace_call(slug: str, request: Request) -> JSONResponse:
-        if not MARKETPLACE_SLUG_RE.fullmatch(slug):
+        if not MARKETPLACE_SLUG_RE.fullmatch(slug) or is_first_party_tool_slug(slug):
             raise MarketplaceNotFoundError("Marketplace tool not found.")
         raw_body = await request.body()
         if len(raw_body) > MARKETPLACE_MAX_REQUEST_BYTES:

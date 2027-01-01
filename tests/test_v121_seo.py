@@ -42,6 +42,7 @@ PUBLIC_PAGES = {
     "/terms",
     "/status",
     "/docs",
+    "/changelog",
     *[f"/tools/{slug}" for slug in TOOL_SLUGS],
 }
 CRAWLER_AGENTS = (

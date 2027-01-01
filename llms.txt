@@ -6,8 +6,72 @@ Dual-rail pricing: USDC on Base (x402) at $0.002 to $0.05 per call · EUR ~€0.
 Pay with USDC on Base using `X-PAYMENT` on `eip155:8453` (eip155:8453) or Bitcoin Lightning using `Authorization: L402 <macaroon>:<preimage>`.
 
 Base URL: https://satsforge.tail55ceab.ts.net
-Version: 1.2.2
-Badge: Public Beta (v1.2.2) — Feedback, bug reports & security disclosures welcome via GitHub or satsforge-labs@proton.me
+Version: 1.2.3
+Badge: Public Beta (v1.2.3) — Feedback, bug reports & security disclosures welcome via GitHub or satsforge-labs@proton.me
+
+## 60-Second Agent Quickstart
+
+Base URL: `https://satsforge.tail55ceab.ts.net` (free discovery: `GET /v1/models`, `GET /pricing`, `GET /.well-known/satfetch-contract.json`).
+
+### MCP config (copy-paste into Claude Desktop, Cursor, Cline or OpenClaw)
+
+```json
+{
+  "mcpServers": {
+    "satfetch": {
+      "command": "uvx",
+      "args": [
+        "satsforge-mcp"
+      ],
+      "env": {
+        "L402_API_BASE_URL": "https://satsforge.tail55ceab.ts.net"
+      }
+    }
+  }
+}
+```
+
+### Free / dry-run example (no payment, no quota)
+
+```bash
+curl -sS -X POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata \
+  -H 'Content-Type: application/json' \
+  -H 'X-Dry-Run: true' \
+  -A 'Mozilla/5.0 (compatible; SatFetchQuickstart/1.0)' \
+  -d '{"url":"https://example.com"}'
+
+```
+
+The dry run returns HTTP 200 with `dry_run: true`, the endpoint price and a cost estimate, and spends no free slot or sats.
+
+### 4-step paid call: 402 -> pay -> retry -> verify receipt
+
+1. Send `POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata` with `{"url":"https://example.com"}` and no `Authorization` header. After the free tier, HTTP 402 returns `macaroon`, `invoice`, `payment_hash`, `price_sats` and `expires_at`.
+2. Pay the BOLT-11 `invoice` with any Lightning wallet and keep the 64-hex `preimage`.
+3. Retry the identical request with `Authorization: L402 <macaroon>:<preimage>`. HTTP 200 returns the result, `X-L402-Paid-Sats` and `X-L402-Receipt`.
+4. Verify the receipt free of charge: `POST https://satsforge.tail55ceab.ts.net/v1/verify-receipt` with `{"receipt":"<X-L402-Receipt value>"}` returns `valid: true`, `receipt_id`, `endpoint`, `sats_charged` and attestation checks.
+
+```bash
+# Step 3: retry with the paid token
+curl -sS -D - -X POST https://satsforge.tail55ceab.ts.net/v1/extract-metadata \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: L402 <macaroon>:<preimage>' \
+  -d '{"url":"https://example.com"}'
+
+# Step 4: verify the receipt (copy the X-L402-Receipt header value)
+
+curl -sS -X POST https://satsforge.tail55ceab.ts.net/v1/verify-receipt \
+  -H 'Content-Type: application/json' \
+  -d '{"receipt":"<X-L402-Receipt value>"}'
+
+```
+
+### Error and retry examples
+
+- HTTP 400/422 `validation_error`: fix the body using `working_example` in the response, then retry; 0 sats charged.
+- HTTP 402 `free_tier_exhausted`: pay the returned invoice or buy prepaid credit at `POST /v1/topup` (`{"amount_sats": 500}` gives 525 sats, +5% bonus).
+- HTTP 429 `rate_limit_exceeded` or HTTP 503 `render_busy`: `retryable: true`; wait for `Retry-After` seconds and retry the same request.
+- HTTP 502 `upstream_timeout` / `upstream_fetch_failed`: `fault_source: target_site`, `retryable: true`, 0 sats charged; retry once after a short delay or use another public URL.
 
 ## MCP servers (Claude Desktop, Cursor, Cline, OpenClaw)
 
@@ -95,7 +159,7 @@ Fix vouchers are one-time and tiered by estimated_tokens: standard <= 600 opens 
 - [https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json](https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json): MCP server card with one-command start, tools, prices and auth.
 - [https://satsforge.tail55ceab.ts.net/.well-known/agent.json](https://satsforge.tail55ceab.ts.net/.well-known/agent.json): A2A Agent Card (also at [https://satsforge.tail55ceab.ts.net/.well-known/agent-card.json](https://satsforge.tail55ceab.ts.net/.well-known/agent-card.json)).
 - [https://satsforge.tail55ceab.ts.net/a2a](https://satsforge.tail55ceab.ts.net/a2a): A2A JSON-RPC 2.0 bridge (also at [https://satsforge.tail55ceab.ts.net/v1/message:send](https://satsforge.tail55ceab.ts.net/v1/message:send)).
-- [https://satsforge.tail55ceab.ts.net/app](https://satsforge.tail55ceab.ts.net/app): 1-click web app with 8 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace), free sample report, WebLN and local key storage.
+- [https://satsforge.tail55ceab.ts.net/app](https://satsforge.tail55ceab.ts.net/app): 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local key storage.
 - [https://satsforge.tail55ceab.ts.net/topup](https://satsforge.tail55ceab.ts.net/topup): prepaid top-up page with a Lightning QR code, WebLN and 100/500 sats quick-start buttons (5,000 sats hero bundle), plus a ready-to-copy L402 header.
 - [https://satsforge.tail55ceab.ts.net/playground](https://satsforge.tail55ceab.ts.net/playground): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.
 - [https://satsforge.tail55ceab.ts.net/about](https://satsforge.tail55ceab.ts.net/about): about, prices and public revenue/call counters.
@@ -108,6 +172,8 @@ Fix vouchers are one-time and tiered by estimated_tokens: standard <= 600 opens 
 - [https://satsforge.tail55ceab.ts.net/.well-known/x402](https://satsforge.tail55ceab.ts.net/.well-known/x402): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.
 - [https://satsforge.tail55ceab.ts.net/.well-known/x402.json](https://satsforge.tail55ceab.ts.net/.well-known/x402.json): JSON alias of the HTTP 402 payment discovery document.
 - [https://satsforge.tail55ceab.ts.net/.well-known/l402.json](https://satsforge.tail55ceab.ts.net/.well-known/l402.json): L402 payment discovery document (same HTTP 402 schema).
+- [https://satsforge.tail55ceab.ts.net/.well-known/satfetch-contract.json](https://satsforge.tail55ceab.ts.net/.well-known/satfetch-contract.json): canonical machine-readable contract (timeouts, rate limits, idempotency, free tier, prepaid bundles, fair billing, proof layer, x402 lock and error codes).
+- [https://satsforge.tail55ceab.ts.net/changelog](https://satsforge.tail55ceab.ts.net/changelog): public changelog for v1.2.0, v1.2.2 and v1.2.3 (HTML and JSON via Accept negotiation).
 - [https://satsforge.tail55ceab.ts.net/sdk/satfetch.py](https://satsforge.tail55ceab.ts.net/sdk/satfetch.py): zero-dependency single-file Python client SDK (L402, x402, prepaid token capture, retries, receipt check and untrusted sandbox wrapper).
 - [https://satsforge.tail55ceab.ts.net/sdk/satfetch.ts](https://satsforge.tail55ceab.ts.net/sdk/satfetch.ts): zero-dependency single-file TypeScript client SDK with the same payment, retry, receipt and sandbox helpers.
 - [https://satsforge.tail55ceab.ts.net/pricing](https://satsforge.tail55ceab.ts.net/pricing): live satoshi and euro price sheet (also at https://satsforge.tail55ceab.ts.net/api/pricing).
@@ -130,7 +196,7 @@ Full examples: https://satsforge.tail55ceab.ts.net/llms-full.txt.
 
 - Every client network (IPv4 /24, IPv6 /48) gets 5 free calls per rolling 24 hours only on `/v1/clean-markdown`, `/v1/extract-metadata`, `/v1/web-search` and `/v1/dns-ssl-audit`. Every other endpoint and all marketplace paths are paid and return HTTP 402 `missing_authorization` without valid L402, x402 or (for fix-lookup) a valid fix_voucher, regardless of User-Agent. Calls four and five return `X-L402-Topup-Hint`; response bodies stay free of billing footers.
 - Free-tier web searches use DuckDuckGo only so Tavily and Brave Search credits stay reserved for paid calls.
-- Global caps: 250 free calls per 24 hours in total, 50 free web searches per 24 hours and 0 free calls per hour per target domain.
+- Global caps: 250 free calls per 24 hours in total, 50 free web searches per 24 hours and 3 free calls per hour per target domain.
 - An empty User-Agent, a default scripting agent (`curl/`, `python-requests/`, `go-http-client/`, `wget/`, `httpx/`, `aiohttp`, `node-fetch`, `undici`, `axios/`, `okhttp`, `scrapy`) or a headless runner (`playwright`, `puppeteer`, `selenium`, `headlesschrome`, `phantomjs`) skips the free tier and receives HTTP 402 `missing_authorization` directly.
 - Free responses include `X-Free-Calls-Remaining`, `X-Free-Calls-Limit` and `X-Free-Calls-Reset` (seconds until the next slot frees up).
 - Input validation and SSRF checks run on free calls too before any invoice or slot is created; rejected input uses no slot. Accepted free calls commit their quota slot before the upstream fetch, so a failing or malicious upstream response still consumes it. Paid tokens and prepaid balances are charged only on HTTP 2xx; only 2xx responses count toward paid domain and daily search limits, and repeated failing queries hit a separate per-IP error limit.
@@ -409,10 +475,11 @@ Response fields: `requested_url`, `url`, `title`, `render_js`, `price`, `currenc
 3. `POST /v1/extract-metadata` (5 sats) or `POST /v1/clean-markdown` (10 sats): pull metadata or clean Markdown from static pages.
 4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.
 
-## Community Marketplace (third-party L402 tools, 10% platform fee)
+## Marketplace: SatFetch Official Tools and Community Maker Tools
 
-- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit).
-- `GET /v1/marketplace/tools` lists active third-party tools for free. Call one with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); standard L402 or prepaid flow applies.
+- `GET /v1/marketplace/tools` is free and returns 8 SatFetch Official Tools in `first_party_tools` and merged `tools` with `provider: satfetch`, `verified: true`, `fee_sats: 0`, `maker_sats: price_sats` and `call_path: /v1/...`; call them directly at `/v1/...` with zero platform fee. Active third-party Community Maker Tools are listed in `community_tools` with `provider: third-party`, a 10% platform fee (minimum 5 sats) and a 90% maker share.
+- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit). Reserved first-party slugs are rejected with HTTP 409 `reserved_first_party_slug`.
+- Call Community Maker Tools with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); the call route accepts third-party community slugs only and returns HTTP 404 for reserved first-party slugs. Standard L402 or prepaid flow applies.
 - Split: SatFetch keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.
 - Makers inspect earnings or request a payout with `POST /v1/marketplace/earnings` using the one-time `maker_token` or the registered `payout_macaroon_key` (Lightning address or Nostr pubkey payout target).
 - Safety: target URLs are validated with the SSRF-safe resolver (public HTTPS only, no private IPs, no redirects) and scanned for forbidden or misleading patterns; max 100 active tools. Proxying forwards only a JSON object, times out at 10 seconds, caps responses at 256 KB, and always returns `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.
@@ -421,13 +488,13 @@ Response fields: `requested_url`, `url`, `title`, `render_js`, `price`, `currenc
 ## Prepaid credit (multi-use macaroon)
 
 1. Send `POST https://satsforge.tail55ceab.ts.net/v1/topup` with JSON body `{"amount_sats": 5000}`. Allowed amounts: 5000, 500 or 100 sats (5,000 sats is the recommended bundle).
-   5,000 sats pays for 1,000 metadata calls (5 sats), 1,000 vault puts (5 sats), 500 reputation attestations (10 sats), 500 clean-markdown calls (10 sats), 500 fix lookups (10 sats), 500 PDF-to-Markdown calls (10 sats), 333 DNS/TLS audits (15 sats), 333 shareable proof reports (15 sats), 250 attestation-chained semantic diffs (20 sats static / 45 sats render_js), 250 noise-aware semantic diffs (20 sats static / 45 sats render_js), 250 stateless diff monitor calls (20 sats static / 45 sats render_js), 250 web searches (20 sats), 250 webhook boxes (20 sats), 200 deterministic fact-claim verifications (25 sats static / 50 sats render_js), 200 structured schema extractions (25 sats), 166 AI-readiness GEO audits (30 sats), 166 price and stock radar watches (30 sats static / 55 sats render_js), 142 JS-renders (35 sats), 125 batch markdown calls (40 sats), 125 llms.txt and agent.json site generations (40 sats), 100 screenshots or PDFs (50 sats), 100 site reports (50 sats), 100 watchdogs (50 sats), 83 documentation site-map extractions (60 sats) or 66 1-call pipelines (75 sats). Or open https://satsforge.tail55ceab.ts.net/topup for a Lightning QR code, the 1-Minute Agent Quickstart and a copy-ready L402 header.
+   5,000 sats becomes 5,500 sats credited (+10% bonus) and pays for 1,100 metadata calls (5 sats), 1,100 vault puts (5 sats), 550 reputation attestations (10 sats), 550 clean-markdown calls (10 sats), 550 fix lookups (10 sats), 550 PDF-to-Markdown calls (10 sats), 366 DNS/TLS audits (15 sats), 366 shareable proof reports (15 sats), 275 attestation-chained semantic diffs (20 sats static / 45 sats render_js), 275 noise-aware semantic diffs (20 sats static / 45 sats render_js), 275 stateless diff monitor calls (20 sats static / 45 sats render_js), 275 web searches (20 sats), 275 webhook boxes (20 sats), 220 deterministic fact-claim verifications (25 sats static / 50 sats render_js), 220 structured schema extractions (25 sats), 183 AI-readiness GEO audits (30 sats), 183 price and stock radar watches (30 sats static / 55 sats render_js), 157 JS-renders (35 sats), 137 batch markdown calls (40 sats), 137 llms.txt and agent.json site generations (40 sats), 110 screenshots or PDFs (50 sats), 110 site reports (50 sats), 110 watchdogs (50 sats), 91 documentation site-map extractions (60 sats) or 73 1-call pipelines (75 sats). Or open https://satsforge.tail55ceab.ts.net/topup for a Lightning QR code, the 1-Minute Agent Quickstart and a copy-ready L402 header.
 2. You receive HTTP 402 with a prepaid macaroon and a BOLT-11 invoice for the top-up amount.
 3. Pay the invoice and repeat the same request with `Authorization: L402 <macaroon>:<preimage>`. The API returns HTTP 200 with `balance_sats` and the header `X-L402-Balance-Remaining`.
 4. Send the same `Authorization` header to any paid endpoint. Each successful call deducts that endpoint's price (5, 10, 15, 20 or 35 sats) and returns `X-L402-Balance-Remaining`.
 
 Rules:
-- A prepaid macaroon expires 12 months after the last activity (365 days by default); activation and every successful prepaid charge renew the expiry. The invoice must be paid before `invoice_expires_at`.
+- A prepaid macaroon expires 365 days after the last successful activity; activation and every successful prepaid charge renew the sliding expiry. The invoice must be paid before `invoice_expires_at`.
 - A paid endpoint returns HTTP 402 with `reason: prepaid_not_activated` until the top-up is activated at `/v1/topup`.
 - When the balance is lower than the endpoint price, the API returns HTTP 402 with `reason: prepaid_insufficient_balance` and the header `X-L402-Balance-Remaining`.
 - Top-up requests never use a free call.
@@ -473,8 +540,8 @@ The repository ships `mcp_server.py` (MCP over stdio) with paid tools `site_repo
 The first free calls need no payment. After that it handles HTTP 402 automatically: demo challenges use `demo_preimage`; real invoices are paid with `L402_MCP_NWC_URL` (Nostr Wallet Connect) and capped by `L402_MCP_MAX_PRICE_SATS`.
 The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.
 Machine-readable manifests: https://satsforge.tail55ceab.ts.net/.well-known/mcp.json, https://satsforge.tail55ceab.ts.net/.well-known/mcp/server-card.json, https://satsforge.tail55ceab.ts.net/mcp.json and https://satsforge.tail55ceab.ts.net/.mcp.json.
-One-line MCP start: `uvx satsforge-mcp` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp`); from a clone: `L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.
-No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).
+One-line MCP start: `uvx satsforge-mcp` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp`); from a clone: `L402_API_BASE_URL=https://satsforge.tail55ceab.ts.net python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.
+No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (5,500 credited sats, up to 1,100 metadata calls or 157 JS renders).
 Live progress badge: https://satsforge.tail55ceab.ts.net/badge/sustainability.svg (SVG).
 
 ## Limits and security

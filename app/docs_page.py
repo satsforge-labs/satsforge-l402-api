@@ -33,7 +33,7 @@ def _format_eur(value: float) -> str:
     return f"~€{amount:.4f}"
 
 
-def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.2") -> str:
+def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.3") -> str:
     """Return a complete static docs/index.html with hashed CSP-safe style and scripts."""
     base = base_url.rstrip("/")
     usd_rate = 80_000.0
@@ -89,6 +89,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <a href="{esc(base)}/topup">Top up</a>
       <a href="{esc(base)}/playground">Playground</a>
       <a href="{esc(base)}/pricing">Pricing</a>
+      <a href="{esc(base)}/changelog">Changelog</a>
       <a href="{esc(base)}/status">Status</a>
     </div>
   </nav>
@@ -108,6 +109,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     {terminal_demo_html()}
   </header>
   <nav class="docs-nav" aria-label="Documentation sections">
+    <a href="#docs-60-second">60-Second Agent Quickstart</a>
     <a href="#docs-quickstart">Quickstart</a>
     <a href="#docs-flow">How L402 works</a>
     <a href="#docs-ai-native">AI-native tools</a>
@@ -116,6 +118,29 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     <a href="#docs-security">Security &amp; CSP</a>
     <a href="#docs-faq">FAQ</a>
   </nav>
+  <section class="card" id="docs-60-second">
+    <p class="eyebrow">Copy-paste quickstart</p>
+    <h2>60-Second Agent Quickstart</h2>
+    <p class="muted">Base URL: <code>{esc(base)}</code>. Discovery: <a href="{esc(base)}/llms.txt" data-api-path="/llms.txt">llms.txt</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">machine contract</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">changelog</a>.</p>
+    <h3>MCP config</h3>
+    <pre><code>{esc(json.dumps({"mcpServers": {"satfetch": {"command": "uvx", "args": ["satsforge-mcp"], "env": {"L402_API_BASE_URL": base}}}}, indent=2))}</code></pre>
+    <h3>Free / dry-run example (no payment, no quota)</h3>
+    <pre><code>{esc(f"curl -sS -X POST {base}/v1/extract-metadata \\\n  -H 'Content-Type: application/json' \\\n  -H 'X-Dry-Run: true' \\\n  -A 'Mozilla/5.0 (compatible; SatFetchQuickstart/1.0)' \\\n  -d '{{\"url\":\"https://example.com\"}}'")}</code></pre>
+    <h3>4-step paid call: 402 -&gt; pay -&gt; retry -&gt; verify receipt</h3>
+    <ol class="steps">
+      <li>Send <code>POST {esc(base)}/v1/extract-metadata</code> with <code>{{"url":"https://example.com"}}</code> and no <code>Authorization</code> header. HTTP 402 returns <code>macaroon</code>, <code>invoice</code>, <code>payment_hash</code>, <code>price_sats</code> and <code>expires_at</code>.</li>
+      <li>Pay the BOLT-11 <code>invoice</code> with any Lightning wallet and keep the 64-hex <code>preimage</code>.</li>
+      <li>Retry the identical request with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. HTTP 200 returns the result with <code>X-L402-Paid-Sats</code> and <code>X-L402-Receipt</code>.</li>
+      <li>Verify free: <code>POST {esc(base)}/v1/verify-receipt</code> with <code>{{"receipt":"&lt;X-L402-Receipt value&gt;"}}</code> returns <code>valid: true</code>, <code>receipt_id</code>, <code>endpoint</code>, <code>sats_charged</code> and attestation checks.</li>
+    </ol>
+    <h3>Error and retry examples</h3>
+    <ul class="clean">
+      <li>HTTP 400/422 <code>validation_error</code>: fix the body using <code>working_example</code>, then retry; 0 sats charged.</li>
+      <li>HTTP 402 <code>free_tier_exhausted</code>: pay the returned invoice or buy prepaid credit at <code>POST /v1/topup</code>.</li>
+      <li>HTTP 429 <code>rate_limit_exceeded</code> or HTTP 503 <code>render_busy</code>: <code>retryable: true</code>; wait <code>Retry-After</code> seconds and retry the same request.</li>
+      <li>HTTP 502 <code>upstream_timeout</code>: <code>fault_source: target_site</code>, <code>retryable: true</code>, 0 sats charged.</li>
+    </ul>
+  </section>
   <section class="card" id="docs-quickstart">
     {quickstart_html}
     <p class="muted small">All snippets point to <code>{esc(base)}</code>. Free samples: <a href="{esc(base)}/v1/try/extract-metadata" data-api-path="/v1/try/extract-metadata">GET /v1/try/extract-metadata</a> &middot; <a href="{esc(base)}/llms.txt" data-api-path="/llms.txt">llms.txt</a> &middot; <a href="{esc(base)}/openapi.json" data-api-path="/openapi.json">openapi.json</a>.</p>
@@ -127,16 +152,27 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <li>Send a request without payment headers. Free light tools return HTTP 200 within the free tier; paid calls return HTTP 402 with an L402 macaroon and Lightning invoice.</li>
       <li>Pay the BOLT-11 invoice in sats with any Lightning wallet, WebLN, or an agent wallet, or pay USDC on Base via <code>X-PAYMENT</code> on <code>eip155:8453</code>.</li>
       <li>Retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> or the same request with <code>X-PAYMENT</code>.</li>
-      <li>Receive JSON or Markdown with a signed <code>X-L402-Receipt</code>. Failed calls cost 0 sats ($0.00 / €0.00).</li>
+      <li>Receive JSON or Markdown with a signed <code>X-L402-Receipt</code>. Failed calls cost 0 sats (indicative estimate $0.00 / €0.00).</li>
     </ol>
+    <h3>Verifiable receipt and POST /v1/verify-receipt example</h3>
+    <p class="muted">Every paid 2xx response returns <code>X-L402-Receipt</code> plus a signed <code>observation_attestation</code> (HMAC-SHA256 + BIP-340 Schnorr over <code>url_commitment</code>, <code>content_sha256</code> and <code>fetched_at_utc</code>). Verify it free:</p>
+    <pre><code>{esc(f"curl -sS -X POST {base}/v1/verify-receipt \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"receipt\":\"<X-L402-Receipt value>\",\"response_sha256\":\"<optional 64-hex>\",\"expected_url\":\"https://example.com\"}}'")}</code></pre>
+    <p class="muted small">Example response: <code>{{"valid":true,"receipt_id":"0123456789abcdef","endpoint":"/v1/extract-metadata","sats_charged":5,"ts":1767225600,"ledger_anchored":true,"attestation_verified":true}}</code>.</p>
     <div class="docs-grid">
-      <div class="value-card"><strong>Prepaid credit</strong><span class="muted small">100 sats ($0.0800 / ~€0.0750) quick start, 500 sats &rarr; 525 sats (+5%), 5,000 sats &rarr; 5,500 sats (+10%; approx. $4.00 / ~€3.75). Valid 12 months after the last activity. Pay with Lightning L402 or USDC on Base x402.</span></div>
+      <div class="value-card"><strong>Prepaid credit</strong><span class="muted small">100 sats (indicative estimate $0.0800 / ~€0.0750) quick start, 500 sats &rarr; 525 sats (+5%), 5,000 sats &rarr; 5,500 sats (+10%; indicative estimate $4.00 / ~€3.75). Expiry: 365 days sliding expiry after last successful activity. Pay with Lightning L402 or USDC on Base x402.</span></div>
       <div class="value-card"><strong>Free tier</strong><span class="muted small">5 free light calls/day per client network: metadata, clean Markdown, DNS/TLS audit and web search.</span></div>
       <div class="value-card"><strong>Agent transports</strong><span class="muted small">MCP stdio via <code>uvx satsforge-mcp</code>, remote MCP, A2A JSON-RPC, plain HTTP 402, Lightning L402 and USDC on Base (x402).</span></div>
     </div>
   </section>
   <section class="card" id="docs-ai-native">
-    <p class="eyebrow">New in v1.2.2</p>
+    <p class="eyebrow">New in v1.2.3</p>
+    <h2>Official marketplace tools, canonical machine contract and verified memory proof layer</h2>
+    <div class="docs-grid">
+      <div class="value-card"><strong>SatFetch Official Tools</strong><span class="muted small"><code>GET /v1/marketplace/tools</code> lists 8 flagship first-party tools in <code>first_party_tools</code> and merged <code>tools</code> with <code>provider: satfetch</code>, <code>verified: true</code>, <code>fee_sats: 0</code> and <code>call_path: /v1/...</code>. Community Maker Tools stay in <code>community_tools</code> with a 10% fee and 90% maker share.</span></div>
+      <div class="value-card"><strong>Canonical machine contract</strong><span class="muted small"><code>GET /.well-known/satfetch-contract.json</code> publishes timeouts, rate limits, idempotency, free tier rules, prepaid bundles with credited sats (100/525/5,500), fair billing rules, proof layer, x402 rate lock and the complete error_codes table.</span></div>
+      <div class="value-card"><strong>Fact Verify &amp; Proof Diff</strong><span class="muted small"><code>POST /v1/fact-verify</code> verifies 1&ndash;10 claims with exact numeric/currency/date tokens, verbatim quotes and no LLM calls; <code>POST /v1/attestation/diff</code> diffs a live page against a ledger baseline and chains a child attestation.</span></div>
+      <div class="value-card"><strong>Public changelog</strong><span class="muted small"><code>GET /changelog</code> serves HTML or JSON via Accept negotiation and documents v1.2.0, v1.2.2 and v1.2.3.</span></div>
+    </div>
     <h2>AI-native tools: compaction, semantic diff, schema extraction and Observation Attestations</h2>
     <div class="docs-grid">
       <div class="value-card"><strong>Token-budget compaction</strong><span class="muted small">Add optional <code>max_tokens</code> (250&ndash;16000) and <code>focus_query</code> (max 256 printable characters, no regex) to <code>/v1/clean-markdown</code>, <code>/v1/render-extract</code>, <code>/v1/pdf-to-markdown</code> or <code>/v1/batch-markdown</code>. Deterministic BM25 section selection adds <code>full_content_sha256</code>, <code>returned_tokens</code> and <code>truncated</code> with a 250 ms deadline.</span></div>
@@ -150,11 +186,11 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     <h2>Tools and fixed prices</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th class="num">USD / USDC</th><th class="num">EUR</th><th>Returns</th></tr></thead>
+        <thead><tr><th>Tool</th><th>Endpoint</th><th class="num">Price</th><th class="num">USD / USDC (indicative estimate)</th><th class="num">EUR (indicative estimate)</th><th>Returns</th></tr></thead>
         <tbody>{sample_endpoints}</tbody>
       </table>
     </div>
-    <p class="muted small">One-call bundles: 100 sats, 500 sats (525 credited; +5%) and 5,000 sats (5,500 credited; +10%, approx. $4.00 / ~€3.75). No subscription, no account, no credit card. Pay with USDC on Base (x402) or Bitcoin Lightning (L402). <a href="{esc(base)}/pricing" data-api-path="/pricing">Full pricing</a> &middot; <a href="{esc(base)}/topup" data-api-path="/topup">Top up</a>.</p>
+    <p class="muted small">One-call bundles: 100 sats, 500 sats (525 credited; +5%) and 5,000 sats (5,500 credited; +10%, 1,100 metadata calls or 157 JS renders; indicative estimate $4.00 / ~€3.75). Expiry: 365 days sliding expiry after last successful activity. USD and EUR amounts are indicative spot-rate estimates; settlement is exact in integer sats (L402) or locked USDC micro-units (x402). No subscription, no account, no credit card. Pay with USDC on Base (x402) or Bitcoin Lightning (L402). <a href="{esc(base)}/pricing" data-api-path="/pricing">Full pricing</a> &middot; <a href="{esc(base)}/topup" data-api-path="/topup">Top up</a>.</p>
   </section>
   <section class="card marketplace-cta" id="docs-marketplace">
     <p class="eyebrow">Community Marketplace</p>
@@ -176,7 +212,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
       <article class="card"><h3>Strict CSP</h3><p class="muted small">This page uses <code>default-src 'none'</code> with exact SHA-256 hashes for every style and script block. No external fonts, CDNs, trackers or inline event handlers.</p></article>
       <article class="card"><h3>Safe DOM only</h3><p class="muted small">Interactive pages build all dynamic output with <code>document.createElement</code> and <code>textContent</code>. API text is never parsed as HTML.</p></article>
       <article class="card"><h3>SSRF DNS pinning</h3><p class="muted small">Every fetch validates public DNS and pins the public IP; private, loopback, link-local and rebinding targets are blocked.</p></article>
-      <article class="card"><h3>Failed calls cost 0 sats</h3><p class="muted small">Only HTTP 200 settles. Credit is valid 12 months after the last activity. No raw-IP retention after settlement.</p></article>
+      <article class="card"><h3>Failed calls cost 0 sats</h3><p class="muted small">Only HTTP 200 settles. Credit expiry: 365 days sliding expiry after last successful activity. No raw-IP retention after settlement.</p></article>
     </div>
   </section>
   <section class="card" id="docs-faq">
@@ -186,7 +222,7 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
   </section>
   <footer>
     <p>SatFetch Labs &middot; L402 Web Tools API &middot; v{esc(version)} &middot; <a href="{esc(CONTACT_MAILTO)}">{esc(CONTACT_EMAIL)}</a></p>
-    <p><a href="{esc(base)}/app" data-api-path="/app">Web App</a> &middot; <a href="{esc(base)}/pricing" data-api-path="/pricing">Pricing</a> &middot; <a href="{esc(base)}/status" data-api-path="/status">Status</a> &middot; <a href="{esc(REPOSITORY_URL)}">GitHub</a>. No external scripts, fonts or trackers.</p>
+    <p><a href="{esc(base)}/app" data-api-path="/app">Web App</a> &middot; <a href="{esc(base)}/pricing" data-api-path="/pricing">Pricing</a> &middot; <a href="{esc(base)}/status" data-api-path="/status">Status</a> &middot; <a href="{esc(base)}/changelog" data-api-path="/changelog">Changelog</a> &middot; <a href="{esc(base)}/.well-known/satfetch-contract.json" data-api-path="/.well-known/satfetch-contract.json">Machine contract</a> &middot; <a href="{esc(REPOSITORY_URL)}">GitHub</a>. No external scripts, fonts or trackers.</p>
   </footer>
 </div>
 """

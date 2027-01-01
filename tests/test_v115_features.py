@@ -626,7 +626,7 @@ def test_item11_root_json_html_landing_csp_and_agents_docs(tmp_path: Path) -> No
     assert html_body.count("<img") == 0
     assert 'class="terminal-code"' in html_body and "/demo-terminal.svg" not in html_body
     assert "5,000-sat" in html_body and f'href="{PUBLIC_BASE}/topup"' in html_body
-    assert "1,000 metadata" in html_body and "142 JS-renders" in html_body
+    assert "1,100 metadata" in html_body and "157 JS-renders" in html_body and "157 JS renders" in html_body
     for spec in ENDPOINTS:
         assert spec.path in html_body and f"{spec.price_sats} sats" in html_body
     assert "EUR 15.00" in html_body and 'role="progressbar"' in html_body
@@ -651,8 +651,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     from app.catalog import HERO_TOPUP_SATS
 
     root = Path(__file__).resolve().parent.parent
-    assert app.__version__ == "1.2.2"
-    assert Settings(_env_file=None, demo_mode=True).api_version == "1.2.2"
+    assert app.__version__ == "1.2.3"
+    assert Settings(_env_file=None, demo_mode=True).api_version == "1.2.3"
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     glama = json.loads((root / "glama.json").read_text(encoding="utf-8"))
     smithery = (root / "smithery.yaml").read_text(encoding="utf-8")
@@ -660,10 +660,10 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     security = (root / "SECURITY.md").read_text(encoding="utf-8")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     llms = (root / "llms.txt").read_text(encoding="utf-8")
-    assert server["version"] == glama["version"] == "1.2.2"
-    assert 'version: "1.2.2"' in smithery
+    assert server["version"] == glama["version"] == "1.2.3"
+    assert 'version: "1.2.3"' in smithery
     for text in (readme, security, llms):
-        assert "1.2.2" in text
+        assert "1.2.3" in text
     assert "## [1.1.8] - 2026-12-25" in changelog
     assert "## [1.1.7] - 2026-12-24" in changelog
     assert "## [1.1.6] - 2026-12-23" in changelog
@@ -674,11 +674,15 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     assert HERO_TOPUP_SATS == 5000 and TOPUP_AMOUNTS == (5000, 500, 100)
     assert [spec.price_sats for spec in sorted(ENDPOINTS, key=lambda s: s.price_sats)] == [5, 5, 10, 10, 10, 10, 15, 15, 20, 20, 20, 20, 20, 25, 25, 30, 30, 35, 40, 40, 50, 50, 50, 60, 75]
     assert topup_value_breakdown(5000) == {
-        spec.mcp_tool: 5000 // spec.price_sats
+        spec.mcp_tool: 5500 // spec.price_sats
+        for spec in sorted(ENDPOINTS, key=lambda s: (s.price_sats, s.id))
+    }
+    assert topup_value_breakdown(500) == {
+        spec.mcp_tool: 525 // spec.price_sats
         for spec in sorted(ENDPOINTS, key=lambda s: (s.price_sats, s.id))
     }
     for text in (readme, llms, changelog):
-        assert "1,000 metadata" in text and "142 JS-renders" in text
+        assert "1,100" in text and "157" in text
     assert "no public `/metrics` endpoint" in readme
     for path in ("/contact", "/sitemap.xml"):
         assert path in llms
@@ -686,7 +690,7 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
     app_instance = make_app(settings, fetcher=FakeFetcher(), auditor=FakeAuditor())
     openapi = app_instance.openapi()
-    assert openapi["info"]["version"] == "1.2.2"
+    assert openapi["info"]["version"] == "1.2.3"
     paths = openapi["paths"]
     for spec in ENDPOINTS:
         assert spec.path in paths
@@ -699,8 +703,8 @@ def test_v115_manifest_docs_and_schema_parity(tmp_path: Path) -> None:
         card = client.get("/.well-known/mcp/server-card.json").json()
         discovery = client.get("/.well-known/l402.json").json()
         live_llms = client.get("/llms.txt").text
-    assert manifest["version"] == card["version"] == discovery["version"] == "1.2.2"
+    assert manifest["version"] == card["version"] == discovery["version"] == "1.2.3"
     assert [tool["name"] for tool in manifest["tools"]] == [spec.mcp_tool for spec in ENDPOINTS]
     assert [tool["price_sats"] for tool in manifest["tools"]] == [spec.price_sats for spec in ENDPOINTS]
-    assert "Version: 1.2.2" in live_llms
+    assert "Version: 1.2.3" in live_llms
     assert "X-L402-Topup-Hint" in live_llms and "DuckDuckGo" in live_llms

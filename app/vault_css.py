@@ -365,6 +365,20 @@ label { display: block; margin: 10px 0 4px; font-weight: 650; color: #f8fafc; }
 .docs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 12px; }
 .copy-status, .support-links, .resources { color: #cbd5e1; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+/* Conversion pillars, bundle calculator and public changelog. */
+.pillar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin: 14px 0; }
+.pillar { background-color: #111827; color: #f8fafc; border: 1px solid #334155; border-radius: 14px; padding: 16px; }
+.pillar h3 { color: #f8fafc; margin-bottom: 6px; }
+.pillar p { color: #cbd5e1; margin: 0; }
+.pillar .pillar-num { display: inline-block; margin-bottom: 8px; color: #fbbf24; font-family: var(--mono); font-size: 0.78rem; font-weight: 800; letter-spacing: 0.06em; }
+.calc-controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.calc-table { margin-top: 12px; }
+.calc-table td, .calc-table th { color: #f1f5f9; }
+.calc-card .status.info { color: #e0f2fe; }
+.changelog-entry { margin: 14px 0; }
+.changelog-entry h2 { margin-bottom: 8px; }
+.changelog-entry ul { color: #cbd5e1; }
+.changelog-date { color: #fbbf24; font-family: var(--mono); font-size: 0.82rem; font-weight: 700; }
 @media (max-width: 760px) {
   .hero-grid { grid-template-columns: 1fr; }
   .kv-row { grid-template-columns: 1fr; gap: 2px; }

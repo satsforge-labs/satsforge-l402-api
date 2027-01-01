@@ -14,6 +14,8 @@ from .catalog import (
     CONTACT_MAILTO,
     CONTACT_URL,
     ENDPOINTS,
+    EXPIRY_POLICY,
+    FIAT_DISCLAIMER,
     FIX_VOUCHER_TIER_NOTE,
     FIX_VOUCHER_TIERS,
     FREE_ROUTE_SPECS,
@@ -43,6 +45,7 @@ from .catalog import (
     topup_bonus_label,
     topup_bonus_sats,
     topup_credited_sats,
+    topup_bundles,
     topup_hero_bundle,
 )
 from .config import APP_VERSION, Settings
@@ -65,6 +68,8 @@ AGENT_CARD_ALIAS_PATH = "/.well-known/agent-card.json"
 X402_DISCOVERY_PATH = "/.well-known/x402"
 X402_DISCOVERY_JSON_PATH = "/.well-known/x402.json"
 L402_DISCOVERY_PATH = "/.well-known/l402.json"
+CONTRACT_PATH = "/.well-known/satfetch-contract.json"
+CHANGELOG_PATH = "/changelog"
 ROBOTS_PATH = "/robots.txt"
 SECURITY_TXT_PATH = "/.well-known/security.txt"
 SECURITY_TXT_ROOT_PATH = "/security.txt"
@@ -94,6 +99,7 @@ CRAWLER_ALLOW_PATHS: tuple[str, ...] = (
     "/legal",
     "/contact",
     "/status",
+    "/changelog",
     "/tools/",
     "/tools/*",
     "/tools/js-web-scraper",
@@ -155,6 +161,7 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/legal",
     "/contact",
     "/status",
+    "/changelog",
     "/tools/js-web-scraper",
     "/tools/dns-ssl-checker",
     "/tools/pdf-to-markdown",
@@ -184,6 +191,7 @@ SITEMAP_PATHS: tuple[str, ...] = (
     "/.well-known/x402",
     "/.well-known/x402.json",
     "/.well-known/l402.json",
+    CONTRACT_PATH,
 )
 PROVIDER_NAME = "SatFetch Labs"
 PROVIDER_URL = REPOSITORY_URL
@@ -218,6 +226,8 @@ def _discovery_links(settings: Settings) -> dict[str, str]:
         "sdk_python": f"{base}{SDK_PYTHON_PATH}",
         "sdk_typescript": f"{base}{SDK_TYPESCRIPT_PATH}",
         "health": f"{base}/healthz",
+        "contract": f"{base}{CONTRACT_PATH}",
+        "changelog": f"{base}{CHANGELOG_PATH}",
     }
 
 
@@ -411,9 +421,11 @@ def _prepaid_summary(settings: Settings) -> dict[str, Any]:
         "balance_header": "X-L402-Balance-Remaining",
         "multi_use": True,
         "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
-        "expiry_policy": "12 months after the last activity",
+        "expiry_policy": EXPIRY_POLICY,
+        "fiat_disclaimer": FIAT_DISCLAIMER,
         "renewed_on": "activation and every successful prepaid charge",
         "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+        "bundles": topup_bundles(),
     }
 
 
@@ -573,7 +585,7 @@ def openapi_description(settings: Settings) -> str:
         f"{format_topup_value()} Pay the invoice and repeat the same request with "
         "`Authorization: L402 <macaroon>:<preimage>` to activate the balance. Then send the same header to any "
         "paid endpoint: each successful call deducts that endpoint's price and returns "
-        "`X-L402-Balance-Remaining`. A prepaid macaroon expires 12 months after the last activity; "
+        "`X-L402-Balance-Remaining`. A prepaid macaroon expires 365 days after the last successful activity; "
         "activation and every successful prepaid charge renew the expiry. At most two concurrent calls per prepaid macaroon run across workers through SQLite holds, and `GET /topup/status` resolves known payment hashes read-only in SQLite first (404 for unknown without any hash-keyed write), shares a DB cache and lock, and rate-limits 30/min per exact IP plus 15/min per (network, payment_hash). `GET /topup/qr.svg` is rate-limited per IP and renders only stored active server-issued invoices (400 malformed, 404 unknown or inactive). "
         f"Free balance check: `POST {PREPAID_BALANCE_PATH}` with an active prepaid `Authorization` header returns the "
         "balance, sliding expiry, per-tool call counts, a low-balance flag and the recommended 5,000-sat top-up. "
@@ -635,7 +647,7 @@ def openapi_description(settings: Settings) -> str:
         f"- {base}{SERVER_CARD_PATH}: MCP server card.\n"
         f"- {base}{AGENT_CARD_PATH} and {base}{AGENT_CARD_ALIAS_PATH}: A2A Agent Card.\n"
         f"- {base}/: JSON service index, or a self-contained HTML landing page when Accept prefers HTML (no external assets or trackers).\n"
-        f"- {base}/app: 1-click web app with 8 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace), WebLN and local prepaid key storage.\n"
+        f"- {base}/app: 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local prepaid key storage.\n"
         f"- {base}{TOPUP_PAGE_PATH}: prepaid top-up page with Lightning QR code, WebLN and 100/500 sats quick-start buttons (no external scripts or trackers).\n"
         f"- {base}{PLAYGROUND_PAGE_PATH}: live browser test page for metadata and DNS/TLS calls (free tier, strict CSP, no external assets).\n"
         f"- {base}{ABOUT_PATH}: about, live prices and public revenue/call counters.\n"
@@ -700,6 +712,65 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"Base URL: {base}",
         f"Version: {settings.api_version}",
         f"Badge: {PUBLIC_BETA_BADGE}",
+        "",
+        "## 60-Second Agent Quickstart",
+        "",
+        f"Base URL: `{base}` (free discovery: `GET /v1/models`, `GET /pricing`, `GET {CONTRACT_PATH}`).",
+        "",
+        "### MCP config (copy-paste into Claude Desktop, Cursor, Cline or OpenClaw)",
+        "",
+        "```json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "satfetch": {
+                        "command": "uvx",
+                        "args": ["satsforge-mcp"],
+                        "env": {"L402_API_BASE_URL": base},
+                    }
+                }
+            },
+            indent=2,
+        ),
+        "```",
+        "",
+        "### Free / dry-run example (no payment, no quota)",
+        "",
+        "```bash",
+        f"curl -sS -X POST {base}/v1/extract-metadata \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -H 'X-Dry-Run: true' \\\n"
+        "  -A 'Mozilla/5.0 (compatible; SatFetchQuickstart/1.0)' \\\n"
+        "  -d '{\"url\":\"https://example.com\"}'\n",
+        "```",
+        "",
+        "The dry run returns HTTP 200 with `dry_run: true`, the endpoint price and a cost estimate, and spends no free slot or sats.",
+        "",
+        "### 4-step paid call: 402 -> pay -> retry -> verify receipt",
+        "",
+        f"1. Send `POST {base}/v1/extract-metadata` with `{{\"url\":\"https://example.com\"}}` and no `Authorization` header. After the free tier, HTTP 402 returns `macaroon`, `invoice`, `payment_hash`, `price_sats` and `expires_at`.",
+        "2. Pay the BOLT-11 `invoice` with any Lightning wallet and keep the 64-hex `preimage`.",
+        "3. Retry the identical request with `Authorization: L402 <macaroon>:<preimage>`. HTTP 200 returns the result, `X-L402-Paid-Sats` and `X-L402-Receipt`.",
+        f"4. Verify the receipt free of charge: `POST {base}/v1/verify-receipt` with `{{\"receipt\":\"<X-L402-Receipt value>\"}}` returns `valid: true`, `receipt_id`, `endpoint`, `sats_charged` and attestation checks.",
+        "",
+        "```bash",
+        f"# Step 3: retry with the paid token\n"
+        f"curl -sS -D - -X POST {base}/v1/extract-metadata \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n"
+        "  -d '{\"url\":\"https://example.com\"}'\n",
+        "# Step 4: verify the receipt (copy the X-L402-Receipt header value)\n",
+        f"curl -sS -X POST {base}/v1/verify-receipt \\\n"
+        "  -H 'Content-Type: application/json' \\\n"
+        "  -d '{\"receipt\":\"<X-L402-Receipt value>\"}'\n",
+        "```",
+        "",
+        "### Error and retry examples",
+        "",
+        "- HTTP 400/422 `validation_error`: fix the body using `working_example` in the response, then retry; 0 sats charged.",
+        "- HTTP 402 `free_tier_exhausted`: pay the returned invoice or buy prepaid credit at `POST /v1/topup` (`{\"amount_sats\": 500}` gives 525 sats, +5% bonus).",
+        "- HTTP 429 `rate_limit_exceeded` or HTTP 503 `render_busy`: `retryable: true`; wait for `Retry-After` seconds and retry the same request.",
+        "- HTTP 502 `upstream_timeout` / `upstream_fetch_failed`: `fault_source: target_site`, `retryable: true`, 0 sats charged; retry once after a short delay or use another public URL.",
         "",
         "## MCP servers (Claude Desktop, Cursor, Cline, OpenClaw)",
         "",
@@ -783,7 +854,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{SERVER_CARD_PATH}]({base}{SERVER_CARD_PATH}): MCP server card with one-command start, tools, prices and auth.",
         f"- [{base}{AGENT_CARD_PATH}]({base}{AGENT_CARD_PATH}): A2A Agent Card (also at [{base}{AGENT_CARD_ALIAS_PATH}]({base}{AGENT_CARD_ALIAS_PATH})).",
         f"- [{base}{A2A_PATH}]({base}{A2A_PATH}): A2A JSON-RPC 2.0 bridge (also at [{base}{A2A_MESSAGE_SEND_PATH}]({base}{A2A_MESSAGE_SEND_PATH})).",
-        f"- [{base}/app]({base}/app): 1-click web app with 8 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace), free sample report, WebLN and local key storage.",
+        f"- [{base}/app]({base}/app): 1-click web app with 12 tabs (Security Report, Reader, Anonymous search, Site Audit, PDF to Markdown, Screenshot/PDF, Webhook Box, Community Marketplace, Fact Verify & Proof, Structured Extract, Semantic / Proof Diff, LLMs Audit & Generator), free sample report, WebLN and local key storage.",
         f"- [{base}{TOPUP_PAGE_PATH}]({base}{TOPUP_PAGE_PATH}): prepaid top-up page with a Lightning QR code, WebLN and 100/500 sats quick-start buttons (5,000 sats hero bundle), plus a ready-to-copy L402 header.",
         f"- [{base}{PLAYGROUND_PAGE_PATH}]({base}{PLAYGROUND_PAGE_PATH}): live browser test page for `POST /v1/extract-metadata` (5 sats) and `POST /v1/dns-ssl-audit` (15 sats) using the free tier, with invoice display and a 5,000-sat /topup link on HTTP 402.",
         f"- [{base}{ABOUT_PATH}]({base}{ABOUT_PATH}): about, prices and public revenue/call counters.",
@@ -795,7 +866,9 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{SITEMAP_PATH}]({base}{SITEMAP_PATH}): XML sitemap of public pages and discovery endpoints.",
         f"- [{base}{X402_DISCOVERY_PATH}]({base}{X402_DISCOVERY_PATH}): HTTP 402 payment discovery for L402 over Bitcoin Lightning, free tier, prepaid top-ups, live satoshi/euro prices and endpoint links.",
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
-        f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).",
+        f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).\n"
+        f"- [{base}{CONTRACT_PATH}]({base}{CONTRACT_PATH}): canonical machine-readable contract (timeouts, rate limits, idempotency, free tier, prepaid bundles, fair billing, proof layer, x402 lock and error codes).\n"
+        f"- [{base}{CHANGELOG_PATH}]({base}{CHANGELOG_PATH}): public changelog for v1.2.0, v1.2.2 and v1.2.3 (HTML and JSON via Accept negotiation).",
         f"- [{base}{SDK_PYTHON_PATH}]({base}{SDK_PYTHON_PATH}): zero-dependency single-file Python client SDK (L402, x402, prepaid token capture, retries, receipt check and untrusted sandbox wrapper).",
         f"- [{base}{SDK_TYPESCRIPT_PATH}]({base}{SDK_TYPESCRIPT_PATH}): zero-dependency single-file TypeScript client SDK with the same payment, retry, receipt and sandbox helpers.",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
@@ -887,10 +960,11 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "3. `POST /v1/extract-metadata` (5 sats) or `POST /v1/clean-markdown` (10 sats): pull metadata or clean Markdown from static pages.",
             "4. `POST /v1/dns-ssl-audit` (15 sats): audit DNS, SPF, DMARC and TLS for a domain.",
             "",
-            "## Community Marketplace (third-party L402 tools, 10% platform fee)",
+            "## Marketplace: SatFetch Official Tools and Community Maker Tools",
             "",
-            "- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit).",
-            "- `GET /v1/marketplace/tools` lists active third-party tools for free. Call one with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); standard L402 or prepaid flow applies.",
+            "- `GET /v1/marketplace/tools` is free and returns 8 SatFetch Official Tools in `first_party_tools` and merged `tools` with `provider: satfetch`, `verified: true`, `fee_sats: 0`, `maker_sats: price_sats` and `call_path: /v1/...`; call them directly at `/v1/...` with zero platform fee. Active third-party Community Maker Tools are listed in `community_tools` with `provider: third-party`, a 10% platform fee (minimum 5 sats) and a 90% maker share.",
+            "- Account-less paywall-as-a-service: makers register their own public HTTPS JSON endpoint with `POST /v1/marketplace/register` (25 sats anti-spam fee via L402 or prepaid credit). Reserved first-party slugs are rejected with HTTP 409 `reserved_first_party_slug`.",
+            "- Call Community Maker Tools with `POST /v1/marketplace/call/{slug}` at the maker's price (10 to 2,000 sats); the call route accepts third-party community slugs only and returns HTTP 404 for reserved first-party slugs. Standard L402 or prepaid flow applies.",
             "- Split: SatFetch keeps a 10% platform fee (minimum 5 sats) as realized revenue toward Level 1; 90% is credited to the maker's withdrawable SQLite balance.",
             "- Makers inspect earnings or request a payout with `POST /v1/marketplace/earnings` using the one-time `maker_token` or the registered `payout_macaroon_key` (Lightning address or Nostr pubkey payout target).",
             "- Safety: target URLs are validated with the SSRF-safe resolver (public HTTPS only, no private IPs, no redirects) and scanned for forbidden or misleading patterns; max 100 active tools. Proxying forwards only a JSON object, times out at 10 seconds, caps responses at 256 KB, and always returns `X-Content-Trust: untrusted` and `X-Marketplace-Provider: third-party`.",
@@ -907,7 +981,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             "endpoint's price (5, 10, 15, 20 or 35 sats) and returns `X-L402-Balance-Remaining`.",
             "",
             "Rules:",
-            f"- A prepaid macaroon expires 12 months after the last activity ({_window_label(settings.prepaid_macaroon_expiry_seconds)} by default); activation and every successful prepaid charge renew the expiry. The invoice must be paid before `invoice_expires_at`.",
+            "- A prepaid macaroon expires 365 days after the last successful activity; activation and every successful prepaid charge renew the sliding expiry. The invoice must be paid before `invoice_expires_at`.",
             "- A paid endpoint returns HTTP 402 with `reason: prepaid_not_activated` until the top-up is activated at `/v1/topup`.",
             "- When the balance is lower than the endpoint price, the API returns HTTP 402 with `reason: prepaid_insufficient_balance` and the header `X-L402-Balance-Remaining`.",
             "- Top-up requests never use a free call.",
@@ -989,8 +1063,8 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
-            "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (up to 1,000 light calls).",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
+            "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (5,500 credited sats, up to 1,100 metadata calls or 157 JS renders).",
             f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
             "## Limits and security",
@@ -1043,6 +1117,18 @@ def build_llms_full_txt(
         "2. Pay the invoice with any Lightning wallet and keep the 64-hex preimage.",
         "3. Retry the same request with `Authorization: L402 <macaroon>:<preimage>`.",
         "Response: `HTTP/1.1 200 OK` with `X-L402-Paid-Sats: 5` and `X-L402-Receipt: <base64url(payload)>.<base64url(sig)>`.",
+        "",
+        "### Verifiable receipt and POST /v1/verify-receipt example",
+        "",
+        "Every paid 2xx response returns `X-L402-Receipt` plus a signed `observation_attestation` in the JSON body (HMAC-SHA256 and BIP-340 Schnorr over `url_commitment`, `content_sha256` and `fetched_at_utc`; raw URLs are never exposed).",
+        "",
+        "```bash",
+        f"curl -sS -D headers.txt -X POST {base}/v1/extract-metadata \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: L402 <macaroon>:<preimage>' \\\n  -d '{{\"url\":\"https://example.com\"}}'\n",
+        "grep -i '^X-L402-Receipt:' headers.txt",
+        f"curl -sS -X POST {base}/v1/verify-receipt \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"receipt\":\"<X-L402-Receipt value>\",\"response_sha256\":\"<optional 64-hex>\",\"expected_url\":\"https://example.com\"}}'\n",
+        "```",
+        "",
+        "Example verify response: `{\"valid\":true,\"receipt_id\":\"0123456789abcdef\",\"endpoint\":\"/v1/extract-metadata\",\"sats_charged\":5,\"ts\":1767225600,\"ledger_anchored\":true,\"observation_attestation\":{...},\"attestation_verified\":true}`. Verification is free and also accepts `expected_url` to compare the private URL commitment without echoing the URL.",
         "",
         "### Clean Markdown example",
         "",
@@ -1600,9 +1686,11 @@ def build_agent_card(settings: Settings) -> dict[str, Any]:
                 "multi_use": True,
                 "balance_header": "X-L402-Balance-Remaining",
                 "macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
-                "expiry_policy": "12 months after the last activity",
+                "expiry_policy": EXPIRY_POLICY,
+                "fiat_disclaimer": FIAT_DISCLAIMER,
                 "renewed_on": "activation and every successful prepaid charge",
                 "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+                "bundles": topup_bundles(),
             },
         },
         "securitySchemes": {
@@ -1736,6 +1824,9 @@ def build_pricing(
             "balance_header": prepaid["balance_header"],
             "multi_use": prepaid["multi_use"],
             "macaroon_expiry_seconds": prepaid["macaroon_expiry_seconds"],
+            "expiry_policy": EXPIRY_POLICY,
+            "fiat_disclaimer": FIAT_DISCLAIMER,
+            "bundles": topup_bundles(),
             "invoice_expiry_seconds": prepaid["invoice_expiry_seconds"],
             "description": TOPUP_SPEC.summary,
         },
@@ -1912,6 +2003,9 @@ def build_topup_info(
             "4. Send the same Authorization header to any paid endpoint; each HTTP 200 response shows the remaining balance in X-L402-Balance-Remaining.",
         ],
         "quick_topup": build_quick_topup(base),
+        "expiry_policy": EXPIRY_POLICY,
+        "fiat_disclaimer": FIAT_DISCLAIMER,
+        "bundles": topup_bundles(),
         "topup_bonus": {
             "tiers": [
                 {
@@ -2091,7 +2185,7 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "transports": ["stdio", "streamable-http"],
         "remote": manifest["remote"],
         "one_command": MCP_UVX_COMMAND,
-        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp",
+        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp",
         "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
         "pypi_package": "satsforge-mcp",
         "install": "uvx satsforge-mcp",
@@ -2220,7 +2314,7 @@ def build_economics(
             "note": "Collected cash includes prepaid top-ups; deferred revenue is the unspent prepaid liability; realized revenue counts single-use calls plus consumed prepaid calls minus the maker share of Community Marketplace calls.",
         },
         "prepaid_expiry": {
-            "policy": "12 months after the last activity",
+            "policy": EXPIRY_POLICY,
             "seconds": settings.prepaid_macaroon_expiry_seconds,
             "renewed_on": "activation and every successful prepaid charge",
         },
@@ -2317,9 +2411,9 @@ def build_terms(settings: Settings) -> dict[str, Any]:
             {
                 "heading": "Prepaid credit and expiry",
                 "text": (
-                    "A prepaid macaroon remains valid for 12 months after its last activity. Activation "
-                    "and every successful prepaid paid call renew the expiry to 12 months from that moment. "
-                    "If no successful activity occurs for 12 months, the macaroon expires and any remaining "
+                    "A prepaid macaroon remains valid for 365 days after its last successful activity. Activation "
+                    "and every successful prepaid paid call renew the expiry to 365 days from that moment. "
+                    "If no successful activity occurs for 365 days, the macaroon expires and any remaining "
                     "balance is no longer spendable. Prepaid credit is not redeemable for cash."
                 ),
             },
@@ -2629,4 +2723,265 @@ def build_legal(settings: Settings) -> dict[str, Any]:
             },
         ],
         "discovery": _discovery_links(settings),
+    }
+
+
+def contract_error_codes() -> list[dict[str, Any]]:
+    """Return the complete canonical error-code table for the machine contract."""
+    entries: tuple[tuple[int, str, bool, str], ...] = (
+        (400, "bad_request", False, "client_input"),
+        (400, "invalid_json", False, "client_input"),
+        (400, "validation_error", False, "client_input"),
+        (400, "invalid_url", False, "client_input"),
+        (400, "invalid_domain", False, "client_input"),
+        (400, "invalid_idempotency_key", False, "client_input"),
+        (400, "invalid_price", False, "client_input"),
+        (400, "invalid_content_length", False, "client_input"),
+        (400, "invalid_host", False, "client_input"),
+        (400, "invalid_x402_tx_hash", False, "client_input"),
+        (400, "invalid_x402_quote_request", False, "client_input"),
+        (400, "marketplace_listing_rejected", False, "client_input"),
+        (400, "payout_below_minimum", False, "client_input"),
+        (401, "unauthorized", False, "payment_required"),
+        (401, "missing_authorization", False, "payment_required"),
+        (401, "invalid_signature", False, "client_input"),
+        (401, "invalid_receipt", False, "client_input"),
+        (401, "marketplace_unauthorized", False, "client_input"),
+        (402, "payment_required", False, "payment_required"),
+        (402, "free_tier_exhausted", False, "payment_required"),
+        (402, "prepaid_not_activated", False, "payment_required"),
+        (402, "prepaid_insufficient_balance", False, "payment_required"),
+        (402, "prepaid_expired", False, "payment_required"),
+        (402, "voucher_tier_insufficient", False, "payment_required"),
+        (402, "x402_disabled", False, "payment_required"),
+        (403, "ssrf_blocked", False, "client_input"),
+        (403, "receipt_not_owned", False, "client_input"),
+        (403, "paid_web_search_cap_reached", False, "satfetch_busy"),
+        (403, "paid_domain_rate_limited", True, "satfetch_busy"),
+        (404, "not_found", False, "client_input"),
+        (404, "marketplace_tool_not_found", False, "client_input"),
+        (409, "conflict", False, "client_input"),
+        (409, "reserved_first_party_slug", False, "client_input"),
+        (409, "signature_replay", False, "client_input"),
+        (409, "receipt_already_used", False, "client_input"),
+        (409, "x402_tx_in_flight", True, "satfetch_busy"),
+        (409, "x402_tx_already_used", False, "payment_required"),
+        (409, "x402_quote_expired", False, "payment_required"),
+        (409, "attestation_already_bound", False, "client_input"),
+        (413, "payload_too_large", False, "client_input"),
+        (422, "unsupported_content_type", False, "client_input"),
+        (422, "no_extractable_content", False, "client_input"),
+        (422, "render_output_limit", False, "client_input"),
+        (422, "page_too_tall", False, "client_input"),
+        (422, "extraction_resource_limit", False, "client_input"),
+        (422, "invalid_x402_quote", False, "payment_required"),
+        (422, "invalid_observation_attestation", False, "client_input"),
+        (429, "rate_limit_exceeded", True, "satfetch_busy"),
+        (429, "invoice_rate_limited", True, "satfetch_busy"),
+        (429, "marketplace_limit_reached", True, "satfetch_busy"),
+        (500, "internal_error", True, "satfetch_busy"),
+        (500, "serialization_error", True, "satfetch_busy"),
+        (502, "upstream_fetch_failed", True, "target_site"),
+        (502, "upstream_timeout", True, "target_site"),
+        (502, "upstream_too_large", True, "target_site"),
+        (502, "too_many_redirects", True, "target_site"),
+        (502, "render_failed", True, "target_site"),
+        (502, "render_unavailable", True, "satfetch_busy"),
+        (502, "search_upstream_failed", True, "target_site"),
+        (502, "marketplace_upstream_error", True, "target_site"),
+        (502, "x402_rpc_unavailable", True, "satfetch_busy"),
+        (503, "render_busy", True, "satfetch_busy"),
+        (503, "state_unavailable", True, "satfetch_busy"),
+        (503, "lightning_backend_timeout", True, "satfetch_busy"),
+        (503, "lightning_circuit_open", True, "satfetch_busy"),
+    )
+    return [
+        {
+            "http_status": status,
+            "code": code,
+            "retryable": retryable,
+            "fault_source": fault,
+        }
+        for status, code, retryable, fault in entries
+    ]
+
+
+def build_satfetch_contract(settings: Settings) -> dict[str, Any]:
+    """Build the canonical machine-readable SatFetch contract document."""
+    base = settings.public_base_url
+    return {
+        "schema_version": "1.0",
+        "name": settings.app_name,
+        "version": settings.api_version,
+        "base_url": base,
+        "description": SERVICE_TAGLINE,
+        "links": _discovery_links(settings),
+        "timeouts": {
+            "fetch_total_seconds": settings.fetch_timeout_seconds,
+            "fetch_connect_seconds": settings.fetch_connect_timeout_seconds,
+            "dns_seconds": settings.dns_timeout_seconds,
+            "tls_seconds": settings.tls_timeout_seconds,
+            "render_seconds": settings.render_timeout_seconds,
+            "render_queue_seconds": settings.render_queue_timeout_seconds,
+            "invoice_expiry_seconds": settings.invoice_expiry_seconds,
+            "single_use_token_grace_seconds": settings.single_use_token_grace_seconds,
+            "prepaid_macaroon_expiry_seconds": settings.prepaid_macaroon_expiry_seconds,
+            "prepaid_sliding_expiry": EXPIRY_POLICY,
+            "x402_quote_ttl_seconds": 600,
+        },
+        "rate_limits": {
+            "burst": {
+                "requests": settings.rate_limit_requests,
+                "window_seconds": settings.rate_limit_window_seconds,
+                "scope": "per client IPv4 /32 or IPv6 /48",
+                "exceeded_status": 429,
+                "error": "rate_limit_exceeded",
+                "headers": ["X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"],
+            },
+            "read": {
+                "requests": 600,
+                "window_seconds": 60,
+                "scope": "static GET pages per client IP",
+            },
+            "topup_qr": {"requests": 30, "window_seconds": 60, "scope": "per client IP"},
+            "topup_status": {
+                "requests": 30,
+                "window_seconds": 60,
+                "scope": "per exact client IP plus 15/min per (network, payment_hash)",
+            },
+            "error_limit": {
+                "requests": settings.error_rate_limit_requests,
+                "window_seconds": settings.error_rate_limit_window_seconds,
+                "scope": "repeated failing queries on /v1/* data endpoints and /a2a per client IP",
+            },
+            "invoice_creation": {
+                "open_per_ip": settings.max_open_invoices_per_ip,
+                "open_per_network": settings.max_open_invoices_per_network,
+                "new_per_network_per_hour": settings.max_invoices_per_ip_per_hour,
+                "global_burst": settings.max_invoices_global_burst,
+                "global_per_hour": settings.max_invoices_global_per_hour,
+            },
+        },
+        "idempotency": {
+            "header": "Idempotency-Key",
+            "optional": True,
+            "max_length": 128,
+            "invalid_error": "invalid_idempotency_key",
+            "invoice_reuse": (
+                "An open invoice is reused only when the same exact client IP, endpoint, amount and "
+                "explicit Idempotency-Key header are repeated."
+            ),
+            "replay_behavior": (
+                "Parallel requests without Idempotency-Key get distinct invoices; paid tokens are single-use, "
+                "and reusing a token returns HTTP 401 unauthorized. Preview quote idempotency is not stored."
+            ),
+        },
+        "free_tier_rules": {
+            "endpoints": list(FREE_LIGHT_PATHS),
+            "calls_per_window": settings.free_calls_per_window,
+            "window_seconds": settings.free_tier_window_seconds,
+            "render_calls_per_window": 0,
+            "buckets": {"ipv4": "/24", "ipv6": "/48"},
+            "excluded_buckets": {"burst_limit_scope": "IPv4 /32 and IPv6 /48"},
+            "global_daily_limit": settings.free_global_daily_limit,
+            "web_search_daily_limit": settings.free_web_search_daily_limit,
+            "per_domain_hourly_limit": settings.free_domain_hourly_limit,
+            "scripting_user_agent_rule": (
+                "An empty User-Agent, default scripting agents (curl/, python-requests/, go-http-client/, wget/, "
+                "httpx/, aiohttp, node-fetch, undici, axios/, okhttp, scrapy) or headless runners (playwright, "
+                "puppeteer, selenium, headlesschrome, phantomjs) skip the free tier and receive HTTP 402 "
+                "missing_authorization directly."
+            ),
+            "headers": {
+                "remaining": "X-Free-Calls-Remaining",
+                "limit": "X-Free-Calls-Limit",
+                "reset": "X-Free-Calls-Reset",
+                "topup_hint": "X-L402-Topup-Hint",
+            },
+            "exhaustion_transition": {
+                "http_status": 402,
+                "reason": "free_tier_exhausted",
+                "next_step": "Pay the returned L402 invoice or buy prepaid credit at POST /v1/topup.",
+            },
+            "dry_run": "Send X-Dry-Run: true or ?dry_run=true on any paid /v1/* call to validate and get a cost estimate without using quota or sats.",
+            "scope": "per client network (IPv4 /24, IPv6 /48)",
+        },
+        "prepaid_bundles": topup_bundles(),
+        "expiry_policy": EXPIRY_POLICY,
+        "fiat_disclaimer": FIAT_DISCLAIMER,
+        "fair_billing_rules": {
+            "failure_charge_sats": 0,
+            "failed_call_charge_sats": 0,
+            "rule": "0 sats on 4xx/5xx failure",
+            "success_http_statuses": [200, 201, 202, 203, 204, 206],
+            "settlement": "Only HTTP 2xx settles a single-use token or deducts prepaid balance; failed calls cost 0 sats.",
+            "partial_pro_rata": {
+                "enabled": True,
+                "endpoints": ["/v1/site-map-extract", "/v1/batch-markdown", "/v1/pipeline"],
+                "rule": "Multi-source endpoints charge only for successful sources; partial failures return charged_sats and refunded_sats pro rata, and all-failed returns HTTP 502 at 0 sats.",
+            },
+            "billing_waiver": {
+                "rules": [
+                    {
+                        "code": "no_fix_match",
+                        "endpoint": "/v1/fix-lookup",
+                        "charge_sats": 0,
+                        "description": "No verified fix match returns HTTP 200 with zero charge.",
+                    },
+                    {
+                        "code": "own_reputation",
+                        "endpoint": "/v1/agent-reputation",
+                        "charge_sats": 0,
+                        "description": "A proven self-query for the authenticated Nostr pubkey is free.",
+                    },
+                ]
+            },
+        },
+        "proof_layer": {
+            "receipt_header": "X-L402-Receipt",
+            "receipt_format": "<base64url(payload)>.<base64url(hmac-sha256)>",
+            "receipt_algorithm": "HMAC-SHA256",
+            "verify_endpoint": f"{base}{VERIFY_RECEIPT_PATH}",
+            "verify_method": "POST",
+            "verify_cost_sats": 0,
+            "verify_batch_endpoint": f"{base}/v1/attestation/verify-batch",
+            "attestations_feed": f"{base}/v1/attestations",
+            "attestation_verify": f"{base}/v1/attestation/verify",
+            "attestation_diff": f"{base}/v1/attestation/diff",
+            "attestation_values": [
+                "observation_attestation",
+                "url_commitment",
+                "content_sha256",
+                "fetched_at_utc",
+                "attestation_id",
+                "chain_parent_id",
+            ],
+            "algorithms": ["HMAC-SHA256", "BIP-340 Schnorr"],
+            "ledger": (
+                "Append-only HMAC hash-chained observation_attestations ledger with aud satfetch:observation:v1, "
+                "usage escrow_or_receipt_verify, canonical_sha256, domain_commitment and expires_at_utc."
+            ),
+            "privacy": "Raw URLs and response bodies are never included; only HMAC-SHA256 commitments and response hashes.",
+        },
+        "x402_rate_lock": {
+            "enabled": x402_enabled(settings),
+            "network": X402_NETWORK,
+            "asset": X402_USDC_CONTRACT,
+            "decimals": X402_USDC_DECIMALS,
+            "payment_headers": ["X-PAYMENT", "PAYMENT-SIGNATURE"],
+            "tx_hash_format": "0x + 64 hex",
+            "quote_endpoint": f"{base}/v1/x402/quote",
+            "quote_ttl_seconds": 600,
+            "rate_lock_seconds": 600,
+            "atomic_reservation": True,
+            "reservation_rule": "Each tx_hash is reserved atomically in SQLite before RPC or downstream work; one tx_hash is accepted once.",
+            "in_flight_status": 409,
+            "in_flight_error": "x402_tx_in_flight",
+            "already_used_status": 409,
+            "already_used_error": "x402_tx_already_used",
+            "quote_errors": ["invalid_x402_quote", "x402_quote_expired"],
+        },
+        "error_codes": contract_error_codes(),
+        "discovery": _discovery_links(settings),
+        "changelog": f"{base}{CHANGELOG_PATH}",
     }

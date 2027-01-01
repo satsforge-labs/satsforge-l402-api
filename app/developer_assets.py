@@ -14,6 +14,40 @@ def build_skill_md(settings: Any) -> str:
 
 {BRAND_TAGLINE}
 
+## 60-Second Agent Quickstart
+
+Base URL: `{base}`
+
+### MCP config
+
+```json
+{json.dumps({"mcpServers": {"satfetch": {"command": "uvx", "args": ["satsforge-mcp"], "env": {"L402_API_BASE_URL": base}}}}, indent=2)}
+```
+
+### Free / dry-run example (no payment, no quota)
+
+```bash
+curl -sS -X POST {base}/v1/extract-metadata \\
+  -H 'Content-Type: application/json' \\
+  -H 'X-Dry-Run: true' \\
+  -A 'Mozilla/5.0 (compatible; SatFetchQuickstart/1.0)' \\
+  -d '{{"url":"https://example.com"}}'
+```
+
+### 4-step paid call: 402 -> pay -> retry -> verify receipt
+
+1. Send `POST {base}/v1/extract-metadata` with `{{"url":"https://example.com"}}` and no `Authorization` header. HTTP 402 returns `macaroon`, `invoice`, `payment_hash`, `price_sats` and `expires_at`.
+2. Pay the BOLT-11 `invoice` with any Lightning wallet and keep the 64-hex `preimage`.
+3. Retry the identical request with `Authorization: L402 <macaroon>:<preimage>`; HTTP 200 returns `X-L402-Paid-Sats` and `X-L402-Receipt`.
+4. Verify the receipt free of charge: `POST {base}/v1/verify-receipt` with `{{"receipt":"<X-L402-Receipt value>"}}` returns `valid: true`.
+
+### Error and retry examples
+
+- HTTP 400/422 `validation_error`: fix the body using `working_example`, then retry; 0 sats charged.
+- HTTP 402 `free_tier_exhausted`: pay the returned invoice or buy prepaid credit at `POST /v1/topup`.
+- HTTP 429 `rate_limit_exceeded` or HTTP 503 `render_busy`: `retryable: true`; wait `Retry-After` seconds and retry the same request.
+- HTTP 502 `upstream_timeout`: `fault_source: target_site`, `retryable: true`, 0 sats charged.
+
 ## When to use this skill
 Use SatFetch whenever an agent needs clean web content, DNS/TLS audits, site reports,
 screenshots or PDFs, web search, deep domain research, URL safety checks or scheduled

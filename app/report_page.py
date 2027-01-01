@@ -45,7 +45,7 @@ def _report_document(title: str, description: str, body: str) -> str:
         f"<style>{DESIGN_CSS}{_REPORT_CSS}</style>\n"
         "</head>\n"
         '<body class="surface-vault">\n'
-        f'<div class="page-wrap">\n{public_beta_banner("1.2.2")}\n{body}\n'
+        f'<div class="page-wrap">\n{public_beta_banner("1.2.3")}\n{body}\n'
         "</div>\n</body>\n</html>\n"
     )
 
@@ -175,7 +175,7 @@ def build_report_not_found_page() -> str:
   <section class="card">
     <h2>Create a fresh proof report</h2>
     <p class="muted">Open the 1-Click Web App, run a Website Security Audit or Site Report, and share the new public read-only proof link. Failed calls cost 0 sats ($0.00 / €0.00). Pay per call with USDC on Base (x402) or Bitcoin Lightning (L402).</p>
-    <p class="muted small">Public Beta (v1.2.2) &middot; No account, no API key, no subscription.</p>
+    <p class="muted small">Public Beta (v1.2.3) &middot; No account, no API key, no subscription.</p>
   </section>
 """
     return _report_document(

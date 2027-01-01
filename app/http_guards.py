@@ -628,6 +628,8 @@ STATIC_READ_PATHS = frozenset(
         "/.well-known/x402",
         "/.well-known/l402.json",
         "/.well-known/x402.json",
+        "/.well-known/satfetch-contract.json",
+        "/changelog",
         TOPUP_QR_PATH,
         TOPUP_STATUS_PATH,
         "/openapi.json",
@@ -1276,7 +1278,7 @@ _CORS_EXPOSED_HEADERS = (
     "WWW-Authenticate, X-L402-Price-Sats, X-L402-Pricing-Sats, X-L402-Paid-Sats, "
     "X-L402-Charged-Sats, X-L402-Balance-Remaining, X-L402-Receipt, X-L402-Topup-Hint, "
     "X-L402-Topup-Url, X-L402-App-Url, X-L402-Billing-Waiver, X-L402-Bonus-Sats, "
-    "X-L402-Prepaid-Token, X-L402-Price-Sats, X-PAYMENT-RESPONSE, X-PAYMENT-REQUIRED, "
+    "X-L402-Prepaid-Token, X-PAYMENT-RESPONSE, X-PAYMENT-REQUIRED, "
     "X-Free-Calls-Remaining, X-Free-Calls-Limit, X-Free-Calls-Reset, X-Revenue-Milestone, "
     "X-Dry-Run, X-Content-Trust, X-Prompt-Injection-Findings, X-Prompt-Injection-Count, "
     "Retry-After, Idempotency-Key"

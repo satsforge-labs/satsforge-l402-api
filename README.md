@@ -1,11 +1,11 @@
 # SatFetch
 mcp-name: io.github.satsforge-labs/satsforge-l402-api
-**Public Beta (`v1.2.2`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
+**Public Beta (`v1.2.3`) — Feedback, bug reports & security disclosures welcome via GitHub or `satsforge-labs@proton.me`**
 
 ![SatFetch 15-second L402 terminal demo](https://satsforge.tail55ceab.ts.net/demo-terminal.svg)
 Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402.
 
-[![SatFetch v1.2.2](https://img.shields.io/badge/version-1.2.2-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
+[![SatFetch v1.2.3](https://img.shields.io/badge/version-1.2.3-F59E0B.svg)](CHANGELOG.md) [![Listed in Awesome MCP Servers](https://img.shields.io/badge/Awesome_MCP_Servers-Listed-f7931a.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
 
 SatFetch turns a request into a result with no account, API key, card or KYC. Call a paid
 endpoint without credentials and get HTTP 402 plus a Lightning invoice; pay it and retry with
@@ -15,7 +15,7 @@ is a one-line change; the terminal demo above is served from `<PUBLIC_BASE_URL>/
 v1.2.2 adds four AI-native capabilities: token-budget compaction (`max_tokens` + `focus_query`),
 noise-aware semantic diff (`/v1/diff`, 20 sats static / 45 sats `render_js`), signed Web Proof Oracle
 attestations with escrow binding, and zero-hallucination `schema` extraction (25 sats on clean-markdown);
-plus `structured-extract`, `diff-monitor`, `llms-audit`, EVM ownership proofs, replay guards and SSRF hardening. v1.2.3 Batch 6 adds `POST /v1/llms-generate` (40 sats, deterministic `llms.txt` + `agent.json`), `POST /v1/site-map-extract` (60 sats, XXE-safe sitemap/anchors docs mapper with pro-rata fair billing), `POST /v1/price-watch` (30 sats static / 55 sats `render_js`, numeric diff + attestation chaining), and zero-dependency client SDKs at `GET /sdk/satfetch.py` and `GET /sdk/satfetch.ts`.
+plus `structured-extract`, `diff-monitor`, `llms-audit`, EVM ownership proofs, replay guards and SSRF hardening. v1.2.3 Batch 6 adds `POST /v1/llms-generate` (40 sats, deterministic `llms.txt` + `agent.json`), `POST /v1/site-map-extract` (60 sats, XXE-safe sitemap/anchors docs mapper with pro-rata fair billing), `POST /v1/price-watch` (30 sats static / 55 sats `render_js`, numeric diff + attestation chaining), and zero-dependency client SDKs at `GET /sdk/satfetch.py` and `GET /sdk/satfetch.ts`. Batch 7 adds 8 SatFetch Official Tools to `GET /v1/marketplace/tools` (`first_party_tools` and merged `tools` with `provider: satfetch`, `verified: true`, `fee_sats: 0`, `call_path: /v1/...`), the canonical `GET /.well-known/satfetch-contract.json`, corrected credited bundle math (5,500 sats = 1,100 metadata calls or 157 JS renders), public `GET /changelog`, 60-Second Agent Quickstarts and a high-contrast redesigned website and web app.
 ## MCP in 30 seconds
 `uvx satsforge-mcp` starts the stdio server. The same tools are also available over the remote
 Streamable HTTP endpoint at `POST <PUBLIC_BASE_URL>/mcp` (L402 via `Authorization: L402 ...`).
@@ -99,7 +99,7 @@ Pipelines never use the free tier: 402 from call #1 and atomic settlement after 
 | 5,000 sats | 5,500 sats | +10% |
 
 `POST /v1/topup` with `{"amount_sats": 500}` or `{"amount_sats": 5000}` pays the invoice once and
-activates a reusable multi-use L402 macaroon valid 12 months after the last activity. The bonus is
+activates a reusable multi-use L402 macaroon valid 365 days sliding expiry after last successful activity. The bonus is
 credited automatically. The bonus tiers are shown on `/topup`, `/app` and `/pricing`.
 
 ## Dual-rail x402 (USDC on Base)
@@ -186,9 +186,9 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 - Limits: `L402_MCP_MAX_SESSION_SATS`, `PAID_PER_DOMAIN_HOURLY_LIMIT`, `ALERT_WEBHOOK_URL`; retention 24 hours; `archive.sqlite3`.
 - Operations: `SQLite` WAL with `BEGIN IMMEDIATE`, Docker, `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_HEADER`, `TRUSTED_PROXY_HOPS`, `sandbox` and `selectors`.
 - Internal: `internal_renderer`, `renderer-egress`, `integrity.manifest.json`, `[UNTRUSTED EXTERNAL CONTENT]`, the "`https://` API base URL" rule and `PYTHONPATH=. python -m app.revenue --drill`.
-- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.2 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
+- Tools: `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp`; `/playground`, `/favicon.ico`, `GET /v1/topup`, `/badge/sustainability.svg`.
 - Limits and checks: no public `/metrics` endpoint; `SCMP_ACT_ERRNO`, `BOLT-11`, `page.content()`, `5,000 sats`, `/topup`, `/economics`, `/terms`, fence sandbox notes.
-- Bundle and security regression checks: 5,000 sats covers 1,000 metadata calls or 142 JS-renders; checks cover fair billing, SSRF, parser limits and prompt injection.
+- Bundle and security regression checks: 5,000 sats becomes 5,500 credited sats and covers 1,100 metadata calls or 157 JS-renders (500 sats gives 525 sats); checks cover fair billing, SSRF, parser limits and prompt injection.
 
 | | SatFetch L402 | Traditional APIs |
 | --- | --- | --- |
@@ -196,4 +196,4 @@ Health check: `GET /healthz` reports version, `brand_name: SatFetch`, manifest S
 | Access | No API key; works with Claude or Cursor | API key |
 ## Policies and contact
 Fair billing, refunds and privacy: `/legal`, `/privacy`, `/terms`, `/.well-known/security.txt`. Support and security disclosures: `satsforge-labs@proton.me` or <https://github.com/satsforge-labs/satsforge-l402-api/issues>.
-Version 1.2.2 (from `APP_VERSION` in `app/config.py`).
+Version 1.2.3 (from `APP_VERSION` in `app/config.py`).

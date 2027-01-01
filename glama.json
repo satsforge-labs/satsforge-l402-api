@@ -1,6 +1,6 @@
 {
   "$schema": "https://glama.ai/mcp/schemas/server.json",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "maintainers": [
     "Paggayoue"
   ],

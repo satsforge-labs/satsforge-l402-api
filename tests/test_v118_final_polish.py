@@ -512,10 +512,10 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
         '<meta name="twitter:description"',
     ):
         assert meta in body
-    assert "Web Tools & Agent Infrastructure — Pay Per Call with Bitcoin Lightning or USDC." in body
-    assert "No account. No API key. No subscription. 5 free light calls/day, then 5–75 sats per successful call." in body
+    assert "Verifiable web tools for autonomous agents" in body
+    assert "No account. No API key. No subscription." in body
     assert f'href="{PUBLIC_BASE}/app">Open 1-Click Web App (/app)</a>' in body
-    assert f'href="{PUBLIC_BASE}/topup">Top up 100 or 500 sats</a>' in body
+    assert f'href="{PUBLIC_BASE}/topup">Top up from 100 sats</a>' in body
     assert f'href="{PUBLIC_BASE}/playground">Try Live Playground</a>' in body
     assert MCP_UVX_COMMAND in body
     for spec in ENDPOINTS:
@@ -523,7 +523,7 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
     assert "$0.0040" in body and "$0.0080" in body and "$4.00" in body
     free_hours = round(settings.free_tier_window_seconds / 3600)
     assert f"{settings.free_calls_per_window} free light calls / {free_hours}h" in body
-    assert "5,000-sat" in body and "1,000 metadata" in body and "142 JS-renders" in body
+    assert "5,000-sat" in body and "1,100 metadata" in body and "157 JS-renders" in body
     assert 'role="progressbar"' in body and "EUR 15.00" in body and "0.0% complete" in body
     for card in ("Sandboxed Chromium", "SSRF DNS Pinning", "HMAC Hash-Chained Ledger", "Runtime Integrity Guard"):
         assert card in body
@@ -533,7 +533,7 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
     for token in ("#0b1120", "#f1f5f9", "#111827", "#f8fafc", "#cbd5e1", "#f59e0b", "#0f172a", "#334155", "#1e293b", "#090d16", "surface-dark", "surface-vault"):
         assert token in body, token
-    assert "Public Beta" in body and "1.2.2" in body
+    assert "Public Beta" in body and "1.2.3" in body
 
 
 def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:

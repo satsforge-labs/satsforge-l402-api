@@ -45,7 +45,7 @@ class SeoMeta:
     priority: str
 
 
-CHANGELOG_LASTMOD = "2026-12-29T00:00:00Z"
+CHANGELOG_LASTMOD = "2026-12-31T00:00:00Z"
 
 SEO_ROUTES: dict[str, SeoMeta] = {
     "/": SeoMeta(
@@ -190,6 +190,17 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         label="Documentation",
         changefreq="weekly",
         priority="0.7",
+    ),
+    "/changelog": SeoMeta(
+        title="SatFetch Dual-Rail Changelog — v1.2.0, v1.2.2 and v1.2.3 Releases",
+        description=(
+            "Public SatFetch changelog: v1.2.0, v1.2.2 and v1.2.3 features, proof layer, "
+            "first-party marketplace tools, canonical machine contract, prepaid bundle clarity "
+            "and dual-rail USDC on Base (x402) + Bitcoin Lightning (L402) payments."
+        ),
+        label="Changelog",
+        changefreq="weekly",
+        priority="0.6",
     ),
 }
 
@@ -1045,7 +1056,7 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
             "How does prepaid credit work?",
             "POST /v1/topup with amount_sats 100, 500 or 5,000 returns a prepaid macaroon and "
             "invoice. Pay and activate it, then send the L402 header to any paid endpoint; "
-            "credit is valid 12 months after the last activity.",
+            "credit is valid 365 days after the last successful activity (sliding expiry).",
         ),
     ),
     "/app": (
@@ -1091,8 +1102,8 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "What prepaid bundles are available?",
             "Prepaid credit comes in 100, 500 and 5,000 sat bundles. The 5,000-sat bundle covers "
-            "up to 1,000 metadata calls or 500 PDF conversions, and stays valid 12 months after "
-            "the last activity.",
+            "up to 1,100 metadata calls or 500 PDF conversions, and stays valid 365 days after "
+            "the last successful activity (sliding expiry).",
         ),
         (
             "Are prices fixed in sats or in euros?",
@@ -1114,12 +1125,12 @@ FAQ_BY_PATH: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "Which top-up amounts can I buy?",
             "Choose 100 or 500 sats for a quick start, or 5,000 sats for the best value bundle. "
-            "The 5,000-sat bundle covers up to 1,000 metadata calls.",
+            "The 5,000-sat bundle becomes 5,500 credited sats and covers up to 1,100 metadata calls.",
         ),
         (
             "How long is prepaid credit valid?",
-            "Credit expires 12 months after the last activity. Activation and every successful "
-            "prepaid charge renew the sliding expiry.",
+            "Credit expires 365 days after the last successful activity. Activation and every "
+            "successful prepaid charge renew the sliding expiry.",
         ),
         (
             "Can my browser or agent pay without scanning a QR code?",
@@ -1290,7 +1301,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.2")
+    api_version = getattr(settings, "api_version", "1.2.3")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -1344,7 +1355,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.2")
+    api_version = getattr(settings, "api_version", "1.2.3")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {

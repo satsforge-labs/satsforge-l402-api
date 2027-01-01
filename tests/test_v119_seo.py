@@ -267,6 +267,7 @@ def test_every_public_page_url_has_a_route(tmp_path: Path) -> None:
         "/contact",
         "/status",
         "/docs",
+        "/changelog",
         *TOOL_ROUTES,
     }
     assert len(TOOL_ROUTES) == 10
@@ -323,6 +324,7 @@ def test_robots_txt_allows_search_and_ai_crawlers_and_blocks_private_paths(tmp_p
             "/privacy",
             "/legal",
             "/contact",
+            "/changelog",
             "/tools/",
             *TOOL_ROUTES,
         ):

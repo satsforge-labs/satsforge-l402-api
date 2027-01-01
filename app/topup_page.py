@@ -10,6 +10,8 @@ from .catalog import (
     CONTACT_URL,
     HERO_TOPUP_SATS,
     MCP_UVX_COMMAND,
+    EXPIRY_POLICY,
+    FIAT_DISCLAIMER,
     TOPUP_AMOUNTS,
     format_topup_value,
     topup_credited_sats,
@@ -19,7 +21,13 @@ from .config import Settings
 from .eur import sats_to_eur, sats_to_usd
 from .page_security import script_sha256
 from .seo import faq_html
-from .web_ui import cta_row, esc, page_shell
+from .web_ui import (
+    bundle_calculator_html,
+    bundle_calculator_script,
+    cta_row,
+    esc,
+    page_shell,
+)
 
 
 def _format_usd(value: float) -> str:
@@ -549,7 +557,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
             label = f"500 sats &rarr; {topup_credited_sats(500)} sats (+5% bonus)"
         else:
             label = f"5,000 sats &rarr; {topup_credited_sats(5000):,} sats (+10% bonus)"
-        label += f" ({_format_usd(sats_to_usd(amount, usd_rate))} / {_format_eur(sats_to_eur(amount, eur_rate))})"
+        label += f" (indicative estimate {_format_usd(sats_to_usd(amount, usd_rate))} / {_format_eur(sats_to_eur(amount, eur_rate))})"
         css = "primary" if amount == 500 else ""
         buttons.append(
             f'<button type="button" class="{css}" data-amount="{amount}">{label}</button>'
@@ -563,6 +571,8 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
         (calls.get("web_search", 0), "searches"),
         (calls.get("render_extract", 0), "JS renders"),
     )
+    calculator_html = bundle_calculator_html(usd_rate, eur_rate, heading="Top-up bundle calculator")
+    calculator_js = bundle_calculator_script()
     bundle_stats_html = "".join(
         f'<div class="bundle-stat"><strong>{count:,}</strong><span>{esc(label)}</span></div>'
         for count, label in bundle_stats
@@ -577,16 +587,16 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
   <header class="surface-dark hero" id="topup-hero">
     <span class="pill"><span class="dot" aria-hidden="true"></span>DUAL-RAIL CHECKOUT &bull; USDC ON BASE (x402) + BITCOIN LIGHTNING (L402) &bull; ZERO KYC</span>
     <h1>Top up <span class="accent">prepaid credit</span> with Lightning or USDC on Base.</h1>
-    <p class="lead">Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402). Pick an amount, pay in sats over Lightning or in USDC on Base, and get one prepaid balance for every tool. No account, no email, no cookie, no subscription.</p>
-    <p class="muted">USDC on Base (x402): $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call &middot; Bitcoin Lightning (L402): 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
+    <p class="lead">Pick an amount, pay in sats over Lightning or in USDC on Base, and get one prepaid balance for every tool. No account, no email, no cookie, no subscription.</p>
+    <p class="muted">USDC on Base (x402): $0.002 to $0.05 per call &middot; EUR: ~€0.002 to €0.04 per call (indicative estimate) &middot; Bitcoin Lightning (L402): 5–75 sats per call. Pay with <code>X-PAYMENT</code> on <code>eip155:8453</code> or with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>.</p>
     <div class="dark-panel">
-      <p><strong>Top-up bonus:</strong> 500 sats ($0.40 / ~€0.38) gives <strong>525 sats (+5%)</strong> and 5,000 sats ($4.00 / ~€3.75) gives <strong>5,500 sats (+10%, approx. {esc(sats_5500_usd)} / {esc(sats_5500_eur)})</strong>. One payment, 12 months of credit, zero KYC, and failed calls cost 0 sats ($0.00 / €0.00).</p>
+      <p><strong>Top-up bonus:</strong> 500 sats (indicative estimate $0.40 / ~€0.38) gives <strong>525 sats (+5%)</strong> and 5,000 sats (indicative estimate $4.00 / ~€3.75) gives <strong>5,500 sats (+10%, {esc(sats_5500_usd)} / {esc(sats_5500_eur)} indicative estimate)</strong>. One payment, 365 days sliding expiry after last successful activity, zero KYC, and failed calls cost 0 sats (indicative estimate $0.00 / €0.00).</p>
     </div>
     <div class="bonus-strip">
       <span><strong>Top-up bonus</strong></span>
-      <span>500 sats ({esc(sats_500_usd)} / {esc(sats_500_eur)}) <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
-      <span>5,000 sats ({esc(hero_usd)} / {esc(hero_eur)}) <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
-      <span>100 sats ({esc(sats_100_usd)} / {esc(sats_100_eur)}) &rarr; 100 sats</span>
+      <span>500 sats (indicative estimate {esc(sats_500_usd)} / {esc(sats_500_eur)}) <span class="bonus-emerald">&rarr; 525 sats (+5%)</span></span>
+      <span>5,000 sats (indicative estimate {esc(hero_usd)} / {esc(hero_eur)}) <span class="bonus-cyan">&rarr; 5,500 sats (+10%)</span></span>
+      <span>100 sats (indicative estimate {esc(sats_100_usd)} / {esc(sats_100_eur)}) &rarr; 100 sats</span>
     </div>
     {cta_row(str(settings.public_base_url).rstrip("/"))}
   </header>
@@ -596,11 +606,11 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
     <div class="docs-grid">
       <div class="value-card">
         <strong>USDC on Base (x402)</strong>
-        <p class="muted small">Send <code>X-PAYMENT</code> on <code>eip155:8453</code> (Base mainnet USDC, 6 decimals) for any top-up tier. Per-call prices are $0.002 to $0.05 / ~€0.002 to €0.04. The same prepaid balance unlocks every paid tool, and failed calls cost $0.00 / €0.00. Discovery document: <a href="{base}/.well-known/x402">/.well-known/x402</a>.</p>
+        <p class="muted small">Send <code>X-PAYMENT</code> on <code>eip155:8453</code> (Base mainnet USDC, 6 decimals) for any top-up tier. Per-call prices are $0.002 to $0.05 / ~€0.002 to €0.04 (indicative estimate). The same prepaid balance unlocks every paid tool, and failed calls cost $0.00 / €0.00 (indicative estimate). Discovery document: <a href="{base}/.well-known/x402">/.well-known/x402</a>.</p>
       </div>
       <div class="value-card">
         <strong>Bitcoin Lightning (L402)</strong>
-        <p class="muted small">Pick 100, 500 or 5,000 sats, scan the BOLT-11 invoice with any Lightning wallet, and retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Per-call prices are 5–75 sats (USDC on Base $0.002 to $0.05 / EUR ~€0.002 to €0.04).</p>
+        <p class="muted small">Pick 100, 500 or 5,000 sats, scan the BOLT-11 invoice with any Lightning wallet, and retry with <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code>. Per-call prices are 5–75 sats (USDC on Base $0.002 to $0.05 / EUR ~€0.002 to €0.04, indicative estimate).</p>
       </div>
     </div>
   </section>
@@ -614,6 +624,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       <li>Your key is stored locally as <code>macaroon:preimage</code>. Use it in the Web App or with the API.</li>
     </ol>
   </section>
+  {calculator_html}
   <section class="card bundle-card" id="recommended-bundle" aria-labelledby="bundle-title">
     <div class="bundle-head">
       <div>
@@ -623,17 +634,17 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </div>
       <div class="bundle-price">
         <strong>{hero:,} sats</strong>
-        <span class="muted small">Approx. {hero_usd} / {hero_eur} at 1 BTC = ${usd_rate:,.2f} / €{eur_rate:,.2f}</span>
+        <span class="muted small">Indicative estimate {hero_usd} / {hero_eur} at 1 BTC = ${usd_rate:,.2f} / €{eur_rate:,.2f}</span>
       </div>
     </div>
-    <p class="muted"><strong>1,000 metadata calls / 500 clean-markdown / 333 DNS audits / 250 searches / 142 JS renders</strong></p>
+    <p class="muted"><strong>{calls.get("extract_metadata", 0):,} metadata calls / {calls.get("clean_markdown", 0):,} clean-markdown / {calls.get("dns_ssl_audit", 0):,} DNS audits / {calls.get("web_search", 0):,} searches / {calls.get("render_extract", 0):,} JS renders</strong></p>
     <p class="muted">{hero_summary}</p>
-    <p class="muted small">Per-call prices across the API: USDC on Base / USD $0.002 to $0.05, EUR ~€0.002 to €0.04, or 5–75 sats over Lightning. This bundle is approx. {hero_usd} / {hero_eur}, or {esc(sats_5500_usd)} / {esc(sats_5500_eur)} after the +10% bonus.</p>
+    <p class="muted small">Per-call prices across the API: USDC on Base / USD $0.002 to $0.05, EUR ~€0.002 to €0.04, or 5–75 sats over Lightning. Indicative estimate: this bundle is approx. {hero_usd} / {hero_eur}, or {esc(sats_5500_usd)} / {esc(sats_5500_eur)} after the +10% bonus.</p>
     <div class="bundle-stats" aria-label="5,000-sat bundle value breakdown">
       {bundle_stats_html}
     </div>
     <div class="trust-row">
-      <span class="trust-chip">Valid 12 months after the last activity</span>
+      <span class="trust-chip">Valid 365 days sliding expiry after last successful activity</span>
       <span class="trust-chip">Zero KYC</span>
       <span class="trust-chip">No account or email</span>
       <span class="trust-chip">Failed calls cost 0 sats</span>
@@ -696,7 +707,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </ol>
       <div class="quick-grid">
         <div class="snippet-box">
-          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v1.2.2</span></div>
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v{esc(getattr(settings, 'api_version', '1.2.3'))}</span></div>
           <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
           <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
         </div>
@@ -731,14 +742,14 @@ Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
         <h2>Questions or refunds?</h2>
       </div>
     </div>
-    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit is valid for 12 months after the last activity.</p>
+    <p class="muted">Failed paid calls cost 0 sats. Only HTTP 200 settles. Prepaid credit expiry: {esc(EXPIRY_POLICY)}. {esc(FIAT_DISCLAIMER)}</p>
     <p class="muted">Questions or refunds: <a href="{contact_mailto}">{contact_email}</a> or <a href="{contact_url}">GitHub Issues</a>. No external scripts, fonts or trackers are loaded on this page.</p>
     <p class="resources"><a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free) <a href="{base}/pricing">pricing</a> <a href="{base}/terms">terms</a> <a href="{base}/privacy">privacy</a> <a href="{base}/legal">fair billing</a> <a href="{base}/llms.txt">llms.txt</a></p>
   </section>
   <p class="muted small">API: <a href="{base}/v1/topup">{base}/v1/topup</a> (GET is free). Same-sats prepaid credit works with MCP, A2A, Python and plain HTTP 402 clients.</p>
   {topup_faq_html}
   '''
-    script = _topup_script(js_base, amounts_json, demo)
+    script = _topup_script(js_base, amounts_json, demo) + "\n" + calculator_js
     return page_shell(
         settings,
         path="/topup",

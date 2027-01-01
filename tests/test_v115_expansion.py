@@ -102,7 +102,7 @@ def test_renderer_settings_have_no_api_or_wallet_secrets() -> None:
         tavily_api_key="must-be-ignored",
     )
     assert settings.renderer_internal_token.get_secret_value() == "sidecar-secret"
-    assert settings.api_version == "1.2.2"
+    assert settings.api_version == "1.2.3"
     for forbidden in (
         "l402_secret_key",
         "alby_nwc_url",
@@ -136,7 +136,7 @@ def test_renderer_rpc_requires_token_and_validates_payload() -> None:
     with TestClient(app) as client:
         health = client.get("/healthz")
         assert health.status_code == 200
-        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.2.2"
+        assert health.json()["kind"] == "renderer" and health.json()["version"] == "1.2.3"
         assert client.get("/openapi.json").status_code == 404
 
         payload = {"url": "https://example.com/page"}
@@ -753,10 +753,10 @@ def test_terms_economics_and_discovery_state_12_month_expiry() -> None:
     terms = json.dumps(build_terms(settings)).lower()
     economics = json.dumps(build_economics(settings, 75_000.0)).lower()
     for blob in (terms, economics):
-        assert "12 months" in blob and "last activity" in blob
+        assert "365 days" in blob and "activity" in blob
     llms = build_llms_txt(settings)
     assert "When to use which tool (action triggers)" in llms
-    assert "12 months after the last activity" in llms
+    assert "365 days after the last successful activity" in llms
     assert "uvx satsforge-mcp" in llms
     card = build_agent_card(settings)
     assert card["action_triggers"] and len(card["action_triggers"]) == 28
@@ -892,7 +892,7 @@ def test_alert_notifier_payload_and_failures(caplog: pytest.LogCaptureFixture) -
     sent = captured[0]
     assert str(sent.url) == "https://hooks.example/secret-path-token"
     assert sent.method == "POST"
-    assert sent.headers["user-agent"] == "SatFetch-Alerts/1.2.2"
+    assert sent.headers["user-agent"] == "SatFetch-Alerts/1.2.3"
     payload = json.loads(sent.content)
     assert payload["service"] == "satsforge-l402"
     assert payload["event"] == "nwc_circuit_open" and payload["message"] == "opened"
@@ -1094,7 +1094,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
         assert body["topup"]["recommended_sats"] == 5000
         assert 5000 in body["topup"]["amounts_sats"]
         joined = " ".join(body["instructions"]) + " " + body["message"]
-        for needle in ("No account, credit card or KYC", "5,000-sat", "/topup", "1,000 calls", "satsforge-mcp"):
+        for needle in ("No account, credit card or KYC", "5,000-sat", "/topup", "1,100 metadata calls", "satsforge-mcp"):
             assert needle in joined, needle
         openapi = app.openapi()
         props = openapi["paths"]["/v1/clean-markdown"]["post"]["responses"]["402"]["content"][
@@ -1112,7 +1112,7 @@ def test_payment_required_body_onboarding_and_badge_reference(tmp_path: Path) ->
 
 def test_pyproject_entrypoint_and_docs_contracts() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.2.2"
+    assert pyproject["project"]["version"] == "1.2.3"
     assert pyproject["project"]["scripts"]["satsforge-mcp"] == "mcp_server:main"
     assert "mcp_server" in pyproject["tool"]["setuptools"]["py-modules"]
     assert "app" in pyproject["tool"]["setuptools"]["packages"]
@@ -1149,7 +1149,7 @@ def test_pyproject_entrypoint_and_docs_contracts() -> None:
         "Tailscale",
         "internal_renderer",
         "verify_audit_chain",
-        "12 months after their last activity",
+        "365 days sliding expiry after last successful activity",
     ):
         assert needle in security, needle
 

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 BRAND_NAME: str = "SatFetch"
 BRAND_TAGLINE: str = (
     "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."
@@ -232,7 +232,7 @@ class Settings(BaseSettings):
     max_invoices_global_per_hour: int = Field(default=120, ge=1, le=10_000)
     invoice_concurrency: int = Field(default=2, ge=1, le=20)
 
-    # Prepaid L402 macaroons (multi-use credit). 12 months after the last activity.
+    # Prepaid L402 macaroons (multi-use credit). 365 days sliding expiry after last successful activity.
     prepaid_macaroon_expiry_seconds: int = Field(default=31_536_000, ge=600, le=31_536_000)
 
     # Paid-user protection: per target domain hourly limit and daily paid search cap.

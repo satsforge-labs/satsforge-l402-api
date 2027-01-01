@@ -238,7 +238,9 @@ def test_marketplace_tools_list_call_split_earnings_and_accounting(tmp_path: Pat
         before = client.get("/economics").json()
         listed_empty = client.get(MARKETPLACE_TOOLS_PATH)
         assert listed_empty.status_code == 200
-        assert listed_empty.json()["tools"] == []
+        assert listed_empty.json()["community_tools"] == []
+        assert len(listed_empty.json()["first_party_tools"]) == 8
+        assert len(listed_empty.json()["tools"]) == 8
         assert listed_empty.json()["overview"]["platform_fee_percent"] == 10
 
         registered = _register(client)
@@ -249,8 +251,11 @@ def test_marketplace_tools_list_call_split_earnings_and_accounting(tmp_path: Pat
         assert base_after_register == before["accounting"]["realized_revenue_sats"] + 25
 
         listed = client.get(MARKETPLACE_TOOLS_PATH).json()
-        assert len(listed["tools"]) == 1
-        tool = listed["tools"][0]
+        assert len(listed["community_tools"]) == 1
+        assert len(listed["first_party_tools"]) == 8
+        assert len(listed["tools"]) == 9
+        tool = next(item for item in listed["tools"] if item["slug"] == SLUG)
+        assert tool["provider"] == "third-party"
         assert tool["slug"] == SLUG
         assert tool["price_sats"] == 25
         assert tool["fee_sats"] == 5
