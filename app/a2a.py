@@ -200,6 +200,13 @@ _SAFE_DEFAULT_ARGUMENTS: dict[str, dict[str, Any]] = {
     "llms_generate": {"url": _SAFE_PUBLIC_URL},
     "site_map_extract": {"url": _SAFE_PUBLIC_URL, "max_pages": 2},
     "price_watch": {"url": _SAFE_PUBLIC_URL, "render_js": False},
+    "workflow": {
+        "steps": [
+            {"id": "s1", "tool": "extract_metadata", "input": {"url": _SAFE_PUBLIC_URL}},
+            {"id": "s2", "tool": "clean_markdown", "input": {"url": "$s1.url", "max_tokens": 500}},
+        ]
+    },
+    "table_extract": {"url": _SAFE_PUBLIC_URL, "render_js": False, "max_tables": 5},
     "fix_contribute": {
         "error_pattern": "SSL: CERTIFICATE_VERIFY_FAILED",
         "ecosystem": "python",
@@ -236,6 +243,8 @@ _TOOL_KEYWORD_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("llms_generate", ("llms generate", "generate llms.txt", "agent.json", "agent card generator", "llms.txt generator")),
     ("site_map_extract", ("site map extract", "sitemap extract", "docs map", "documentation map", "crawl docs", "docs extractor")),
     ("price_watch", ("price watch", "price radar", "stock radar", "price change", "monitor price", "stock availability")),
+    ("workflow", ("workflow", "workflow composer", "multi step", "multi-step", "variable chaining", "chain tools")),
+    ("table_extract", ("table extract", "html tables", "html table", "table extraction", "typed json rows", "table rows", "tables from", "grid extractor")),
     ("webhook_box", ("webhook", "inbox", "capture request")),
     ("fix_lookup", ("fix lookup", "verified fix", "agent fix", "error message", "find fix", "look up fix", "fix registry")),
     ("agent_reputation", ("reputation", "trust score", "attestation", "nostr pubkey")),

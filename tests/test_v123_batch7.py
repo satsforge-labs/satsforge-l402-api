@@ -1,4 +1,4 @@
-"""SatFetch v1.2.3 Batch 7 regression, red-team and design contract tests."""
+"""SatFetch v1.3.0 Batch 7 regression, red-team and design contract tests."""
 
 from __future__ import annotations
 
@@ -230,7 +230,7 @@ def test_canonical_machine_contract_route_schema_and_links(tmp_path: Path) -> No
         assert response.headers["content-type"].startswith("application/json")
         assert response.headers.get("access-control-allow-origin") == "*"
         contract = response.json()
-        assert contract["version"] == "1.2.3"
+        assert contract["version"] == "1.3.0"
         for section in (
             "timeouts",
             "rate_limits",
@@ -325,14 +325,14 @@ def test_public_changelog_html_json_csp_and_footer(tmp_path: Path) -> None:
     assert as_json.status_code == 200
     assert as_json.headers["content-type"].startswith("application/json")
     document = as_json.json()
-    assert document["version"] == "1.2.3"
-    assert [entry["version"] for entry in document["entries"]] == ["1.2.3", "1.2.2", "1.2.0"]
+    assert document["version"] == "1.3.0"
+    assert [entry["version"] for entry in document["entries"]] == ["1.3.0", "1.2.3", "1.2.2", "1.2.0"]
     assert document == build_changelog_document(make_settings(tmp_path))
     assert as_html.status_code == 200
     assert as_html.headers["content-type"].startswith("text/html")
     assert head.status_code == 200 and head.content == b""
     html = as_html.text
-    for version in ("v1.2.0", "v1.2.2", "v1.2.3"):
+    for version in ("v1.2.0", "v1.2.2", "v1.2.3", "v1.3.0"):
         assert version in html
     assert "innerHTML" not in html and "outerHTML" not in html
     assert re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE) is None
@@ -404,21 +404,23 @@ def test_redesign_pillars_calculator_tabs_and_american_english(tmp_path: Path) -
 
 
 def test_release_version_readme_changelog_and_integrity_state() -> None:
-    assert app.__version__ == "1.2.3"
-    assert Settings(_env_file=None, demo_mode=True).api_version == "1.2.3"
+    assert app.__version__ == "1.3.0"
+    assert Settings(_env_file=None, demo_mode=True).api_version == "1.3.0"
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.2.3"' in pyproject
+    assert 'version = "1.3.0"' in pyproject
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert len(readme.splitlines()) < 200
-    assert "1.2.3" in readme and "current release" not in readme.lower()
+    assert "1.3.0" in readme and "current release" not in readme.lower()
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [1.2.3]" in changelog and "## [1.2.2]" in changelog and "## [1.2.0]" in changelog
+    assert "## [1.3.0]" in changelog and "## [1.2.3]" in changelog and "## [1.2.2]" in changelog and "## [1.2.0]" in changelog
     section = changelog.split("## [1.2.3]", 1)[1].split("## [1.2.2]", 1)[0]
     assert "Batch 7" in section and "/.well-known/satfetch-contract.json" in section
+    latest = changelog.split("## [1.3.0]", 1)[1].split("## [1.2.3]", 1)[0]
+    assert "Batch 8" in latest and "/v1/workflow" in latest and "/v1/table-extract" in latest
     server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
     glama = json.loads((ROOT / "glama.json").read_text(encoding="utf-8"))
-    assert server["version"] == server["packages"][0]["version"] == glama["version"] == "1.2.3"
-    assert 'version: "1.2.3"' in (ROOT / "smithery.yaml").read_text(encoding="utf-8")
+    assert server["version"] == server["packages"][0]["version"] == glama["version"] == "1.3.0"
+    assert 'version: "1.3.0"' in (ROOT / "smithery.yaml").read_text(encoding="utf-8")
     secret = integrity._env_file_value(ROOT, "INTEGRITY_SECRET") or integrity._env_file_value(
         ROOT, "L402_SECRET_KEY"
     )

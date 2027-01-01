@@ -192,11 +192,11 @@ SEO_ROUTES: dict[str, SeoMeta] = {
         priority="0.7",
     ),
     "/changelog": SeoMeta(
-        title="SatFetch Dual-Rail Changelog — v1.2.0, v1.2.2 and v1.2.3 Releases",
+        title="SatFetch Dual-Rail Changelog — v1.2.0, v1.2.3 and v1.3.0 Releases",
         description=(
-            "Public SatFetch changelog: v1.2.0, v1.2.2 and v1.2.3 features, proof layer, "
-            "first-party marketplace tools, canonical machine contract, prepaid bundle clarity "
-            "and dual-rail USDC on Base (x402) + Bitcoin Lightning (L402) payments."
+            "Public SatFetch changelog: v1.3.0 workflow composer, verified webhook box with bounded "
+            "long-poll, deterministic table extractor, proof layer, first-party marketplace tools, "
+            "canonical machine contract and dual-rail USDC on Base (x402) + Bitcoin Lightning (L402) payments."
         ),
         label="Changelog",
         changefreq="weekly",
@@ -1301,7 +1301,7 @@ def _usd_rate(settings: Settings) -> float:
 def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.3")
+    api_version = getattr(settings, "api_version", "1.3.0")
     usd_rate = _usd_rate(settings)
     low_usd = (5 / SATS_PER_BTC) * usd_rate
     high_usd = (50 / SATS_PER_BTC) * usd_rate
@@ -1355,7 +1355,7 @@ def webapi_ld(settings: Settings, path: str) -> dict[str, Any]:
 def software_application_ld(settings: Settings, path: str) -> dict[str, Any]:
     base = str(settings.public_base_url).rstrip("/")
     canonical = canonical_url(settings, path)
-    api_version = getattr(settings, "api_version", "1.2.3")
+    api_version = getattr(settings, "api_version", "1.3.0")
     usd_rate = _usd_rate(settings)
     offers: list[dict[str, Any]] = [
         {

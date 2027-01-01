@@ -1,4 +1,4 @@
-# SatFetch Threat Model (v1.2.3)
+# SatFetch Threat Model (v1.3.0)
 
 This document names the assets, trust boundaries and controls that protect SatFetch.
 It covers every paid endpoint, the discovery routes, the public HTML pages, the
@@ -42,6 +42,24 @@ self-calls. Watchdog targets and webhook URLs reject the same host, loopback, pr
 IPv6-mapped/NAT64 and Tailscale ranges; webhook POSTs use the SSRF-safe fetcher without
 following redirects, with a 900-second success cooldown and a 50-delivery lifetime cap per
 watch. The marketplace route revalidates maker URLs at time of use with `parse_and_validate_url` (including `PUBLIC_BASE_URL`, `EXTRA_SELF_HOSTS`, private/CGNAT/NAT64 blocks) and fetches only through the DNS-pinned `SafeFetcher` without redirects.
+
+### Batch 8 workflows, webhook long-poll and table expansion
+`POST /v1/workflow` accepts only allowlisted deterministic read, extract and verify tools,
+rejects nested workflow and marketplace calls before payment, resolves the dynamic step-sum
+price before payment, and bounds `$step_id.path` substitution by reference count, path depth
+and index range. Every substituted URL passes `parse_and_validate_url` before any fetch, so
+private, loopback, metadata and self-host targets returned by an earlier search step are
+blocked. Unresolved references and invalid substituted inputs return HTTP 422 and release the
+payment token; upstream failures after earlier success settle pro-rata with a single-use
+prepaid refund token and first-step failures return HTTP 502 at 0 sats. Webhook box HMAC
+secrets are encrypted with a key derived from the ledger key and never logged or returned;
+signature checks compare all supplied `sha256=<hex>` and raw `<hex>` values with
+`hmac.compare_digest`. Long-poll wait requires the hashed read token, clamps timeout to
+1-15 seconds, is rate-limited to 20/min per network and polls SQLite every 0.4 seconds.
+Table extraction runs in a bounded worker with hard caps on tables, scanned rows, output rows,
+columns, cells, colspan (10), rowspan (20), caption length and cell text so hostile span markup
+cannot expand memory or CPU, and the result is returned as untrusted content with a signed
+observation attestation bound to the fetched HTML hash.
 
 ### Concurrency and double-spend
 Ledger, escrow, vault, prepaid and payout mutations use `BEGIN IMMEDIATE` transactions.

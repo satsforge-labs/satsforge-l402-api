@@ -128,6 +128,13 @@ def _fact_verify_job(
     return verify_claims(markdown, claims, timeout_seconds=timeout_seconds)
 
 
+def _table_extract_job(html: str, max_tables: int) -> dict[str, Any]:
+    from .table_extract_service import extract_tables
+
+    _check_html_size(html)
+    return extract_tables(html, max_tables=max_tables)
+
+
 def _llms_audit_job(
     html: str,
     status_code: int,
@@ -403,6 +410,11 @@ async def run_semantic_diff(
         bool(ignore_noise),
         baseline_sha256,
     )
+
+
+async def run_table_extract(html: str, max_tables: int = 10) -> dict[str, Any]:
+    """Run bounded deterministic HTML table extraction in the worker pool."""
+    return await _run(_table_extract_job, html, int(max_tables))
 
 
 async def run_fact_verify(

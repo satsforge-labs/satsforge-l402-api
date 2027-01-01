@@ -32,6 +32,11 @@ from .catalog import (
     PRICE_WATCH_PRICE_SATS,
     PRICE_WATCH_RENDER_JS_PRICE_SATS,
     SITE_MAP_EXTRACT_PATH,
+    TABLE_EXTRACT_PATH,
+    TABLE_EXTRACT_PRICE_SATS,
+    TABLE_EXTRACT_RENDER_JS_PRICE_SATS,
+    WORKFLOW_PATH,
+    WORKFLOW_TOOL_ALLOWLIST,
     PDF_TO_MARKDOWN_PATH,
     PIPELINE_PATH,
     PIPELINE_PRICES,
@@ -67,10 +72,20 @@ from .models import (
     RenderExtractRequest,
     ScreenshotPdfRequest,
     StructuredExtractRequest,
+    TableExtractRequest,
     TopupRequest,
     UrlRequest,
     VaultPutRequest,
     WebSearchRequest,
+    WebhookBoxRequest,
+    WorkflowRequest,
+    WorkflowStep,
+)
+from .workflow_service import (
+    WorkflowStepInputError,
+    _validate_step_model,
+    _validate_url_fields,
+    workflow_total_price,
 )
 
 
@@ -247,7 +262,15 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
         return
     if spec.input_field == "webhook_box":
         if body.strip():
-            _EmptyObjectRequest.model_validate_json(body)
+            WebhookBoxRequest.model_validate_json(body)
+        return
+    if spec.input_field == "workflow":
+        parsed_workflow = WorkflowRequest.model_validate_json(body)
+        _prevalidate_workflow_steps(parsed_workflow)
+        return
+    if spec.input_field == "table_extract":
+        parsed_table = TableExtractRequest.model_validate_json(body)
+        parse_and_validate_url(parsed_table.url)
         return
     if spec.input_field == "fix_lookup":
         FixLookupRequest.model_validate_json(body)
@@ -303,6 +326,78 @@ def prevalidate_paid_request(spec: EndpointSpec, body: bytes) -> None:
 
 class _ReportShareSpecProxy:
     input_field = "url"
+
+
+def _prevalidate_workflow_steps(parsed: WorkflowRequest) -> None:
+    """Validate workflow step inputs before payment without executing network calls."""
+    for step in parsed.steps:
+        # Validate literal inputs now; inputs with templates are validated again
+        # after substitution before any network access.
+        if "$" not in json.dumps(step.input, ensure_ascii=True):
+            payload = _validate_step_model(step.tool, step.input)
+            _validate_url_fields(step.tool, payload)
+            continue
+        _validate_workflow_literal_fields(step)
+
+
+def _validate_workflow_literal_fields(step: WorkflowStep) -> None:
+    if step.tool == "table_extract":
+        limits = {"url": str, "render_js": bool, "max_tables": int}
+    elif step.tool == "web_search":
+        limits = {"query": str, "max_results": int}
+    elif step.tool == "clean_markdown":
+        limits = {
+            "url": str,
+            "share": bool,
+            "max_tokens": int,
+            "focus_query": str,
+            "schema": dict,
+            "selectors": dict,
+        }
+    elif step.tool == "extract_metadata":
+        limits = {"url": str}
+    elif step.tool == "structured_extract":
+        limits = {"url": str, "schema": dict, "selectors": dict, "render_js": bool}
+    elif step.tool == "fact_verify":
+        limits = {"url": str, "claims": list, "render_js": bool}
+    else:
+        raise WorkflowStepInputError(
+            f"Tool {step.tool} is not allowlisted.",
+            details={"error": "invalid_workflow_step_input", "step_id": step.id},
+        )
+    unknown = sorted(set(step.input) - set(limits))
+    if unknown:
+        raise WorkflowStepInputError(
+            "Unknown workflow step input fields: " + ", ".join(unknown),
+            details={"error": "invalid_workflow_step_input", "step_id": step.id, "fields": unknown},
+        )
+    for key, value in step.input.items():
+        expected = limits[key]
+        if isinstance(value, str) and "$" in value:
+            if expected is not str:
+                raise WorkflowStepInputError(
+                    f"{key} must be a literal JSON {expected.__name__}; templates are not allowed in typed fields.",
+                    details={
+                        "error": "invalid_workflow_step_input",
+                        "step_id": step.id,
+                        "field": key,
+                    },
+                )
+            continue
+        if expected is int and isinstance(value, bool):
+            raise WorkflowStepInputError(
+                f"{key} must be an integer.",
+                details={"error": "invalid_workflow_step_input", "step_id": step.id, "field": key},
+            )
+        if not isinstance(value, expected):
+            raise WorkflowStepInputError(
+                f"{key} must be a JSON {expected.__name__}.",
+                details={"error": "invalid_workflow_step_input", "step_id": step.id, "field": key},
+            )
+    if step.tool in ("clean_markdown", "extract_metadata", "structured_extract", "table_extract", "fact_verify"):
+        raw_url = step.input.get("url")
+        if isinstance(raw_url, str) and "$" not in raw_url:
+            parse_and_validate_url(raw_url)
 
 
 def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
@@ -373,4 +468,21 @@ def resolve_priced_spec(spec: EndpointSpec, body: bytes) -> EndpointSpec:
             name=f"{spec.name} ({'render_js' if parsed_price.render_js else 'static'})",
             paid_only=True,
         )
+    if spec.path == TABLE_EXTRACT_PATH:
+        parsed_table = TableExtractRequest.model_validate_json(body)
+        price = (
+            TABLE_EXTRACT_RENDER_JS_PRICE_SATS
+            if parsed_table.render_js
+            else TABLE_EXTRACT_PRICE_SATS
+        )
+        return replace(
+            spec,
+            price_sats=price,
+            name=f"{spec.name} ({'render_js' if parsed_table.render_js else 'static'})",
+            paid_only=True,
+        )
+    if spec.path == WORKFLOW_PATH:
+        parsed_workflow = WorkflowRequest.model_validate_json(body)
+        price = workflow_total_price(parsed_workflow.steps)
+        return replace(spec, price_sats=price, paid_only=True)
     return spec

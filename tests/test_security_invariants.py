@@ -286,10 +286,10 @@ def test_proxy_trust_ignores_untrusted_forwarded_headers() -> None:
             data["headers"].append((b"x-forwarded-for", forwarded.encode("ascii")))
         return data
 
-    spoofed = scope("203.0.113.9", "1.2.3.4")
+    spoofed = scope("203.0.113.9", "1.3.0.4")
     assert get_client_ip(spoofed, False) == "203.0.113.9"
     assert get_client_ip(spoofed, True, trusted_proxy_ips="127.0.0.1") == "203.0.113.9"
-    trusted = scope("127.0.0.1", "1.2.3.4, 198.51.100.7")
+    trusted = scope("127.0.0.1", "1.3.0.4, 198.51.100.7")
     assert get_client_ip(trusted, True, trusted_proxy_ips="127.0.0.1") == "198.51.100.7"
     assert get_client_ip(trusted, True, trusted_proxy_ips="10.0.0.1") == "127.0.0.1"
     bad = scope("127.0.0.1", "999.999.999.999")

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.3.0"
 BRAND_NAME: str = "SatFetch"
 BRAND_TAGLINE: str = (
     "Pay-per-call web tools & agent infrastructure powered by Bitcoin Lightning (L402) and x402."

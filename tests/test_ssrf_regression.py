@@ -60,7 +60,7 @@ def test_ssrf_target_validation_blocks_dangerous_urls(url: str) -> None:
 
 @pytest.mark.parametrize(
     "address",
-    ["127.0.0.1", "10.1.2.3", "172.31.0.1", "192.168.0.1", "169.254.169.254", "::1", "fe80::1", "fd00::1", "0.0.0.0"],
+    ["127.0.0.1", "10.1.3.0", "172.31.0.1", "192.168.0.1", "169.254.169.254", "::1", "fe80::1", "fd00::1", "0.0.0.0"],
 )
 def test_ip_blocklist_blocks_private_and_link_local(address: str) -> None:
     assert is_ip_blocked(address) is True

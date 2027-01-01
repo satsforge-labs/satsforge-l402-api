@@ -412,7 +412,9 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
         max_requests INTEGER NOT NULL DEFAULT 25,
-        max_body_bytes INTEGER NOT NULL DEFAULT 65536
+        max_body_bytes INTEGER NOT NULL DEFAULT 65536,
+        hmac_header TEXT NOT NULL DEFAULT '',
+        hmac_secret_enc TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -424,7 +426,8 @@ _STATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         headers_json TEXT NOT NULL,
         body TEXT NOT NULL,
         content_type TEXT NOT NULL,
-        received_at REAL NOT NULL
+        received_at REAL NOT NULL,
+        signature_verified INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_webhook_requests_box ON webhook_requests(box_id, id)",

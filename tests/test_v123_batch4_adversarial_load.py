@@ -1,4 +1,4 @@
-"""v1.2.3 Batch 4 red-team tests: adversarial load hardening.
+"""v1.3.0 Batch 4 red-team tests: adversarial load hardening.
 
 Covers watch byte budgets and churn backoff, network-bound 20-bit URL-safety
 proof of work and rate limits, /v1/try exponential negative backoff with stale

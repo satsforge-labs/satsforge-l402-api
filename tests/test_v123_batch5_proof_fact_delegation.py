@@ -1,4 +1,4 @@
-"""v1.2.3 Batch 5 red-team tests.
+"""v1.3.0 Batch 5 red-team tests.
 
 Covers diff baseline hash verification and canonicalization, the append-only
 observation attestation proof layer, the deterministic fact-claim verifier and

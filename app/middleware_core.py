@@ -15,6 +15,7 @@ from .catalog import (
     ENDPOINTS_BY_PATH,
     FACT_VERIFY_PATH,
     PRICE_WATCH_PATH,
+    TABLE_EXTRACT_PATH,
     TOPUP_PATH,
     TOPUP_SPEC,
 )
@@ -427,6 +428,8 @@ class CoreMixin:
                     candidate_canonical = att["canonical_sha256"]
             if isinstance(candidate_canonical, str) and re.fullmatch(r"[0-9a-f]{64}", candidate_canonical):
                 canonical_sha256 = candidate_canonical
+            elif endpoint == TABLE_EXTRACT_PATH and isinstance(response_payload.get("content_sha256"), str):
+                canonical_sha256 = response_payload["content_sha256"]
             elif isinstance(response_payload.get("markdown"), str):
                 canonical_sha256 = hashlib.sha256(
                     canonicalize_diff_markdown(
@@ -434,12 +437,14 @@ class CoreMixin:
                     ).encode("utf-8")
                 ).hexdigest()
         observation_attestation = None
-        if endpoint in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH, PRICE_WATCH_PATH) and isinstance(response_payload, dict):
+        if endpoint in (ATTESTATION_DIFF_PATH, FACT_VERIFY_PATH, PRICE_WATCH_PATH, TABLE_EXTRACT_PATH) and isinstance(response_payload, dict):
             candidate_content = (
                 response_payload.get("current_sha256")
                 if endpoint in (ATTESTATION_DIFF_PATH, PRICE_WATCH_PATH)
                 else response_payload.get("content_sha256")
             )
+            if endpoint == TABLE_EXTRACT_PATH:
+                candidate_content = response_payload.get("content_sha256")
             candidate_fetched = response_payload.get("fetched_at_utc")
             if (
                 isinstance(candidate_content, str)

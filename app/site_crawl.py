@@ -1,6 +1,6 @@
 """Same-origin crawl helpers and bounded, XXE-safe XML parsing.
 
-Pure standard-library helpers shared by the v1.2.3 site generation and
+Pure standard-library helpers shared by the v1.3.0 site generation and
 documentation mapping endpoints. No network or file access happens here.
 """
 

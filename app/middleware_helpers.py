@@ -329,6 +329,7 @@ def _target_domain(spec: EndpointSpec, body: bytes) -> str:
         "llms_generate",
         "site_map_extract",
         "price_watch",
+        "table_extract",
     ) and isinstance(payload.get("url"), str):
         try:
             host = urlsplit(payload["url"]).hostname or ""

@@ -1,4 +1,4 @@
-"""v1.2.3 Batch 6 red-team tests.
+"""v1.3.0 Batch 6 red-team tests.
 
 Covers the llms.txt/agent.json generator, zero-config site-map docs extractor,
 price/stock radar, and the zero-dependency Python and TypeScript SDK assets.

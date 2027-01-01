@@ -29,7 +29,7 @@ BRAND_TAGLINE = (
     "Dual-rail pay-per-call web tools & agent infrastructure: USDC on Base (x402) and Bitcoin Lightning (L402)."
 )
 PUBLIC_BETA_BADGE = (
-    "Public Beta (v1.2.3) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
+    "Public Beta (v1.3.0) \u2014 Feedback, bug reports & security disclosures welcome via GitHub or "
     "satsforge-labs@proton.me"
 )
 CONTACT_EMAIL = "satsforge-labs@proton.me"
@@ -37,7 +37,7 @@ CONTACT_MAILTO = f"mailto:{CONTACT_EMAIL}"
 CONTACT_URL = "https://github.com/satsforge-labs/satsforge-l402-api/issues"
 REPOSITORY_URL = "https://github.com/satsforge-labs/satsforge-l402-api"
 MCP_UVX_COMMAND = "uvx satsforge-mcp"
-MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp"
+MCP_UVX_GIT_COMMAND = "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.3.0 satsforge-mcp"
 RENDERER_TOKEN_HEADER = "X-Render-Token"
 FIX_SOLUTION_MAX_CHARS = 12_000
 FIX_VOUCHER_TIERS: dict[str, dict[str, Any]] = {
@@ -460,6 +460,8 @@ FACT_VERIFY_PATH = "/v1/fact-verify"
 LLMS_GENERATE_PATH = "/v1/llms-generate"
 SITE_MAP_EXTRACT_PATH = "/v1/site-map-extract"
 PRICE_WATCH_PATH = "/v1/price-watch"
+WORKFLOW_PATH = "/v1/workflow"
+TABLE_EXTRACT_PATH = "/v1/table-extract"
 SDK_PYTHON_PATH = "/sdk/satfetch.py"
 SDK_TYPESCRIPT_PATH = "/sdk/satfetch.ts"
 PREPAID_DELEGATE_PATH = "/v1/prepaid/delegate"
@@ -474,6 +476,19 @@ LLMS_GENERATE_PRICE_SATS = 40
 SITE_MAP_EXTRACT_PRICE_SATS = 60
 PRICE_WATCH_PRICE_SATS = 30
 PRICE_WATCH_RENDER_JS_PRICE_SATS = 55
+TABLE_EXTRACT_PRICE_SATS = 20
+TABLE_EXTRACT_RENDER_JS_PRICE_SATS = 45
+WORKFLOW_MIN_STEPS = 2
+WORKFLOW_MAX_STEPS = 4
+WORKFLOW_MAX_PRICE_SATS = 250
+WORKFLOW_TOOL_ALLOWLIST: tuple[str, ...] = (
+    "web_search",
+    "clean_markdown",
+    "extract_metadata",
+    "structured_extract",
+    "table_extract",
+    "fact_verify",
+)
 PREPAID_DELEGATE_FEE_SATS = 5
 PREPAID_DELEGATE_MIN_SATS = 10
 PREPAID_DELEGATE_MAX_SATS = 5000
@@ -876,14 +891,36 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         summary="Create a temporary webhook inbox for one hour that captures up to 25 requests.",
         description=(
             "Creates a disposable webhook inbox in SQLite (1 hour TTL, max 25 captured requests, max 64 KB "
-            "body per request, max 500 active boxes). POST /hook/{box_id} accepts public webhooks without auth; "
-            "GET /v1/webhook-box/{box_id} returns captured method, query, headers and body with the read_token. "
+            "body per request, max 500 active boxes). Accepts optional hmac_secret and hmac_header "
+            "(default x-hub-signature-256); the secret is encrypted at rest for the 1-hour TTL and incoming "
+            "POST /hook/{box_id} payloads are verified in constant time (sha256=<hex> or raw <hex>) with "
+            "signature_verified recorded per captured request. GET /v1/webhook-box/{box_id} returns captured "
+            "method, query, headers, body, sequence and signature_verified with the read_token; "
+            "GET /v1/webhook-box/{box_id}/wait long-polls up to 15 seconds for new requests (20/min per network). "
             "L402 Lightning micropayments or prepaid credit; also for autonomous agent tools."
         ),
         input_field="webhook_box",
-        input_example={},
-        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
-        output_fields=("box_id", "read_token", "hook_url", "inbox_url", "expires_at", "max_requests", "max_body_bytes"),
+        input_example={"hmac_secret": "shared-secret", "hmac_header": "x-hub-signature-256"},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "hmac_secret": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional shared secret for inbound HMAC verification; stored encrypted at rest for the 1-hour box TTL."},
+                "hmac_header": {"type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$", "default": "x-hub-signature-256", "description": "Optional header carrying sha256=<hex> or raw <hex> when hmac_secret is set."},
+            },
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "box_id",
+            "read_token",
+            "hook_url",
+            "inbox_url",
+            "wait_url",
+            "hmac_enabled",
+            "hmac_header",
+            "expires_at",
+            "max_requests",
+            "max_body_bytes",
+        ),
         mcp_tool="webhook_box",
     ),
     EndpointSpec(
@@ -1450,6 +1487,115 @@ _NEW_ENDPOINTS: tuple[EndpointSpec, ...] = (
         ),
         mcp_tool="price_watch",
     ),
+    EndpointSpec(
+        id="workflow",
+        path=WORKFLOW_PATH,
+        method="POST",
+        name="Multi-Step Workflow Composer",
+        price_sats=20,
+        summary="Run 2-4 allowlisted deterministic read, extract and verify tools sequentially with safe $step_id.path variable chaining.",
+        description=(
+            "Composes 2 to 4 allowlisted deterministic read, extract and verify tools into one paid call "
+            "(web_search, clean_markdown, extract_metadata, structured_extract, table_extract, fact_verify). "
+            "The exact dynamic price is the sum of the selected step prices capped at 250 sats; nested "
+            "workflow and marketplace calls are rejected. Steps run sequentially with bounded safe "
+            "$step_id.path template substitution; unresolved references return HTTP 422 and substituted "
+            "URLs pass the same SSRF validation as direct calls. If an earlier step succeeds and a later "
+            "step fails upstream, pro-rata fair billing returns HTTP 200 with partial, charged_sats and "
+            "refunded_sats plus a single-use X-L402-Prepaid-Token refund; step 1 failing upstream returns "
+            "HTTP 502 at 0 sats. Always paid. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools and autonomous agents."
+        ),
+        input_field="workflow",
+        input_example={
+            "steps": [
+                {"id": "s1", "tool": "extract_metadata", "input": {"url": "https://example.com"}},
+                {"id": "s2", "tool": "clean_markdown", "input": {"url": "$s1.url", "max_tokens": 500}},
+            ]
+        },
+        input_schema={
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": WORKFLOW_MIN_STEPS,
+                    "maxItems": WORKFLOW_MAX_STEPS,
+                    "description": "2 to 4 sequential steps with unique ids and allowlisted tools.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
+                            "tool": {"type": "string", "enum": list(WORKFLOW_TOOL_ALLOWLIST)},
+                            "input": {"type": "object"},
+                        },
+                        "required": ["id", "tool", "input"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["steps"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "partial",
+            "succeeded",
+            "total",
+            "total_price_sats",
+            "steps",
+            "results",
+            "failed_step",
+            "charged_sats",
+            "refunded_sats",
+            "fair_billing_reason",
+        ),
+        mcp_tool="workflow",
+        paid_only=True,
+    ),
+    EndpointSpec(
+        id="table-extract",
+        path=TABLE_EXTRACT_PATH,
+        method="POST",
+        name="Deterministic Table Extractor",
+        price_sats=TABLE_EXTRACT_PRICE_SATS,
+        summary="Extract all HTML tables into typed JSON headers, rows, row_count and caption with safe bounded colspan/rowspan handling.",
+        description=(
+            "Fetches a public page through the SSRF-protected SafeFetcher (or the isolated l402-renderer "
+            "when render_js is true) and deterministically extracts HTML table structures into typed "
+            "JSON: normalized thead/tbody headers, rows with inferred numbers and booleans, row_count, "
+            "caption, table_count, content_sha256 and fetched_at_utc. Colspan and rowspan are expanded "
+            "safely within bounded limits (max 10 columns span, 20 row span, 200 rows, 50 columns and "
+            "5,000 cells per table). Every paid receipt carries a signed observation_attestation in "
+            "X-L402-Receipt. Always paid: 20 sats static, 45 sats render_js. L402 Lightning micropayments or prepaid credit; also for autonomous agent tools and autonomous agents."
+        ),
+        input_field="table_extract",
+        input_example={"url": "https://example.com/pricing", "render_js": False, "max_tables": 10},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "description": "Public http:// or https:// URL on the standard port (80 or 443).",
+                },
+                "render_js": {"type": "boolean", "default": False, "description": "Render JavaScript in the isolated l402-renderer before extraction (45 sats)."},
+                "max_tables": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10, "description": "Maximum tables to return (1-20, default 10)."},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+        output_fields=(
+            "requested_url",
+            "url",
+            "render_js",
+            "tables",
+            "table_count",
+            "tables_truncated",
+            "content_sha256",
+            "fetched_at_utc",
+        ),
+        mcp_tool="table_extract",
+        paid_only=True,
+    ),
 )
 
 # Unique weapons and new agent tools first, then the original five endpoints.
@@ -1479,6 +1625,8 @@ _WEAPON_ORDER = (
     LLMS_GENERATE_PATH,
     SITE_MAP_EXTRACT_PATH,
     PRICE_WATCH_PATH,
+    WORKFLOW_PATH,
+    TABLE_EXTRACT_PATH,
 )
 _ALL_ENDPOINTS: tuple[EndpointSpec, ...] = (*_BASE_ENDPOINTS, *_NEW_ENDPOINTS)
 _BY_PATH_FOR_ORDER = {spec.path: spec for spec in _ALL_ENDPOINTS}
@@ -1656,6 +1804,8 @@ BALANCE_TOOL_ORDER: tuple[str, ...] = (
     "llms_generate",
     "site_map_extract",
     "price_watch",
+    "table_extract",
+    "workflow",
 )
 TOPUP_PAGE_PATH = "/topup"
 TOPUP_QR_PATH = "/topup/qr.svg"
@@ -1820,6 +1970,8 @@ def format_topup_value(amount_sats: int = HERO_TOPUP_SATS) -> str:
         "llms_generate": "llms.txt and agent.json site generations (40 sats)",
         "site_map_extract": "documentation site-map extractions (60 sats)",
         "price_watch": "price and stock radar watches (30 sats static / 55 sats render_js)",
+        "workflow": "multi-step workflows (dynamic sum, cap 250 sats)",
+        "table_extract": "HTML table extractions (20 sats static / 45 sats render_js)",
     }
     amount = int(amount_sats)
     credited = topup_credited_sats(amount)

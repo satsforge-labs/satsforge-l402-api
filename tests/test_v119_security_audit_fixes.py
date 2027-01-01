@@ -1,4 +1,4 @@
-"""Regression tests for the four v1.2.3 red-team audits (client, DoS, payments, supply chain)."""
+"""Regression tests for the four v1.3.0 red-team audits (client, DoS, payments, supply chain)."""
 
 from __future__ import annotations
 
@@ -772,7 +772,7 @@ def test_privacy_statement_documents_escrow_and_ledger_retention_exceptions(tmp_
 def test_shipped_version_strings_are_1_1_9_and_no_stale_1_1_8() -> None:
     from app.config import APP_VERSION
 
-    assert APP_VERSION == "1.2.3"
+    assert APP_VERSION == "1.3.0"
     for name in (
         "pyproject.toml",
         "server.json",
@@ -788,7 +788,7 @@ def test_shipped_version_strings_are_1_1_9_and_no_stale_1_1_8() -> None:
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
-        assert "1.2.3" in text, name
+        assert "1.3.0" in text, name
         assert "1.1.8" not in text, name
 
 

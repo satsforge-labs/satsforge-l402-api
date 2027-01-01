@@ -583,6 +583,8 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "llms_generate": 137,
             "site_map_extract": 91,
             "price_watch": 183,
+            "workflow": 275,
+            "table_extract": 275,
         }
         assert data["low_balance"] is False
         quick = data["quick_topup"]
@@ -663,6 +665,8 @@ def test_prepaid_balance_reports_high_and_low_balance_and_quick_topup(tmp_path: 
             "llms_generate": 2,
             "site_map_extract": 1,
             "price_watch": 3,
+            "workflow": 4,
+            "table_extract": 4,
         }
         assert data["quick_topup"]["body"] == {"amount_sats": 5000}
 
@@ -823,10 +827,12 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "site_map_extract",
         "site_report",
         "structured_extract",
+        "table_extract",
         "vault_put",
         "watch",
         "web_search",
         "webhook_box",
+        "workflow",
     ]
     paid_prices = {item["name"]: item["price_sats"] for item in manifest["tools"]}
     assert paid_prices == {
@@ -855,6 +861,8 @@ def test_mcp_and_a2a_check_balance_use_the_free_balance_route(tmp_path: Path) ->
         "llms_generate": 40,
         "site_map_extract": 60,
         "price_watch": 30,
+        "workflow": 20,
+        "table_extract": 20,
     }
     assert build_agent_card(settings)["free_tools"][0]["name"] == "check_balance"
     assert build_mcp_server_card(settings)["free_tools"][0]["name"] == "check_balance"
@@ -1125,6 +1133,8 @@ def test_public_usd_fields_and_pages_while_ledger_stays_in_eur(tmp_path: Path) -
         "/v1/llms-generate": round(sats_to_usd(40, usd_rate), 8),
         "/v1/site-map-extract": round(sats_to_usd(60, usd_rate), 8),
         "/v1/price-watch": round(sats_to_usd(30, usd_rate), 8),
+        "/v1/workflow": round(sats_to_usd(20, usd_rate), 8),
+        "/v1/table-extract": round(sats_to_usd(20, usd_rate), 8),
     }
     with TestClient(app) as client:
         root = client.get("/", headers={"Accept": "application/json"})

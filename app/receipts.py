@@ -213,6 +213,7 @@ def normalized_request_target(spec: EndpointSpec, body: bytes) -> str:
         "llms_generate",
         "site_map_extract",
         "price_watch",
+        "table_extract",
     ) and isinstance(payload.get("url"), str):
         text = payload["url"].strip()
         try:

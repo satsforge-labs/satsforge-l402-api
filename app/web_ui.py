@@ -310,7 +310,7 @@ def bundle_calculator_script() -> str:
 """
 
 
-def public_beta_banner(version: str = "1.2.3") -> str:
+def public_beta_banner(version: str = "1.3.0") -> str:
     """Return the honest Public Beta banner with feedback channels."""
     v = esc(version)
     return (
@@ -397,7 +397,7 @@ def site_topbar(settings: Settings, *, active: str = "") -> str:
 def site_footer(settings: Settings) -> str:
     """Return the shared bank-vault footer."""
     base = str(settings.public_base_url).rstrip("/")
-    version = esc(getattr(settings, "api_version", "1.2.3"))
+    version = esc(getattr(settings, "api_version", "1.3.0"))
     return (
         "<footer>"
         f'<p>SatFetch Labs &middot; Dual-Rail Pay-Per-Call API: USDC on Base (x402) &amp; Bitcoin Lightning (L402) &middot; v{version} &middot; '
@@ -450,7 +450,7 @@ def page_shell(
         if items:
             head = head + "\n" + json_ld_scripts(items)
     crumb = breadcrumb_html(settings, path) if path in SEO_ROUTES else ""
-    beta = public_beta_banner(getattr(settings, "api_version", "1.2.3")) if include_beta else ""
+    beta = public_beta_banner(getattr(settings, "api_version", "1.3.0")) if include_beta else ""
     script_block = f"\n<script>{scripts}</script>" if scripts else ""
     return (
         "<!DOCTYPE html>\n"

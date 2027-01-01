@@ -8,6 +8,6 @@ warnings.filterwarnings("ignore", category=Warning, module=r"urllib3\.contrib\.s
 try:  # Keep the lightweight MCP-only image free of pydantic-settings.
     from .config import APP_VERSION
 except ImportError:  # pragma: no cover - only used by the minimal MCP-only container
-    APP_VERSION = "1.2.3"
+    APP_VERSION = "1.3.0"
 
 __version__ = APP_VERSION

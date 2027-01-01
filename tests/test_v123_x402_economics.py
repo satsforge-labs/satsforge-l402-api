@@ -1,4 +1,4 @@
-"""SatFetch v1.2.3 x402 rate-lock quote, strict single-transfer and lease/reorg tests."""
+"""SatFetch v1.3.0 x402 rate-lock quote, strict single-transfer and lease/reorg tests."""
 
 from __future__ import annotations
 

@@ -438,11 +438,13 @@ _ACTION_TRIGGERS: dict[str, str] = {
     "llms_generate": "Use when a site needs a deterministic spec-compliant llms.txt Markdown index and a valid A2A agent.json skeleton. Crawls the root plus up to five same-origin key pages under a hard 10-second budget and returns discovered_pages, ai_readiness_score and content_sha256; 40 sats and always paid.",
     "site_map_extract": "Use when a documentation site must be mapped into clean Markdown pages without configuration. Discovers same-origin URLs from an XXE-safe bounded /sitemap.xml or root anchors, extracts up to max_pages (1-10) pages with content_sha256, bundle_sha256 and pro-rata fair billing; 60 sats and always paid (0 sats when all fail).",
     "price_watch": "Use when an agent monitors offers, prices or stock. Deterministically extracts price, currency, plan, title, in_stock, sku and offers, then performs a canonicalized semantic diff with numeric_changes, price_changes and optional ledger baseline_attestation_id verification and chaining; 30 sats static or 55 sats render_js, always paid.",
+    "workflow": "Use when an agent needs 2-4 deterministic read, extract or verify steps in one paid call with safe $step_id.path variable chaining. Dynamic price equals the sum of selected step prices capped at 250 sats, unresolved references return HTTP 422, substituted URLs pass SSRF validation and partial upstream failures settle pro-rata with single-use refund tokens; always paid via L402 or x402.",
+    "table_extract": "Use when an agent needs every HTML table as deterministic typed JSON with headers, rows, row_count, caption, numeric and boolean cell inference and safely bounded colspan/rowspan. Always paid via L402 or x402: 20 sats static or 45 sats render_js, with content_sha256, fetched_at_utc and a signed observation attestation.",
     "dns_ssl_audit": "Use when you need a security report for a public domain: DNS records, SPF, DMARC, TLS certificate facts and a 0-100 heuristic score (15 sats).",
     "pdf_to_markdown": "Use when you need clean Markdown and a SHA-256 content proof from a public PDF up to 5 MB and 30 pages (10 sats).",
     "site_report": "Use when you want one all-in-one site audit: DNS/TLS, metadata, clean Markdown, security headers and link overview for a public URL (50 sats).",
     "screenshot_pdf": "Use when you need a full-page PNG screenshot or printable PDF from an isolated Chromium sandbox (50 sats per call).",
-    "webhook_box": "Use when you need a disposable webhook inbox for one hour that captures up to 25 incoming HTTP requests for inspection (20 sats).",
+    "webhook_box": "Use when you need a disposable webhook inbox for one hour that captures up to 25 incoming HTTP requests for inspection (20 sats). Supports optional hmac_secret and hmac_header for constant-time signature verification recorded as signature_verified, plus free long-poll reading at GET /v1/webhook-box/{box_id}/wait with X-Read-Token and a 1-15 second timeout.",
     "clean_markdown": "Use when you need readable article text as clean Markdown without executing JavaScript (10 sats).",
     "extract_metadata": "Use when you only need title, OpenGraph, JSON-LD, canonical URL, language or external links from a public page (5 sats).",
     "web_search": "Use when you need current web sources, events, prices or facts beyond a model's training data (20 sats).",
@@ -485,6 +487,8 @@ _SKILL_NATURAL_EXAMPLES: dict[str, str] = {
     "llms_generate": "Run llms generate to create agent.json and llms.txt for https://example.com",
     "site_map_extract": "Run a docs map for https://docs.example.com with documentation map output",
     "price_watch": "Run a price watch and stock radar for https://example.com/pricing",
+    "workflow": "Run a workflow that searches for bitcoin lightning l402 and fact-verifies the top result",
+    "table_extract": "Extract all HTML tables from https://example.com/pricing as typed JSON rows",
 }
 
 
@@ -868,7 +872,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
         f"- [{base}{X402_DISCOVERY_JSON_PATH}]({base}{X402_DISCOVERY_JSON_PATH}): JSON alias of the HTTP 402 payment discovery document.",
         f"- [{base}{L402_DISCOVERY_PATH}]({base}{L402_DISCOVERY_PATH}): L402 payment discovery document (same HTTP 402 schema).\n"
         f"- [{base}{CONTRACT_PATH}]({base}{CONTRACT_PATH}): canonical machine-readable contract (timeouts, rate limits, idempotency, free tier, prepaid bundles, fair billing, proof layer, x402 lock and error codes).\n"
-        f"- [{base}{CHANGELOG_PATH}]({base}{CHANGELOG_PATH}): public changelog for v1.2.0, v1.2.2 and v1.2.3 (HTML and JSON via Accept negotiation).",
+        f"- [{base}{CHANGELOG_PATH}]({base}{CHANGELOG_PATH}): public changelog for v1.2.0, v1.2.3 and v1.3.0 (HTML and JSON via Accept negotiation).",
         f"- [{base}{SDK_PYTHON_PATH}]({base}{SDK_PYTHON_PATH}): zero-dependency single-file Python client SDK (L402, x402, prepaid token capture, retries, receipt check and untrusted sandbox wrapper).",
         f"- [{base}{SDK_TYPESCRIPT_PATH}]({base}{SDK_TYPESCRIPT_PATH}): zero-dependency single-file TypeScript client SDK with the same payment, retry, receipt and sandbox helpers.",
         f"- [{base}/pricing]({base}/pricing): live satoshi and euro price sheet (also at {base}/api/pricing).",
@@ -1063,7 +1067,7 @@ def build_llms_txt(settings: Settings, endpoints: tuple[EndpointSpec, ...] = END
             mcp_payment_line,
             "The MCP client requires an `https://` API base URL (loopback hosts are allowed over plain HTTP only for local development), keeps one pooled HTTP client per session, reports HTTP 429/503 with structured `retry_after` and `retryable` details, and closes the client on shutdown.",
             f"Machine-readable manifests: {base}/.well-known/mcp.json, {base}{SERVER_CARD_PATH}, {base}{MCP_CARD_PATH} and {base}{MCP_DOT_PATH}.",
-            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
+            f"One-line MCP start: `{MCP_UVX_COMMAND}` (or the pinned git command `uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.3.0 satsforge-mcp`); from a clone: `L402_API_BASE_URL={base} python mcp_server.py`. The lightweight PyPI wheel needs no fastapi, uvicorn or playwright.",
             "No account, API key, credit card or KYC is required. For repeat calls, buy the 5,000-sat bundle at `/topup` (5,500 credited sats, up to 1,100 metadata calls or 157 JS renders).",
             f"Live progress badge: {base}/badge/sustainability.svg (SVG).",
             "",
@@ -2185,7 +2189,7 @@ def build_mcp_server_card(settings: Settings) -> dict[str, Any]:
         "transports": ["stdio", "streamable-http"],
         "remote": manifest["remote"],
         "one_command": MCP_UVX_COMMAND,
-        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.2.3 satsforge-mcp",
+        "pinned_git_command": "uvx --from git+https://github.com/satsforge-labs/satsforge-l402-api@v1.3.0 satsforge-mcp",
         "fallback_command": f"L402_API_BASE_URL={settings.public_base_url} python mcp_server.py",
         "pypi_package": "satsforge-mcp",
         "install": "uvx satsforge-mcp",

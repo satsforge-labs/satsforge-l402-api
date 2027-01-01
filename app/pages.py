@@ -822,7 +822,7 @@ def _json_ld_script(data: dict) -> str:
 def _landing_structured_data(settings: Settings, *, free_calls: int, free_hours: int) -> list[dict]:
     """Build the Schema.org WebAPI, SoftwareApplication and FAQPage blocks for GET /."""
     base = settings.public_base_url
-    api_version = getattr(settings, "api_version", "1.2.3")
+    api_version = getattr(settings, "api_version", "1.3.0")
     provider = {"@type": "Organization", "name": "SatFetch Labs", "url": REPOSITORY_URL, "email": CONTACT_EMAIL}
     contact_point = {
         "@type": "ContactPoint",
@@ -1010,7 +1010,7 @@ def build_landing_page(
     body = f'''
   <header class="surface-dark hero" id="hero">
     <div class="hero-copy">
-      <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH v{_esc(getattr(settings, "api_version", "1.2.3"))} &bull; PAY-PER-CALL WEB MEMORY FOR AGENTS</span>
+      <span class="pill"><span class="dot" aria-hidden="true"></span>SATFETCH v{_esc(getattr(settings, "api_version", "1.3.0"))} &bull; PAY-PER-CALL WEB MEMORY FOR AGENTS</span>
       <h1>Verifiable web tools for autonomous agents. Pay per successful call.</h1>
       <p class="lead">Dual-rail, accountless pay-per-call: USDC on Base (x402) or Bitcoin Lightning (L402). Indicative per-call estimates are $0.002 to $0.05 / ~€0.002 to €0.04, or 5–75 sats.</p>
       <p class="small">Send <code>X-PAYMENT</code> on <code>eip155:8453</code> for USDC on Base, or <code>Authorization: L402 &lt;macaroon&gt;:&lt;preimage&gt;</code> for Lightning. No account. No API key. No subscription. Failed paid calls cost 0 sats.</p>
@@ -1476,9 +1476,24 @@ def build_status_page(
 
 
 def build_changelog_document(settings: Settings) -> dict:
-    """Return the machine-readable public changelog for v1.2.0, v1.2.2 and v1.2.3."""
+    """Return the machine-readable public changelog for v1.2.0 through v1.3.0."""
     base = str(settings.public_base_url).rstrip("/")
     entries = [
+        {
+            "version": "1.3.0",
+            "date": "2027-01-01",
+            "title": "Multi-Step Workflow Composer, Verified Webhook Box & Deterministic Table Extractor",
+            "summary": (
+                "2027 Powerhouse Expansion Part 1 adds variable-chained workflows with dynamic "
+                "pricing, HMAC-verified webhook boxes with bounded long-poll and typed table extraction."
+            ),
+            "highlights": [
+                "POST /v1/workflow composes 2-4 allowlisted deterministic steps with exact dynamic price equal to the capped sum of step prices (max 250 sats), bounded $step_id.path substitution, HTTP 422 unresolved references, SSRF checks on substituted URLs and pro-rata fair billing with single-use refund tokens.",
+                "POST /v1/webhook-box accepts optional hmac_secret and hmac_header, stores only an encrypted secret, verifies sha256=<hex> or raw <hex> signatures with constant-time comparison and records signature_verified per captured request.",
+                "GET /v1/webhook-box/{box_id}/wait long-polls with X-Read-Token, since_sequence and a timeout clamped to 1-15 seconds, rate-limited to 20 per minute per network, polls SQLite every 0.4 seconds and wakes immediately when a webhook arrives.",
+                "POST /v1/table-extract (20 sats static / 45 sats render_js) returns deterministic typed JSON tables with bounded colspan/rowspan handling, numeric and boolean inference, content_sha256, fetched_at_utc and a signed observation_attestation.",
+            ],
+        },
         {
             "version": "1.2.3",
             "date": "2026-12-31",
@@ -1575,7 +1590,7 @@ def build_changelog_page(settings: Settings, document: dict | None = None) -> st
             "</article>"
         )
     body = f'''<header class="surface-dark hero" id="changelog-hero">
-    <span class="pill"><span class="dot" aria-hidden="true"></span>PUBLIC CHANGELOG &bull; v1.2.0 &rarr; v1.2.2 &rarr; v1.2.3</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>PUBLIC CHANGELOG &bull; v1.2.0 &rarr; v1.2.3 &rarr; v1.3.0</span>
     <h1>SatFetch Changelog</h1>
     <p class="lead">Release history for the dual-rail pay-per-call API: USDC on Base (x402) and Bitcoin Lightning (L402). JSON is available from this same URL with <code>Accept: application/json</code>.</p>
     <div class="cta-row">

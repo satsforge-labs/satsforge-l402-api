@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from .catalog import FIX_SOLUTION_MAX_CHARS, MAX_SELECTOR_KEYS, MAX_SELECTORS_PER_KEY, TOPUP_AMOUNTS
+from .catalog import (
+    FIX_SOLUTION_MAX_CHARS,
+    MAX_SELECTOR_KEYS,
+    MAX_SELECTORS_PER_KEY,
+    TOPUP_AMOUNTS,
+    WORKFLOW_TOOL_ALLOWLIST,
+)
 from .errors import AppError, InvalidDomainError, InvalidURLError, SSRFBlockedError
 
 ALLOWED_SCHEMES_PORTS: dict[str, int] = {"http": 80, "https": 443}
@@ -652,8 +658,57 @@ def prevalidate_paid_payload(spec: Any, payload: Any) -> None:
         if "full_page" in payload and not isinstance(payload.get("full_page"), bool):
             raise AppError("full_page must be a boolean.")
     elif field == "webhook_box":
-        if payload:
-            raise AppError("The request body must be an empty JSON object.")
+        if not set(payload) <= {"hmac_secret", "hmac_header"}:
+            raise AppError("The webhook box request may contain only hmac_secret and hmac_header.")
+        secret = payload.get("hmac_secret")
+        header = payload.get("hmac_header")
+        if secret is not None:
+            if not isinstance(secret, str) or not 1 <= len(secret) <= 256:
+                raise AppError("hmac_secret must be a string of 1-256 characters.")
+            _require_clean_text(secret, "The hmac_secret")
+        if header is not None:
+            if not isinstance(header, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header.strip()):
+                raise AppError("hmac_header must contain only letters, digits and hyphens.")
+            if secret is None:
+                raise AppError("hmac_header requires hmac_secret.")
+    elif field == "table_extract":
+        if not set(payload) <= {"url", "render_js", "max_tables"} or "url" not in payload:
+            raise AppError("The request needs url and may contain render_js and max_tables.")
+        url = payload.get("url")
+        if not isinstance(url, str):
+            raise AppError("url must be a string.")
+        _require_clean_text(url, "The URL")
+        validate_url_target(url.strip())
+        if "render_js" in payload and not isinstance(payload.get("render_js"), bool):
+            raise AppError("render_js must be a boolean.")
+        max_tables = payload.get("max_tables", 10)
+        if isinstance(max_tables, bool) or not isinstance(max_tables, int) or not 1 <= max_tables <= 20:
+            raise AppError("max_tables must be an integer from 1 to 20.")
+    elif field == "workflow":
+        if set(payload) != {"steps"}:
+            raise AppError("The request must contain only the steps array.")
+        steps = payload.get("steps")
+        if not isinstance(steps, list) or not 2 <= len(steps) <= 4:
+            raise AppError("steps must contain 2 to 4 workflow steps.")
+        seen: set[str] = set()
+        allowed = set(WORKFLOW_TOOL_ALLOWLIST)
+        for step in steps:
+            if not isinstance(step, dict) or set(step) != {"id", "tool", "input"}:
+                raise AppError("Each workflow step needs exactly id, tool and input.")
+            step_id = step.get("id")
+            if not isinstance(step_id, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", step_id):
+                raise AppError("Each workflow step id must match ^[A-Za-z][A-Za-z0-9_-]{0,31}$.")
+            if step_id in seen:
+                raise AppError("Workflow step ids must be unique.")
+            seen.add(step_id)
+            tool = step.get("tool")
+            if not isinstance(tool, str) or tool not in allowed:
+                raise AppError("Workflow step tool is not allowlisted.")
+            if not isinstance(step.get("input"), dict):
+                raise AppError("Each workflow step input must be a JSON object.")
+            raw_url = step["input"].get("url")
+            if tool in ("clean_markdown", "extract_metadata", "structured_extract", "table_extract", "fact_verify") and isinstance(raw_url, str) and "$" not in raw_url:
+                validate_url_target(raw_url.strip())
     elif field == "fix_lookup":
         if not set(payload) <= {"error_text", "ecosystem", "voucher"} or "error_text" not in payload:
             raise AppError("The request needs error_text and may contain ecosystem and voucher.")

@@ -1,4 +1,4 @@
-"""SatFetch v1.2.3 Batch 2 security and auth hardening regression tests."""
+"""SatFetch v1.3.0 Batch 2 security and auth hardening regression tests."""
 
 from __future__ import annotations
 

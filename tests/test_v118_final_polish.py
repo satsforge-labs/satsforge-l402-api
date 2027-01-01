@@ -533,7 +533,7 @@ def test_landing_page_hashed_jsonld_csp_and_zero_animation_javascript(tmp_path: 
     assert f'href="mailto:{CONTACT_EMAIL}"' in body and CONTACT_EMAIL in body
     for token in ("#0b1120", "#f1f5f9", "#111827", "#f8fafc", "#cbd5e1", "#f59e0b", "#0f172a", "#334155", "#1e293b", "#090d16", "surface-dark", "surface-vault"):
         assert token in body, token
-    assert "Public Beta" in body and "1.2.3" in body
+    assert "Public Beta" in body and "1.3.0" in body
 
 
 def test_landing_page_escapes_hostile_base_url_and_keeps_jsonld_safe() -> None:

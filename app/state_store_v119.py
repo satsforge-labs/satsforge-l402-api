@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -522,6 +523,87 @@ class V119Mixin:
     # Webhook boxes
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _webhook_secret_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+        output = bytearray()
+        counter = 0
+        while len(output) < length:
+            block = hmac.new(
+                key,
+                b"satsforge-webhook-box-secret-v1\x00"
+                + nonce
+                + counter.to_bytes(4, "big"),
+                hashlib.sha256,
+            ).digest()
+            output.extend(block)
+            counter += 1
+        return bytes(output[:length])
+
+    def _encrypt_webhook_secret(self, secret: str) -> str:
+        key = self._primary_ledger_key
+        nonce = secrets.token_bytes(12)
+        plaintext = secret.encode("utf-8")
+        stream = self._webhook_secret_keystream(key, nonce, len(plaintext))
+        ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream))
+        tag = hmac.new(
+            key,
+            b"satsforge-webhook-box-secret-tag-v1\x00" + nonce + ciphertext,
+            hashlib.sha256,
+        ).digest()
+        return base64.urlsafe_b64encode(nonce + ciphertext + tag).decode("ascii").rstrip("=")
+
+    def _decrypt_webhook_secret(self, token: str) -> str | None:
+        raw_text = str(token or "")
+        if not raw_text:
+            return None
+        try:
+            padding = "=" * (-len(raw_text) % 4)
+            raw = base64.urlsafe_b64decode(raw_text + padding)
+        except (ValueError, TypeError):
+            return None
+        if len(raw) < 12 + 32:
+            return None
+        nonce = raw[:12]
+        ciphertext = raw[12:-32]
+        tag = raw[-32:]
+        key = self._primary_ledger_key
+        expected = hmac.new(
+            key,
+            b"satsforge-webhook-box-secret-tag-v1\x00" + nonce + ciphertext,
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(tag, expected):
+            return None
+        stream = self._webhook_secret_keystream(key, nonce, len(ciphertext))
+        plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream))
+        try:
+            return plaintext.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    def _migrate_webhook_columns_in_tx(self, conn: sqlite3.Connection) -> None:
+        box_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(webhook_boxes)").fetchall()
+        }
+        if box_columns:
+            if "hmac_header" not in box_columns:
+                conn.execute(
+                    "ALTER TABLE webhook_boxes ADD COLUMN hmac_header TEXT NOT NULL DEFAULT ''"
+                )
+            if "hmac_secret_enc" not in box_columns:
+                conn.execute(
+                    "ALTER TABLE webhook_boxes ADD COLUMN hmac_secret_enc TEXT NOT NULL DEFAULT ''"
+                )
+        request_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(webhook_requests)").fetchall()
+        }
+        if request_columns and "signature_verified" not in request_columns:
+            conn.execute(
+                "ALTER TABLE webhook_requests ADD COLUMN signature_verified INTEGER NOT NULL DEFAULT 0"
+            )
+
     def webhook_box_create(
         self,
         *,
@@ -529,11 +611,20 @@ class V119Mixin:
         max_requests: int = WEBHOOK_MAX_REQUESTS,
         max_body_bytes: int = WEBHOOK_MAX_BODY_BYTES,
         max_active: int = WEBHOOK_MAX_ACTIVE_BOXES,
+        hmac_secret: str | None = None,
+        hmac_header: str = "",
     ) -> dict[str, Any]:
         now = self._now()
         box_id = secrets.token_hex(8)
         read_token = secrets.token_hex(16)
         expires_at = now + int(ttl_seconds)
+        header_name = ""
+        secret_enc = ""
+        if hmac_secret is not None:
+            header_name = (str(hmac_header or "x-hub-signature-256").strip().lower())[:64]
+            if not header_name:
+                header_name = "x-hub-signature-256"
+            secret_enc = self._encrypt_webhook_secret(str(hmac_secret))
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
             with self._write_transaction(conn):
@@ -550,8 +641,17 @@ class V119Mixin:
                     raise StateStoreError("Webhook box limit reached.")
                 conn.execute(
                     "INSERT INTO webhook_boxes(box_id, read_token_hash, created_at, expires_at, max_requests, "
-                    "max_body_bytes) VALUES(?, ?, ?, ?, ?, ?)",
-                    (box_id, _sha256_hex(read_token), now, expires_at, int(max_requests), int(max_body_bytes)),
+                    "max_body_bytes, hmac_header, hmac_secret_enc) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        box_id,
+                        _sha256_hex(read_token),
+                        now,
+                        expires_at,
+                        int(max_requests),
+                        int(max_body_bytes),
+                        header_name,
+                        secret_enc,
+                    ),
                 )
             return {
                 "box_id": box_id,
@@ -560,9 +660,38 @@ class V119Mixin:
                 "expires_at": expires_at,
                 "max_requests": int(max_requests),
                 "max_body_bytes": int(max_body_bytes),
+                "hmac_enabled": bool(secret_enc),
+                "hmac_header": header_name,
             }
 
         return self._run("create a webhook box", op)
+
+    def _webhook_verify_signature(
+        self,
+        box: sqlite3.Row,
+        headers: dict[str, str],
+        raw_body: bytes,
+    ) -> bool:
+        secret_enc = str(box["hmac_secret_enc"] or "")
+        if not secret_enc:
+            return False
+        secret = self._decrypt_webhook_secret(secret_enc)
+        if not secret:
+            return False
+        header_name = str(box["hmac_header"] or "x-hub-signature-256").strip().lower()
+        supplied = ""
+        for name, value in headers.items():
+            if str(name).strip().lower() == header_name:
+                supplied = str(value).strip()
+                break
+        if not supplied:
+            return False
+        candidate = supplied
+        if candidate.lower().startswith("sha256="):
+            candidate = candidate[7:].strip()
+        candidate = candidate.lower()
+        expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        return bool(candidate) and hmac.compare_digest(candidate, expected)
 
     def webhook_capture(
         self,
@@ -573,6 +702,7 @@ class V119Mixin:
         headers: dict[str, str],
         body: str,
         content_type: str,
+        raw_body: bytes | None = None,
     ) -> dict[str, Any]:
         now = self._now()
 
@@ -589,8 +719,11 @@ class V119Mixin:
                     return {"ok": False, "error": "not_found"}
                 if float(box["expires_at"]) <= now:
                     return {"ok": False, "error": "expired"}
-                if len(body.encode("utf-8")) > int(box["max_body_bytes"]):
+                body_bytes = len(body.encode("utf-8"))
+                if body_bytes > int(box["max_body_bytes"]):
                     return {"ok": False, "error": "body_too_large"}
+                payload_bytes = raw_body if raw_body is not None else body.encode("utf-8")
+                signature_verified = self._webhook_verify_signature(box, headers, payload_bytes)
                 count = int(
                     conn.execute(
                         "SELECT COUNT(*) AS n FROM webhook_requests WHERE box_id = ?", (box_id,)
@@ -606,7 +739,6 @@ class V119Mixin:
                 headers_json = json.dumps(headers, sort_keys=True)[:16384]
                 query_text = query[:2048]
                 content_type_text = content_type[:128]
-                body_bytes = len(body.encode("utf-8"))
                 incoming_bytes = (
                     body_bytes
                     + len(headers_json.encode("utf-8"))
@@ -624,15 +756,30 @@ class V119Mixin:
                 if stored_bytes + incoming_bytes > int(WEBHOOK_MAX_TOTAL_BYTES):
                     return {"ok": False, "error": "storage_full"}
                 cursor = conn.execute(
-                    "INSERT INTO webhook_requests(box_id, method, query, headers_json, body, content_type, received_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    (box_id, method[:16], query_text, headers_json, body, content_type_text, now),
+                    "INSERT INTO webhook_requests(box_id, method, query, headers_json, body, content_type, received_at, "
+                    "signature_verified) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        box_id,
+                        method[:16],
+                        query_text,
+                        headers_json,
+                        body,
+                        content_type_text,
+                        now,
+                        1 if signature_verified else 0,
+                    ),
                 )
-                return {"ok": True, "request_id": int(cursor.lastrowid), "received_at": now, "sequence": count + 1}
+                return {
+                    "ok": True,
+                    "request_id": int(cursor.lastrowid),
+                    "received_at": now,
+                    "sequence": count + 1,
+                    "signature_verified": bool(signature_verified),
+                }
 
         return self._run("capture a webhook request", op)
 
-    def webhook_box_read(self, box_id: str, read_token: str) -> dict[str, Any]:
+    def _webhook_box_snapshot(self, box_id: str, read_token: str) -> dict[str, Any]:
         now = self._now()
 
         def op(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -644,12 +791,12 @@ class V119Mixin:
             if float(box["expires_at"]) <= now:
                 return {"ok": False, "error": "expired"}
             rows = conn.execute(
-                "SELECT id, method, query, headers_json, body, content_type, received_at "
+                "SELECT id, method, query, headers_json, body, content_type, received_at, signature_verified "
                 "FROM webhook_requests WHERE box_id = ? ORDER BY id ASC",
                 (box_id,),
             ).fetchall()
             requests: list[dict[str, Any]] = []
-            for row in rows:
+            for sequence, row in enumerate(rows, start=1):
                 try:
                     parsed_headers = json.loads(str(row["headers_json"]))
                 except ValueError:
@@ -657,12 +804,14 @@ class V119Mixin:
                 requests.append(
                     {
                         "request_id": int(row["id"]),
+                        "sequence": sequence,
                         "method": str(row["method"]),
                         "query": str(row["query"]),
                         "headers": parsed_headers if isinstance(parsed_headers, dict) else {},
                         "body": str(row["body"]),
                         "content_type": str(row["content_type"]),
                         "received_at": float(row["received_at"]),
+                        "signature_verified": bool(row["signature_verified"]),
                     }
                 )
             return {
@@ -672,11 +821,36 @@ class V119Mixin:
                 "expires_at": float(box["expires_at"]),
                 "max_requests": int(box["max_requests"]),
                 "max_body_bytes": int(box["max_body_bytes"]),
+                "hmac_enabled": bool(str(box["hmac_secret_enc"] or "")),
+                "hmac_header": str(box["hmac_header"] or ""),
                 "request_count": len(requests),
+                "latest_sequence": len(requests),
                 "requests": requests,
             }
 
         return self._run("read a webhook box", op)
+
+    def webhook_box_read(self, box_id: str, read_token: str) -> dict[str, Any]:
+        return self._webhook_box_snapshot(box_id, read_token)
+
+    def webhook_box_wait_read(
+        self, box_id: str, read_token: str, since_sequence: int = 0
+    ) -> dict[str, Any]:
+        snapshot = self._webhook_box_snapshot(box_id, read_token)
+        if not snapshot.get("ok"):
+            return snapshot
+        since = max(0, int(since_sequence))
+        new_requests = [
+            item
+            for item in snapshot["requests"]
+            if int(item.get("sequence") or 0) > since
+        ]
+        return {
+            **snapshot,
+            "since_sequence": since,
+            "new_count": len(new_requests),
+            "requests": new_requests,
+        }
 
     # ------------------------------------------------------------------
     # Agent reputation and rate-limit attestations

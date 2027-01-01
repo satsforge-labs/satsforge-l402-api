@@ -1,4 +1,4 @@
-"""SatFetch v1.2.3 Batch 3 abort-safety, partial settlement and checkout protection tests."""
+"""SatFetch v1.3.0 Batch 3 abort-safety, partial settlement and checkout protection tests."""
 
 from __future__ import annotations
 

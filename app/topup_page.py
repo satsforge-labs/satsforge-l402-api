@@ -707,7 +707,7 @@ def build_topup_page(settings: Settings, *, btc_usd_rate: float | None = None) -
       </ol>
       <div class="quick-grid">
         <div class="snippet-box">
-          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v{esc(getattr(settings, 'api_version', '1.2.3'))}</span></div>
+          <div class="snippet-head"><strong>MCP</strong><span class="trust-chip">@v{esc(getattr(settings, 'api_version', '1.3.0'))}</span></div>
           <pre id="quick-mcp">L402_MCP_AUTHORIZATION=L402 &lt;macaroon&gt;:&lt;preimage&gt;</pre>
           <p class="muted small">Pinned server: <code>{mcp_command}</code></p>
         </div>

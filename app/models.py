@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from bs4 import BeautifulSoup
@@ -1580,6 +1581,163 @@ class PriceWatchRequest(BaseModel):
         if not isinstance(value, bool):
             raise ValueError("render_js must be a JSON boolean.")
         return value
+
+
+class WebhookBoxRequest(BaseModel):
+    """Optional HMAC verification settings when creating a disposable webhook box."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [{"hmac_secret": "shared-secret", "hmac_header": "x-hub-signature-256"}]
+        },
+    )
+
+    hmac_secret: str | None = Field(default=None, min_length=1, max_length=256)
+    hmac_header: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("hmac_secret", mode="before")
+    @classmethod
+    def _clean_hmac_secret(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            _reject_control_chars(value, "The hmac_secret")
+            return value
+        return value
+
+    @field_validator("hmac_header", mode="before")
+    @classmethod
+    def _clean_hmac_header(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if not cleaned or not all(ch.isalnum() or ch == "-" for ch in cleaned):
+                raise ValueError("hmac_header must contain only letters, digits and hyphens.")
+            return cleaned
+        return value
+
+    @model_validator(mode="after")
+    def _check_hmac_pair(self) -> "WebhookBoxRequest":
+        if self.hmac_header is not None and self.hmac_secret is None:
+            raise ValueError("hmac_header requires hmac_secret.")
+        if self.hmac_secret is not None and self.hmac_header is None:
+            self.hmac_header = "x-hub-signature-256"
+        return self
+
+
+class TableExtractRequest(BaseModel):
+    """Request for deterministic bounded HTML table extraction."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [{"url": "https://example.com/pricing", "render_js": False, "max_tables": 10}]
+        },
+    )
+
+    url: str = Field(..., min_length=8, max_length=2048)
+    render_js: bool = Field(default=False)
+    max_tables: int = Field(default=10, strict=True, ge=1, le=20)
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _strip_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            _reject_control_chars(value, "The URL")
+            return value.strip()
+        return value
+
+    @field_validator("render_js", mode="before")
+    @classmethod
+    def _strict_render_js(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("render_js must be a JSON boolean.")
+        return value
+
+
+class WorkflowStep(BaseModel):
+    """One step in a multi-step workflow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+    tool: str = Field(..., min_length=1, max_length=64)
+    input: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("tool", mode="before")
+    @classmethod
+    def _clean_tool(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class WorkflowRequest(BaseModel):
+    """Request for the sequential multi-step workflow composer."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "steps": [
+                        {"id": "s1", "tool": "web_search", "input": {"query": "bitcoin lightning l402"}},
+                        {
+                            "id": "s2",
+                            "tool": "fact_verify",
+                            "input": {"url": "$s1.results[0].url", "claims": ["Lightning payments settle instantly."]},
+                        },
+                    ]
+                }
+            ]
+        },
+    )
+
+    steps: list[WorkflowStep] = Field(..., min_length=2, max_length=4)
+
+    @model_validator(mode="after")
+    def _validate_steps(self) -> "WorkflowRequest":
+        from .catalog import WORKFLOW_TOOL_ALLOWLIST
+
+        seen: set[str] = set()
+        allowed = set(WORKFLOW_TOOL_ALLOWLIST)
+        for index, step in enumerate(self.steps):
+            if step.id in seen:
+                raise ValueError(f"Workflow step ids must be unique: {step.id}.")
+            seen.add(step.id)
+            if step.tool in ("workflow", "marketplace") or step.tool.startswith(("/v1/workflow", "/v1/marketplace")):
+                raise ValueError("Nested workflow or marketplace calls are not allowed.")
+            if step.tool not in allowed:
+                raise ValueError(
+                    f"Tool {step.tool!r} is not allowlisted; allowed tools: "
+                    + ", ".join(WORKFLOW_TOOL_ALLOWLIST)
+                )
+            if not isinstance(step.input, dict):
+                raise ValueError("Each workflow step input must be a JSON object.")
+            prior_ids = {item.id for item in self.steps[:index]}
+            _validate_workflow_references(step.input, prior_ids)
+        return self
+
+
+def _validate_workflow_references(value: Any, prior_ids: set[str], depth: int = 0) -> None:
+    if depth > 12:
+        raise ValueError("Workflow step input is too deeply nested.")
+    if isinstance(value, str):
+        from .workflow_service import validate_workflow_template_string
+
+        validate_workflow_template_string(value, prior_ids)
+        return
+    if isinstance(value, list):
+        if len(value) > 100:
+            raise ValueError("Workflow step lists may contain at most 100 items.")
+        for item in value:
+            _validate_workflow_references(item, prior_ids, depth + 1)
+        return
+    if isinstance(value, dict):
+        if len(value) > 50:
+            raise ValueError("Workflow step objects may contain at most 50 keys.")
+        for item in value.values():
+            _validate_workflow_references(item, prior_ids, depth + 1)
 
 
 class EmptyRequest(BaseModel):

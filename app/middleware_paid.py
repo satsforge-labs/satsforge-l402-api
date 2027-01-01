@@ -33,6 +33,8 @@ from .catalog import (
     LLMS_GENERATE_PATH,
     SITE_MAP_EXTRACT_PATH,
     PRICE_WATCH_PATH,
+    WORKFLOW_PATH,
+    TABLE_EXTRACT_PATH,
     CLEAN_MARKDOWN_SCHEMA_PRICE_SATS,
     topup_credited_sats,
 )
@@ -108,6 +110,8 @@ _ALWAYS_PAID_PATHS = frozenset(
         LLMS_GENERATE_PATH,
         SITE_MAP_EXTRACT_PATH,
         PRICE_WATCH_PATH,
+        WORKFLOW_PATH,
+        TABLE_EXTRACT_PATH,
         MARKETPLACE_REGISTER_PATH,
         f"{_MARKETPLACE_CALL_PREFIX}{{slug}}",
     }
@@ -133,7 +137,7 @@ def _is_free_tier_path(path: str) -> bool:
     return False
 
 
-_DRY_RUN_CHROMIUM_PATHS = frozenset({"/v1/render-extract", "/v1/screenshot-pdf", PIPELINE_PATH})
+_DRY_RUN_CHROMIUM_PATHS = frozenset({"/v1/render-extract", "/v1/screenshot-pdf", PIPELINE_PATH, TABLE_EXTRACT_PATH, WORKFLOW_PATH})
 _DRY_RUN_MAX_OUTPUT_BYTES = {
     "/v1/render-extract": 2_097_152,
     "/v1/screenshot-pdf": 5_242_880,
@@ -220,10 +224,10 @@ def _billing_waiver(spec: EndpointSpec, response_body: bytes) -> str | None:
 def _fair_billing(spec: EndpointSpec, response_body: bytes) -> tuple[int, str | None, int]:
     """Return (charged_sats, fair_billing_reason, refund_sats) for partial success."""
     price = max(1, int(spec.price_sats))
-    if spec.path not in (BATCH_MARKDOWN_PATH, PIPELINE_PATH, SITE_MAP_EXTRACT_PATH):
+    if spec.path not in (BATCH_MARKDOWN_PATH, PIPELINE_PATH, SITE_MAP_EXTRACT_PATH, WORKFLOW_PATH):
         return price, None, 0
     for candidate in _response_json_candidates(response_body):
-        if spec.path in (BATCH_MARKDOWN_PATH, SITE_MAP_EXTRACT_PATH):
+        if spec.path in (BATCH_MARKDOWN_PATH, SITE_MAP_EXTRACT_PATH, WORKFLOW_PATH):
             if "succeeded" not in candidate or "total" not in candidate:
                 continue
             total = int(candidate.get("total") or 0)
@@ -301,6 +305,8 @@ class PaidMixin:
         ) or (
             spec.path == PRICE_WATCH_PATH and b'"render_js":true' in dry_run_body
         )
+        if spec.path in (TABLE_EXTRACT_PATH, WORKFLOW_PATH):
+            requires_chromium = b'"render_js":true' in dry_run_body
         payload = {
             "dry_run": True,
             "endpoint": spec.path,
@@ -785,6 +791,8 @@ class PaidMixin:
             ATTESTATION_DIFF_PATH,
             FACT_VERIFY_PATH,
             PRICE_WATCH_PATH,
+            TABLE_EXTRACT_PATH,
+            WORKFLOW_PATH,
         )
         fix_voucher_bypass = spec.path == FIX_LOOKUP_PATH and not authorization and not has_x402_header and not dry_run
         body: bytes | None = None

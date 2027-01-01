@@ -41,7 +41,7 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import urlsplit
 
-SDK_VERSION = "1.2.3"
+SDK_VERSION = "1.3.0"
 DEFAULT_BASE_URL = "https://satsforge.tail55ceab.ts.net"
 UNTRUSTED_CONTENT_MARKER = "[UNTRUSTED EXTERNAL CONTENT]"
 PREPAID_TOKEN_HEADER = "X-L402-Prepaid-Token"
@@ -908,7 +908,7 @@ class SatFetchClient:
 _TYPESCRIPT_SDK = r'''// SatFetch zero-dependency TypeScript client SDK.
 // Save as satfetch.ts and use directly with any runtime that provides fetch.
 
-export const SDK_VERSION = "1.2.3";
+export const SDK_VERSION = "1.3.0";
 export const DEFAULT_BASE_URL = "https://satsforge.tail55ceab.ts.net";
 export const UNTRUSTED_CONTENT_MARKER = "[UNTRUSTED EXTERNAL CONTENT]";
 export const PREPAID_TOKEN_HEADER = "X-L402-Prepaid-Token";

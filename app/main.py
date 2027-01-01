@@ -83,6 +83,8 @@ from .catalog import (
     LLMS_GENERATE_PATH,
     SITE_MAP_EXTRACT_PATH,
     PRICE_WATCH_PATH,
+    TABLE_EXTRACT_PATH,
+    WORKFLOW_PATH,
     SDK_PYTHON_PATH,
     SDK_TYPESCRIPT_PATH,
     ATTESTATIONS_FEED_PATH,
@@ -249,6 +251,14 @@ from .extraction import (
     run_semantic_diff,
     run_fact_verify,
     run_llms_audit,
+    run_table_extract,
+)
+from .workflow_service import (
+    WorkflowReferenceError,
+    WorkflowStepInputError,
+    WorkflowUpstreamError,
+    run_workflow,
+    workflow_total_price,
 )
 from .l402 import L402Service
 from .lightning import LightningBackend, create_lightning_backend
@@ -404,6 +414,9 @@ from .models import (
     PriceWatchRequest,
     AttestationDiffRequest,
     FactVerifyRequest,
+    TableExtractRequest,
+    WorkflowRequest,
+    WebhookBoxRequest,
     PrepaidDelegateRequest,
     PrepaidDelegateRevokeRequest,
 )
@@ -2459,6 +2472,7 @@ def create_app(
                     ATTESTATION_DIFF_PATH,
                     FACT_VERIFY_PATH,
                     PRICE_WATCH_PATH,
+                    TABLE_EXTRACT_PATH,
                 )
                 else str(verified["response_sha256"])
             )
@@ -4606,7 +4620,119 @@ def create_app(
             "content_base64": base64.b64encode(shot.content).decode("ascii"),
         }
 
+    workflow_spec = ENDPOINTS_BY_PATH[WORKFLOW_PATH]
+
+    @app.post(
+        WORKFLOW_PATH,
+        tags=["paid"],
+        summary=(
+            f"{workflow_spec.name} (dynamic sum of step prices, cap 250 sats): sequential workflow "
+            "for autonomous agent tools and autonomous agents"
+        ),
+        description=(
+            f"{workflow_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid."
+        ),
+    )
+    async def workflow_endpoint(
+        payload: WorkflowRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        price = workflow_total_price(payload.steps)
+        try:
+            result = await run_workflow(payload, request.app.state)
+        except WorkflowUpstreamError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": "workflow_failed",
+                    "message": exc.message,
+                    "failed_step": {
+                        "index": 1,
+                        "id": exc.step_id,
+                        "tool": exc.tool,
+                        "error": exc.error_code,
+                        "message": exc.message,
+                    },
+                    "partial": False,
+                    "succeeded": 0,
+                    "total": len(payload.steps),
+                    "total_price_sats": price,
+                    "charged_sats": 0,
+                    "refunded_sats": 0,
+                    "fair_billing_reason": "all_parts_failed",
+                    "steps": [],
+                    "results": {},
+                },
+                headers={
+                    "X-Content-Trust": "untrusted",
+                    "Cache-Control": "no-store",
+                    "X-L402-Paid-Sats": "0",
+                    "X-L402-Charged-Sats": "0",
+                    "X-L402-Fair-Billing": "all_parts_failed",
+                },
+            )
+        fields = pro_rata_billing_fields(
+            price_sats=price,
+            succeeded=int(result.get("succeeded") or 0),
+            total=int(result.get("total") or len(payload.steps)),
+        )
+        result.update(fields)
+        response.headers["X-L402-Charged-Sats"] = str(fields["charged_sats"])
+        if fields["partial"]:
+            response.headers["X-L402-Fair-Billing"] = "partial_pro_rata"
+            response.headers["X-L402-Refunded-Sats"] = str(fields["refunded_sats"])
+        return result
+
+    table_extract_spec = ENDPOINTS_BY_PATH[TABLE_EXTRACT_PATH]
+
+    @app.post(
+        TABLE_EXTRACT_PATH,
+        tags=["paid"],
+        summary=(
+            f"{table_extract_spec.name} ({table_extract_spec.price_sats} sats static / 45 sats render_js): "
+            "typed JSON tables for autonomous agent tools and autonomous agents"
+        ),
+        description=(
+            f"{table_extract_spec.description} L402 Lightning micropayments or USDC on Base (x402) "
+            "with prepaid credit; always paid."
+        ),
+    )
+    async def table_extract_endpoint(
+        payload: TableExtractRequest, request: Request, response: Response
+    ) -> Any:
+        response.headers["X-Content-Trust"] = "untrusted"
+        response.headers["Cache-Control"] = "no-store"
+        parse_and_validate_url(payload.url)
+        if payload.render_js:
+            rendered = await request.app.state.renderer.render(payload.url, None)
+            html = rendered.html
+            final_url = rendered.url
+            requested_url = rendered.requested_url
+        else:
+            page = await request.app.state.fetcher.fetch(payload.url, require_html=True)
+            html = page.text
+            final_url = page.url
+            requested_url = page.requested_url
+        extracted = await run_table_extract(html, payload.max_tables)
+        return {
+            "requested_url": requested_url,
+            "url": final_url,
+            "render_js": bool(payload.render_js),
+            "tables": extracted["tables"],
+            "table_count": extracted["table_count"],
+            "tables_truncated": extracted["tables_truncated"],
+            "content_sha256": sha256_text(html),
+            "fetched_at_utc": utc_now_iso(),
+        }
+
     webhook_spec = ENDPOINTS_BY_PATH[WEBHOOK_BOX_PATH]
+    _webhook_waiters: dict[str, set[asyncio.Event]] = {}
+
+    def _notify_webhook_waiters(box_id: str) -> None:
+        for waiter in list(_webhook_waiters.get(box_id, ())):
+            waiter.set()
 
     @app.post(
         WEBHOOK_BOX_PATH,
@@ -4616,17 +4742,15 @@ def create_app(
             f"{webhook_spec.description} L402 Lightning micropayments for autonomous agent tools."
         ),
     )
-    async def webhook_box_endpoint(request: Request, response: Response) -> dict[str, Any]:
-        raw = await request.body()
-        if raw.strip():
-            try:
-                parsed = loads_bounded(raw, max_bytes=65_536, max_depth=8)
-            except (BoundedJSONError, UnicodeDecodeError, ValueError) as exc:
-                raise AppError("The request body must be an empty JSON object.") from exc
-            if parsed != {}:
-                raise AppError("The request body must be an empty JSON object.")
+    async def webhook_box_endpoint(
+        request: Request, response: Response, payload: WebhookBoxRequest | None = None
+    ) -> dict[str, Any]:
         try:
-            box = await asyncio.to_thread(store.webhook_box_create)
+            box = await asyncio.to_thread(
+                store.webhook_box_create,
+                hmac_secret=payload.hmac_secret if payload is not None else None,
+                hmac_header=(payload.hmac_header or "") if payload is not None else "",
+            )
         except StateStoreError as exc:
             raise HTTPException(
                 status_code=429,
@@ -4640,10 +4764,13 @@ def create_app(
             "read_token": box["read_token"],
             "hook_url": f"{settings.public_base_url}/hook/{box['box_id']}",
             "inbox_url": f"{settings.public_base_url}{WEBHOOK_BOX_PATH}/{box['box_id']}",
+            "wait_url": f"{settings.public_base_url}{WEBHOOK_BOX_PATH}/{box['box_id']}/wait",
             "created_at": box["created_at"],
             "expires_at": box["expires_at"],
             "max_requests": box["max_requests"],
             "max_body_bytes": box["max_body_bytes"],
+            "hmac_enabled": bool(box.get("hmac_enabled")),
+            "hmac_header": box.get("hmac_header") or "",
         }
 
     @app.post("/hook/{box_id}", tags=["paid"], summary="Public webhook capture endpoint for L402 disposable inboxes for autonomous agent tools", description="Captures one public webhook request in a disposable L402 webhook box (no auth; max 64 KB body, max 25 requests).")
@@ -4666,6 +4793,7 @@ def create_app(
             headers=captured_headers,
             body=body_bytes.decode("utf-8", errors="replace"),
             content_type=request.headers.get("content-type", "")[:128],
+            raw_body=body_bytes,
         )
         if not result.get("ok"):
             error = result.get("error")
@@ -4680,9 +4808,16 @@ def create_app(
                     headers={"Retry-After": "60"},
                 )
             raise HTTPException(status_code=404, detail="Webhook box not found or expired.")
+        _notify_webhook_waiters(box_id)
         return JSONResponse(
             status_code=200,
-            content={"received": True, "request_id": result["request_id"], "sequence": result["sequence"], "received_at": result["received_at"]},
+            content={
+                "received": True,
+                "request_id": result["request_id"],
+                "sequence": result["sequence"],
+                "received_at": result["received_at"],
+                "signature_verified": bool(result.get("signature_verified")),
+            },
             headers={"Cache-Control": "no-store"},
         )
 
@@ -4700,7 +4835,153 @@ def create_app(
             return JSONResponse(status_code=status_code, content={"error": str(error)}, headers={"Cache-Control": "no-store"})
         return JSONResponse(
             status_code=200,
-            content={"box_id": result["box_id"], "created_at": result["created_at"], "expires_at": result["expires_at"], "max_requests": result["max_requests"], "max_body_bytes": result["max_body_bytes"], "request_count": result["request_count"], "requests": result["requests"]},
+            content={
+                "box_id": result["box_id"],
+                "created_at": result["created_at"],
+                "expires_at": result["expires_at"],
+                "max_requests": result["max_requests"],
+                "max_body_bytes": result["max_body_bytes"],
+                "hmac_enabled": bool(result.get("hmac_enabled")),
+                "hmac_header": result.get("hmac_header") or "",
+                "request_count": result["request_count"],
+                "latest_sequence": result.get("latest_sequence", result["request_count"]),
+                "requests": result["requests"],
+            },
+            headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
+        )
+
+    @app.get(
+        WEBHOOK_BOX_PATH + "/{box_id}/wait",
+        tags=["paid"],
+        summary="Long-poll a L402 webhook inbox for new captured requests (free with read_token)",
+        description=(
+            "Bounded long-poll for new webhook requests after since_sequence. Polls SQLite every 0.4 "
+            "seconds, returns immediately when a webhook arrives, clamps timeout to 1-15 seconds and is "
+            "rate-limited to 20 requests per minute per client network."
+        ),
+    )
+    async def webhook_wait_endpoint(box_id: str, request: Request) -> JSONResponse:
+        if not _HEX16_RE.fullmatch(box_id):
+            return JSONResponse(
+                status_code=404,
+                content={"error": "webhook_not_found", "message": "Webhook box not found."},
+                headers={"Cache-Control": "no-store"},
+            )
+        token = request.headers.get("x-read-token") or ""
+        if not token:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized", "message": "X-Read-Token is required."},
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_since = request.query_params.get("since_sequence", "0")
+        try:
+            since_sequence = int(raw_since)
+        except (TypeError, ValueError):
+            return JSONResponse(
+                status_code=422,
+                content={"error": "validation_error", "message": "since_sequence must be a non-negative integer."},
+                headers={"Cache-Control": "no-store"},
+            )
+        if since_sequence < 0:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "validation_error", "message": "since_sequence must be a non-negative integer."},
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_timeout = request.query_params.get("timeout", "10")
+        try:
+            timeout_value = float(raw_timeout)
+            if not math.isfinite(timeout_value):
+                raise ValueError("non-finite timeout")
+        except (TypeError, ValueError):
+            return JSONResponse(
+                status_code=422,
+                content={"error": "validation_error", "message": "timeout must be a number of seconds."},
+                headers={"Cache-Control": "no-store"},
+            )
+        timeout_seconds = max(1.0, min(15.0, timeout_value))
+        network = _client_network(request)
+        try:
+            rate_result = await asyncio.to_thread(
+                store.check_rate_limit,
+                f"webhook_wait:{network}",
+                limit=20,
+                window_seconds=60.0,
+            )
+        except StateStoreError as exc:
+            logger.error("Webhook wait rate limit check failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={"error": "state_unavailable", "message": "Webhook wait is temporarily unavailable.", "retry_after_seconds": 5},
+                headers={"Retry-After": "5", "Cache-Control": "no-store"},
+            )
+        if not rate_result.allowed:
+            retry_after = max(1, math.ceil(rate_result.retry_after_seconds))
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": "rate_limit_exceeded",
+                    "message": "Too many webhook wait requests. Retry later.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+            )
+        started = time.monotonic()
+        deadline = started + timeout_seconds
+        waiter = asyncio.Event()
+        _webhook_waiters.setdefault(box_id, set()).add(waiter)
+        result: dict[str, Any] = {}
+        try:
+            while True:
+                result = await asyncio.to_thread(
+                    store.webhook_box_wait_read, box_id, token, since_sequence
+                )
+                if not result.get("ok"):
+                    error = str(result.get("error") or "not_found")
+                    status_code = 404 if error == "not_found" else 401 if error == "unauthorized" else 410
+                    return JSONResponse(
+                        status_code=status_code,
+                        content={"error": error, "message": "Webhook box could not be read."},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if int(result.get("new_count") or 0) > 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                waiter.clear()
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=min(0.4, remaining))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            waiters = _webhook_waiters.get(box_id)
+            if waiters is not None:
+                waiters.discard(waiter)
+                if not waiters:
+                    _webhook_waiters.pop(box_id, None)
+        timed_out = int(result.get("new_count") or 0) == 0
+        waited_seconds = round(max(0.0, time.monotonic() - started), 3)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "box_id": result.get("box_id", box_id),
+                "created_at": result.get("created_at"),
+                "expires_at": result.get("expires_at"),
+                "max_requests": result.get("max_requests"),
+                "max_body_bytes": result.get("max_body_bytes"),
+                "hmac_enabled": bool(result.get("hmac_enabled")),
+                "hmac_header": result.get("hmac_header") or "",
+                "since_sequence": since_sequence,
+                "latest_sequence": int(result.get("latest_sequence") or 0),
+                "request_count": int(result.get("request_count") or 0),
+                "new_count": int(result.get("new_count") or 0),
+                "timed_out": timed_out,
+                "timeout_seconds": timeout_seconds,
+                "waited_seconds": waited_seconds,
+                "requests": result.get("requests") or [],
+            },
             headers={"Cache-Control": "no-store", "X-Content-Trust": "untrusted"},
         )
 

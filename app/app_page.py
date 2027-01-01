@@ -81,7 +81,7 @@ def build_app_page(settings: "Settings") -> str:
         f'<li><a href="{base}/tools/{slug}">{esc(TOOL_PAGES[slug]["h1"])}</a></li>'
         for slug in TOOL_SLUGS
     )
-    version = esc(getattr(settings, "api_version", "1.2.3"))
+    version = esc(getattr(settings, "api_version", "1.3.0"))
     usd_rate = float(getattr(settings, "fallback_btc_usd_rate", 80_000.0))
     eur_rate = float(getattr(settings, "fallback_btc_eur_rate", 75_000.0))
     p5 = _price_triplet(5, usd_rate, eur_rate)
@@ -131,10 +131,10 @@ def build_app_page(settings: "Settings") -> str:
 
   <section class="card" id="new-agent-tools" aria-labelledby="new-tools-title">
     <div class="section-head">
-      <div><p class="eyebrow">New in v1.2.3</p><h2 id="new-tools-title">AI-Native Tools &mdash; Schema, Diff, Compaction &amp; Proof</h2></div>
+      <div><p class="eyebrow">New in v1.3.0</p><h2 id="new-tools-title">Workflows, Verified Webhooks &amp; Table Extraction</h2></div>
       <span class="badge badge-blue">USDC on Base (x402) + Lightning (L402)</span>
     </div>
-    <p class="muted">Four AI-native capabilities for autonomous agents. Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Semantic Diff and Diff Monitor {p20} static or {p45} render_js; AI-Readiness &amp; GEO Audit {p30}; schema extraction on Clean Markdown is 25 sats and always paid.</p>
+    <p class="muted">Batch 8 adds the multi-step workflow composer at <code>POST /v1/workflow</code> (dynamic sum of step prices, max 250 sats), HMAC-verified webhook boxes with free bounded long-poll at <code>GET /v1/webhook-box/{{box_id}}/wait</code>, and deterministic typed table extraction at <code>POST /v1/table-extract</code> (20 sats static / 45 sats render_js). Pay per successful call with USDC on Base (x402), Bitcoin Lightning (L402) or prepaid sats; failed calls cost 0 sats. Prices in sats, USD and EUR: Structured Extract {p25}; Semantic Diff and Diff Monitor {p20} static or {p45} render_js; AI-Readiness &amp; GEO Audit {p30}; schema extraction on Clean Markdown is 25 sats and always paid.</p>
     <div class="grid">
       <article class="card">
         <p class="eyebrow">25 sats &middot; always paid</p>

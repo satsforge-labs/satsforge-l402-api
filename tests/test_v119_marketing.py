@@ -1,4 +1,4 @@
-"""Marketing, design-system, CSP and docs tests for the v1.2.3 web rebuild."""
+"""Marketing, design-system, CSP and docs tests for the v1.3.0 web rebuild."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path
         assert response.status_code == 200, path
         html = response.text
         low = html.lower()
-        assert "1.2.3" in html, path
+        assert "1.3.0" in html, path
         assert "Public Beta" in html, path
         assert "surface-dark" in html and "surface-vault" in html, path
         assert "surface-light" not in html, path
@@ -108,7 +108,7 @@ def test_every_public_page_has_new_design_strict_csp_and_no_walkthrough(tmp_path
         types = {doc.get("@type") for doc in jsonld}
         assert {"WebAPI", "SoftwareApplication", "BreadcrumbList"} <= types, path
         assert any(doc.get("@type") == "FAQPage" for doc in jsonld) or path in ("/about", "/economics", "/terms", "/privacy", "/legal", "/contact", "/playground", "/status", "/docs", "/changelog"), path
-        versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.2.3"]
+        versioned = [doc for doc in jsonld if doc.get("@type") in ("WebAPI", "SoftwareApplication") and doc.get("softwareVersion") == "1.3.0"]
         assert versioned, path
 
 
@@ -176,14 +176,14 @@ def test_light_social_card_and_version_1_2_0_manifests(tmp_path: Path) -> None:
     assert "<script" not in card_svg.lower()
     for response in (llms, llms_full):
         assert response.status_code == 200
-        assert "1.2.3" in response.text and "1.1.8" not in response.text
+        assert "1.3.0" in response.text and "1.1.8" not in response.text
     for path, response in manifests.items():
         assert response.status_code == 200, path
-        assert "1.2.3" in response.text, path
+        assert "1.3.0" in response.text, path
         assert "1.1.8" not in response.text, path
     for name in ("pyproject.toml", "server.json", "glama.json", "smithery.yaml", "README.md", "SECURITY.md"):
         text = (ROOT / name).read_text(encoding="utf-8")
-        assert "1.2.3" in text and "1.1.8" not in text, name
+        assert "1.3.0" in text and "1.1.8" not in text, name
     assert {f"/tools/{slug}" for slug in TOOL_SLUGS} <= set(PUBLIC_HTML_ROUTES)
 
 
@@ -193,7 +193,7 @@ def test_docs_index_static_page_is_self_contained_and_hashed() -> None:
     assert "<script src" not in docs and "onclick=" not in docs and "javascript:" not in docs
     assert "innerHTML" not in docs and "outerHTML" not in docs
     assert 'id="walkthrough"' not in docs and "In 20s:" not in docs and "<animate" not in docs and "@keyframes" not in docs
-    assert "Public Beta" in docs and "1.2.3" in docs
+    assert "Public Beta" in docs and "1.3.0" in docs
     for label in QUICKSTART_LABELS:
         assert f">{label}</button>" in docs, label
     assert docs.count(">Copy</button>") == 7

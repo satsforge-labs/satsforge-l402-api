@@ -555,7 +555,7 @@ def test_readme_badge_and_v118_docs_are_synchronized() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     readme_lines = readme.splitlines()
     assert readme_lines[0] == "# SatFetch"
-    assert "Public Beta (`v1.2.3`)" in readme
+    assert "Public Beta (`v1.3.0`)" in readme
     assert "satsforge-labs@proton.me" in readme
     assert (chr(10) * 3) not in readme
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")

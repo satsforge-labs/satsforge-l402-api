@@ -33,7 +33,7 @@ def _format_eur(value: float) -> str:
     return f"~€{amount:.4f}"
 
 
-def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.2.3") -> str:
+def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", version: str = "1.3.0") -> str:
     """Return a complete static docs/index.html with hashed CSP-safe style and scripts."""
     base = base_url.rstrip("/")
     usd_rate = 80_000.0
@@ -165,13 +165,13 @@ def build_docs_index(base_url: str = "https://satsforge.tail55ceab.ts.net", vers
     </div>
   </section>
   <section class="card" id="docs-ai-native">
-    <p class="eyebrow">New in v1.2.3</p>
-    <h2>Official marketplace tools, canonical machine contract and verified memory proof layer</h2>
+    <p class="eyebrow">New in v1.3.0</p>
+    <h2>Multi-step workflows, verified webhook long-poll and deterministic table extraction</h2>
     <div class="docs-grid">
-      <div class="value-card"><strong>SatFetch Official Tools</strong><span class="muted small"><code>GET /v1/marketplace/tools</code> lists 8 flagship first-party tools in <code>first_party_tools</code> and merged <code>tools</code> with <code>provider: satfetch</code>, <code>verified: true</code>, <code>fee_sats: 0</code> and <code>call_path: /v1/...</code>. Community Maker Tools stay in <code>community_tools</code> with a 10% fee and 90% maker share.</span></div>
-      <div class="value-card"><strong>Canonical machine contract</strong><span class="muted small"><code>GET /.well-known/satfetch-contract.json</code> publishes timeouts, rate limits, idempotency, free tier rules, prepaid bundles with credited sats (100/525/5,500), fair billing rules, proof layer, x402 rate lock and the complete error_codes table.</span></div>
-      <div class="value-card"><strong>Fact Verify &amp; Proof Diff</strong><span class="muted small"><code>POST /v1/fact-verify</code> verifies 1&ndash;10 claims with exact numeric/currency/date tokens, verbatim quotes and no LLM calls; <code>POST /v1/attestation/diff</code> diffs a live page against a ledger baseline and chains a child attestation.</span></div>
-      <div class="value-card"><strong>Public changelog</strong><span class="muted small"><code>GET /changelog</code> serves HTML or JSON via Accept negotiation and documents v1.2.0, v1.2.2 and v1.2.3.</span></div>
+      <div class="value-card"><strong>Workflow composer</strong><span class="muted small"><code>POST /v1/workflow</code> composes 2&ndash;4 allowlisted deterministic steps with dynamic price equal to the capped sum of step prices (max 250 sats), safe bounded <code>$step_id.path</code> chaining, HTTP 422 unresolved references, SSRF checks on substituted URLs and pro-rata fair billing with single-use refund tokens.</span></div>
+      <div class="value-card"><strong>Verified webhook box &amp; wait</strong><span class="muted small"><code>POST /v1/webhook-box</code> accepts optional <code>hmac_secret</code> and <code>hmac_header</code>, stores only an encrypted secret and records <code>signature_verified</code> from constant-time HMAC-SHA256 checks. Free <code>GET /v1/webhook-box/{{box_id}}/wait</code> long-polls with <code>X-Read-Token</code>, <code>since_sequence</code> and a 1&ndash;15 second timeout, rate-limited to 20/min per network.</span></div>
+      <div class="value-card"><strong>Table extractor</strong><span class="muted small"><code>POST /v1/table-extract</code> (20 sats static / 45 sats <code>render_js</code>) returns deterministic typed JSON tables with headers, rows, row_count and caption, bounded colspan/rowspan safety, numeric and boolean inference, <code>content_sha256</code>, <code>fetched_at_utc</code> and a signed observation attestation.</span></div>
+      <div class="value-card"><strong>Official tools &amp; contract</strong><span class="muted small"><code>GET /v1/marketplace/tools</code> lists 8 flagship first-party tools and <code>GET /.well-known/satfetch-contract.json</code> publishes timeouts, limits, fair billing, proof layer and error codes. Public changelog: v1.2.0 through v1.3.0.</span></div>
     </div>
     <h2>AI-native tools: compaction, semantic diff, schema extraction and Observation Attestations</h2>
     <div class="docs-grid">

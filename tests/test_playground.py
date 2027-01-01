@@ -134,7 +134,7 @@ def test_playground_get_head_exact_sha256_csp_and_xss_safe_markup(tmp_path: Path
         "satsforge-mcp",
         "uvx satsforge-mcp",
         "curl -sS -X POST",
-        "SatFetch-Playground/1.2.3",
+        "SatFetch-Playground/1.3.0",
         '"X-Playground-Client": "browser"',
         "X-Playground-Client: browser",
         "browser's standard User-Agent",
@@ -154,7 +154,7 @@ def test_playground_hostile_base_url_cannot_break_out_of_script_or_links() -> No
         public_base_url='https://api.example.test</script><script>alert(1)</script>"',
         free_calls_per_window=5,
         free_tier_window_seconds=86_400,
-        api_version="1.2.3",
+        api_version="1.3.0",
     )
     page = build_playground_page(hostile)  # type: ignore[arg-type]
     assert page.count("<script") == 6
